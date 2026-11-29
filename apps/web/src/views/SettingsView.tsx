@@ -49,6 +49,7 @@ import { formatBytes } from '@/lib/format.ts';
 import { ATTACHMENTS_MAX_COUNT } from '@trine/core/types';
 import { cn } from '@/lib/utils.ts';
 import { ExtensionsSettings } from '@/components/ext/ExtensionsSettings.tsx';
+import { disablePush, enablePush, pushSupported, pushWanted } from '@/lib/push.ts';
 import { EngineIcon, EngineName } from '@/components/shell/EngineIcon.tsx';
 
 const THEME_OPTIONS: { value: ThemeMode; label: string }[] = [
@@ -357,6 +358,81 @@ function SendKeySetting(): React.JSX.Element {
   );
 }
 
+/** Web Push（PWA 通知）：订阅开关。iOS 需 16.4+ 且从 Safari 添加到主屏幕 */
+function PushNotificationsSetting(): React.JSX.Element {
+  const client = useClient();
+  const [wanted, setWanted] = useState(pushWanted);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!client) return;
+    // 服务端回执失败（未启用等）弹出来;成功则收掉开关的等待态
+    return client.on('pushSubscribed', (ok, error) => {
+      setBusy(false);
+      if (!ok) toast.error(error || '服务端未接受订阅');
+    });
+  }, [client]);
+
+  // push.config 后到时（设置页先打开、连接才建好），刷新「服务端是否启用推送」的判定
+  const [, setPushVapid] = useState(0);
+  useEffect(() => {
+    if (!client) return;
+    return client.on('pushConfig', () => setPushVapid((n) => n + 1));
+  }, [client]);
+
+  const supported = pushSupported();
+  const serverReady = supported && (client?.pushVapidKey ?? null) !== null;
+
+  const on = async (enable: boolean): Promise<void> => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (enable) {
+        const res = await enablePush(client);
+        if (!res.ok) {
+          toast.error(res.error);
+          setWanted(false);
+          return;
+        }
+        setWanted(true);
+        // 回执（pushSubscribed）到达后收等待态;先兜底超时收掉
+        setTimeout(() => setBusy(false), 4_000);
+      } else {
+        await disablePush(client);
+        setWanted(false);
+        setBusy(false);
+        toast.success('已关闭通知');
+      }
+    } finally {
+      if (!enable) setBusy(false);
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-2" data-testid="push-setting">
+      <h2 className="font-medium">通知</h2>
+      <p className="text-text-3 text-xs">
+        任务跑完、等你确认或报错时推系统通知（文案含机器名、事件类型与会话标题），点通知直达会话。
+        仅在 trine 没在前台连着时推送。iOS 需 16.4+ 并从 Safari「添加到主屏幕」安装。
+      </p>
+      {!supported ? (
+        <p className="text-text-3 text-xs">此设备/浏览器不支持推送。</p>
+      ) : !serverReady ? (
+        <p className="text-text-3 text-xs">服务端未启用推送（连接后仍显示这条=服务端版本过旧）。</p>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          <Chip data-testid="push-on" selected={wanted} onClick={() => void on(true)}>
+            {busy && wanted !== true ? '订阅中…' : '开启'}
+          </Chip>
+          <Chip data-testid="push-off" selected={!wanted} onClick={() => void on(false)}>
+            关闭
+          </Chip>
+        </div>
+      )}
+    </section>
+  );
+}
+
 /** 会话页内容宽度（PC）：全局默认，单个会话可在会话菜单里另设 */
 function ContentWidthSetting(): React.JSX.Element {
   const client = useClient();
@@ -386,7 +462,7 @@ function ContentWidthSetting(): React.JSX.Element {
   );
 }
 
-const STATS_INTERVAL_OPTIONS:{ value: Prefs['machineStatsIntervalMs']; label: string }[] = [
+const STATS_INTERVAL_OPTIONS: { value: Prefs['machineStatsIntervalMs']; label: string }[] = [
   { value: 5_000, label: '5 秒' },
   { value: 10_000, label: '10 秒' },
   { value: 30_000, label: '30 秒' },
@@ -479,7 +555,7 @@ function AttachmentSettings(): React.JSX.Element {
       </div>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">图片压缩</div>
       <p className="text-text-3 text-xs">
-        超过阈值的图片先在浏览器里缩到长边 2000px 再上传，省流量也更快；不压缩时大图由 agent 交给引擎自己读取缩放。
+        超过阈值的图片先在浏览器里缩到长边 2000px 再上传，省流量也更快；不压缩时大图由 agent 交给 Claude 自己读取缩放。
       </p>
       <div className="flex flex-wrap gap-1.5">
         {COMPRESS_OPTIONS.map((opt) => (
@@ -683,9 +759,7 @@ function SessionDefaults(): React.JSX.Element {
 
   return (
     <section className="flex flex-col gap-2" data-testid="session-defaults">
-      <h3 className="mb-1 font-medium">
-        <EngineName engineId={CLAUDE_ENGINE_ID} name="Claude Code" className="gap-1.5" iconClassName="size-4" />
-      </h3>
+      <h3 className="mb-1 font-medium">Claude Code</h3>
       <div className="text-text-3 text-[11px] tracking-[0.05em] uppercase">模型</div>
       <div className="flex flex-wrap gap-1.5">
         {chips.map((m) => (
@@ -835,7 +909,9 @@ export function SettingsView(): React.JSX.Element {
               <ExtensionsSettingsBlock />
             </SettingsSection>
 
-            <SettingsSection id="devices" title="设备与连接" description="机器资源刷新、配对设备和当前连接信息。">
+            <SettingsSection id="devices" title="设备与连接" description="机器资源刷新、推送通知、配对设备和当前连接信息。">
+              <PushNotificationsSetting />
+              <Separator />
               <MachineStatsSetting />
               <Separator />
               <section className="flex flex-col gap-2">

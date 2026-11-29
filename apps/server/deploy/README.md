@@ -221,6 +221,12 @@ your sessions need, including `TRINE_FILES_ALLOW` (extra directories the browser
 besides each session's working directory; more can be trusted from the browser, stored in
 `<home>/files.json`) or `TRINE_FILES=off` (no file viewing).
 
+Set `TRINE_AUTO_TITLE=on` to have the agent give each session a topic title derived
+from its first message (default **off** — each title is one model request, charged to
+the configured gateway/model). Gateway model cost estimates read `<home>/pricing.json`
+when present; new sessions can also be created headlessly with
+`trine-agent session new --cwd DIR --prompt TEXT`.
+
 ## 5. Add machines, revoke invitations and recover
 
 For each new agent, repeat only the **issue invitation + start with `--enroll`**
@@ -276,6 +282,27 @@ titles. The Bark provider can see notification metadata. Keep aliases non-sensit
 
 Notifications are best-effort, deduplicated and suppressed while a client is online
 by default. See the environment template for the relevant settings.
+
+## 6b. Web Push notifications (PWA, zero config)
+
+Browsers that installed trine as an app (iOS 16.4+ "Add to Home Screen" from
+Safari, Android/desktop Chrome) can receive native system notifications with
+**no server configuration**: VAPID keys are generated on first start and stored
+in the database. Toggle it per device in the web app: Settings → 通知.
+
+iPhone note (tested): Apple's push service rejects a `mailto:` subject on
+localhost (403 BadJwtToken) and binds each subscription to the VAPID public
+key (rotating keys returns 400 VapidPkHashMismatch). Set
+`TRINE_VAPID_SUBJECT=https://your-trine-host.example` before your first
+iPhone subscribes — see the environment template.
+
+Deployment notes:
+
+- Requires this server version **and** the matching web build — deploy both
+  together (an old web build cannot parse the new `push.config` frame).
+- Same desensitized wording as Bark (machine label + event type), per-device
+  delivery and suppression: a device gets a push only when it has no live
+  WebSocket connection.
 
 ## 7. Backups
 

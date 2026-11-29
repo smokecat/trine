@@ -89,7 +89,9 @@ import type {
 // - 0.32.0 起支持 Gemini 引擎（Antigravity CLI 的 `agy acp`，engines[] 里 id `gemini`）；协议不变
 // - 0.32.1 起重连补发按 (流 × 发送方) 各发 sync.request，带 senderDeviceId（服务端的 c2a 按发送方
 //   分子流，issue #3）；旧服务端忽略该字段，补发多一些但仍正确
-export const AGENT_VERSION = '0.32.1';
+// - 0.33.0 起支持 session.new 控制指令与 `trine-agent session new` CLI；会话主题标题
+//   （TRINE_AUTO_TITLE=on 时轮末自动起名 + 列表补名）；网关模型成本估算（~/.trine/pricing.json）
+export const AGENT_VERSION = '0.33.0';
 
 export function buildMachineInfo(input: {
   name: string;

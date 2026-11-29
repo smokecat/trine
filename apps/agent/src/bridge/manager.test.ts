@@ -3,7 +3,7 @@
  *
  * 用假的 ClaudeSession 工厂注入，避免起真子进程——这些逻辑本身与 SDK 无关。
  */
-import { describe, expect, test } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, test } from 'bun:test';
 import type { SessionMeta } from '@trine/core';
 import type { listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { EventEmitter } from './emitter.ts';
@@ -47,6 +47,8 @@ function makeHarness(options?: {
   /** 覆盖默认的 getSessionInfo（默认按 sessions 查） */
   getSessionInfo?: (sessionId: string) => Promise<unknown>;
   titleRetryMs?: number;
+  /** 覆盖默认的自动起名（默认会打真模型） */
+  generateTitleFn?: (firstPrompt: string) => Promise<string | undefined>;
 }) {
   const events: OutboundEvent[] = [];
   const created: FakeSession[] = [];
@@ -63,6 +65,7 @@ function makeHarness(options?: {
     getSessionInfoFn: (options?.getSessionInfo ??
       (async (sid: string) => options?.sessions?.find((s) => s.sessionId === sid))) as never,
     ...(options?.titleRetryMs === undefined ? {} : { titleRetryMs: options.titleRetryMs }),
+    ...(options?.generateTitleFn === undefined ? {} : { generateTitleFn: options.generateTitleFn }),
     renameSessionFn: (async () => {}) as never,
     deleteSessionFn: (async () => {}) as never,
     ...(options?.flags === undefined ? {} : { flags: options.flags }),
@@ -610,16 +613,21 @@ function fakeFlags() {
   const pending = new Map<string, string>();
   const deleted = new Set<string>();
   const pinned = new Map<string, number>();
+  const autoTitles = new Map<string, string>();
   const flags: SessionFlags = {
     archivedAt: (sid) => archived.get(sid),
     pinnedAt: (sid) => pinned.get(sid),
     pendingTitle: (sid) => pending.get(sid),
+    autoTitle: (sid) => autoTitles.get(sid),
+    setAutoTitle: async (sid, title) => {
+      autoTitles.set(sid, title);
+    },
     isDeleted: (sid) => deleted.has(sid),
     unarchiveNow: (sid) => {
       archived.delete(sid);
     },
   };
-  return { flags, archived, pending, deleted, pinned };
+  return { flags, archived, pending, deleted, pinned, autoTitles };
 }
 
 /** 让假会话像真 ClaudeSession 一样回调 onMeta（状态迁移时） */
@@ -1106,5 +1114,142 @@ describe('SessionManager · 其他引擎的会话', () => {
     args.onMeta?.({ ...runtime, state: 'idle' } as never);
     await Bun.sleep(0);
     expect(calls).toBe(0);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 自动主题标题：失败重试 + 列表补名（停在第一句话的历史会话）
+// ---------------------------------------------------------------------------
+
+describe('SessionManager · 自动标题重试与补名', () => {
+  beforeAll(() => {
+    process.env.TRINE_AUTO_TITLE = 'on';
+  });
+  afterAll(() => {
+    delete process.env.TRINE_AUTO_TITLE;
+  });
+  const runtimeOf = (fake: FakeSession, state: string, firstPrompt?: string) => ({
+    sessionId: fake.sessionId,
+    state,
+    costUsd: 0,
+    lastActivityAt: 0,
+    cwd: fake.args.cwd,
+    model: fake.args.model,
+    permissionMode: fake.args.permissionMode,
+    ...(firstPrompt === undefined ? {} : { firstPrompt }),
+  });
+
+  test('起名失败后，下一轮结束会重试（不再一次性放弃）', async () => {
+    const f = fakeFlags();
+    let calls = 0;
+    let now = 0;
+    const { manager, created } = makeHarness({
+      flags: f.flags,
+      now: () => now,
+      generateTitleFn: async () => {
+        calls++;
+        return calls === 1 ? undefined : '电脑死机原因排查';
+      },
+    });
+    manager.acquire({ sessionId: 's1', ...base });
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'running', '刚刚这台电脑死机了') as never);
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'idle') as never);
+    await Bun.sleep(0);
+    expect(calls).toBe(1);
+    expect(f.autoTitles.get('s1')).toBeUndefined();
+
+    // 冷却期内不重复打模型
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'running') as never);
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'idle') as never);
+    await Bun.sleep(0);
+    expect(calls).toBe(1);
+
+    now += 61_000;
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'running') as never);
+    created[0]!.args.onMeta?.(runtimeOf(created[0]!, 'idle') as never);
+    await Bun.sleep(0);
+    expect(calls).toBe(2);
+    expect(f.autoTitles.get('s1')).toBe('电脑死机原因排查');
+  });
+
+  test('列会话时给停在首条消息的历史会话补名（每次最多 2 个）', async () => {
+    const f = fakeFlags();
+    const asked: string[] = [];
+    const info = (sessionId: string, firstPrompt: string) => ({
+      sessionId,
+      summary: firstPrompt,
+      firstPrompt,
+      lastModified: 1,
+      cwd: '/tmp',
+    });
+    const sessions = [info('a1', '第一个会话的首条消息'), info('b2', '第二个会话的首条消息'), info('c3', '第三个会话的首条消息')];
+    const { manager } = makeHarness({
+      flags: f.flags,
+      sessions: sessions as never,
+      getSessionInfo: async (sid) => sessions.find((s) => s.sessionId === sid),
+      generateTitleFn: async (firstPrompt) => {
+        asked.push(firstPrompt);
+        return `标题-${asked.length}`;
+      },
+    });
+
+    await manager.list();
+    await Bun.sleep(0);
+    expect(asked).toHaveLength(2);
+    expect([...f.autoTitles.values()].sort()).toEqual(['标题-1', '标题-2']);
+  });
+
+  test('用户改过名（customTitle）的会话不补名', async () => {
+    const f = fakeFlags();
+    let calls = 0;
+    const sessions = [{ sessionId: 'x', customTitle: '我自己起的名字', firstPrompt: '首条消息', lastModified: 1, cwd: '/tmp' }];
+    const { manager } = makeHarness({
+      flags: f.flags,
+      sessions: sessions as never,
+      getSessionInfo: async () => sessions[0],
+      generateTitleFn: async () => {
+        calls++;
+        return '不该出现的标题';
+      },
+    });
+    await manager.list();
+    await Bun.sleep(0);
+    expect(calls).toBe(0);
+    expect(f.autoTitles.size).toBe(0);
+  });
+});
+
+describe('SessionManager · 启动全量补名', () => {
+  beforeAll(() => {
+    process.env.TRINE_AUTO_TITLE = 'on';
+  });
+  afterAll(() => {
+    delete process.env.TRINE_AUTO_TITLE;
+  });
+  test('backfillAllTitles 一次给超过「每次列会话 2 个」的存量会话补名', async () => {
+    const f = fakeFlags();
+    const asked: string[] = [];
+    const info = (i: number) => ({
+      sessionId: `s${i}`,
+      summary: `第 ${i} 个会话的首条消息`,
+      firstPrompt: `第 ${i} 个会话的首条消息`,
+      lastModified: i,
+      cwd: '/tmp',
+    });
+    const sessions = [1, 2, 3, 4, 5].map(info);
+    const { manager } = makeHarness({
+      flags: f.flags,
+      sessions: sessions as never,
+      getSessionInfo: async (sid) => sessions.find((s) => s.sessionId === sid),
+      generateTitleFn: async (firstPrompt) => {
+        asked.push(firstPrompt);
+        return `主题-${asked.length}`;
+      },
+    });
+
+    await manager.backfillAllTitles();
+    await Bun.sleep(0);
+    expect(f.autoTitles.size).toBe(5);
+    expect(asked).toHaveLength(5);
   });
 });

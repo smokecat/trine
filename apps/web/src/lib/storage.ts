@@ -207,12 +207,22 @@ export type Prefs = z.infer<typeof PrefsSchema>;
  * 1M 上下文；haiku 没有 1M 形式，CLI 会拒收 `haiku[1m]`）。不放具体 ID：那样
  * 每次模型升级都得改这里并补种。
  */
-export const DEFAULT_KNOWN_MODELS = ['fable', 'fable[1m]', 'opus', 'opus[1m]', 'sonnet', 'sonnet[1m]', 'haiku'];
+export const DEFAULT_KNOWN_MODELS = [
+  'fable',
+  'fable[1m]',
+  'opus',
+  'opus[1m]',
+  'sonnet',
+  'sonnet[1m]',
+  'haiku',
+];
 /**
  * 与 DEFAULT_KNOWN_MODELS 同步递增：v1 首发四款；v2 加 claude-opus-5-5（2026-09-25）；
- * v3 换成别名，并移除 v1/v2 预置的具体 ID（2026-10-18）。
+ * v3 换成别名，并移除 v1/v2 预置的具体 ID（2026-10-18）；
+ * v4 预置 DeepSeek 三款（2026-11-11，走 8787 网关直通）；
+ * v5 移除预置的 DeepSeek 三款（网关直通模型改为用户自行添加，PR #2 review）。
  */
-export const KNOWN_MODELS_SEED = 3;
+export const KNOWN_MODELS_SEED = 5;
 /** v3 之前预置过的具体 ID：补种 v3 时从老 prefs 里移除（用户自己加的不动） */
 const LEGACY_KNOWN_MODELS = [
   'claude-fable-5-1',
@@ -220,6 +230,12 @@ const LEGACY_KNOWN_MODELS = [
   'claude-opus-5',
   'claude-sonnet-5',
   'claude-haiku-4-5-20251001',
+];
+/** v5 起移除预置的 DeepSeek 网关模型（不再给所有人强行加，改成用户自行添加） */
+const REMOVED_KNOWN_MODELS = [
+  'deepseek-flash[1m]',
+  'deepseek-flash',
+  'deepseek-v4-pro',
 ];
 
 export function defaultPrefs(): Prefs {
@@ -253,10 +269,14 @@ export function defaultPrefs(): Prefs {
 export function seedKnownModels(prefs: Prefs): Prefs {
   if (prefs.knownModelsSeed >= KNOWN_MODELS_SEED) return prefs;
   // v3：旧预置的具体 ID（含 agent 上报并入的 `[1m]` 变体）由别名取代
-  const kept =
+  let kept =
     prefs.knownModelsSeed < 3
       ? prefs.knownModels.filter((m) => !LEGACY_KNOWN_MODELS.includes(m.replace(/\[[^\]]*\]$/, '')))
       : prefs.knownModels;
+  // v5：撤掉预置的 DeepSeek 网关模型（见 REMOVED_KNOWN_MODELS）
+  if (prefs.knownModelsSeed < 5) {
+    kept = kept.filter((m) => !REMOVED_KNOWN_MODELS.includes(m));
+  }
   const known = new Set(kept);
   const added = DEFAULT_KNOWN_MODELS.filter((m) => !known.has(m));
   return { ...prefs, knownModels: [...added, ...kept], knownModelsSeed: KNOWN_MODELS_SEED };
