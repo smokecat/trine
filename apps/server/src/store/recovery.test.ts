@@ -18,7 +18,7 @@ for (const mode of ['accepted', 'expired', 'recalled']) {
     const path = join(root, 'relay');
     let store = new Store(path);
     const reopen = () => { store.close(); store = new Store(path); };
-    const append = (seq: number) => store.appendRelayFrame({ machineId: 'm', senderDeviceId: 'c',
+    const append = (seq: number) => store.appendRelayFrame({ machineId: 'm', recipientDeviceId: undefined, senderDeviceId: 'c',
       sessionId: 's', seq, dir: 'c2a', nonce: 'n', ciphertext: 'body', createdAt: 1, pushHint: null });
     try {
       store.registerDevice('m', 'agent', 'public');

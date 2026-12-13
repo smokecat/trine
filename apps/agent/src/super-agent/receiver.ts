@@ -1,8 +1,9 @@
+import { verifyCoverage, type Coverage } from './coverage.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import {
   cutPage, cutLimit, pageLimit, CutSchema, RecoveryLease, RecoveryHeader,
-  RecoveryPage, RecoveryReceipt, RecoveryDecisions, type Cut, type CutRow,
+  RecoveryPage, RecoveryReceipt, RecoveryDecisions, type Cut,
 } from '@trine/core/protocol';
 import { stage } from './stage.ts';
 import type { Witness } from './continuity.ts';
@@ -49,7 +50,7 @@ function checkpoint(db: Database) {
 // Only trusted machine code can verify complete coverage against independent
 // sender evidence and authenticate the frames. No default verifier exists.
 export async function receive(db: Database, witness: Witness, request: Transport,
-  verify: (cut: Cut, rows: CutRow[]) => boolean) {
+  coverage: Coverage) {
   const local = db.query<Local, []>('SELECT * FROM receiver').get();
   hold(local);
   const { machine, pairing } = local;
@@ -93,7 +94,7 @@ export async function receive(db: Database, witness: Witness, request: Transport
     stage(db, cut, seal, pages);
     if (!pending) db.run('INSERT INTO batches VALUES(?,?,?,NULL,NULL)', [cut[4], identity, seal]);
   });
-  hold(verify([...cut], pages.flatMap(cutPage)) === true);
+  hold(await verifyCoverage(coverage, cut, pages.flatMap(cutPage)));
   const rows = pages.flatMap(cutPage);
   const frames = rows.filter(r => r[0] === 'frame');
   const upper = new Map(rows.filter(r => r[0] === 'high').map(r => [JSON.stringify([r[1],r[2]]), r[3]]));

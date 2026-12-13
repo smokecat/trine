@@ -68,3 +68,15 @@ export const RecoveryHeader = z.strictObject({ cut: CutSchema, seal: batch.seal,
 export const RecoveryDecisions = z.array(z.enum(['accepted', 'expired', 'recalled'])).max(rowLimit);
 export const RecoveryPage = z.strictObject({ index: z.int().min(0).max(pageCount - 1), body: z.string().max(pageLimit) });
 export const RecoveryReceipt = z.strictObject({ receipt: z.uuid() });
+
+export type SenderFrame = Extract<CutRow, ['frame', ...unknown[]]>;
+
+// A sender builds this from its independently retained unconfirmed writes.
+// Never sign a list supplied by the relay. Empty senders also attest.
+export function coverageMessage(cut: Cut, agentKey: string, sender: string, boxKey: string,
+  frames: readonly SenderFrame[]) {
+  if (!agentKey || !boxKey || !sender || frames.length > rowLimit || frames.some(f => f[2] !== sender))
+    throw Error('Invalid coverage');
+  const sorted = [...frames].sort((a,b) => a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[3] - b[3]);
+  return JSON.stringify(['trine-c2a-coverage-v1', CutSchema.parse(cut), agentKey, sender, boxKey, sorted]);
+}

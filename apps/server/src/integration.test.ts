@@ -872,7 +872,23 @@ describe('protected relay reception', () => {
         const request = api(agent);
         await expect(api(phone)({ op: 'take', pairing: 'p1' })).rejects.toThrow();
         await expect(request({ op: 'take', pairing: 'p2' })).rejects.toThrow();
-        client.send(relayFrame());
+        const { generateKeyPair, sealJson } = await import('@trine/core/crypto');
+        const { coverageMessage } = await import('@trine/core/protocol');
+        const machine = generateKeyPair(), sender = generateKeyPair();
+        const messages = [1,2].map(seq => sealJson({ type: 'input.send', dir: 'c2a', sessionId: 's1',
+          seq, ts: 1000, text: 'synthetic', clientMsgId: 'c' + seq }, machine.publicKey, sender.secretKey));
+        let index = 0;
+        const coverage: import('../../agent/src/super-agent/coverage.ts').Coverage = {
+          agent: machine, machine: 'mbp', pairing: 'p1',
+          devices: [{ deviceId: 'phone', pairedAt: 1, boxPubKey: sender.publicKey, signPubKey: clientKeys.publicKey }],
+          signatures: async cut => {
+            const msg = messages[index]!;
+            const text = coverageMessage(cut, machine.publicKey, 'phone', sender.publicKey,
+              [['frame','s1','phone',index+1,msg.nonce,msg.ciphertext]]);
+            return new Map([['phone', signDetached(text, clientKeys.secretKey)]]);
+          },
+        };
+        client.send(relayFrame(messages[0]!));
         await settle();
         await client.wait('input.parked');
         const initial = head;
@@ -884,21 +900,22 @@ describe('protected relay reception', () => {
           if (lose === 'witness' && (body as {op:string}).op === 'page') head = null;
           if ((body as {op:string}).op === lose) { interrupted = true; throw Error('lost reply'); }
           return result;
-        }, () => lose !== 'coverage')).rejects.toThrow();
+        }, lose === 'coverage' ? { ...coverage, signatures: async () => new Map() } : coverage)).rejects.toThrow();
         expect(interrupted).toBe(!['disk','coverage','witness'].includes(lose));
         if (lose === 'witness') { expect(local.query('SELECT * FROM inbox').values()).toEqual([]); return; }
         if (lose !== 'confirm') expect(local.query('SELECT * FROM inbox').values()).toEqual([]);
         if (lose === 'disk') local.exec('DROP TRIGGER stop');
         const saved = head;
         head = initial;
-        await expect(receive(local,witness,request,() => true)).rejects.toThrow();
+        await expect(receive(local,witness,request,coverage)).rejects.toThrow();
         head = saved;
-        client.send(relayFrame({ seq: 2 }));
+        client.send(relayFrame({ seq: 2, ...messages[1]! }));
         await settle();
         await client.wait('input.parked', f => f.seq === 2);
-        await receive(local,witness,request,() => true);
+        await receive(local,witness,request,coverage);
+        index++;
         expect(local.query('SELECT seq,decision FROM inbox').values()).toEqual([[1,'accepted']]);
-        await receive(local,witness,request,() => true);
+        await receive(local,witness,request,coverage);
         expect(local.query('SELECT seq FROM inbox ORDER BY seq').values()).toEqual([[1],[2]]);
         expect(local.query('SELECT seq FROM cursors').values()).toEqual([[2]]);
       } finally { local.close(); client.close(); }
