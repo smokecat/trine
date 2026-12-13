@@ -78,6 +78,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     taskRevision: revision,
     controller: z.strictObject({
       pin: model.optional(), calls: revision, totalCalls: revision.optional(),
+      deadline: revision.optional(), maxConcurrent: revision.optional(),
       last: z.strictObject({ model, version: model.optional(), tier, used: revision, budget: revision,
         reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan']) }).optional(),
     }).optional(),
@@ -90,7 +91,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
     reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
-      'budget_exhausted', 'model_unavailable', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
+      'deadline_exceeded', 'concurrency_limit', 'budget_exhausted', 'model_unavailable', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),
     conversationIds: z.array(id).max(100),

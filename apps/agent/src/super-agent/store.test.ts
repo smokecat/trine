@@ -486,13 +486,14 @@ for (const mode of ['missing', 'drift', 'removed', 'failure', 'restart', 'pause'
   });
 }
 
-function planned(run: (input: { body: string; signal: AbortSignal }) => Promise<unknown>, pin?: string) {
+function planned(run: (input: { body: string; signal: AbortSignal }) => Promise<unknown>, pin?: string,
+  limits: { timeoutMs?: number; maxConcurrent?: number } = {}, schedule?: (delay: number, fire: () => void) => () => void) {
   store.close();
   const policies = new Map([[env.fingerprint, {
-    maxCalls: 1, maxTotalCalls: 6, maxInput: 4000,
+    maxCalls: 1, maxTotalCalls: 6, maxInput: 4000, ...limits,
     models: [{ id: 'alpha', version: 'v1', tier: 'standard' as const, limits: { input: 8000, overhead: 100, output: 500 }, run }],
   }]]);
-  const open = () => new SuperStore(home, () => now, new Map(), policies);
+  const open = () => new SuperStore(home, () => now, new Map(), policies, schedule);
   store = open();
   accepted(enable());
   const topicId = accepted(topic());
@@ -623,6 +624,9 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
   db.exec(`DROP TABLE model_aliases; DROP TABLE plan_sources;
+    DROP INDEX controller_deadlines;
+    ALTER TABLE controllers DROP COLUMN deadline;
+    ALTER TABLE controllers DROP COLUMN maxConcurrent;
     ALTER TABLE controllers DROP COLUMN catalog;
     ALTER TABLE controllers DROP COLUMN callLimit;
     ALTER TABLE controllers DROP COLUMN extraCalls;
@@ -752,4 +756,114 @@ test('only references in the actual packet can interrupt a running worker', asyn
   output.resolve('late candidate');
   await pending;
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
+});
+
+test('expired worker stays charged until it actually exits and cannot publish late output', async () => {
+  let alarm!: () => void;
+  const { id, create, target } = planned(async () => proposal, undefined, { timeoutMs: 50, maxConcurrent: 1 },
+    (_, fire) => { alarm = fire; return () => {}; });
+  const gate = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<AbortSignal>();
+  const pending = execute(id, fake(({ signal }) => { started.resolve(signal); return gate.promise; }));
+  const signal = await started.promise;
+  now += 50;
+  alarm();
+  expect(signal.aborted).toBe(true);
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'deadline_exceeded' });
+  expect(store.apply(device, command({ type: 'task.retry', ...target() })).ok).toBe(false);
+  const other = accepted(command(create.action));
+  const worker = fake(async () => 'fresh');
+  await execute(other, worker);
+  expect(store.read({ type: 'task', id: other, limit: 1 })).toMatchObject({
+    reason: 'concurrency_limit', controller: { totalCalls: 0 },
+  });
+  gate.resolve('late');
+  await pending;
+  expect(store.task(id)?.output).toBeNull();
+  accepted(command({ type: 'task.retry', taskId: other, taskRevision: store.task(other)!.taskRevision, expectedRevision: 1 }));
+  await execute(other, worker);
+  expect(store.task(other)?.output).toBe('fresh');
+});
+
+test('deadline includes offline time and cannot be extended by retrying', async () => {
+  const { id, open, target } = planned(async () => proposal, undefined, { timeoutMs: 100 });
+  await execute(id, fake(async () => 'candidate'));
+  store.close();
+  now += 101;
+  store = open();
+  expect(store.task(id)).toMatchObject({ reason: 'deadline_exceeded', output: null });
+  accepted(command({ type: 'task.retry', ...target() }));
+  await execute(id, fake(async () => 'late'));
+  expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({
+    reason: 'deadline_exceeded', controller: { deadline: 200, calls: 1 },
+  });
+});
+
+test('planner returning at the deadline cannot dispatch even before the timer runs', async () => {
+  const { id } = planned(async () => { now += 100; return proposal; }, undefined, { timeoutMs: 100 });
+  let calls = 0;
+  await execute(id, fake(async () => { calls++; return 'late'; }));
+  expect(calls).toBe(0);
+  expect(store.task(id)?.reason).toBe('deadline_exceeded');
+});
+
+test('a tighter concurrency cap prevents both preparation calls without charging either', async () => {
+  store.close();
+  const policy = {
+    maxConcurrent: 2, maxCalls: 1, maxTotalCalls: 6, maxInput: 4000,
+    models: [{ id: 'beta', version: 'v1', tier: 'deep' as const, limits: { input: 4000, output: 100, overhead: 100 },
+      run: async () => {
+        policy.maxConcurrent = 1;
+        return { ...proposal, goal: 'Build', steps: ['implementation', 'samples', 'integration'] };
+      } }],
+  };
+  store = new SuperStore(home, () => now, new Map(), new Map([[env.fingerprint, policy]]));
+  const w = development();
+  await w.start();
+  expect(w.calls).toEqual([]);
+  expect(w.view()).toMatchObject({ reason: 'concurrency_limit', controller: { totalCalls: 1, maxConcurrent: 2 } });
+});
+
+test('verification requires two slots, respects the original deadline and discards late verdicts', async () => {
+  const policy = {
+    timeoutMs: 100, maxConcurrent: 2, maxCalls: 1, maxTotalCalls: 6, maxInput: 4000,
+    models: [{ id: 'alpha', version: 'v1', tier: 'standard' as const, limits: { input: 4000, output: 100, overhead: 100 },
+      run: async () => ({ ...proposal, goal: 'Synthetic check' }) }],
+  };
+  const done = Promise.withResolvers<boolean>();
+  const signals: AbortSignal[] = [];
+  let fire!: () => void;
+  store.close();
+  store = new SuperStore(home, () => now, new Map([[env.fingerprint, {
+    review: async ({ signal }) => { signals.push(signal); return done.promise; },
+    tests: async ({ signal }) => { signals.push(signal); return done.promise; },
+  }]]), new Map([[env.fingerprint, policy]]), (_, cb) => { fire = cb; return () => {}; });
+  const { id } = setup();
+  const worker = fake(async () => 'candidate');
+  await execute(id, worker);
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+  const send = (input: SuperCommand) => store.apply(device, input, () => env, new Map([[env.fingerprint, worker]]));
+  const approve = () => {
+    expect(send(command({ type: 'task.request', ...target() })).ok).toBe(true);
+    const view = store.read({ type: 'task', id, limit: 1 });
+    if (view?.type !== 'task' || !view.approval) throw Error('Expected ticket');
+    expect(view.approval.expiresAt).toBe(200);
+    expect(send(command({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true })).ok).toBe(true);
+  };
+  policy.maxConcurrent = 1;
+  approve();
+  expect(signals).toHaveLength(0);
+  expect(store.task(id)).toMatchObject({ status: 'verifying', reason: 'concurrency_limit', output: 'candidate' });
+  policy.maxConcurrent = 2;
+  approve();
+  expect(signals).toHaveLength(2);
+  now = 200;
+  fire();
+  expect(signals.every(s => s.aborted)).toBe(true);
+  done.resolve(true);
+  await Bun.sleep(0);
+  expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({
+    status: 'waiting', reason: 'deadline_exceeded', controller: { totalCalls: 4 },
+    evidence: { candidate: false, independent: false },
+  });
 });

@@ -48,11 +48,11 @@ export function TaskControls({ task, revision, busy, send }: {
         {approval ? '审批过期，重新申请' : '申请独立验收'}
       </Button>)}
     <div className="flex flex-wrap gap-2">
-      {status !== 'delivered' && <Button disabled={busy} size="sm" variant="outline"
+      {status !== 'delivered' && task.reason !== 'deadline_exceeded' && <Button disabled={busy} size="sm" variant="outline"
         onClick={() => setDialog(status === 'waiting' ? 'retry' : 'pause')}>
         {status === 'waiting' ? '重新执行' : '暂停任务'}
       </Button>}
-      <Button disabled={busy} size="sm" variant="outline" onClick={() => setDialog('revise')}>修订要求</Button>
+      {task.reason !== 'deadline_exceeded' && <Button disabled={busy} size="sm" variant="outline" onClick={() => setDialog('revise')}>修订要求</Button>}
       {status !== 'delivered' && <Button disabled={busy} size="sm" variant="ghost" onClick={() => setDialog('cancel')}>取消任务</Button>}
     </div>
     {dialog && <ConfirmDialog open onOpenChange={open => { if (!open) setDialog(undefined); }}

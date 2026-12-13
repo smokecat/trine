@@ -19,6 +19,8 @@ const statusLabel = { checking: '验收中', delivered: '验收通过 · 未合�
 const tiers = { fast: '快速', standard: '标准', deep: '深度' };
 const routes = { initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
 const reasonLabel = {
+  deadline_exceeded: '已超过任务截止时间，请新建任务',
+  concurrency_limit: '并发名额不足，请稍后重试或检查环境上限',
   reference_changed: '主控参考已变更，请复核后重新执行',
   budget_exhausted: '调用次数或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
   needs_clarification: '计划未确认，请检查任务要求和主控档位',
@@ -194,6 +196,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               {task.controller && <p className="text-text-2 break-words">
                 主控{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · 已调用 {task.controller.calls} 次
                 {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
+                {task.controller.maxConcurrent !== undefined && <> · 创建时并发上限 {task.controller.maxConcurrent}</>}
+                {task.controller.deadline !== undefined && <> · 截止于 {new Date(task.controller.deadline).toLocaleString()}</>}
                 {task.controller.last && <> · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}（{task.controller.last.version ?? '版本未知'}）
                   （{routes[task.controller.last.reason]}）· 输入 {task.controller.last.used}/{task.controller.last.budget} 字节</>}
               </p>}

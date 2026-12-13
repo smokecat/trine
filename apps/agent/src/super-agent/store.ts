@@ -1,3 +1,4 @@
+import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
 import { ContextJournal, contextSchema, segmentSchema } from './context.ts';
 import { decide, type Policy, type Reservation } from './controller.ts';
 import { develop, validOutput, type Artifacts, type Step, type Team } from './development.ts';
@@ -79,7 +80,8 @@ export class SuperStore {
   readonly context: ContextJournal;
 
   constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
-    private readonly policies: ReadonlyMap<string, Policy> = new Map()) {
+    private readonly policies: ReadonlyMap<string, Policy> = new Map(),
+    private readonly schedule: Schedule = scheduleAlarm) {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
@@ -96,7 +98,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 7 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 8 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -178,9 +180,17 @@ export class SuperStore {
           ALTER TABLE controller_calls ADD COLUMN version TEXT;
           PRAGMA user_version=7;
         `);
+        if (version < 8) db.exec(`
+          ALTER TABLE controllers ADD COLUMN deadline INTEGER;
+          ALTER TABLE controllers ADD COLUMN maxConcurrent INTEGER;
+          CREATE INDEX controller_deadlines ON controllers(deadline) WHERE deadline IS NOT NULL;
+          PRAGMA user_version=8;
+        `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
+        this.#expireDue();
         this.#suspend('interrupted');
       }).immediate();
+      this.#arm();
     } catch (err) {
       db.close();
       throw err;
@@ -189,6 +199,41 @@ export class SuperStore {
 
   readonly #running = new Map<string, AbortController>();
   #closed = false;
+  readonly #slots = new Slots();
+  #cancelAlarm?: () => void;
+
+  #expire(id: string) {
+    this.#archive(this.task(id)!);
+    this.#db.run("UPDATE tasks SET status='waiting',reason='deadline_exceeded',output=NULL WHERE id=?", [id]);
+    this.#record('task.waiting', id);
+  }
+
+  #expireDue() {
+    const rows = this.#db.query<{ id: string }, [number]>(
+      `SELECT id FROM controllers JOIN tasks ON id=taskId WHERE deadline<=?
+       AND status IN ('queued','running','verifying','checking')`).all(this.now());
+    for (const { id } of rows) this.#expire(id);
+    return rows;
+  }
+
+  #arm() {
+    this.#cancelAlarm?.();
+    const next = this.#db.query<{ deadline: number }, []>(
+      `SELECT deadline FROM controllers JOIN tasks ON id=taskId WHERE deadline IS NOT NULL
+       AND status IN ('queued','running','verifying','checking') ORDER BY deadline LIMIT 1`).get();
+    if (!next) return;
+    this.#cancelAlarm = this.schedule(Math.max(0, next.deadline - this.now()), () => {
+      if (this.#closed) return;
+      try {
+        const expired = this.#db.transaction(() => this.#expireDue()).immediate();
+        for (const { id } of expired) this.#running.get(id)?.abort();
+        if (!this.#closed) this.#arm();
+      } catch {
+        // Storage failure must not crash the ordinary agent or allow late work.
+        this.#stop();
+      }
+    });
+  }
 
   #stop() {
     const active = [...this.#running.values()];
@@ -198,6 +243,7 @@ export class SuperStore {
 
   close() {
     this.#closed = true;
+    this.#cancelAlarm?.();
     this.#db.close();
     this.#stop();
   }
@@ -312,6 +358,10 @@ export class SuperStore {
               task.status === 'cancelled') return conflict;
           if (action.type === 'task.request' || action.type === 'task.decide') {
             if (task.status !== 'verifying' || !task.output || !task.attemptId) return conflict;
+            if (this.#guard(task) === 'deadline_exceeded') {
+              this.#expire(id);
+              break;
+            }
             const report = this.#report(id);
             if (action.type === 'task.decide') {
               if (report?.ticket !== action.ticket || report.attemptId !== task.attemptId) return conflict;
@@ -327,11 +377,16 @@ export class SuperStore {
                 !executors || bindWorkers(task, executors, resolve).validate()) return { ok: false, reason: 'unavailable' };
             if (action.type === 'task.request') {
               db.run('INSERT OR REPLACE INTO reports(taskId,attemptId,ticket,expiresAt) VALUES (?,?,?,?)',
-                [id, task.attemptId, randomUUID(), this.now() + 300000]);
+                [id, task.attemptId, randomUUID(), Math.min(this.now() + 300000, this.#binding(id)?.deadline ?? Infinity)]);
               db.run('UPDATE tasks SET reason=NULL WHERE id=?', [id]);
             } else {
               if (this.#running.has(id)) return conflict;
-              const failure = this.#guard(task, 2);
+              const failure = this.#guard(task, { reserve: 2 });
+              if (failure === 'concurrency_limit') {
+                db.run('DELETE FROM reports WHERE taskId=?', [id]);
+                db.run('UPDATE tasks SET reason=? WHERE id=?', [failure, id]);
+                break;
+              }
               if (failure) {
                 db.run('DELETE FROM reports WHERE taskId=?', [id]);
                 db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
@@ -421,8 +476,9 @@ export class SuperStore {
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
             if (models) {
               const policy = this.policies.get(env.fingerprint)!;
-              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit) VALUES (?,?,?,?,?)',
-                [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls]);
+              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent) VALUES (?,?,?,?,?,?,?)',
+                [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls,
+                  policy.timeoutMs === undefined ? null : this.now() + policy.timeoutMs, policy.maxConcurrent ?? null]);
             }
             if (plan) db.run('INSERT INTO teams VALUES (?,?,?)', [id, plan.implementation, plan.samples]);
           } else {
@@ -453,6 +509,7 @@ export class SuperStore {
         // As with execution, recover an interrupted check on next open.
       });
     }
+    if (result.ok && dispatch) this.#arm();
     if (result.ok && dispatch && executors && resolve) {
       void this.execute(result.id, executors, resolve).catch(() => {
         // 库故障不能中断普通会话。下次打开时核对未结尝试。
@@ -469,6 +526,10 @@ export class SuperStore {
   models(fingerprint: string) {
     const policy = this.policies.get(fingerprint);
     if (!policy) return;
+    if (policy.timeoutMs !== undefined && (!Number.isSafeInteger(policy.timeoutMs) || policy.timeoutMs < 0 ||
+        this.now() + policy.timeoutMs > 8640000000000000)) throw Error('Invalid timeout');
+    if (policy.maxConcurrent !== undefined && (!Number.isSafeInteger(policy.maxConcurrent) || policy.maxConcurrent < 0))
+      throw Error('Invalid concurrency');
     if (!Number.isSafeInteger(policy.maxTotalCalls) || policy.maxTotalCalls < 0 ||
         policy.models.some(m => typeof m.version !== 'string' || !/^[a-zA-Z0-9._-]{1,48}$/.test(m.version))) throw Error('Invalid model policy');
     const models = policy.models.map(({ id, tier }) => ({ id, tier }));
@@ -486,8 +547,8 @@ export class SuperStore {
   }
 
   #binding(id: string) {
-    return this.#db.query<{ topic: string; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number }, [string]>(
-      'SELECT topic,pin,catalog,callLimit,extraCalls FROM controllers WHERE taskId=?').get(id);
+    return this.#db.query<{ topic: string; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number; deadline: number | null; maxConcurrent: number | null }, [string]>(
+      'SELECT topic,pin,catalog,callLimit,extraCalls,deadline,maxConcurrent FROM controllers WHERE taskId=?').get(id);
   }
 
   #calls(id: string) {
@@ -497,11 +558,16 @@ export class SuperStore {
 
   // A controller reservation is charged by its call row. Workers and checks
   // share a durable counter. Pre-v7 bindings have no trusted version or total.
-  #guard(task: Task, reserve = 0, planning = false): Task['reason'] {
+  #guard(task: Task, { reserve = 0, planning = false, slots = reserve }: {
+    reserve?: number; planning?: boolean; slots?: number;
+  } = {}): Task['reason'] {
     const binding = this.#binding(task.id);
     if (!binding) return null;
+    if (binding.deadline !== null && this.now() >= binding.deadline) return 'deadline_exceeded';
     const policy = this.policies.get(task.fingerprint);
     if (!policy || binding.catalog !== catalog(policy) || binding.callLimit === null) return 'model_unavailable';
+    const limit = Math.min(binding.maxConcurrent ?? Number.MAX_SAFE_INTEGER, policy.maxConcurrent ?? Number.MAX_SAFE_INTEGER);
+    if (slots && !this.#slots.available(task.id, task.fingerprint, slots, limit)) return 'concurrency_limit';
     const calls = this.#calls(task.id);
     if (![policy.maxCalls, policy.maxTotalCalls].every(n => Number.isSafeInteger(n) && n >= 0) ||
         calls + Number(planning) > policy.maxCalls ||
@@ -517,6 +583,8 @@ export class SuperStore {
       'SELECT model,tier,used,budget,reason,version FROM controller_calls WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(id);
     const calls = this.#calls(id);
     return { controller: { ...(binding.pin ? { pin: binding.pin } : {}), calls,
+      ...(binding.deadline !== null ? { deadline: binding.deadline } : {}),
+      ...(binding.maxConcurrent !== null ? { maxConcurrent: binding.maxConcurrent } : {}),
       ...(binding.catalog ? { totalCalls: calls + binding.extraCalls } : {}),
       ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
@@ -586,6 +654,7 @@ export class SuperStore {
     const { validate } = bindWorkers(task, executors, resolve);
     const controller = new AbortController();
     this.#running.set(id, controller);
+    if (this.#binding(id)) this.#slots.hold(id, task.fingerprint, 2);
     try {
       const { review, tests } = await verify(checks, {
         goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
@@ -595,6 +664,10 @@ export class SuperStore {
       this.#db.transaction(() => {
         const current = this.task(id);
         if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return;
+        if (failure === 'deadline_exceeded') {
+          this.#expire(id);
+          return;
+        }
         const reason = failure ?? (review && tests ? null : 'verification_failed');
         if (!failure) this.#db.run('UPDATE reports SET review=?, tests=? WHERE taskId=? AND attemptId=?',
           [Number(review), Number(tests), id, task.attemptId]);
@@ -602,6 +675,7 @@ export class SuperStore {
         this.#record(reason ? 'task.waiting' : 'task.delivered', id);
       }).immediate();
     } finally {
+      this.#slots.release(id);
       this.#running.delete(id);
     }
   }
@@ -611,21 +685,23 @@ export class SuperStore {
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
     const { executor, team, validate } = bindWorkers(task, executors, resolve);
-    const reason = validate() ?? this.#guard(task);
+    const reason = validate() ?? this.#guard(task, { slots: 1 });
     const claim = this.#claim(id, reason);
     if (!claim || !executor) return false;
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
     let blockedWorker: Task['reason'] = null;
-    const guardWorker = (reserve: number) => {
-      blockedWorker ??= this.#guard(task, reserve);
+    const binding = this.#binding(id);
+    const guardWorker = (reserve: number, slots = reserve) => {
+      blockedWorker ??= this.#guard(task, { reserve, slots });
       if (blockedWorker) throw Error('Dispatch blocked');
+      if (binding && slots) this.#slots.hold(id, task.fingerprint, slots);
     };
     try {
       try {
-        const binding = this.#binding(id);
         if (binding) {
+          this.#slots.hold(id, task.fingerprint, 1);
           const policy = () => this.policies.get(task.fingerprint);
           const scope = { topic: binding.topic, project: task.projectId, revision: task.environmentRevision,
             fingerprint: task.fingerprint };
@@ -638,7 +714,7 @@ export class SuperStore {
             request: { goal: claim.goal, constraints,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
             reserve: (row, max, history) => this.#db.transaction(() => {
-              if (this.#guard(task, 1, true) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
+              if (this.#guard(task, { reserve: 1, planning: true }) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
               for (const entry of history) {
                 if (!/^message-[1-9]\d*$/.test(entry.id)) continue;
                 this.#db.run(`INSERT OR IGNORE INTO plan_sources
@@ -652,13 +728,19 @@ export class SuperStore {
             }).immediate(),
           });
           if (controller.signal.aborted) return false;
-          if (blocked || !valid()) return this.#finish(id, claim.attemptId, validate() ?? blocked ?? 'needs_clarification');
+          const failure = this.#guard(task);
+          if (failure || blocked || !valid()) return this.#finish(id, claim.attemptId, validate() ?? failure ?? blocked ?? 'needs_clarification');
         }
         if (team) {
+          // Reserve both preparation calls before either worker can run.
+          guardWorker(2);
           const record = (step: Step, success?: boolean) => this.#db.transaction(() => {
             const current = this.task(id);
             if (current?.status !== 'running' || current.attemptId !== claim.attemptId) throw Error('Stale attempt');
-            if (success !== false) guardWorker(success === undefined ? 1 : 0);
+            if (success === undefined) {
+              if (step === 'integration') guardWorker(1);
+              else guardWorker(0, 2);
+            } else if (success) guardWorker(0);
             if (success !== false && validate()) throw Error('Team unavailable');
             const workerId = randomUUID();
             if (success === undefined) {
@@ -682,6 +764,7 @@ export class SuperStore {
       const failure = validate() ?? blockedWorker ?? this.#guard(task);
       return this.#finish(id, claim.attemptId, failure, output);
     } finally {
+      this.#slots.release(id);
       this.#running.delete(id);
     }
   }

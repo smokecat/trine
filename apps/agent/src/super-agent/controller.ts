@@ -16,6 +16,8 @@ export interface Policy {
   memory?: boolean;
   maxCalls: number;
   maxTotalCalls: number;
+  timeoutMs?: number;
+  maxConcurrent?: number;
   maxInput: number;
   defaultModel?: string;
 }
