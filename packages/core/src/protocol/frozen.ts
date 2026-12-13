@@ -52,3 +52,19 @@ export function cutManifest(cut: Cut, pages: readonly string[]) {
   });
   return JSON.stringify([CutSchema.parse(cut), parts]);
 }
+
+// Independent agent-only endpoint. The machine is derived from the token.
+const lease = { pairing: key.min(1), generation: seq, ticket: z.uuid() };
+const batch = { ...lease, cut: CutSchema, seal: z.hash('sha256') };
+export const RecoveryRequest = z.discriminatedUnion('op', [
+  z.strictObject({ op: z.literal('take'), pairing: key.min(1) }),
+  z.strictObject({ op: z.literal('next'), ...lease }),
+  z.strictObject({ op: z.literal('page'), ...batch, index: z.int().min(0).max(pageCount - 1) }),
+  z.strictObject({ op: z.literal('decide'), ...batch }),
+  z.strictObject({ op: z.literal('confirm'), ...batch, digest: z.hash('sha256') }),
+]);
+export const RecoveryLease = z.strictObject({ ...lease, machine: key.min(1) });
+export const RecoveryHeader = z.strictObject({ cut: CutSchema, seal: batch.seal, count: seq.max(pageCount) });
+export const RecoveryDecisions = z.array(z.enum(['accepted', 'expired', 'recalled'])).max(rowLimit);
+export const RecoveryPage = z.strictObject({ index: z.int().min(0).max(pageCount - 1), body: z.string().max(pageLimit) });
+export const RecoveryReceipt = z.strictObject({ receipt: z.uuid() });

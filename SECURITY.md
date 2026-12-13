@@ -278,13 +278,33 @@ Never reset the witness from a backup of the agent. This experiment cannot
 detect coordinated rollback, prove relay completeness or certify external
 effects. No production witness is configured.
 
-An offline experiment freezes retained client-to-agent ciphertext, high-water
-marks and queue states in one SQLite transaction. A separate test database
-stages the complete ordered batch after checking an expected SHA-256 digest.
-The caller supplies the machine, pairing revision, generation and batch ID.
-A matching digest cannot establish history before pruning or authenticate
-the relay. These helpers have no transport handler, update no cursors and
-cannot authorize execution. The ordinary v1 protocol remains unchanged.
+The experimental recovery channel is separate from ordinary v1 connections.
+Default relay databases remain at version 6. Explicit offline test provisioning
+pins a registered agent signing key and a pairing revision and upgrades the
+relay to version 7. Older servers refuse this database. Stop all writers
+and sockets before provisioning. A protected machine cannot connect over
+v1 or receive direct delivery. It stays offline for ordinary sessions.
+There is no production enrollment or fallback. Never downgrade the version
+or restore an older relay to bypass this restriction.
+
+The agent-only POST endpoint /recovery/v1 requires a bearer token. A new
+lease invalidates earlier tickets. Each machine has one unresolved immutable
+batch of retained ciphertext, queue records and high-water marks. Traffic
+arriving later waits for the next batch. The relay preserves unresolved
+rows across pruning. Queue expiry and recall are arbitrated at decision
+time. A delivered queue state records a transport decision only. The relay
+retains batch copies and receipts. At 1024 batches or 64 MiB of serialized
+pages per machine, new batches stop pending operator review. Other retained
+rows can still grow. Do not provision production machines.
+
+An independent local receiver stores ciphertext, decisions, receipts and
+per-sender cursors. It requires a dedicated witness and an injected trusted
+coverage and authentication check. Stage before requesting decisions,
+commit decisions with cursors, then confirm. Unknown coverage, a shared
+legacy sender, uncertain witness state or storage errors block progress.
+A matching manifest cannot establish history before pruning. The receiver
+has no dispatch authority. No production witness or sender history service
+is provided.
 
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,

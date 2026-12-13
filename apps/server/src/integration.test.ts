@@ -845,3 +845,63 @@ describe('WS 升级 Origin 检查（真服务端）', () => {
     expect((await probe({})).status).toBe(426);
   });
 });
+
+describe('protected relay reception', () => {
+  for (const lose of ['next', 'page', 'decide', 'confirm', 'coverage', 'witness', 'disk']) {
+    test('resumes without v1 fallback or duplicate registration after ' + lose, async () => {
+      const { provision } = await import('./store/recovery.ts');
+      const { Database } = await import('bun:sqlite');
+      const { receive, recoveryTransport, initializeReceiver } =
+        await import('../../agent/src/super-agent/receiver.ts');
+      const agent = await authenticate('mbp', 'agent', agentKeys);
+      const phone = await authenticate('phone', 'client', clientKeys);
+      provision(server.store.db, 'mbp', 'p1');
+      const v1 = await TestPeer.connect(server.port, 'agent', 'mbp', agent);
+      expect((await v1.waitClose()).code).toBe(CLOSE.VERSION_MISMATCH);
+      const client = await TestPeer.connect(server.port, 'client', 'phone', phone);
+      const local = new Database(':memory:');
+      let head: string | null = null;
+      const witness = { current: () => head, compareAndSwap: (old: string | null, next: string) => {
+        if (head !== old) return false;
+        head = next;
+        return true;
+      } };
+      try {
+        initializeReceiver(local, witness, 'mbp', 'p1');
+        const api = (token: string) => recoveryTransport('http://127.0.0.1:' + server.port, token, new AbortController().signal);
+        const request = api(agent);
+        await expect(api(phone)({ op: 'take', pairing: 'p1' })).rejects.toThrow();
+        await expect(request({ op: 'take', pairing: 'p2' })).rejects.toThrow();
+        client.send(relayFrame());
+        await settle();
+        await client.wait('input.parked');
+        const initial = head;
+        if (lose === 'disk') local.exec(`CREATE TRIGGER stop BEFORE INSERT ON cursors
+          BEGIN SELECT RAISE(ABORT,'full'); END;`);
+        let interrupted = false;
+        await expect(receive(local, witness, async body => {
+          const result = await request(body);
+          if (lose === 'witness' && (body as {op:string}).op === 'page') head = null;
+          if ((body as {op:string}).op === lose) { interrupted = true; throw Error('lost reply'); }
+          return result;
+        }, () => lose !== 'coverage')).rejects.toThrow();
+        expect(interrupted).toBe(!['disk','coverage','witness'].includes(lose));
+        if (lose === 'witness') { expect(local.query('SELECT * FROM inbox').values()).toEqual([]); return; }
+        if (lose !== 'confirm') expect(local.query('SELECT * FROM inbox').values()).toEqual([]);
+        if (lose === 'disk') local.exec('DROP TRIGGER stop');
+        const saved = head;
+        head = initial;
+        await expect(receive(local,witness,request,() => true)).rejects.toThrow();
+        head = saved;
+        client.send(relayFrame({ seq: 2 }));
+        await settle();
+        await client.wait('input.parked', f => f.seq === 2);
+        await receive(local,witness,request,() => true);
+        expect(local.query('SELECT seq,decision FROM inbox').values()).toEqual([[1,'accepted']]);
+        await receive(local,witness,request,() => true);
+        expect(local.query('SELECT seq FROM inbox ORDER BY seq').values()).toEqual([[1],[2]]);
+        expect(local.query('SELECT seq FROM cursors').values()).toEqual([[2]]);
+      } finally { local.close(); client.close(); }
+    });
+  }
+});

@@ -110,6 +110,7 @@ export class ParkedQueue {
   parkStored(machineId: string, sessionId: string, seq: number, now: number, senderId: string): ParkedRow | null {
     const { row } = this.park(machineId, sessionId, seq, now, senderId);
     if (!row) {
+      if (this.store.restricted(machineId)) throw Error("Protected queue full");
       this.db.query(
         `DELETE FROM relay_frames
          WHERE machine_id = ? AND session_id = ? AND dir = 'c2a' AND recipient_id = ? AND seq = ?`,

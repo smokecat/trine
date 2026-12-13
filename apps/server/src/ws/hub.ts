@@ -149,6 +149,7 @@ export class RelayHub<T extends Sendable = Sendable> {
 
   handleFrame(conn: Conn<T>, frame: TransportFrame): HandleOutcome {
     if (this.writers.get(conn.ws)?.closed) return { kind: 'ignored', reason: 'closed' };
+    if (conn.role === 'agent' && this.deps.store.restricted(conn.deviceId)) return { kind: 'rejected', reason: 'recovery_required' };
     switch (frame.type) {
       case 'hello':
         // 握手在连接建立时已完成，重复的 hello 无意义但也无害
@@ -229,8 +230,16 @@ export class RelayHub<T extends Sendable = Sendable> {
 
     // 离线或背压时已知需要排队，密文、高水位与排队决定一并提交。
     // 在线直发仍先持久化再写 socket，写失败才转排队。
-    const agent = dir === 'c2a' ? this.deps.registry.agent(frame.machineId) : null;
+    const restricted = dir === 'c2a' && store.restricted(frame.machineId);
+    const agent = dir === 'c2a' && !restricted ? this.deps.registry.agent(frame.machineId) : null;
     const sessionId = frame.sessionId;
+    // Protected rows cannot be dropped by quota cleanup after insertion.
+    if (restricted && sessionId !== undefined &&
+        this.parked.pendingCount(frame.machineId, now) >= this.deps.config.parkedMaxPerMachine &&
+        !store.getFrame(frame.machineId, sessionId, 'c2a', frame.seq, conn.deviceId)) {
+      this.sendRelayReject(conn, frame, 'parked_quota_exceeded');
+      return { kind: 'rejected', reason: 'parked_quota_exceeded' };
+    }
     const { appended, parked } =
       dir === 'c2a' && sessionId !== undefined && (!agent || this.writer(agent.ws).paused)
         ? store.db.transaction(() => {
@@ -851,6 +860,7 @@ export class RelayHub<T extends Sendable = Sendable> {
 
   /** agent 上线：广播状态，冲排队队列 */
   onAgentOnline(conn: Conn<T>): { delivered: number } {
+    if (this.deps.store.restricted(conn.deviceId)) return { delivered: 0 };
     const machineId = conn.machineId!;
     const now = this.now();
     this.broadcastMachineStatus(machineId, true, now);

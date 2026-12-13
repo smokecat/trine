@@ -1,3 +1,4 @@
+import { recoveryEnabled } from './recovery.ts';
 /**
  * SQLite 存储层：设备/认证/relay 补发/parked 队列。
  * 表结构与零知识约束见 ./schema.ts。
@@ -136,7 +137,12 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL');
     this.db.exec('PRAGMA foreign_keys = ON');
     this.db.exec('PRAGMA busy_timeout = 5000');
-    migrate(this.db as never);
+    if (!recoveryEnabled(this.db)) migrate(this.db as never);
+  }
+
+  restricted(machine: string) {
+    return !!this.db.query("SELECT 1 FROM sqlite_schema WHERE name='recovery_machines'").get() &&
+      !!this.db.query("SELECT 1 FROM recovery_machines WHERE machine=?").get(machine);
   }
 
   close(): void {

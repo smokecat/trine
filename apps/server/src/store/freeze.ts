@@ -5,16 +5,21 @@ import { CutSchema, cutLimit, cutManifest, pageLimit, rowLimit, type Cut } from 
 // Materialize one bounded SQLite snapshot. Retained high-water marks and
 // parked decisions are independent rows, even when ciphertext is gone.
 // This has no authority to switch a live connection into replay mode.
-export function freeze(db: Database, identity: Cut) {
+export function freeze(db: Database, identity: Cut, pendingOnly = false) {
   const cut = CutSchema.parse(identity);
   return db.transaction(() => {
     const pages: string[] = [];
     let current: string[] = [];
     let size = 2, total = 0, count = 0;
+    const remaining = (table: string, sender: string) => !pendingOnly ? '' :
+      ` AND NOT EXISTS (SELECT 1 FROM recovery_done d WHERE d.machine=${table}.machine_id
+         AND d.session=${table}.session_id AND d.sender=${table}.${sender} AND d.seq=${table}.seq)`;
     for (const sql of [
       "SELECT 'high', session_id, recipient_id, max_seq FROM stream_hwm WHERE machine_id=? AND dir='c2a'",
-      "SELECT 'frame', session_id, recipient_id, seq, nonce, ciphertext FROM relay_frames WHERE machine_id=? AND dir='c2a'",
-      "SELECT 'queue', session_id, sender_id, seq, state, expires_at FROM parked_frames WHERE machine_id=?",
+      "SELECT 'frame', session_id, recipient_id, seq, nonce, ciphertext FROM relay_frames WHERE machine_id=? AND dir='c2a'" +
+        remaining('relay_frames', 'recipient_id'),
+      "SELECT 'queue', session_id, sender_id, seq, state, expires_at FROM parked_frames WHERE machine_id=?" +
+        remaining('parked_frames', 'sender_id'),
     ]) {
       const query = db.query(sql + ' ORDER BY 2,3,4');
       try {

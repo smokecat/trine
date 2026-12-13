@@ -530,6 +530,10 @@ function handleHello(
   }
 
   const now = Date.now();
+  if (authed.value.role === 'agent' && deps.store.restricted(authed.value.deviceId)) {
+    closeQuietly(ws, CLOSE.VERSION_MISMATCH, 'recovery required');
+    return;
+  }
   const conn: Conn<WS> = {
     ws,
     deviceId: authed.value.deviceId,

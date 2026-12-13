@@ -1,3 +1,5 @@
+import { RecoveryRequest } from '@trine/core/protocol';
+import { Recovery } from './store/recovery.ts';
 /**
  * HTTP 路由（Hono）：认证端点 + 健康检查 + 设备管理。
  *
@@ -71,7 +73,7 @@ export interface HttpDeps {
 }
 
 /** 走 API 语义、**不该**被 SPA fallback 吞掉的路径前缀 */
-const API_PREFIXES = ['/auth', '/ws', '/healthz', '/devices', '/blobs'] as const;
+const API_PREFIXES = ['/recovery', '/auth', '/healthz', '/devices', '/blobs'] as const;
 
 /**
  * 静态响应的安全头。
@@ -184,6 +186,32 @@ export function createHttpApp(deps: HttpDeps): Hono {
     );
     if (!result.ok) return c.json({ error: result.error }, STATUS[result.error]!);
     return c.json(result.value);
+  });
+
+  const recovery = new Recovery(deps.store.db);
+  app.post('/recovery/v1', bodyLimit({ maxSize: 16384 }), async c => {
+    c.header('Cache-Control', 'no-store');
+    const token = bearer(c.req.header('authorization'));
+    if (!token) return c.json({ error: 'unauthorized' }, 401);
+    try {
+      const input = RecoveryRequest.parse(await c.req.json());
+      const auth = deps.auth.authenticateToken(token);
+      if (!auth.ok || auth.value.role !== 'agent') return c.json({ error: 'unauthorized' }, 401);
+      const machine = auth.value.deviceId;
+      if (!deps.store.restricted(machine) || deps.isAgentOnline(machine)) return c.json({ error: 'unavailable' }, 409);
+      if (input.op === 'take') return c.json(recovery.take(machine, input.pairing));
+      const lease = { machine, pairing: input.pairing, generation: input.generation, ticket: input.ticket };
+      if (input.op === 'next') {
+        const { cut, seal, pages } = recovery.next(lease);
+        return c.json({ cut, seal, count: pages.length });
+      }
+      const { cut, seal } = input;
+      if (input.op === 'page') return c.json(recovery.page(lease, cut, seal, input.index));
+      if (input.op === 'decide') return c.json(JSON.parse(recovery.decide(lease, cut, seal)));
+      return c.json({ receipt: recovery.confirm(lease, cut, seal, input.digest) });
+    } catch {
+      return c.json({ error: 'recovery_held' }, 409);
+    }
   });
 
   /** 设备列表：只回元数据，且**不含任何公钥/密钥材料** */
