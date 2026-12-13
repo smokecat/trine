@@ -70,7 +70,7 @@ const schema = `
 export class SuperStore {
   readonly #db: Database;
 
-  readonly #checks: ReadonlyMap<string, Checks>;
+  readonly #checks: ReadonlyMap<string, Checks & { instance: string }>;
 
   readonly context: ContextJournal;
   readonly admissions: Admissions;
@@ -83,7 +83,7 @@ export class SuperStore {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
-      [key, Object.freeze({ review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
+      [key, Object.freeze({ instance: randomUUID(), review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
     const storage = openStorage(home);
     const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
@@ -96,7 +96,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 14 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 15 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -213,10 +213,32 @@ export class SuperStore {
           PRAGMA user_version=13;
         `);
         storage.validate(version);
-        if (version < 14) db.exec('PRAGMA user_version=14');
+        if (version < 15) db.exec(`
+          CREATE INDEX attempt_sources ON plan_sources(attemptId,source,sourceRevision);
+          CREATE TABLE candidates (
+            attemptId TEXT PRIMARY KEY, taskId TEXT NOT NULL REFERENCES tasks, digest TEXT NOT NULL, binding TEXT
+          );
+          ALTER TABLE reports ADD COLUMN binding TEXT;
+          ALTER TABLE task_history ADD COLUMN binding TEXT;
+          PRAGMA user_version=15;
+        `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
         this.#suspend('interrupted');
+        // Never manufacture a seal for legacy output or silently reuse old verdicts.
+        const active = db.query<{ id: string }, []>(
+          "SELECT id FROM tasks WHERE status IN ('verifying','delivered')").all();
+        for (const { id } of active) {
+          const task = this.task(id)!;
+          const report = this.#report(id);
+          const candidate = this.#candidate(task);
+          if (task.status === 'verifying' && candidate?.binding === null && !report) continue;
+          if (task.status === 'delivered' && candidate?.binding && report?.binding === candidate.binding &&
+              report.attemptId === task.attemptId && report.review === 1 && report.tests === 1 &&
+              report.ticket === null && report.expiresAt === null) continue;
+          this.#archive(task);
+          this.#rejectEvidence(id);
+        }
       }).immediate();
       this.#arm();
     } catch (err) {
@@ -340,8 +362,9 @@ export class SuperStore {
     if (reply) this.#record('message.invalidate', this.#binding(reply.taskId)!.topic);
     db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [task.attemptId]);
     db.run(`INSERT INTO task_history
-      SELECT ?,?,?,?,?,r.review,r.tests FROM tasks t LEFT JOIN reports r ON r.taskId=t.id WHERE t.id=?`,
-      [task.id, task.taskRevision, task.goal, task.attemptId, task.status, task.id]);
+      SELECT ?,?,?,?,?,r.review,r.tests,r.binding FROM tasks t
+      LEFT JOIN reports r ON r.taskId=t.id AND r.attemptId IS ? WHERE t.id=?`,
+      [task.id, task.taskRevision, task.goal, task.attemptId, task.status, task.attemptId, task.id]);
     db.run('DELETE FROM reports WHERE taskId=?', [task.id]);
   }
 
@@ -353,7 +376,7 @@ export class SuperStore {
     let dispatch = false;
     let stop = false;
     let affected: { id: string }[] = [];
-    let check: { pair: Checks; charges: CheckCharges; validate: () => Task['reason'] } | undefined;
+    let check: { task: Task; digest: string; seal: string; pair: Checks; charges: CheckCharges; validate: () => Task['reason'] } | undefined;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const { commandId, expiresAt, action } = command;
@@ -390,6 +413,8 @@ export class SuperStore {
               task.status === 'cancelled') return conflict;
           if (action.type === 'task.request' || action.type === 'task.decide') {
             if (task.status !== 'verifying' || !task.output || !task.attemptId) return conflict;
+            const candidate = this.#candidate(task);
+            if (!candidate || candidate.binding !== null) return conflict;
             if (this.#guard(task) === 'deadline_exceeded') {
               this.#expire(id);
               break;
@@ -413,12 +438,14 @@ export class SuperStore {
               const ticket = randomUUID();
               const now = this.now();
               const expiresAt = Math.min(now + 300000, validUntil, this.#binding(id)?.deadline ?? Infinity);
-              db.run('INSERT OR REPLACE INTO reports(taskId,attemptId,ticket,expiresAt) VALUES (?,?,?,?)',
-                [id, task.attemptId, ticket, expiresAt]);
+              db.run('INSERT OR REPLACE INTO reports(taskId,attemptId,ticket,expiresAt,binding) VALUES (?,?,?,?,?)',
+                [id, task.attemptId, ticket, expiresAt, checkBinding(candidate.digest, checks.instance, ticket)]);
               for (const [key, entry] of this.#tickets) if (entry.expiresAt <= now) this.#tickets.delete(key);
               this.#tickets.set(ticket, { generation, expiresAt });
               db.run('UPDATE tasks SET reason=NULL WHERE id=?', [id]);
             } else {
+              const seal = checkBinding(candidate.digest, checks.instance, action.ticket);
+              if (report?.binding !== seal || report.review !== null || report.tests !== null) return conflict;
               if (this.#tickets.get(action.ticket)?.generation !== generation) return unavailable;
               if (this.#running.has(id)) return conflict;
               const charges = {
@@ -436,7 +463,8 @@ export class SuperStore {
                 db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
                 break;
               }
-              check = { pair: checks, charges, validate };
+              db.run('UPDATE candidates SET binding=? WHERE attemptId=?', [seal, task.attemptId]);
+              check = { task, digest: candidate.digest, seal, pair: checks, charges, validate };
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
             }
@@ -550,7 +578,7 @@ export class SuperStore {
     for (const { id } of affected) this.#running.get(id)?.abort();
     if (result.ok && stop) this.#running.get(result.id)?.abort();
     if (result.ok && check) {
-      void this.#verify(result.id, check.pair, check.charges, check.validate).catch(() => {
+      void this.#verify(check.task, check.digest, check.seal, check.pair, check.charges, check.validate).catch(() => {
         // As with execution, recover an interrupted check on next open.
       });
     }
@@ -723,9 +751,32 @@ export class SuperStore {
       ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
 
+  #digest(task: Task, output: string) {
+    const sources = this.#db.query<{ source: number; sourceRevision: number }, [string | null]>(
+      'SELECT source, sourceRevision FROM plan_sources WHERE attemptId=? ORDER BY source, sourceRevision',
+    ).values(task.attemptId);
+    return createHash('sha256').update(JSON.stringify([
+      'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
+      task.fingerprint, task.implementation, task.samples, sources, output,
+    ])).digest('hex');
+  }
+
+  #candidate(task: Task) {
+    if (!task.attemptId || !validOutput(task.output)) return;
+    const row = this.#db.query<{ digest: string; binding: string | null }, [string, string]>(
+      'SELECT digest, binding FROM candidates WHERE taskId=? AND attemptId=?').get(task.id, task.attemptId);
+    if (row && row.digest === this.#digest(task, task.output)) return row;
+  }
+
+  #rejectEvidence(id: string) {
+    this.#db.run('DELETE FROM reports WHERE taskId=?', [id]);
+    this.#db.run("UPDATE tasks SET status='waiting', reason='verification_failed', output=NULL WHERE id=?", [id]);
+    this.#record('task.waiting', id);
+  }
+
   #report(id: string) {
     return this.#db.query<{
-      attemptId: string; ticket: string | null; expiresAt: number | null; review: number | null; tests: number | null;
+      attemptId: string; binding: string | null; ticket: string | null; expiresAt: number | null; review: number | null; tests: number | null;
     }, [string]>('SELECT * FROM reports WHERE taskId=?').get(id);
   }
 
@@ -793,8 +844,9 @@ export class SuperStore {
       }) };
   }
 
-  async #verify(id: string, checks: Checks, charges: CheckCharges, validate: () => Task['reason']) {
-    const task = this.task(id)!;
+  async #verify(task: Task, digest: string, seal: string, checks: Checks, charges: CheckCharges,
+    validate: () => Task['reason']) {
+    const { id } = task;
     const controller = new AbortController();
     this.#running.set(id, controller);
     const binding = this.#binding(id);
@@ -828,8 +880,14 @@ export class SuperStore {
           return;
         }
         const reason = failure ?? (review && tests ? null : 'verification_failed');
-        if (!failure) this.#db.run('UPDATE reports SET review=?, tests=? WHERE taskId=? AND attemptId=?',
-          [Number(review), Number(tests), id, task.attemptId]);
+        const candidate = this.#candidate(current);
+        if (candidate?.digest !== digest || candidate.binding !== seal || (!failure && this.#db.run(
+          `UPDATE reports SET review=?, tests=? WHERE taskId=? AND attemptId=? AND binding=?
+           AND ticket IS NULL AND expiresAt IS NULL AND review IS NULL AND tests IS NULL`,
+          [Number(review), Number(tests), id, task.attemptId, seal]).changes !== 1)) {
+          this.#rejectEvidence(id);
+          return;
+        }
         this.#db.run('UPDATE tasks SET status=?, reason=? WHERE id=?', [reason ? 'waiting' : 'delivered', reason, id]);
         this.#record(reason ? 'task.waiting' : 'task.delivered', id);
       }).immediate();
@@ -1026,11 +1084,17 @@ export class SuperStore {
       const reason = failure ?? (!validOutput(output) ? 'execution_failed' : null);
       // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
       const status = reason ? 'waiting' : 'verifying';
+      if (!reason) this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
+        [attemptId, id, this.#digest(task, output!)]);
       this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?', [status, reason, reason ? null : output!, id]);
       this.#record(reason ? 'task.waiting' : 'task.verifying', id);
       return true;
     }).immediate();
   }
+}
+
+function checkBinding(candidate: string, instance: string, ticket: string) {
+  return createHash('sha256').update(JSON.stringify([candidate, instance, ticket])).digest('hex');
 }
 
 function catalog(policy: Policy) {
