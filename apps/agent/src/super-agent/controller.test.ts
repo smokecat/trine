@@ -48,7 +48,7 @@ test('10k turns retain corrected constraints and exclude deleted, foreign and di
     expect(journal.read({ ...scope, ...other }, false, [first]).missing).toBe(true);
   }
   expect(journal.read(scope, true, [{ ...first, id: 'memo' }]).missing).toBe(true);
-  const summary = [{ ...first, kind: 'fact', text: '测试' }];
+  const summary = [{ ...first, kind: 'fact' as const, text: '测试' }];
   expect(journal.segment(scope, first)?.save(summary)).toEqual(summary);
   expect(journal.segment(scope, last)).toBeUndefined();
   journal.put(scope, '0', 'turn', 'corrected');
