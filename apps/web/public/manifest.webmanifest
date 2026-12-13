@@ -4,6 +4,7 @@
   "description": "Claude Code 远程操控客户端",
   "start_url": "/",
   "scope": "/",
+  "launch_handler": { "client_mode": "focus-existing" },
   "display": "standalone",
   "orientation": "portrait-primary",
   "lang": "zh-CN",

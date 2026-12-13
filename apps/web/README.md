@@ -41,3 +41,7 @@ Keys and cached messages are sensitive browser data. See [SECURITY.md](../../SEC
 for the frontend-host trust boundary and lost-device recovery limits.
 
 The build also writes `dist/THIRD_PARTY_NOTICES.txt`; retain it with deployed assets.
+
+### PWA 深链
+
+支持 Launch Handler 的浏览器更新安装清单后优先复用已有窗口。客户端通过 React Router 打开同源且匹配路由的地址，保留查询参数和片段。当前地址相同的冷启动跳过导航。没有 launchQueue 时沿用浏览器默认行为。感谢 [@kizenY 提供的场景和参考实现 #7](https://github.com/smokecat/trine/issues/7)。

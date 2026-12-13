@@ -5,6 +5,9 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
+import { consumeLaunches } from './app/launch.ts';
+import { router } from './app/router.tsx';
+import { matchRoutes } from 'react-router';
 import { initTheme } from './app/theme.ts';
 import './styles.css';
 
@@ -19,3 +22,8 @@ createRoot(root).render(
     <App />
   </StrictMode>,
 );
+
+// Register once, outside React StrictMode. The data router already exists at startup.
+consumeLaunches(window, path => {
+  if (matchRoutes(router.routes, path)) void router.navigate(path);
+});
