@@ -1,3 +1,4 @@
+import { snapshot, type Delivery } from './delivery.ts';
 import { Admissions } from './admission.ts';
 import { amount, CallCharge, type CallBudget } from './metering.ts';
 import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
@@ -83,7 +84,7 @@ export class SuperStore {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
-      [key, Object.freeze({ instance: randomUUID(), review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
+      [key, Object.freeze({ instance: randomUUID(), delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
     const storage = openStorage(home);
     const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
@@ -372,7 +373,7 @@ export class SuperStore {
     let dispatch = false;
     let stop = false;
     let affected: { id: string }[] = [];
-    let check: { task: Task; digest: string; seal: string; pair: Checks; charges: CheckCharges; validate: () => Task['reason'] } | undefined;
+    let check: { task: Task; delivery?: Delivery; digest: string; seal: string; pair: Checks; charges: CheckCharges; validate: () => Task['reason'] } | undefined;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const { commandId, expiresAt, action } = command;
@@ -460,7 +461,7 @@ export class SuperStore {
                 break;
               }
               db.run('UPDATE candidates SET binding=? WHERE attemptId=?', [seal, task.attemptId]);
-              check = { task, digest: candidate.digest, seal, pair: checks, charges, validate };
+              check = { task, delivery: candidate.delivery, digest: candidate.digest, seal, pair: checks, charges, validate };
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
             }
@@ -574,7 +575,7 @@ export class SuperStore {
     for (const { id } of affected) this.#running.get(id)?.abort();
     if (result.ok && stop) this.#running.get(result.id)?.abort();
     if (result.ok && check) {
-      void this.#verify(check.task, check.digest, check.seal, check.pair, check.charges, check.validate).catch(() => {
+      void this.#verify(check.task, check.digest, check.seal, check.pair, check.charges, check.validate, check.delivery).catch(() => {
         // As with execution, recover an interrupted check on next open.
       });
     }
@@ -747,21 +748,32 @@ export class SuperStore {
       ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
 
-  #digest(task: Task, output: string) {
+  #evidence(task: Task, output: string) {
+    const observe = this.#checks.get(task.fingerprint)?.delivery;
+    let delivery: Delivery | undefined;
+    try {
+      if (observe) delivery = snapshot(observe(task.attemptId!));
+    } catch {
+      // An inaccessible export is never a text-only candidate.
+      return;
+    }
     const sources = this.#db.query<{ source: number; sourceRevision: number }, [string | null]>(
       'SELECT source, sourceRevision FROM plan_sources WHERE attemptId=? ORDER BY source, sourceRevision',
     ).values(task.attemptId);
-    return createHash('sha256').update(JSON.stringify([
+    const digest = createHash('sha256').update(JSON.stringify([
       'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
       task.fingerprint, task.implementation, task.samples, sources, output,
+      ...(delivery ? [delivery] : []),
     ])).digest('hex');
+    return { digest, delivery };
   }
 
   #candidate(task: Task) {
     if (!task.attemptId || !validOutput(task.output)) return;
     const row = this.#db.query<{ digest: string; binding: string | null }, [string, string]>(
       'SELECT digest, binding FROM candidates WHERE taskId=? AND attemptId=?').get(task.id, task.attemptId);
-    if (row && row.digest === this.#digest(task, task.output)) return row;
+    const evidence = this.#evidence(task, task.output);
+    if (row && evidence && row.digest === evidence.digest) return { ...row, delivery: evidence.delivery };
   }
 
   #deliveryIntact(task: Task, report = this.#report(task.id)) {
@@ -850,7 +862,7 @@ export class SuperStore {
   }
 
   async #verify(task: Task, digest: string, seal: string, checks: Checks, charges: CheckCharges,
-    validate: () => Task['reason']) {
+    validate: () => Task['reason'], delivery?: Delivery) {
     const { id } = task;
     const controller = new AbortController();
     this.#running.set(id, controller);
@@ -859,7 +871,7 @@ export class SuperStore {
     let blocked: Task['reason'] = null;
     try {
       const { review, tests } = await verify(checks, {
-        goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
+        delivery, goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
       }, { review: binding ? charges.review.budget : undefined, tests: binding ? charges.tests.budget : undefined },
       () => !validate(), role => {
         if (!binding) return true;
@@ -1086,11 +1098,12 @@ export class SuperStore {
     return this.#db.transaction(() => {
       const task = this.task(id);
       if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
-      const reason = failure ?? (!validOutput(output) ? 'execution_failed' : null);
+      const evidence = !failure && validOutput(output) ? this.#evidence(task, output) : undefined;
+      const reason = failure ?? (!evidence ? 'execution_failed' : null);
       // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
       const status = reason ? 'waiting' : 'verifying';
-      if (!reason) this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
-        [attemptId, id, this.#digest(task, output!)]);
+      if (evidence) this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
+        [attemptId, id, evidence.digest]);
       this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?', [status, reason, reason ? null : output!, id]);
       this.#record(reason ? 'task.waiting' : 'task.verifying', id);
       return true;
