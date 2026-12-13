@@ -1,4 +1,6 @@
-import { useEffect, useRef, useState } from 'react';
+import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
+import { TaskControls } from './TaskControls.tsx';
+import { useContext, useLayoutEffect, useEffect, useRef, useState } from 'react';
 import type { SuperCommand } from '@trine/core';
 import type { TrineClient } from '@/lib/client.ts';
 import { SuperWorkspace, type SuperSnapshot } from '@/lib/super-agent.ts';
@@ -13,8 +15,9 @@ interface Props {
   enabled: boolean;
 }
 
-const statusLabel = { queued: '排队中', running: '执行中', verifying: '待验收', waiting: '等待处理' };
+const statusLabel = { checking: '验收中', delivered: '验收通过 · 未合并', cancelled: '已取消', queued: '排队中', running: '执行中', verifying: '待验收', waiting: '等待处理' };
 const reasonLabel = {
+  denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',
   disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化', execution_failed: '执行失败',
   executor_unavailable: '本机没有通过验证的执行器',
 };
@@ -37,24 +40,41 @@ export function SuperAgentSection(props: Props) {
 type Action = SuperCommand['action'];
 type Run = (selected?: string, action?: Action) => void;
 
-function Workspace({ client, machineId, online, enabled }: Props) {
+export function Workspace({ client, machineId, online, enabled, standalone }: Props & { standalone?: boolean }) {
+  const pages = useContext(ReadingContext);
+  const [page] = useState<ReadingState>(() => pages?.get(machineId) ?? { title: '', drafts: {}, offsets: {} });
+  const reader = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<SuperSnapshot>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState(false);
-  const [title, setTitle] = useState('');
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [title, setTitle] = useState(page.title);
+  const [drafts, setDrafts] = useState(page.drafts);
   const [project, setProject] = useState('');
-  const selected = useRef<string | undefined>(undefined);
+  const selected = useRef(page.selected);
   const run = useRef<Run>(() => {});
 
+  useLayoutEffect(() => {
+    page.title = title;
+    page.drafts = drafts;
+  }, [page, title, drafts]);
+
+  useLayoutEffect(() => {
+    if (reader.current && state?.selected) reader.current.scrollTop = page.offsets[state.selected] ?? 0;
+  }, [page, state?.selected]);
+
   useEffect(() => {
-    setState(undefined);
-    setProject('');
-    if (!enabled) {
+    function reset() {
+      pages?.delete(machineId);
+      page.offsets = {};
+      page.generation = undefined;
+      page.selected = selected.current = undefined;
       setTitle('');
       setDrafts({});
     }
+    setState(undefined);
+    setProject('');
+    if (!enabled) reset();
     setConfirm(false);
     setError('');
     if (!online) return;
@@ -79,7 +99,12 @@ function Workspace({ client, machineId, online, enabled }: Props) {
         }
         const next = await workspace.refresh(id);
         if (disposed) return;
-        selected.current = next.selected;
+        if (!next.enabled || (page.generation && page.generation !== workspace.generation)) reset();
+        if (next.enabled) {
+          page.generation = workspace.generation;
+          pages?.set(machineId, page);
+        }
+        page.selected = selected.current = next.selected;
         setState(next);
         setError('');
       } catch (err) {
@@ -105,7 +130,7 @@ function Workspace({ client, machineId, online, enabled }: Props) {
       clearInterval(timer);
       run.current = () => {};
     };
-  }, [client, machineId, online, enabled]);
+  }, [client, machineId, online, enabled, page, pages]);
 
   if (!online) return <p className="text-text-2 text-sm">离线，重新连接后自动同步。</p>;
   const id = state?.selected;
@@ -113,11 +138,12 @@ function Workspace({ client, machineId, online, enabled }: Props) {
   const target = state?.projects.find(p => p.projectId + '/' + p.revision === project);
   return (
     <>
-      <p className="text-text-2 text-sm">
+      {!standalone && <p className="text-text-2 text-sm">
         此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。创建任务会尝试运行本机测试执行器。记录消息不会触发执行。
-      </p>
+      </p>}
       <div className="flex items-center gap-2">
-        {state && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
+        {standalone && <span className="text-text-2 flex-1 text-xs">配对设备共享 · 仅合成执行器</span>}
+        {!standalone && state && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
           {state.enabled ? '停用 Super Agent' : '启用 Super Agent'}
         </Button>}
         <Button variant="ghost" disabled={busy} onClick={() => run.current()}>{busy ? '同步中…' : '刷新'}</Button>
@@ -144,7 +170,8 @@ function Workspace({ client, machineId, online, enabled }: Props) {
             disabled={busy} onChange={e => { setProject(''); run.current(e.target.value); }}>
             {state.topics.map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
           </select>
-          <div className="bg-surface-2 max-h-72 overflow-auto rounded-xl p-3 text-sm">
+          <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
+            className="bg-surface-2 max-h-72 shrink-0 overflow-auto rounded-xl p-3 text-sm">
             {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
             {state.messages.map(m => <p className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>{m.text}</p>)}
           </div>
@@ -152,8 +179,10 @@ function Workspace({ client, machineId, online, enabled }: Props) {
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
               <h3 className="font-medium break-words">{task.goal}</h3>
               <p>{statusLabel[task.status]}{task.reason && ' · ' + reasonLabel[task.reason]}</p>
-              <p className="text-text-2">{task.evidence.candidate ? '已有候选结果' : '暂无候选结果'} · 缺少独立验收证据</p>
+              <p className="text-text-2">{task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}{!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}</p>
               <p className="text-text-2">关联 {task.conversationIds.length} 个话题 · {state.projects.find(p => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本 {task.environmentRevision}</p>
+              <TaskControls key={task.taskRevision} task={task} revision={state.revision} busy={busy}
+                send={action => run.current(id, action)} />
               <select aria-label="关联到其他话题" className="bg-surface border-border rounded-lg border p-2" value=""
                 disabled={busy} onChange={e => run.current(id, { type: 'task.link', taskId: task.id, conversationId: e.target.value })}>
                 <option value="" disabled>关联到其他话题…</option>
@@ -162,6 +191,7 @@ function Workspace({ client, machineId, online, enabled }: Props) {
               </select>
             </article>
           ))}
+          <div className={standalone ? 'bg-surface sticky bottom-0 flex shrink-0 flex-col gap-2 rounded-xl p-3' : 'contents'}>
           <textarea className="bg-surface border-border rounded-lg border p-3 text-sm" aria-label="话题消息" rows={3}
             maxLength={8192} value={draft} placeholder="记录消息或描述任务" disabled={busy}
             onChange={e => setDrafts({ ...drafts, [id]: e.target.value })} />
@@ -178,6 +208,7 @@ function Workspace({ client, machineId, online, enabled }: Props) {
                 run.current(id, { type: 'task.create', conversationId: id, projectId: target.projectId,
                   environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>创建任务</Button>
             </>}
+          </div>
           </div>
         </>}
       </>}

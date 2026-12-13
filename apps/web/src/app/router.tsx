@@ -26,6 +26,7 @@
 import { createBrowserRouter } from 'react-router';
 import { Layout } from './Layout.tsx';
 import { ArchivedView } from '../views/ArchivedView.tsx';
+import { SuperAgentView } from "../views/SuperAgentView.tsx";
 import { MachineDetailView } from '../views/MachineDetailView.tsx';
 import { MachinesView } from '../views/MachinesView.tsx';
 import { SessionListView } from '../views/SessionListView.tsx';
@@ -44,6 +45,7 @@ export const router = createBrowserRouter([
       },
       { path: 'machines', Component: MachinesView },
       { path: 'machines/:machineId', Component: MachineDetailView },
+      { path: 'machines/:machineId/super', Component: SuperAgentView },
       {
         path: 'pair',
         lazy: async () => ({ Component: (await import('../views/PairView.tsx')).PairView }),

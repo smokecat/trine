@@ -41,6 +41,10 @@ export class SuperWorkspace {
     this.#tasks.clear();
   }
 
+  get generation() {
+    return this.#opened ? this.#opened.epoch + "/" + this.#opened.revision : undefined;
+  }
+
   close() {
     this.#closed = true;
     this.#clear();
@@ -79,7 +83,7 @@ export class SuperWorkspace {
     if (reply.type !== 'super.command.response') throw Error('未收到命令回执');
     if (!reply.result.ok) {
       this.#clear();
-      throw Error(reply.result.reason === 'conflict' ? '其他设备已修改设置，请刷新' : '操作未生效，请刷新');
+      throw Error(reply.result.reason === 'conflict' ? '其他设备已修改设置或任务，请刷新' : '操作未生效，请刷新');
     }
     if (action.type === 'configure') this.#clear();
     return reply.result.id;

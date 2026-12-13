@@ -27,6 +27,7 @@ export function ConfirmDialog({
   cancelLabel = '取消',
   destructive = true,
   busy = false,
+  confirmDisabled = false,
   onConfirm,
   testId,
 }: {
@@ -38,6 +39,7 @@ export function ConfirmDialog({
   cancelLabel?: string;
   destructive?: boolean;
   busy?: boolean;
+  confirmDisabled?: boolean;
   onConfirm: () => void;
   testId?: string;
 }): React.JSX.Element {
@@ -71,7 +73,7 @@ export function ConfirmDialog({
           <Button
             variant={destructive ? 'destructive' : 'default'}
             data-testid={testId === undefined ? undefined : `${testId}-confirm`}
-            disabled={busy}
+            disabled={busy || confirmDisabled}
             onClick={onConfirm}
           >
             {busy ? '处理中…' : confirmLabel}

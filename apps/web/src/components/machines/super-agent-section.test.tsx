@@ -90,3 +90,76 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     host.remove();
   }
 });
+
+test('standalone reading state follows machine, topic and settings generation across navigation', async () => {
+  const { Workspace } = await import('./SuperAgentSection.tsx');
+  const { ReadingContext } = await import('./SuperNavigation.tsx');
+  const pages = new Map<string, import('./SuperNavigation.tsx').ReadingState>();
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  let revision = 1;
+  const client = {
+    connection: { status: 'open' },
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true } } }),
+    async request(machine: string, body: { type: string; query: { id: string } }) {
+      switch (body.type) {
+        case 'super.open.request':
+          return { type: 'super.open.response', token: 'token', epoch: machine, enabled: true, revision, cursor: 2 };
+        case 'super.sync.request':
+          return { type: 'super.sync.response', epoch: machine, cursor: 2, changes: ['a', 'b'].map((id, i) =>
+            ({ kind: 'conversation.create', title: id, objectId: id, cursor: i + 1 })) };
+        case 'super.read.request':
+          return { type: 'super.read.response', epoch: machine, view: {
+            type: 'conversation', id: body.query.id, taskIds: [],
+          } };
+      }
+    },
+  } as unknown as TrineClient;
+  const render = async (machineId: string, online = true) => {
+    await act(async () => root.render(<ReadingContext value={pages}>{machineId &&
+      <Workspace key={machineId} machineId={machineId} client={client} enabled online={online} standalone />}
+    </ReadingContext>));
+  };
+  function write(value: string) {
+    const input = host.querySelector('textarea')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, value);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+  }
+  try {
+    await render('one');
+    write('topic b');
+    await act(async () => {
+      const select = host.querySelector('select')!;
+      select.value = 'a';
+      select.dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(host.querySelector('textarea')!.value).toBe('');
+    write('topic a');
+    const reader = host.querySelector<HTMLDivElement>('.overflow-auto')!;
+    reader.scrollTop = 42;
+    reader.dispatchEvent(new Event('scroll'));
+    await render('');
+    await render('two');
+    expect(host.querySelector('textarea')!.value).toBe('');
+    write('other machine');
+    await render('one');
+    expect(host.querySelector('select')!.value).toBe('a');
+    expect(host.querySelector('textarea')!.value).toBe('topic a');
+    expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(42);
+    await render('one', false);
+    expect(host.querySelector('textarea')).toBeNull();
+    await render('one');
+    expect(host.querySelector('textarea')!.value).toBe('topic a');
+    revision += 2;
+    await render('');
+    await render('one');
+    expect(host.querySelector('textarea')!.value).toBe('');
+    expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(0);
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});

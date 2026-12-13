@@ -9,6 +9,7 @@
  * - **从本设备移除**只删本地（agent 未实现 `machine.unpair`，方案 §0 行 k），
  *   必须明说 agent 侧仍保留配对记录，否则用户以为已经解绑了。
  */
+import { SuperLink } from '@/components/machines/SuperNavigation.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -171,6 +172,7 @@ export function MachineDetailView(): React.JSX.Element {
         <MachineStatsSection machine={machine} now={now} intervalMs={statsInterval} />
         {client && machine.info?.superAgent?.version === 1 && <>
           <Separator />
+          <SuperLink filter={machineId} />
           <SuperAgentSection key={machineId} machineId={machineId} client={client}
             online={connected && machine.online === true} enabled={machine.info.superAgent.enabled} />
         </>}

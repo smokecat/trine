@@ -1,3 +1,4 @@
+import { verify, type Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
@@ -34,7 +35,8 @@ interface Task {
   projectId: string;
   environmentRevision: number;
   fingerprint: string;
-  status: 'queued' | 'running' | 'waiting' | 'verifying';
+  status: Extract<SuperView, { type: 'task' }>['status'];
+  taskRevision: number;
   attemptId: string | null;
   reason: Extract<SuperView, { type: 'task' }>['reason'];
   output: string | null;
@@ -65,7 +67,13 @@ const schema = `
 export class SuperStore {
   readonly #db: Database;
 
-  constructor(home: string, private readonly now = Date.now) {
+  readonly #checks: ReadonlyMap<string, Checks>;
+
+  constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map()) {
+    // A ticket cannot authorize a replacement pair of callbacks. Restarting
+    // to install new checks invalidates all outstanding tickets.
+    this.#checks = new Map(Array.from(checks, ([key, pair]) =>
+      [key, Object.freeze({ review: pair.review, tests: pair.tests })]));
     const dir = join(home, 'super-agent');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const db = this.#db = new Database(join(dir, 'state.sqlite'), { create: true, strict: true });
@@ -77,7 +85,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 2 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 3 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -86,6 +94,19 @@ export class SuperStore {
           CREATE INDEX topic_messages ON messages(conversationId, cursor);
           CREATE INDEX task_links ON links(taskId, conversationId);
           PRAGMA user_version=2;
+        `);
+        if (version < 3) db.exec(`
+          CREATE INDEX task_events ON events(objectId, cursor);
+          CREATE TABLE reports (
+            taskId TEXT PRIMARY KEY REFERENCES tasks, attemptId TEXT NOT NULL,
+            ticket TEXT UNIQUE, expiresAt INTEGER, review INTEGER, tests INTEGER
+          );
+          CREATE TABLE task_history (
+            taskId TEXT REFERENCES tasks, revision INTEGER, goal TEXT NOT NULL,
+            attemptId TEXT, status TEXT NOT NULL, review INTEGER, tests INTEGER,
+            PRIMARY KEY(taskId, revision)
+          );
+          PRAGMA user_version=3;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#suspend('interrupted');
@@ -101,7 +122,7 @@ export class SuperStore {
 
   #stop() {
     const active = [...this.#running.values()];
-    this.#running.clear();
+
     for (const controller of active) controller.abort();
   }
 
@@ -142,8 +163,12 @@ export class SuperStore {
   }
 
   #suspend(reason: string) {
+    const tickets = this.#db.query<{taskId: string}, []>(
+      'DELETE FROM reports WHERE ticket IS NOT NULL RETURNING taskId',
+    ).all();
+    for (const { taskId } of tickets) this.#record('task.verifying', taskId);
     const rows = this.#db.query<{ id: string }, [string]>(
-      "UPDATE tasks SET status='waiting', reason=? WHERE status IN ('queued','running') RETURNING id",
+      "UPDATE tasks SET status='waiting', reason=? WHERE status IN ('queued','running','checking') RETURNING id",
     ).all(reason);
     for (const row of rows) this.#record('task.waiting', row.id);
   }
@@ -153,7 +178,9 @@ export class SuperStore {
     device: string, input: SuperCommand, resolve?: ResolveProject,
     executors?: ReadonlyMap<string, IsolatedExecutor>,
   ): Result {
-    let created = false;
+    let dispatch = false;
+    let stop = false;
+    let check: Checks | undefined;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const { commandId, expiresAt, action } = command;
@@ -176,6 +203,68 @@ export class SuperStore {
           if (!action.enabled) this.#suspend('disabled');
           id = 'settings';
           break;
+        case 'task.pause':
+        case 'task.cancel':
+        case 'task.retry':
+        case 'task.revise':
+        case 'task.request':
+        case 'task.decide': {
+          id = action.taskId;
+          const task = this.task(id);
+          const conflict = { ok: false, reason: 'conflict' } as const;
+          if (!task || action.expectedRevision !== settings.revision || action.taskRevision !== task.taskRevision ||
+              task.status === 'cancelled') return conflict;
+          if (action.type === 'task.request' || action.type === 'task.decide') {
+            if (task.status !== 'verifying' || !task.output || !task.attemptId) return conflict;
+            const report = this.#report(id);
+            if (action.type === 'task.decide') {
+              if (report?.ticket !== action.ticket || report.attemptId !== task.attemptId) return conflict;
+              if (!report.expiresAt || report.expiresAt <= this.now()) return { ok: false, reason: 'expired' };
+              if (!action.allow) {
+                db.run('DELETE FROM reports WHERE taskId=?', [id]);
+                db.run("UPDATE tasks SET reason='denied' WHERE id=?", [id]);
+                break;
+              }
+            } else if (report?.ticket && report.expiresAt! > this.now()) return conflict;
+            const checks = this.#checks.get(task.fingerprint);
+            if (!checks || checks.review === checks.tests || !resolve ||
+                checkEnvironment(task, executors?.get(task.fingerprint), resolve)) return { ok: false, reason: 'unavailable' };
+            if (action.type === 'task.request') {
+              db.run('INSERT OR REPLACE INTO reports(taskId,attemptId,ticket,expiresAt) VALUES (?,?,?,?)',
+                [id, task.attemptId, randomUUID(), this.now() + 300000]);
+              db.run('UPDATE tasks SET reason=NULL WHERE id=?', [id]);
+            } else {
+              if (this.#running.has(id)) return conflict;
+              check = checks;
+              db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
+              db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
+            }
+            break;
+          }
+          if (task.status === 'delivered' && action.type !== 'task.revise') return conflict;
+          if (action.type === 'task.retry') {
+            if (task.status !== 'waiting' || this.#running.has(id)) return conflict;
+            dispatch = true;
+            db.run("UPDATE tasks SET status='queued', reason=NULL, attemptId=NULL, output=NULL WHERE id=?", [id]);
+          } else {
+            stop = true;
+            if (action.type === 'task.cancel') {
+              db.run("UPDATE tasks SET status='cancelled', reason=NULL, output=NULL WHERE id=?", [id]);
+            } else if (action.type === 'task.revise') {
+              db.run("UPDATE tasks SET goal=?, status='waiting', reason='revised', output=NULL WHERE id=?", [action.goal, id]);
+            } else {
+              if (task.status === 'waiting') return conflict;
+              db.run("UPDATE tasks SET status='waiting', reason='paused', output=NULL WHERE id=?", [id]);
+            }
+          }
+          // Preserve the prior requirement and verdicts for audit, never as
+          // evidence for the new attempt. Do not copy private output.
+          db.run(`INSERT INTO task_history
+            SELECT ?,?,?,?,?,r.review,r.tests FROM tasks t LEFT JOIN reports r ON r.taskId=t.id WHERE t.id=?`,
+            [id, task.taskRevision, task.goal, task.attemptId, task.status, id]);
+          db.run('DELETE FROM reports WHERE taskId=?', [id]);
+          break;
+        }
         case 'conversation.create':
           db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
           break;
@@ -196,7 +285,7 @@ export class SuperStore {
             if (!env?.fingerprint || env.projectId !== action.projectId || env.revision !== action.environmentRevision) {
               return { ok: false, reason: 'unavailable' };
             }
-            created = true;
+            dispatch = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
           } else {
@@ -215,7 +304,13 @@ export class SuperStore {
     }).immediate();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
     // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
-    if (result.ok && created && executors && resolve) {
+    if (result.ok && stop) this.#running.get(result.id)?.abort();
+    if (result.ok && check && executors && resolve) {
+      void this.#verify(result.id, check, executors, resolve).catch(() => {
+        // As with execution, recover an interrupted check on next open.
+      });
+    }
+    if (result.ok && dispatch && executors && resolve) {
       void this.execute(result.id, executors, resolve).catch(() => {
         // 库故障不能中断普通会话。下次打开时核对未结尝试。
       });
@@ -224,7 +319,14 @@ export class SuperStore {
   }
 
   task(id: string) {
-    return this.#db.query<Task, [string]>('SELECT * FROM tasks WHERE id=?').get(id);
+    return this.#db.query<Task, [string]>(`SELECT *, (SELECT MAX(cursor) FROM events WHERE objectId=tasks.id) AS taskRevision
+      FROM tasks WHERE id=?`).get(id);
+  }
+
+  #report(id: string) {
+    return this.#db.query<{
+      attemptId: string; ticket: string | null; expiresAt: number | null; review: number | null; tests: number | null;
+    }, [string]>('SELECT * FROM reports WHERE taskId=?').get(id);
   }
 
   linked(conversationId: string) {
@@ -238,13 +340,26 @@ export class SuperStore {
     if (query.type === 'task') {
       const task = this.task(id);
       if (!task) return;
+      const report = this.#report(id);
+      const previous = db.query<{ revision: number; review: number | null; tests: number | null }, [string]>(
+        'SELECT revision, review, tests FROM task_history WHERE taskId=? AND review IS NOT NULL ORDER BY revision DESC LIMIT 1',
+      ).get(id);
       const { goal, projectId, environmentRevision, status, reason } = task;
       const rows = db.query<{ conversationId: string }, [string, string, number]>(
         'SELECT conversationId FROM links WHERE taskId=? AND conversationId>? ORDER BY conversationId LIMIT ?',
       ).all(id, query.afterId ?? '', limit);
       return {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
-        evidence: { candidate: task.output !== null, independent: false },
+        taskRevision: task.taskRevision,
+        checksAvailable: this.#checks.has(task.fingerprint),
+        ...(previous ? { previous: {
+          revision: previous.revision, review: !!previous.review, tests: !!previous.tests,
+        } } : {}),
+        ...(report?.ticket && report.expiresAt ? { approval: { ticket: report.ticket, expiresAt: report.expiresAt } } : {}),
+        evidence: {
+          candidate: task.output !== null, independent: status === 'delivered',
+          ...(report && report.review !== null ? { review: !!report.review, tests: !!report.tests } : {}),
+        },
         conversationIds: rows.map(row => row.conversationId),
       };
     }
@@ -261,6 +376,32 @@ export class SuperStore {
        WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
     ).all(id, query.after, limit);
     return { type: 'messages', id, messages };
+  }
+
+  async #verify(id: string, checks: Checks, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
+    const task = this.task(id)!;
+    const executor = executors.get(task.fingerprint);
+    const controller = new AbortController();
+    this.#running.set(id, controller);
+    try {
+      const { review, tests } = await verify(checks, {
+        goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
+      });
+      if (controller.signal.aborted) return;
+      const failure = executors.get(task.fingerprint) !== executor
+        ? 'executor_unavailable' : checkEnvironment(task, executor, resolve);
+      this.#db.transaction(() => {
+        const current = this.task(id);
+        if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return;
+        const reason = failure ?? (review && tests ? null : 'verification_failed');
+        if (!failure) this.#db.run('UPDATE reports SET review=?, tests=? WHERE taskId=? AND attemptId=?',
+          [Number(review), Number(tests), id, task.attemptId]);
+        this.#db.run('UPDATE tasks SET status=?, reason=? WHERE id=?', [reason ? 'waiting' : 'delivered', reason, id]);
+        this.#record(reason ? 'task.waiting' : 'task.delivered', id);
+      }).immediate();
+    } finally {
+      this.#running.delete(id);
+    }
   }
 
   async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject): Promise<boolean> {

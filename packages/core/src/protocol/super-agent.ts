@@ -10,6 +10,7 @@ export const SuperProjectsSchema = z.array(z.strictObject({
 export type SuperProject = z.infer<typeof SuperProjectsSchema>[number];
 
 // 设备只引用 agent 已认可的项目版本。运行目录、账号、引擎配置由机器解析。
+const target = { taskId: id, taskRevision: revision, expectedRevision: revision };
 export const SuperCommandSchema = z.strictObject({
   commandId: id,
   expiresAt: z.int().positive(),
@@ -25,6 +26,12 @@ export const SuperCommandSchema = z.strictObject({
       expectedRevision: revision.optional(),
       goal: text,
     }),
+    z.strictObject({ type: z.literal('task.pause'), ...target }),
+    z.strictObject({ type: z.literal('task.cancel'), ...target }),
+    z.strictObject({ type: z.literal('task.retry'), ...target }),
+    z.strictObject({ type: z.literal('task.revise'), ...target, goal: text }),
+    z.strictObject({ type: z.literal('task.request'), ...target }),
+    z.strictObject({ type: z.literal('task.decide'), ...target, ticket: id, allow: z.boolean() }),
     z.strictObject({ type: z.literal('task.link'), conversationId: id, taskId: id }),
   ]),
 });
@@ -38,7 +45,8 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
-  kind: z.enum(['configure', 'conversation.create', 'message.append', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying']),
+  kind: z.enum(['configure', 'conversation.create', 'message.append', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
+    'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered']),
   objectId: z.union([id, z.literal('settings')]),
   title: text.max(120).optional(),
   at: revision,
@@ -59,10 +67,15 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
-      expectedRevision: revision.optional(),
-    status: z.enum(['queued', 'running', 'waiting', 'verifying']),
-    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable']).nullable(),
-    evidence: z.strictObject({ candidate: z.boolean(), independent: z.literal(false) }),
+    taskRevision: revision,
+    checksAvailable: z.boolean(),
+    previous: z.strictObject({ revision, review: z.boolean(), tests: z.boolean() }).optional(),
+    approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
+    status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
+    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
+      'paused', 'revised', 'denied', 'verification_failed']).nullable(),
+    evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
+      review: z.boolean().optional(), tests: z.boolean().optional() }),
     conversationIds: z.array(id).max(100),
   }),
   z.strictObject({

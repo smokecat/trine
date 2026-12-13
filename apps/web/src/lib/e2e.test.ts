@@ -1414,7 +1414,10 @@ describe('Super Agent · Web', () => {
     const { SuperApi } = await import('@trine/agent/src/super-agent/api.ts');
     const { SuperStore } = await import('@trine/agent/src/super-agent/store.ts');
     await agent.stop();
-    const store = new SuperStore(home);
+    const store = new SuperStore(home, Date.now, new Map([['synthetic', {
+      review: async candidate => candidate.goal === 'Shared',
+      tests: async candidate => candidate.output === 'private candidate',
+    }]]));
     const projectId = crypto.randomUUID();
     const env = { projectId, revision: 1, fingerprint: 'synthetic' };
     const goals: string[] = [];
@@ -1481,6 +1484,22 @@ describe('Super Agent · Web', () => {
       });
       expect(JSON.stringify(shared)).not.toContain('private candidate');
       expect(goals).toEqual(['Shared']);
+      const target = { taskId, expectedRevision: shared.revision, taskRevision: shared.tasks[0]!.taskRevision };
+      await b.command({ type: 'task.request', ...target });
+      const pending = (await a.refresh(first)).tasks[0]!;
+      expect(pending.approval).toBeDefined();
+      const decide = { type: 'task.decide', ...target, taskRevision: pending.taskRevision,
+        ticket: pending.approval!.ticket } as const;
+      await a.command({ ...decide, allow: true });
+      await expect(b.command({ ...decide, allow: false })).rejects.toThrow('其他设备');
+      const delivered = (await b.refresh(second)).tasks[0]!;
+      expect(delivered).toMatchObject({ status: 'delivered', evidence: { independent: true, review: true, tests: true } });
+      expect(JSON.stringify(delivered)).not.toContain('private candidate');
+      await b.command({ type: 'task.revise', ...target, taskRevision: delivered.taskRevision, goal: 'Updated' });
+      const revised = (await a.refresh(first)).tasks[0]!;
+      expect(revised).toMatchObject({ goal: 'Updated', status: 'waiting', evidence: { candidate: false, independent: false } });
+      await a.command({ type: 'task.cancel', ...target, taskRevision: revised.taskRevision });
+      expect((await b.refresh(second)).tasks[0]?.status).toBe('cancelled');
       executors.clear();
       const blocked = await b.command({ ...create, conversationId: second, environmentRevision: env.revision });
       expect((await a.refresh(second)).tasks.find(t => t.id === blocked)).toMatchObject({

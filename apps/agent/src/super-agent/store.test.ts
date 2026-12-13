@@ -220,7 +220,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -294,3 +294,119 @@ test('catalog drift between insertion and claim prevents launch', () => {
   expect(store.task(result.id)).toMatchObject({ status: 'waiting', reason: 'environment_changed', attemptId: null });
   expect(calls).toBe(0);
 });
+
+function workflow(review = async (_input: import('./checks.ts').Candidate) => true,
+                  tests = async (_input: import('./checks.ts').Candidate) => true) {
+  store.close();
+  const checks = new Map([[env.fingerprint, { review, tests }]]);
+  const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); };
+  store = new SuperStore(home, () => now, checks);
+  const { id } = setup();
+  const registry = new Map([[env.fingerprint, fake(async () => 'candidate')]]);
+  const view = () => {
+    const result = store.read({ type: 'task', id, limit: 1 });
+    if (result?.type !== 'task') throw Error('missing task');
+    return result;
+  };
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: view().taskRevision });
+  const send = (input: SuperCommand, sender = device) => store.apply(sender, input, () => env, registry);
+  const request = () => {
+    expect(send(command({ type: 'task.request', ...target() })).ok).toBe(true);
+    return { type: 'task.decide', ...target(), ticket: view().approval!.ticket } as const;
+  };
+  return { id, registry, view, target, send, request, reopen, start: () => store.execute(id, registry, () => env) };
+}
+
+test('one approval wins, two concurrent checks bind the same candidate and survive restart', async () => {
+  const gate = Promise.withResolvers<boolean>();
+  const seen: string[] = [];
+  const w = workflow(async c => { seen.push(c.attemptId); return gate.promise; },
+    async c => { seen.push(c.attemptId); return c.output === 'candidate'; });
+  await w.start();
+  const ticket = w.request();
+  const allow = command({ ...ticket, allow: true });
+  expect(w.send(allow).ok).toBe(true);
+  expect(w.send(allow).ok).toBe(true);
+  expect(w.send(command({ ...ticket, allow: false }), 'other')).toEqual({ ok: false, reason: 'conflict' });
+  expect(seen).toEqual(Array(2).fill(store.task(w.id)!.attemptId));
+  expect(w.view().status).toBe('checking');
+  gate.resolve(true);
+  await Bun.sleep(0);
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'delivered', evidence: { independent: true, tests: true, review: true } });
+  expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'New' })).ok).toBe(true);
+  expect(w.view().previous).toMatchObject({ review: true, tests: true });
+  expect(w.view().evidence).toEqual({ candidate: false, independent: false });
+  expect(w.send(command({ type: 'task.retry', ...w.target() })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view().status).toBe('verifying');
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+});
+
+test('expired, lost, denied or revised approvals cannot release a check', async () => {
+  const w = workflow();
+  await w.start();
+  const expired = w.request();
+  now += 300000;
+  expect(w.send(command({ ...expired, allow: true }))).toEqual({ ok: false, reason: 'expired' });
+  const lost = w.request();
+  w.reopen();
+  expect(w.view().approval).toBeUndefined();
+  expect(w.send(command({ ...lost, allow: true })).ok).toBe(false);
+  const denied = w.request();
+  expect(w.send(command({ ...denied, allow: false })).ok).toBe(true);
+  expect(w.view().reason).toBe('denied');
+  const stale = w.request();
+  expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'Changed' })).ok).toBe(true);
+  expect(w.send(command({ ...stale, allow: true })).ok).toBe(false);
+  expect(w.view().approval).toBeUndefined();
+});
+
+test('failed checks never deliver, even on a normal executor return', async () => {
+  const w = workflow(async () => { throw Error('private'); });
+  await w.start();
+  w.send(command({ ...w.request(), allow: true }));
+  await Bun.sleep(0);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed',
+    evidence: { independent: false, review: false, tests: true } });
+});
+
+test('pause fences late checks and prevents overlap, cancellation is terminal', async () => {
+  const gate = Promise.withResolvers<boolean>();
+  const w = workflow(async () => gate.promise);
+  await w.start();
+  w.send(command({ ...w.request(), allow: true }));
+  expect(w.send(command({ type: 'task.pause', ...w.target() })).ok).toBe(true);
+  const retry = command({ type: 'task.retry', ...w.target() });
+  expect(w.send(retry).ok).toBe(false);
+  gate.resolve(true);
+  await Bun.sleep(0);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'paused' });
+  expect(w.send(retry).ok).toBe(true);
+  expect(w.send(command({ type: 'task.cancel', ...w.target() })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view().status).toBe('cancelled');
+  expect(w.send(command({ type: 'task.retry', ...w.target() })).ok).toBe(false);
+});
+
+for (const boundary of ['disable', 'restart', 'drift']) {
+  test(`late checks cannot deliver across ${boundary}`, async () => {
+    const gate = Promise.withResolvers<boolean>();
+    const w = workflow(async () => gate.promise);
+    await w.start();
+    w.send(command({ ...w.request(), allow: true }));
+    if (boundary === 'restart') w.reopen();
+    if (boundary === 'disable') {
+      accepted(command({ type: 'configure', expectedRevision: 1, enabled: false }));
+      accepted(command({ type: 'configure', expectedRevision: 2, enabled: true }));
+    }
+    if (boundary === 'drift') w.registry.clear();
+    gate.resolve(true);
+    await Bun.sleep(0);
+    expect(w.view()).toMatchObject({
+      status: 'waiting', evidence: { independent: false },
+      reason: boundary === 'restart' ? 'interrupted' : boundary === 'disable' ? 'disabled' : 'executor_unavailable',
+    });
+    expect(w.view().approval).toBeUndefined();
+  });
+}
