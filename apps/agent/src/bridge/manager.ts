@@ -58,9 +58,9 @@ export interface SessionSeed {
   createdAt?: number;
 }
 
-/** SDK 会话信息 → 显示标题（summary 本身已是「custom title → 自动摘要 → 首条输入」） */
+/** SDK 会话信息 → 显示标题（summary 可能随最后一条输入变化） */
 export function titleFromInfo(info: SDKSessionInfo): string {
-  return info.customTitle ?? info.summary ?? info.firstPrompt ?? '';
+  return info.customTitle ?? (info.firstPrompt?.trim() ? info.firstPrompt : info.summary ?? '');
 }
 
 /** SDK 会话信息 → resume 种子 */

@@ -1108,3 +1108,15 @@ describe('SessionManager · 其他引擎的会话', () => {
     expect(calls).toBe(0);
   });
 });
+
+test('冷列表和重启后首条输入保持稳定，正式标题优先', async () => {
+  const info = sdkInfo({ sessionId: 'history', firstPrompt: 'original', summary: 'original' });
+  const { manager } = makeHarness({ sessions: [info] });
+  expect((await manager.list())[0]?.title).toBe('original');
+  info.summary = 'follow-up';
+  expect((await manager.list())[0]?.title).toBe('original');
+  const restarted = makeHarness({ sessions: [info] }).manager;
+  expect((await restarted.list())[0]?.title).toBe('original');
+  info.customTitle = 'renamed';
+  expect((await restarted.list())[0]?.title).toBe('renamed');
+});
