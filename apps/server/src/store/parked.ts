@@ -103,6 +103,21 @@ export class ParkedQueue {
     return row ? toRow(row) : null;
   }
 
+  /**
+   * 只用于刚落库的新 c2a 会话帧。配额拒收前移除它的补发副本，保留高水位。
+   * 否则没有排队行的密文会被当作普通在线帧，在下次 sync 时投递。
+   */
+  parkStored(machineId: string, sessionId: string, seq: number, now: number, senderId: string): ParkedRow | null {
+    const { row } = this.park(machineId, sessionId, seq, now, senderId);
+    if (!row) {
+      this.db.query(
+        `DELETE FROM relay_frames
+         WHERE machine_id = ? AND session_id = ? AND dir = 'c2a' AND recipient_id = ? AND seq = ?`,
+      ).run(machineId, sessionId, senderId, seq);
+    }
+    return row;
+  }
+
   /** 待投递（pending 且未过期）的帧，按排队顺序 */
   pending(machineId: string, now = Date.now()): ParkedRow[] {
     const rows = this.db
@@ -215,12 +230,20 @@ export class ParkedQueue {
     })();
   }
 
-  /** 清掉早已结算的历史记录，避免表无限增长 */
+  /** 撤回和过期记录同时禁止补发，必须保留到对应密文被清理或裁剪。 */
   purgeSettled(olderThan: number): number {
     return this.db
       .query(
         `DELETE FROM parked_frames
-         WHERE state != 'pending' AND settled_at IS NOT NULL AND settled_at < ?`,
+         WHERE state != 'pending' AND settled_at IS NOT NULL AND settled_at < ?
+           AND (state = 'delivered' OR NOT EXISTS (
+             SELECT 1 FROM relay_frames r
+             WHERE r.machine_id = parked_frames.machine_id
+               AND r.session_id = parked_frames.session_id
+               AND r.dir = 'c2a'
+               AND r.recipient_id = parked_frames.sender_id
+               AND r.seq = parked_frames.seq
+           ))`,
       )
       .run(olderThan).changes;
   }

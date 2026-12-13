@@ -352,6 +352,13 @@ agent 0.15.0 or later; with older agents, queued messages appear in the conversa
 away and cannot be recalled. Update the web app before restarting agents on 0.15.0: older web
 apps ignore the new receipts, so messages dropped by a stop would stay marked as queued.
 
+The relay keeps successful recall and expiry records for at least as long as the
+matching encrypted frames. It removes a queue-full rejection from replay before
+notifying the sender. This relay-only change needs no database migration. Older
+relays may have already discarded the records needed to distinguish these inputs
+from ordinary undelivered messages. Upgrading cannot identify those cases. Check
+the session before resending an uncertain input.
+
 To rewind, hover over (or tap) one of your messages and choose **Rewind to here** (agent 0.9.0
 or later, session idle). The dialog previews the change and offers the same three options as
 Claude Code's `/rewind`: restore code and conversation, conversation only, or code only.

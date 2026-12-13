@@ -214,7 +214,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     // 互相撞号，交替发送时每次切换都被拒一次（issue #3）
     const senderDeviceId = dir === 'c2a' ? conn.deviceId : undefined;
 
-    const appended = store.appendRelayFrame({
+    const stored: StoredRelayFrame = {
       machineId: frame.machineId,
       sessionId: frame.sessionId,
       recipientDeviceId: frame.recipientDeviceId,
@@ -225,7 +225,22 @@ export class RelayHub<T extends Sendable = Sendable> {
       ciphertext: frame.ciphertext,
       pushHint: frame.pushHint ?? null,
       createdAt: now,
-    });
+    };
+
+    // 离线或背压时已知需要排队，密文、高水位与排队决定一并提交。
+    // 在线直发仍先持久化再写 socket，写失败才转排队。
+    const agent = dir === 'c2a' ? this.deps.registry.agent(frame.machineId) : null;
+    const sessionId = frame.sessionId;
+    const { appended, parked } =
+      dir === 'c2a' && sessionId !== undefined && (!agent || this.writer(agent.ws).paused)
+        ? store.db.transaction(() => {
+            const appended = store.appendRelayFrame(stored);
+            const parked = appended.ok && !appended.duplicate
+              ? this.parked.parkStored(frame.machineId, sessionId, frame.seq, now, conn.deviceId)
+              : undefined;
+            return { appended, parked };
+          })()
+        : { appended: store.appendRelayFrame(stored), parked: undefined };
 
     if (!appended.ok) {
       this.log(
@@ -264,7 +279,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     }
 
     if (dir === 'a2c') return this.routeToRecipient(frame, now);
-    return this.forwardToAgent(conn, frame, now);
+    return this.forwardToAgent(conn, frame, now, agent, parked);
   }
 
   /**
@@ -315,11 +330,11 @@ export class RelayHub<T extends Sendable = Sendable> {
     conn: Conn<T>,
     frame: Extract<TransportFrame, { type: 'relay' }>,
     now: number,
+    agent: Conn<T> | null,
+    parked: ParkedRow | null | undefined,
   ): HandleOutcome {
-    const agent = this.deps.registry.agent(frame.machineId);
-    // 背压期间会话帧先持久排队，断线时仍能找回。机器级帧只进内存。
-    const defer = agent && this.writer(agent.ws).paused && frame.sessionId !== undefined;
-    if (agent && !defer && this.send(agent, encodeTransportFrame(frame))) {
+    // undefined 表示尚未尝试排队，null 表示配额拒收。
+    if (agent && parked === undefined && this.send(agent, encodeTransportFrame(frame))) {
       return { kind: 'relayed', dir: 'c2a', targets: 1 };
     }
 
@@ -330,15 +345,10 @@ export class RelayHub<T extends Sendable = Sendable> {
       return { kind: 'ignored', reason: 'agent_offline_machine_frame' };
     }
 
-    // 坐标含发送方：c2a 按发送方分子流后，两台 client 的排队帧可以同 seq
-    const result = this.parked.park(
-      frame.machineId,
-      frame.sessionId,
-      frame.seq,
-      now,
-      conn.deviceId,
-    );
-    if (!result.row) {
+    const row = parked === undefined
+      ? this.parked.parkStored(frame.machineId, frame.sessionId, frame.seq, now, conn.deviceId)
+      : parked;
+    if (!row) {
       this.log(
         `[park] 队列超限拒绝 machine=${frame.machineId} seq=${frame.seq}`,
       );
@@ -355,11 +365,11 @@ export class RelayHub<T extends Sendable = Sendable> {
         machineId: frame.machineId,
         sessionId: frame.sessionId,
         seq: frame.seq,
-        expiresAt: result.row.expiresAt,
+        expiresAt: row.expiresAt,
       }),
     );
     this.broadcastParkedCount(frame.machineId, now);
-    if (defer && agent) this.sendParked(agent, result.row, encodeTransportFrame(frame));
+    if (agent && parked) this.sendParked(agent, row, encodeTransportFrame(frame));
     return { kind: 'parked', seq: frame.seq };
   }
 
@@ -981,7 +991,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     const relayPurged = this.deps.store.sweepRelayFrames(
       now - this.deps.config.relayRetentionMs,
     );
-    // 结算记录多留一个 TTL 周期，够 client 重连后问明白「我那条怎么了」
+    // 结算后至少再留一个 TTL。撤回和过期记录还要等关联密文清掉。
     const settledPurged = this.parked.purgeSettled(
       now - this.deps.config.parkedTtlMs,
     );

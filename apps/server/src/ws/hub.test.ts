@@ -2191,3 +2191,96 @@ test('机器级补发跨多个序号批次，按已认证收件人隔离，保�
   expect(client.ws.ofType('relay').map(f => f.seq)).toEqual(Array.from({ length: count / 2 }, (_, i) => 2 * i + 1));
   expect(client.ws.ofType('sync.done')).toEqual([{ type: 'sync.done', machineId: 'mbp', upTo: count - 1 }]);
 });
+
+describe('重连补发的排队终态', () => {
+  const replay = (agent: Conn<FakeSocket>, senderDeviceId = 'phone') => {
+    agent.ws.clear();
+    hub.handleFrame(agent, {
+      type: 'sync.request', machineId: 'mbp', sessionId: 's1', sinceSeq: 1, senderDeviceId,
+    });
+    return agent.ws.ofType('relay').map(f => f.ciphertext);
+  };
+
+  for (const state of ['recalled', 'expired'] as const) {
+    test(`${state} 在结算清理后仍不能补发，其他发送方的同号帧照常补发`, () => {
+      const phone = connectClient();
+      const tablet = connectClient('tablet');
+      hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'blocked' }));
+      if (state === 'recalled') {
+        hub.handleFrame(phone, { type: 'park.recall', machineId: 'mbp', sessionId: 's1', seq: 2 });
+      } else {
+        clock += config.parkedTtlMs;
+        hub.sweep();
+      }
+      expect(hub.parked.get('mbp', 's1', 2, 'phone')?.state).toBe(state);
+      hub.handleRaw(tablet, relay({ seq: 2, ciphertext: 'allowed' }));
+      const first = connectAgent();
+      expect(first.ws.ofType('relay').map(f => f.ciphertext)).toEqual(['allowed']);
+      clock += config.parkedTtlMs + 1;
+      hub.sweep();
+      const fresh = connectAgent();
+      expect(replay(fresh)).toEqual([]);
+      expect(replay(fresh, 'tablet')).toEqual(['allowed']);
+      clock += config.relayRetentionMs;
+      hub.sweep();
+      expect(hub.parked.get('mbp', 's1', 2, 'phone')).toBeNull();
+    });
+  }
+
+  test('共享流的撤回记录跟随对应密文，反向帧不阻止清理', () => {
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: 's1', recipientDeviceId: undefined, seq: 2,
+      dir: 'c2a', nonce: 'N', ciphertext: 'legacy', pushHint: null, createdAt: clock,
+    });
+    hub.parked.park('mbp', 's1', 2, clock);
+    hub.parked.recall('mbp', 's1', 2, clock);
+    const agent = connectAgent();
+    hub.handleRaw(agent, a2cRelay({ seq: 2 }));
+    hub.parked.park('mbp', 's1', 2, clock, 'phone');
+    hub.parked.expire('mbp', 's1', 2, clock, 'phone');
+    clock += config.parkedTtlMs + 1;
+    hub.sweep();
+    expect(hub.parked.get('mbp', 's1', 2, 'phone')).toBeNull();
+    expect(replay(agent)).toEqual([]);
+    expect(store.getFrame('mbp', 's1', 'a2c', 2, 'phone')).not.toBeNull();
+  });
+
+  test('离线排队写入中断时，密文和高水位一起回滚', () => {
+    const client = connectClient();
+    store.db.exec(`CREATE TRIGGER interrupt_park BEFORE INSERT ON parked_frames
+      BEGIN SELECT RAISE(ABORT, 'interrupted'); END`);
+    expect(() => hub.handleRaw(client, relay({ seq: 2 }))).toThrow('interrupted');
+    expect(store.getFrame('mbp', 's1', 'c2a', 2, 'phone')).toBeNull();
+    expect(store.maxSeq('mbp', 's1', 'c2a', 'phone')).toBe(0);
+    expect(client.ws.ofType('input.parked')).toHaveLength(0);
+    store.db.exec('DROP TRIGGER interrupt_park');
+    expect(hub.handleRaw(client, relay({ seq: 2 })).kind).toBe('parked');
+  });
+
+  for (const path of ['offline', 'paused', 'failed'] as const) {
+    test(`配额拒收后不能补发，保留高水位和其他设备的帧（${path}）`, () => {
+      const phone = connectClient();
+      const tablet = connectClient('tablet');
+      if (path !== 'offline') {
+        const agent = connectAgent();
+        agent.ws.fault = { type: 'relay', result: path === 'paused' ? -1 : 0 };
+        if (path === 'paused') hub.handleRaw(phone, relay({ seq: 1 }));
+      }
+      // 模拟已有其他设备占满配额，写失败时同样要走拒收路径。
+      for (let seq = 2; seq < config.parkedMaxPerMachine + 2; seq++) {
+        if (path === 'failed') hub.parked.park('mbp', 's2', seq, clock, 'tablet');
+        else hub.handleRaw(tablet, relay({ seq, ciphertext: 'other' }));
+      }
+      expect(hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'rejected' }))).toEqual({
+        kind: 'rejected', reason: 'parked_quota_exceeded',
+      });
+      expect(phone.ws.ofType('relay.reject').at(-1)?.reason).toBe('parked_quota_exceeded');
+      const fresh = connectAgent();
+      expect(replay(fresh)).toEqual([]);
+      expect(store.maxSeq('mbp', 's1', 'c2a', 'phone')).toBe(2);
+      if (path !== 'failed') expect(replay(fresh, 'tablet')).toHaveLength(config.parkedMaxPerMachine);
+      expect(hub.handleRaw(phone, relay({ seq: 3, ciphertext: 'retry' })).kind).toBe('relayed');
+      expect(replay(fresh)).toEqual(['retry']);
+    });
+  }
+});
