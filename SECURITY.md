@@ -276,7 +276,17 @@ execution claim advances the witness before local commit. An uncertain
 advance blocks further claims. Keep both sides for manual reconciliation.
 Never reset the witness from a backup of the agent. This experiment cannot
 detect coordinated rollback, prove relay completeness or certify external
-effects. No production witness is configured.
+effects. No production witness is configured. A SQLite witness adapter supports
+explicit provisioning and durable compare-and-swap on a dedicated connection.
+Separate files on the same restored volume do not supply independent evidence.
+
+The optional local turn ledger requires a one-time signed owner intent and
+a separate meter signature bound to the attempt, environment, input, ceiling
+and output digest. Missing results remain unresolved. A signed manual review
+can record follow-up without approving work or settling money. Late receipts
+reopen review. The ledger retains metadata and digests, which may reveal
+low-entropy inputs. Keep it private. The tests use synthetic keys and charges.
+Provider-side hard limits and production identity verification remain required.
 
 The experimental recovery channel is separate from ordinary v1 connections.
 Default relay databases remain at version 6. Explicit offline test provisioning
