@@ -152,8 +152,9 @@ working tree root. The agent checks directory identities and compares bounded
 Git pointers in both directions without using them to discover more roots.
 It binds the branch name or detached HEAD and a machine-supplied commit ID.
 Uncommitted edits can leave this fingerprint unchanged.
-Remote, author and signing identities are injected test values. No Git process
-runs and no user Git configuration is read.
+Remote, author and signing identities are injected test values. The verifier runs
+no Git process and reads no user Git configuration. Tests use Git with
+isolated configuration to create temporary histories.
 
 Admission relies on trusted in-process code. A separate Linux test runner
 can run a fixture with a fake provider inside a fresh bubblewrap namespace
@@ -234,8 +235,22 @@ In this mode the agent reconstructs both Git trees from file bytes, names
 and executable bits, checks the object IDs and requires a single direct
 parent. It accepts a limited unsigned commit format and modes 0644 and
 0755. Empty directories have no representation in Git. Commit bodies stay
-out of check inputs. This cannot establish repository ownership, authenticate
-the author or protect against replacement of the entire database. Upgrading to schema 15 retires pending and delivered candidates
+out of check inputs. Raw bodies alone cannot establish repository ownership.
+
+A separate Linux test mode reads those bodies from the admitted integration
+repository. The baseline must be its main checkout at the pinned commit.
+A detached linked worktree must hold the candidate. Both checkouts must
+match the private exports, including executable bits, with no extra files
+(even ignored ones). The verifier compares both indexes and all required
+commit, tree and blob objects in the common object store. It supports loose
+SHA-1 or SHA-256 objects, loose branch refs and ordinary v2 indexes with at
+most the cache-tree extension. Missing or unsupported evidence blocks checks.
+Changing modes invalidates prior evidence. Use small, trusted, quiescent
+fixtures only. These synchronous reads cannot prevent concurrent filesystem
+changes, authenticate authors or remotes, or protect against replacement
+of the entire database.
+
+Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.
 Reopening the store moves the task to waiting. Prior verdicts remain historical. Retrying requires
