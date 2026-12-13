@@ -1270,3 +1270,35 @@ describe('client · 半开恢复', () => {
     expect(h.sockets.sockets).toHaveLength(3);
   });
 });
+
+for (const boundary of ['timeout', 'disconnect', 'receipt'] as const) {
+  test(`Super Agent removes stale machine requests from retry buffers on ${boundary}`, async () => {
+    const h = await connected();
+    const socket = h.sockets.last;
+    const reqId = 'bound';
+    type Open = Extract<import('./outbox.ts').OutboundBody, { type: 'super.open.request' }>;
+    const send = () => h.client.request<Open>('mbp', { type: 'super.open.request', version: 1, reqId });
+    const response = send().catch((e: unknown) => e);
+    const frame = socket.sentFrames.find(f => f.type === 'relay')!;
+    if (boundary === 'timeout') {
+      await h.clock.advance(10000);
+      expect(await response).toBeInstanceOf(RequestTimeoutError);
+    } else if (boundary === 'receipt') {
+      socket.emitMessage(h.a2c({ type: 'super.error', reqId, reason: 'disabled' }, 1));
+      expect(await response).toMatchObject({ type: 'super.error' });
+    } else {
+      socket.emitClose(1011);
+      expect(await response).toBeInstanceOf(Error);
+      await expect(send()).rejects.toThrow('断开');
+      await h.clock.advance(1000);
+      h.sockets.last.emitOpen();
+    }
+    const live = h.sockets.last;
+    const count = () => live.sentFrames.filter(f => f.type === 'relay').length;
+    const before = count();
+    live.emitMessage({ type: 'relay.reject', machineId: 'mbp', seq: frame.seq,
+      reason: 'seq_not_monotonic', expectedAfter: frame.seq + 1 });
+    expect(count()).toBe(before);
+    h.client.stop();
+  });
+}

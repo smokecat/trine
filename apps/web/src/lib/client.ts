@@ -262,6 +262,7 @@ export interface PairingResult {
 }
 
 interface PendingRequest {
+  connectionBound: boolean;
   machineId: string;
   resolve: (event: AgentToClientEvent) => void;
   reject: (err: Error) => void;
@@ -521,6 +522,7 @@ export class TrineClient {
   #disconnect(): void {
     this.#connection?.stop();
     this.#connection = null;
+    this.#endSuperRequests();
     this.#unfinished.clear();
     this.#resetSyncing();
     for (const item of this.#outbox.dropQueue()) {
@@ -610,7 +612,7 @@ export class TrineClient {
       ...(this.deps.random === undefined ? {} : { random: this.deps.random }),
       onOpen: () => this.#onOpen(),
       onFrame: (frame) => this.#onFrame(frame),
-      onClose: () => this.#resetSyncing(),
+      onClose: () => { this.#endSuperRequests(); this.#resetSyncing(); },
       onStatus: (snapshot) => {
         this.#connectionSnapshot = snapshot;
         this.#emit('connection', snapshot);
@@ -630,6 +632,18 @@ export class TrineClient {
     }
     this.#outbox.flush();
     this.#emitQueue();
+  }
+
+  #endSuperRequests(): void {
+    let changed = false;
+    for (const [id, pending] of this.#pending) {
+      if (!pending.connectionBound) continue;
+      this.#pending.delete(id);
+      this.deps.clock.clearTimeout(pending.timer);
+      if (this.#outbox.forgetSuperRequest(pending.machineId, id)) changed = true;
+      pending.reject(new Error('Super Agent 连接已断开，请刷新并核对操作结果'));
+    }
+    if (changed) this.#emitQueue();
   }
 
   #resetSyncing(): void {
@@ -774,6 +788,7 @@ export class TrineClient {
       if (pending?.machineId === machineId) {
         this.#pending.delete(event.reqId);
         this.deps.clock.clearTimeout(pending.timer);
+        if (pending.connectionBound && this.#outbox.forgetSuperRequest(machineId, event.reqId)) this.#emitQueue();
         // 业务拒绝（含墓碑命中的 deleted）一律 reject：调用方不必各自认这帧
         if (event.type === 'session.mutate.response' && !event.ok) {
           const error = event.error ?? { code: 'io' as const, message: 'agent 拒绝了请求（未给原因）' };
@@ -1335,6 +1350,8 @@ export class TrineClient {
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return Promise.reject(new Error(`机器 ${machineId} 未配对`));
     if (machine.online === false) return Promise.reject(new Error(`机器 ${machine.name} 离线，请求未发送`));
+    const connectionBound = (body as { type: string }).type.startsWith('super.');
+    if (connectionBound && !this.#connection?.isOpen) return Promise.reject(new Error('Super Agent 连接已断开'));
     const reqId = body.reqId ?? this.#uuid();
     if (this.#pending.has(reqId)) return Promise.reject(new Error('请求 ID 正在使用'));
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs;
@@ -1342,17 +1359,19 @@ export class TrineClient {
     return new Promise<AgentToClientEvent>((resolve, reject) => {
       const timer = this.deps.clock.setTimeout(() => {
         this.#pending.delete(reqId);
-        const queued = this.#outbox.cancelQueued(machineId, (e) => 'reqId' in e && e.reqId === reqId);
+        const queued = connectionBound ? this.#outbox.forgetSuperRequest(machineId, reqId)
+          : this.#outbox.cancelQueued(machineId, (e) => 'reqId' in e && e.reqId === reqId);
         if (queued) this.#emitQueue();
         else if (connection === this.#connection) this.#probe();
         reject(new RequestTimeoutError((body as { type: string }).type, timeoutMs));
       }, timeoutMs);
-      this.#pending.set(reqId, { machineId, resolve, reject, timer });
+      this.#pending.set(reqId, { machineId, connectionBound, resolve, reject, timer });
       try {
         this.#outbox.send(machineId, { ...body, reqId } as OutboundBody);
         this.#emitQueue();
       } catch (err) {
         this.#pending.delete(reqId);
+        if (connectionBound) this.#outbox.forgetSuperRequest(machineId, reqId);
         this.deps.clock.clearTimeout(timer);
         reject(err instanceof Error ? err : new Error(String(err)));
       }

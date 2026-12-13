@@ -200,6 +200,22 @@ export class Outbox {
     return true;
   }
 
+  // A Super Agent request belongs to one connection. Remove all local
+  // copies, including resequenced ones, without touching ordinary requests.
+  forgetSuperRequest(machineId: string, reqId: string): boolean {
+    const matches = (event: ClientToAgentEvent) =>
+      event.type.startsWith('super.') && 'reqId' in event && event.reqId === reqId;
+    const k = key(machineId, '');
+    const buffer = this.#buffers.get(k);
+    if (buffer) this.#buffers.set(k, buffer.filter(entry => !matches(entry.event)));
+    const before = this.#queue.length;
+    for (let i = before - 1; i >= 0; i--) {
+      const item = this.#queue[i]!;
+      if (item.machineId === machineId && matches(item.event)) this.#queue.splice(i, 1);
+    }
+    return before !== this.#queue.length;
+  }
+
   /** 缓冲里某 (scope, seq) 对应的 input.send 的 clientMsgId（input.parked 关联用） */
   clientMsgIdForSeq(machineId: string, sessionId: string, seq: number): string | undefined {
     const entry = this.#buffers.get(key(machineId, sessionId))?.find((e) => e.event.seq === seq);
