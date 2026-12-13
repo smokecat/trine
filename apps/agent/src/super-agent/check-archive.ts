@@ -7,6 +7,13 @@ type Methods = Readonly<Record<Role, Method>>;
 export type CheckContext = Readonly<{ attempt: string; candidate: string; binding: string }>;
 export type Verdict = { passed: boolean; signature: string };
 
+type Outcome = 'passed' | 'failed' | 'unverified';
+export interface RoleReport {
+  status: Outcome;
+  reason?: 'item_failed' | 'checker_rejected' | 'evidence_unavailable';
+  items: { id: string; status: Outcome }[];
+}
+
 export function checkMessage(context: CheckContext, role: Role, method: Method, passed: boolean, results: Results) {
   return JSON.stringify(['trine-check-v2', context.attempt, context.candidate, context.binding,
     role, method, passed, results]);
@@ -65,17 +72,37 @@ export class CheckArchive {
     return passed;
   }
 
-  intact(context: CheckContext, delivery: Delivery) {
+  // Recompute from the pinned program. Never parse item names or results
+  // out of an untrusted archive row, including for negative verdicts.
+  #verified(context: CheckContext, role: Role, delivery: Delivery) {
     try {
-      return (['review', 'tests'] as const).every(role => {
-        const method = this.methods[role];
-        const results = this.evaluate(role, delivery);
-        if (results.some(([, ok]) => !ok)) return false;
-        const row = this.db.query<{signature: string}, [string, string, string, string, string]>(`SELECT signature
-          FROM verdicts WHERE attempt=? AND role=? AND binding=? AND candidate=? AND method=? AND passed=1`)
-          .get(context.attempt, role, context.binding, context.candidate, JSON.stringify({ method, results }));
-        return row && verifyDetached(checkMessage(context, role, method, true, results), row.signature, method.signer);
-      });
-    } catch { return false; }
+      const method = this.methods[role];
+      const results = this.evaluate(role, delivery);
+      const row = this.db.query<{ passed: number; signature: string }, [string, string, string, string, string]>(
+        `SELECT passed, signature FROM verdicts
+         WHERE attempt=? AND role=? AND binding=? AND candidate=? AND method=? AND passed IN (0,1)`)
+        .get(context.attempt, role, context.binding, context.candidate, JSON.stringify({ method, results }));
+      if (!row || (row.passed !== 0 && row.passed !== 1)) return;
+      const passed = row.passed === 1;
+      if (passed && results.some(([, ok]) => !ok)) return;
+      if (verifyDetached(checkMessage(context, role, method, passed, results), row.signature, method.signer))
+        return { passed, results };
+    } catch { return; }
+  }
+
+  intact(context: CheckContext, delivery: Delivery) {
+    return (['review', 'tests'] as const).every(role => this.#verified(context, role, delivery)?.passed);
+  }
+
+  report(context: CheckContext, role: Role, delivery: Delivery, recorded: number): RoleReport {
+    const verdict = this.#verified(context, role, delivery);
+    if (!verdict || Number(verdict.passed) !== recorded) return {
+      status: 'unverified', reason: 'evidence_unavailable',
+      items: this.methods[role].required.map(id => ({ id, status: 'unverified' })),
+    };
+    const items: RoleReport['items'] = verdict.results.map(([id, ok]) => ({ id, status: ok ? 'passed' : 'failed' }));
+    if (verdict.passed) return { status: 'passed', items };
+    return { status: 'failed', items,
+      reason: verdict.results.some(([, ok]) => !ok) ? 'item_failed' : 'checker_rejected' };
   }
 }

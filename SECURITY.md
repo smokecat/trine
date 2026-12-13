@@ -301,6 +301,13 @@ control the keys or that an external test suite ran. The archive contains
 item IDs and results. Keep IDs free of secrets and paths. No checker private
 keys are provisioned by default.
 
+The machine-only delivery report rechecks both positive and negative signed
+verdicts for the current attempt. Missing or inconsistent evidence leaves
+the affected role unverified. A verified rejection can coexist with passing
+file items. The report cannot authorize delivery or restore an approval.
+Its scope is limited to file checks. It makes no claim about project tests,
+merges or releases. No report is sent to paired devices.
+
 Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.

@@ -831,6 +831,30 @@ export class SuperStore {
       report.ticket === null && report.expiresAt === null;
   }
 
+  // Local diagnostics for the current completed check only. Never recover
+  // authority from history, a pending ticket or the boolean report alone.
+  deliveryReport(id: string) {
+    return this.#db.transaction(() => {
+      this.checkContinuity();
+      const task = this.task(id);
+      if (!task?.attemptId || (task.status !== 'delivered' &&
+          !(task.status === 'waiting' && task.reason === 'verification_failed'))) return;
+      const archive = this.#checks.get(task.fingerprint)?.archive;
+      const report = this.#report(id);
+      if (!archive || !report || report.attemptId !== task.attemptId || report.ticket !== null ||
+          report.expiresAt !== null || report.review === null || report.tests === null) return;
+      const candidate = this.#candidate(task);
+      if (!candidate?.delivery || !candidate.binding || candidate.binding !== report.binding) return;
+      const context = { attempt: task.attemptId, candidate: candidate.digest, binding: candidate.binding };
+      const review = archive.report(context, 'review', candidate.delivery, report.review);
+      const tests = archive.report(context, 'tests', candidate.delivery, report.tests);
+      const status = task.status === 'delivered' && review.status === 'passed' && tests.status === 'passed'
+        ? 'passed' : review.status === 'failed' || tests.status === 'failed' ? 'failed' : 'unverified';
+      return { scope: 'file-check-v1', taskRevision: task.taskRevision, attemptId: task.attemptId,
+        status, review, tests } as const;
+    }).immediate();
+  }
+
   #rejectEvidence(id: string) {
     this.#db.run('DELETE FROM reports WHERE taskId=?', [id]);
     this.#db.run("UPDATE tasks SET status='waiting', reason='verification_failed', output=NULL WHERE id=?", [id]);

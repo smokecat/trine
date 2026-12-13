@@ -2752,3 +2752,90 @@ linuxExportTest('zero export quota leaves supplied Git evidence outside the inve
   expect(w.view().status).toBe('verifying');
   expect(store.exportInventory()).toMatchObject({ attempts: 0, files: 0, bytes: 0 });
 });
+
+for (const mode of ['pass', 'fail', 'mismatch', 'missing', 'forged']) {
+  linuxExportTest('local delivery report verifies each signed role across reopen: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const { source, file, archive, run } = await signedFixture(db);
+    if (mode === 'mismatch') writeFileSync(file, 'incorrect');
+    const w = workflow(run('review'), run('tests', mode), () => source, archive);
+    await w.start();
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+    const ticket = w.request();
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+    expect(w.send(command({ ...ticket, allow: true })).ok).toBe(true);
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+    await Bun.sleep(0);
+    const missing = mode === 'missing' || mode === 'forged';
+    const status = missing ? 'unverified' : mode === 'pass' ? 'passed' : 'failed';
+    const reason = missing ? 'evidence_unavailable' : mode === 'fail' ? 'checker_rejected' : 'item_failed';
+    const expected = {
+      scope: 'file-check-v1', attemptId: store.task(w.id)!.attemptId!, taskRevision: w.view().taskRevision,
+      status, review: { status: 'passed', items: [{ id: 'removed', status: 'passed' }] },
+      tests: { status, ...(mode === 'pass' ? {} : { reason }), items: [
+        { id: 'content', status: missing ? 'unverified' : mode === 'mismatch' ? 'failed' : 'passed' },
+        { id: 'clean', status: missing ? 'unverified' : 'passed' },
+      ] },
+    } satisfies NonNullable<ReturnType<SuperStore['deliveryReport']>>;
+    const rows = db.query('SELECT * FROM verdicts ORDER BY role').all();
+    const before = store.watermark();
+    expect(store.deliveryReport(w.id)).toEqual(expected);
+    expect(store.watermark()).toEqual(before);
+    w.reopen();
+    expect(store.deliveryReport(w.id)).toEqual(expected);
+    expect(db.query('SELECT * FROM verdicts ORDER BY role').all()).toEqual(rows);
+    expect(w.view().status).toBe(mode === 'pass' ? 'delivered' : 'waiting');
+    expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'Next' })).ok).toBe(true);
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+  });
+}
+
+for (const damage of ['missing', 'signature', 'substitution', 'negative', 'legacy', 'flags', 'binding', 'program', 'file']) {
+  linuxExportTest('local delivery report cannot certify damaged evidence: ' + damage, async () => {
+    using db = new Database(':memory:');
+    const { source, file, code, archive, run } = await signedFixture(db);
+    const w = workflow(run('review'), run('tests', damage === 'negative' ? 'fail' : 'pass'), () => source, archive);
+    await w.start();
+    expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+    await Bun.sleep(0);
+    if (damage === 'missing') db.exec("DELETE FROM verdicts WHERE role='tests'");
+    if (damage === 'signature' || damage === 'negative') db.exec("UPDATE verdicts SET signature='invalid' WHERE role='tests'");
+    if (damage === 'substitution') db.exec("UPDATE verdicts SET attempt='other' WHERE role='tests'");
+    if (damage === 'legacy') db.exec("UPDATE verdicts SET method='legacy' WHERE role='tests'");
+    if (damage === 'flags') changeEvidence('UPDATE reports SET tests=0');
+    if (damage === 'binding') changeEvidence("UPDATE reports SET binding='other'");
+    if (damage === 'program') code.tests += ' ';
+    if (damage === 'file') writeFileSync(file, 'replacement');
+    const result = store.deliveryReport(w.id);
+    if (['binding', 'program', 'file'].includes(damage)) expect(result).toBeUndefined();
+    else expect(result).toMatchObject({ status: 'unverified', review: { status: 'passed' },
+      tests: { status: 'unverified', reason: 'evidence_unavailable' } });
+    if (damage !== 'negative') {
+      expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+      w.reopen();
+      expect(w.view().status).toBe('waiting');
+      expect(store.deliveryReport(w.id)).toBeUndefined();
+    }
+  });
+}
+
+linuxExportTest('a signed rejection remains visible when the other role has no evidence', async () => {
+  using db = new Database(':memory:');
+  const { source, archive, run } = await signedFixture(db);
+  const w = workflow(run('review', 'fail'), run('tests', 'missing'), () => source, archive);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(store.deliveryReport(w.id)).toMatchObject({ status: 'failed',
+    review: { status: 'failed', reason: 'checker_rejected' }, tests: { status: 'unverified' } });
+  expect(w.view().status).toBe('waiting');
+});
+
+test('unsigned task results never substitute for signed delivery reports', async () => {
+  const w = workflow();
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view().status).toBe('delivered');
+  expect(store.deliveryReport(w.id)).toBeUndefined();
+});
