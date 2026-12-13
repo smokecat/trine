@@ -1,3 +1,4 @@
+import { amount } from './metering.ts';
 import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
 import { ContextJournal, initialContextSchema, recallSchema, segmentSchema, summaryMigration } from './context.ts';
 import { decide, type Policy, type Reply, type Reservation } from './controller.ts';
@@ -98,7 +99,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 11 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 12 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -198,6 +199,14 @@ export class SuperStore {
           PRAGMA user_version=10;
         `);
         if (version < 11) db.exec(`${summaryMigration} PRAGMA user_version=11;`);
+        if (version < 12) db.exec(`
+          ALTER TABLE controllers ADD COLUMN plannerLimit INTEGER;
+          ALTER TABLE controller_calls ADD COLUMN inputTokens INTEGER;
+          ALTER TABLE controller_calls ADD COLUMN outputTokens INTEGER;
+          ALTER TABLE controller_calls ADD COLUMN reservedMicros INTEGER;
+          ALTER TABLE controller_calls ADD COLUMN settledMicros INTEGER;
+          PRAGMA user_version=12;
+        `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
         this.#suspend('interrupted');
@@ -492,9 +501,10 @@ export class SuperStore {
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
             if (models) {
               const policy = this.policies.get(env.fingerprint)!;
-              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent) VALUES (?,?,?,?,?,?,?)',
+              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent,plannerLimit) VALUES (?,?,?,?,?,?,?,?)',
                 [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls,
-                  policy.timeoutMs === undefined ? null : this.now() + policy.timeoutMs, policy.maxConcurrent ?? null]);
+                  policy.timeoutMs === undefined ? null : this.now() + policy.timeoutMs, policy.maxConcurrent ?? null,
+                  policy.maxPlannerMicros ?? null]);
             }
             if (plan) db.run('INSERT INTO teams VALUES (?,?,?)', [id, plan.implementation, plan.samples]);
           } else {
@@ -542,6 +552,7 @@ export class SuperStore {
   models(fingerprint: string) {
     const policy = this.policies.get(fingerprint);
     if (!policy) return;
+    if (policy.maxPlannerMicros !== undefined && !amount(policy.maxPlannerMicros)) throw Error('Invalid planner budget');
     if (policy.timeoutMs !== undefined && (!Number.isSafeInteger(policy.timeoutMs) || policy.timeoutMs < 0 ||
         this.now() + policy.timeoutMs > 8640000000000000)) throw Error('Invalid timeout');
     if (policy.maxConcurrent !== undefined && (!Number.isSafeInteger(policy.maxConcurrent) || policy.maxConcurrent < 0))
@@ -563,8 +574,22 @@ export class SuperStore {
   }
 
   #binding(id: string) {
-    return this.#db.query<{ topic: string; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number; deadline: number | null; maxConcurrent: number | null }, [string]>(
-      'SELECT topic,pin,catalog,callLimit,extraCalls,deadline,maxConcurrent FROM controllers WHERE taskId=?').get(id);
+    return this.#db.query<{ topic: string; plannerLimit: number | null; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number; deadline: number | null; maxConcurrent: number | null }, [string]>(
+      'SELECT topic,plannerLimit,pin,catalog,callLimit,extraCalls,deadline,maxConcurrent FROM controllers WHERE taskId=?').get(id);
+  }
+
+  // Unknown historical costs cannot be treated as free when a cap is introduced.
+  #remaining(id: string, initial: number | null, live?: number) {
+    if (initial === null && live === undefined) return;
+    if (live !== undefined && !amount(live)) return -1;
+    let left = Math.min(initial ?? Infinity, live ?? Infinity);
+    const charges = this.#db.query<{ cost: number | null }, [string]>(
+      'SELECT COALESCE(settledMicros,reservedMicros) AS cost FROM controller_calls WHERE taskId=?').all(id);
+    for (const { cost } of charges) {
+      if (cost === null || !amount(cost) || cost > left) return -1;
+      left -= cost;
+    }
+    return left;
   }
 
   #calls(id: string) {
@@ -582,6 +607,7 @@ export class SuperStore {
     if (binding.deadline !== null && this.now() >= binding.deadline) return 'deadline_exceeded';
     const policy = this.policies.get(task.fingerprint);
     if (!policy || binding.catalog !== catalog(policy) || binding.callLimit === null) return 'model_unavailable';
+    if (this.#remaining(task.id, binding.plannerLimit, policy.maxPlannerMicros) === -1) return 'budget_exhausted';
     const limit = Math.min(binding.maxConcurrent ?? Number.MAX_SAFE_INTEGER, policy.maxConcurrent ?? Number.MAX_SAFE_INTEGER);
     if (slots && !this.#slots.available(task.id, task.fingerprint, slots, limit)) return 'concurrency_limit';
     const calls = this.#calls(task.id);
@@ -751,12 +777,16 @@ export class SuperStore {
             policy()?.summarize === summarize && this.context.version(scope) === version &&
             (!retrieval || policy()?.retrieval === true) &&
             (!memory || policy()?.memory === true) && policy()?.recall === recall;
+          const remainingMicros = () => this.#remaining(id, binding.plannerLimit, policy()?.maxPlannerMicros);
           const decision = await decide({
+            remainingMicros,
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
-            reserve: (row, max, consumed) => this.#db.transaction(() => {
+            reserve: (row, max, consumed, charge) => this.#db.transaction(() => {
               if (this.#guard(task, { reserve: 1, planning: true }) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
+              const left = remainingMicros();
+              if (left !== undefined && (!charge || charge.reservedMicros > left)) return false;
               for (const entry of consumed) {
                 if (!/^message-[1-9]\d*$/.test(entry.id)) continue;
                 const recorded = this.#db.run(`INSERT OR REPLACE INTO plan_sources
@@ -767,9 +797,18 @@ export class SuperStore {
                     scope.fingerprint, entry.sourceRevision ?? null]);
                 if (!recorded.changes) throw Error('Reference no longer matches its source');
               }
-              this.#db.run('INSERT INTO controller_calls VALUES (?,?,?,?,?,?,?,?)',
-                [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason, row.version]);
-              return true;
+              const call = this.#db.run(`INSERT INTO controller_calls
+                (taskId,attemptId,model,tier,used,budget,reason,version,inputTokens,reservedMicros)
+                VALUES (?,?,?,?,?,?,?,?,?,?)`,
+                [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason, row.version,
+                  charge?.inputTokens ?? null, charge?.reservedMicros ?? null]);
+              if (!charge) return true;
+              return (output: number, cost: number) => {
+                const settled = this.#db.run(`UPDATE controller_calls SET outputTokens=?,settledMicros=?
+                  WHERE rowid=? AND taskId=? AND attemptId=? AND settledMicros IS NULL AND reservedMicros>=?`,
+                  [output, cost, call.lastInsertRowid, id, claim.attemptId, cost]);
+                if (!settled.changes) throw Error('Invalid planner settlement');
+              };
             }).immediate(),
           });
           if (controller.signal.aborted) return false;

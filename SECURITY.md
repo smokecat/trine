@@ -130,7 +130,13 @@ Only the integration worker receives both intermediate results in memory.
 The registry defaults to empty.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
-and reserved call counts. Use non-sensitive labels. Explicitly marking a
+and reserved call counts. An optional synthetic adapter can enforce an
+additional planner budget using token counts and integer micro-US dollars.
+Counts and reservations stay in the local database. This requires a trusted
+preflight counter, known rates and an enforceable output limit. The model
+cannot report usage through its response. Missing settlement leaves the
+full reservation in place, including after restart. These tests do not
+authorize paid calls or connect a billing service. Use non-sensitive labels. Explicitly marking a
 message as project reference material stores an additional plaintext copy in
 the local context index. Only planning for tasks originating in that topic
 and matching the project and environment can include this reference. Ordinary

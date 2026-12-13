@@ -618,13 +618,20 @@ test('withdrawal aborts in-flight planning and fences late proposals', async () 
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
 });
 
+const dropMetering = `
+  ALTER TABLE controllers DROP COLUMN plannerLimit;
+  ALTER TABLE controller_calls DROP COLUMN inputTokens;
+  ALTER TABLE controller_calls DROP COLUMN outputTokens;
+  ALTER TABLE controller_calls DROP COLUMN reservedMicros;
+  ALTER TABLE controller_calls DROP COLUMN settledMicros;`;
+
 test('v5 upgrade recovers reference scope and conservatively invalidates old candidates', async () => {
   const { scope, id, open } = planned(async () => proposal);
   const ref = reference(scope.topic);
   await execute(id, fake(async () => 'candidate'));
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec(`DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources;
+  db.exec(`${dropMetering} DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources;
     DROP INDEX controller_deadlines;
     ALTER TABLE controllers DROP COLUMN deadline;
     ALTER TABLE controllers DROP COLUMN maxConcurrent;
@@ -961,7 +968,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   store.context.read(scope, false);
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec(`DROP TRIGGER remember_removed;
+  db.exec(`${dropMetering} DROP TRIGGER remember_removed;
     DROP TABLE context_removed;
     ALTER TABLE context_entries DROP COLUMN excerptEnd;
     ALTER TABLE context_segments DROP COLUMN summary;
@@ -982,7 +989,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   ]);
   expect(store.task(id)?.status).toBe('verifying');
   const check = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
-  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 11 });
+  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 12 });
   expect(check.query('SELECT sources FROM context_segments').all()).toHaveLength(1);
   check.close();
   accepted(command({ type: 'message.correct', ...ref, text: 'Revised.' }));
@@ -1162,3 +1169,95 @@ test('disabling retrieval fences a proposal in flight', async () => {
   await execute(id, fake(async () => 'unexpected'));
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'model_unavailable', output: null });
 });
+
+const tokenMeter = { countInput: () => 10, maxInputTokens: 20, maxOutputTokens: 5, inputMicros: 1, outputMicros: 2 };
+
+test('summary and escalated planning share a durable cap and settle only adapter usage', async () => {
+  const { policies, create, scope } = planned(async () => proposal);
+  const policy = policies.get(env.fingerprint)!;
+  const { items } = summaryFixture(policy, scope.topic);
+  policy.maxCalls = 3;
+  policy.maxPlannerMicros = 44;
+  const base = { ...policy.models[0]!, meter: tokenMeter };
+  policy.models = [{ ...base, run: async ({ body, reportOutputTokens }) => {
+    reportOutputTokens!(1);
+    return JSON.parse(body).type === 'summarize' ? items : { type: 'escalate' };
+  } }, { ...base, id: 'deep', tier: 'deep' }];
+  const id = accepted(command(create.action));
+  await execute(id, fake(async () => 'candidate'));
+  expect(store.task(id)?.status).toBe('verifying');
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+  expect(db.query('SELECT reason,inputTokens,reservedMicros,settledMicros FROM controller_calls WHERE taskId=? ORDER BY rowid').all(id))
+    .toEqual(['summary', 'initial', 'requested'].map((reason, i) => ({
+      reason, inputTokens: 10, reservedMicros: 20, settledMicros: i === 2 ? null : 12,
+    })));
+  db.close();
+});
+
+test('interruption retains the planner reservation and removal of the cap cannot reset it', async () => {
+  const gate = Promise.withResolvers<unknown>();
+  let calls = 0;
+  const { policies, open, create } = planned(async () => { calls++; return gate.promise; });
+  const policy = policies.get(env.fingerprint)!;
+  policy.maxCalls = 2;
+  policy.maxPlannerMicros = 39;
+  policy.models = [{ ...policy.models[0]!, meter: tokenMeter }];
+  const id = accepted(command(create.action));
+  const worker = fake(async () => 'unexpected');
+  const pending = execute(id, worker);
+  expect(calls).toBe(1);
+  store.close();
+  delete policy.maxPlannerMicros;
+  store = open();
+  gate.resolve(proposal);
+  await pending;
+  accepted(command({ type: 'task.retry', taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision }));
+  await execute(id, worker);
+  expect(calls).toBe(1);
+  expect(store.task(id)?.reason).toBe('budget_exhausted');
+});
+
+test('v11 calls remain unpriced after migration and block retries under a new cap', async () => {
+  let calls = 0;
+  const { id, policies, target, open } = planned(async () => { calls++; return { type: 'clarify', text: 'Which?' }; });
+  const worker = fake(async () => 'unexpected');
+  await execute(id, worker);
+  store.close();
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+  db.exec(`${dropMetering} PRAGMA user_version=11;`);
+  db.close();
+  store = open();
+  const policy = policies.get(env.fingerprint)!;
+  policy.maxCalls = 2;
+  policy.maxPlannerMicros = 100;
+  policy.models = [{ ...policy.models[0]!, meter: tokenMeter }];
+  accepted(command({ type: 'task.retry', ...target() }));
+  await execute(id, worker);
+  expect(calls).toBe(1);
+  expect(store.task(id)?.reason).toBe('budget_exhausted');
+});
+
+for (const mode of ['overrun', 'duplicate', 'repriced', 'tightened']) {
+  test('planner keeps its full reservation on ' + mode, async () => {
+    const { id, policies } = planned(async () => proposal);
+    const policy = policies.get(env.fingerprint)!;
+    const meter = { ...tokenMeter };
+    policy.maxPlannerMicros = 20;
+    policy.models = [{ ...policy.models[0]!, meter, run: async ({ maxOutputTokens, reportOutputTokens }) => {
+      expect(maxOutputTokens).toBe(5);
+      reportOutputTokens!(mode === 'overrun' ? 6 : 1);
+      if (mode === 'duplicate') reportOutputTokens!(0);
+      if (mode === 'repriced') meter.inputMicros++;
+      if (mode === 'tightened') policy.maxPlannerMicros = 19;
+      return proposal;
+    } }];
+    let workers = 0;
+    await execute(id, fake(async () => { workers++; return 'unexpected'; }));
+    expect(workers).toBe(0);
+    expect(store.task(id)?.reason).toBe(mode === 'repriced' ? 'model_unavailable' : 'budget_exhausted');
+    const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+    expect(db.query('SELECT reservedMicros,settledMicros FROM controller_calls WHERE taskId=?').get(id))
+      .toEqual({ reservedMicros: 20, settledMicros: null });
+    db.close();
+  });
+}

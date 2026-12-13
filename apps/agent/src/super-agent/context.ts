@@ -268,19 +268,19 @@ export function inputCeiling(tier: Tier, preset: Preset, available: number) {
 // Synthetic adapters count UTF-8 bytes over the exact serialized request.
 // Never infer a real tokenizer's capacity from this measure.
 export function assemble(request: Request, recent: Entry[], tier: Tier, preset: Preset, available: number,
-  matches: Match[] = []) {
+  matches: Match[] = [], fits: (body: string) => boolean = () => true) {
   const hard = inputCeiling(tier, preset, available);
   const history: Entry[] = [];
   let body = JSON.stringify({ ...request, history });
   let used = Buffer.byteLength(body);
-  if (!Number.isSafeInteger(hard) || used > hard) return;
+  if (!Number.isSafeInteger(hard) || used > hard || !fits(body)) return;
   const budget = Math.min(hard, [start[tier], 16000, 32000, 64000, 128000, 256000, 512000]
     .find(size => size >= used) ?? hard);
   const related: Match[] = [];
   for (const entry of matches) {
     if (request.summary?.some(item => item.id === entry.id)) continue;
     const next = JSON.stringify({ ...request, related: [...related, entry], history });
-    if (Buffer.byteLength(next) > budget) continue;
+    if (Buffer.byteLength(next) > budget || !fits(next)) continue;
     related.push(entry);
     body = next;
     used = Buffer.byteLength(body);
@@ -288,7 +288,7 @@ export function assemble(request: Request, recent: Entry[], tier: Tier, preset: 
   const base = related.length ? { ...request, related } : request;
   for (const entry of recent) {
     const next = JSON.stringify({ ...base, history: [entry, ...history] });
-    if (Buffer.byteLength(next) > budget) break;
+    if (Buffer.byteLength(next) > budget || !fits(next)) break;
     history.unshift(entry);
     body = next;
     used = Buffer.byteLength(body);

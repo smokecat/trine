@@ -81,7 +81,7 @@ test('one escalation before execution, fixed selection and hard limits cannot si
     })),
   };
   const run = (text: string, pin?: string, maxCalls = 2) => decide({
-    policy: () => ({ ...policy, maxCalls }), pin, request: { ...request, goal: text }, recent: [],
+    remainingMicros: () => undefined, policy: () => ({ ...policy, maxCalls }), pin, request: { ...request, goal: text }, recent: [],
     signal: new AbortController().signal, reserve: (_, max) => calls.length < max, valid: () => true,
   });
   expect(await run('解释此字段')).toBeNull();
@@ -213,4 +213,28 @@ test('optional matches skip oversized or already quoted records without expandin
   expect(packet.budget).toBe(8000);
   expect(packet.used).toBe(Buffer.byteLength(packet.body));
   expect(JSON.parse(packet.body)).toEqual({ ...mandatory, history: [], related: [small] });
+});
+
+test('planner token and cost ceilings apply to the exact payload before dispatch', async () => {
+  const bodies: string[] = [];
+  const meter = { countInput: (body: string): number => JSON.parse(body).history.length ? 11 : 10,
+    maxInputTokens: 10, maxOutputTokens: 4, inputMicros: 2, outputMicros: 3 };
+  const model = { id: 'alpha', version: 'v1', tier: 'standard' as const, limits,
+    run: async ({ body }: { body: string }) => { bodies.push(body); return { type: 'answer', text: 'ok' }; } };
+  const run = (pricing?: typeof meter, maxPlannerMicros = 32) => {
+    const policy: Policy = { models: [{ ...model, meter: pricing }], maxPlannerMicros,
+      maxCalls: 1, maxTotalCalls: 1, maxInput: 8000 };
+    return decide({ remainingMicros: () => maxPlannerMicros, policy: () => policy, request, recent: [{ id: 'optional', text: '历史' }],
+      signal: new AbortController().signal, valid: () => true, reserve: () => true });
+  };
+  expect(await run()).toBe('budget_exhausted');
+  for (const bad of [{ maxInputTokens: 9 }, { countInput: () => NaN }, { inputMicros: NaN },
+    { outputMicros: -1 }, { inputMicros: Number.MAX_SAFE_INTEGER }, { countInput: () => { throw Error(); } }]) {
+    expect(await run({ ...meter, ...bad })).toBe('budget_exhausted');
+  }
+  expect(await run(meter, 31)).toBe('budget_exhausted');
+  expect(bodies).toEqual([]);
+  expect(await run(meter)).toEqual({ type: 'answer', text: 'ok' });
+  expect(await run({ ...meter, maxInputTokens: 20 })).toEqual({ type: 'answer', text: 'ok' });
+  expect(bodies.map(body => JSON.parse(body).history)).toEqual([[], []]);
 });

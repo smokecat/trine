@@ -1,3 +1,4 @@
+import { amount, quote, sameMeter, type Meter, type Quote } from './metering.ts';
 import { z } from 'zod';
 import { assemble, inputCeiling, capacity, type Entry, type Match, type Limits, type Preset, type Request, type Scope, type Segment, type Source } from './context.ts';
 
@@ -7,7 +8,8 @@ interface Model {
   version: string;
   tier: Tier;
   limits: Limits;
-  run(input: { body: string; signal: AbortSignal }): Promise<unknown>;
+  meter?: Meter;
+  run(input: { body: string; signal: AbortSignal; maxOutputTokens?: number; reportOutputTokens?: (tokens: number) => void }): Promise<unknown>;
 }
 
 export interface Policy {
@@ -17,6 +19,7 @@ export interface Policy {
   retrieval?: boolean;
   summarize?(scope: Readonly<Scope>, goal: string): Pick<Source, 'id' | 'sourceRevision'> | undefined;
   recall?(scope: Readonly<Scope>, goal: string): readonly Source[];
+  maxPlannerMicros?: number;
   maxCalls: number;
   maxTotalCalls: number;
   timeoutMs?: number;
@@ -38,7 +41,9 @@ interface Decision {
   related?: Match[];
   signal: AbortSignal;
   valid(): boolean;
-  reserve(row: Reservation, maxCalls: number, sources: (Entry & { sourceRevision?: number })[]): boolean;
+  remainingMicros(): number | undefined;
+  reserve(row: Reservation, maxCalls: number, sources: (Entry & { sourceRevision?: number })[],
+    charge?: Quote): boolean | ((outputTokens: number, settledMicros: number) => void);
 }
 
 const result = z.discriminatedUnion('type', [
@@ -61,14 +66,39 @@ const rank = { fast: 0, standard: 1, deep: 2 };
 function stillAllowed(d: Decision, model: Model, used: number) {
   const after = d.policy();
   return after && after.maxInput >= used && after.models.some(m => m.id === model.id &&
-    m.version === model.version && m.tier === model.tier && m.run === model.run && capacity(m.limits) >= used) && d.valid();
+    m.version === model.version && m.tier === model.tier && m.run === model.run &&
+    sameMeter(m.meter, model.meter) && capacity(m.limits) >= used) && d.valid();
+}
+
+async function invoke(d: Decision, model: Model, body: string, budget: number, reason: Reservation['reason'],
+  calls: number, sources: Parameters<Decision['reserve']>[2], remaining?: number): Promise<{ error: Block } | { value: unknown }> {
+  const used = Buffer.byteLength(body);
+  const { meter } = model;
+  const charge = quote(body, meter, remaining);
+  if (charge === false) return { error: 'budget_exhausted' };
+  const settle = d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget, reason },
+    calls, sources, charge);
+  if (!settle) return { error: 'budget_exhausted' };
+  let output: number | undefined;
+  const reportOutputTokens = (tokens: number) => {
+    output = output === undefined && amount(tokens) ? tokens : NaN;
+  };
+  const value = await model.run({ body, signal: d.signal, ...(meter ? { maxOutputTokens: meter.maxOutputTokens, reportOutputTokens } : {}) });
+  d.signal.throwIfAborted();
+  if (!stillAllowed(d, model, used)) return { error: 'model_unavailable' };
+  // Missing usage retains the full reservation. Never read pricing or usage from model text.
+  if (meter && charge && output !== undefined) {
+    if (!amount(output) || output > meter.maxOutputTokens) return { error: 'budget_exhausted' };
+    if (typeof settle === 'function') settle(output, charge.inputTokens * meter.inputMicros + output * meter.outputMicros);
+  }
+  return { value };
 }
 
 export async function decide(d: Decision): Promise<Block | Reply | null> {
   const policy = d.policy();
   if (!policy) return 'model_unavailable';
   const { maxCalls, maxInput, preset = 'balanced', defaultModel } = policy;
-  const models = policy.models.map(m => ({ ...m, limits: { ...m.limits } }));
+  const models = policy.models.map(m => ({ ...m, limits: { ...m.limits }, meter: m.meter && { ...m.meter } }));
   let summary = d.segment?.cached;
   let tier = initial(d.request);
   let escalation: 'requested' | 'invalid_plan' | undefined;
@@ -89,36 +119,42 @@ export async function decide(d: Decision): Promise<Block | Reply | null> {
       if (!current || current.version !== model.version || current.tier !== model.tier || current.run !== model.run) continue;
       const available = Math.min(input, capacity(model.limits), capacity(current.limits));
       const { segment } = d;
+      const { meter } = model;
+      if (meter && ![meter.inputMicros, meter.outputMicros].every(amount)) {
+        failure = 'budget_exhausted';
+        continue;
+      }
+      if (!sameMeter(meter, current.meter)) continue;
+      const remaining = d.remainingMicros();
+      if (live.maxPlannerMicros !== undefined && (remaining === undefined || remaining > live.maxPlannerMicros)) {
+        return 'budget_exhausted';
+      }
+      const fits = (body: string) => quote(body, meter, remaining) !== false;
       if (segment && !summary) {
         const body = JSON.stringify({ type: 'summarize', originals: segment.originals });
         const used = Buffer.byteLength(body);
         const budget = inputCeiling(model.tier, preset, available);
-        if (!Number.isSafeInteger(budget) || used > budget) {
+        if (!Number.isSafeInteger(budget) || used > budget || !fits(body)) {
           failure = 'budget_exhausted';
           continue;
         }
-        if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
-          reason: 'summary' }, calls, segment.originals)) return 'budget_exhausted';
-        const value = await model.run({ body, signal: d.signal });
-        d.signal.throwIfAborted();
-        if (!stillAllowed(d, model, used)) return 'model_unavailable';
+        const call = await invoke(d, model, body, budget, 'summary', calls, segment.originals, remaining);
+        if ('error' in call) return call.error;
+        const { value } = call;
         summary = segment.save(value);
         if (!summary) return 'needs_clarification';
         continue decision;
       }
-      const packet = assemble({ ...d.request, summary, escalation }, d.recent, model.tier, preset, available, d.related);
+      const packet = assemble({ ...d.request, summary, escalation }, d.recent, model.tier, preset, available, d.related, fits);
       if (!packet) {
         failure = 'budget_exhausted';
         continue;
       }
-      const { body, used, budget } = packet;
       const sources = [...(segment?.originals ?? []), ...(d.request.references ?? []), ...packet.related, ...packet.history];
-      if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
-        reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, sources)) return 'budget_exhausted';
-      const response = result.safeParse(await model.run({ body, signal: d.signal }));
-      d.signal.throwIfAborted();
-      if (!stillAllowed(d, model, used)) return 'model_unavailable';
-      const value = response.data;
+      const call = await invoke(d, model, packet.body, packet.budget, escalation ?? (d.pin ? 'pinned' : 'initial'),
+        calls, sources, remaining);
+      if ('error' in call) return call.error;
+      const value = result.safeParse(call.value).data;
       if (value?.type === 'answer' || value?.type === 'clarify') return value;
       // The only admissible plan is the machine's prebound sequence. No
       // model-provided arguments, tools or permission changes reach workers.
