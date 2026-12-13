@@ -1040,6 +1040,11 @@ test('Super Agent retries a lost receipt with a new request ID and identical com
   const id = crypto.randomUUID();
   socket.emitMessage(h.a2c({ type: 'super.command.response', reqId: first.reqId, result: { ok: false, reason: 'conflict' } }, 3));
   socket.emitMessage(h.a2c({ type: 'super.command.response', reqId: retry.reqId, result: { ok: true, id, cursor: 1 } }, 4));
+  // The timeout also started a machine-stream probe. Until its boundary,
+  // responses stay buffered with replay frames, even for the retry.
+  expect(socket.sentFrames.filter(f => f.type === 'sync.request').at(-1)).toMatchObject({ sinceSeq: 2 });
+  expect(h.events).not.toContain('super.command.response');
+  socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 2 });
   expect(await result).toBe(id);
   workspace.close();
   h.client.stop();
