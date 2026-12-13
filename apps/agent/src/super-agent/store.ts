@@ -1,0 +1,269 @@
+import { Database } from 'bun:sqlite';
+import { createHash, randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { mkdirSync } from 'node:fs';
+import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperResult as Result } from '@trine/core/protocol';
+
+export interface Environment {
+  projectId: string;
+  revision: number;
+  // 本机计算，覆盖真实根目录、账号、配置、引擎及版本。禁止用客户端提供的值。
+  fingerprint: string;
+}
+
+// 仅供机器本地注入。按已核验的环境指纹注册，版本或权限变化后须重新准入。
+// 首个切片仅允许无工具、无原生后代、独立进程与历史的执行器。生产注册表为空。
+export interface IsolatedExecutor {
+  verifiedFingerprint: string;
+  verified: {
+    identity: boolean;
+    privateHistory: boolean;
+    privateProcess: boolean;
+    toolsDisabled: boolean;
+    descendantsDisabled: boolean;
+  };
+  inspect(): Environment | undefined;
+  run(request: { attemptId: string; goal: string; signal: AbortSignal }): Promise<string>;
+}
+
+interface Task {
+  id: string;
+  goal: string;
+  projectId: string;
+  environmentRevision: number;
+  fingerprint: string;
+  status: 'queued' | 'running' | 'waiting' | 'verifying';
+  attemptId: string | null;
+  reason: string | null;
+  output: string | null;
+}
+
+const schema = `
+  CREATE TABLE settings (epoch TEXT NOT NULL, id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL, revision INTEGER NOT NULL);
+
+  CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+  CREATE TABLE tasks (
+    id TEXT PRIMARY KEY, goal TEXT NOT NULL, projectId TEXT NOT NULL,
+    environmentRevision INTEGER NOT NULL, fingerprint TEXT NOT NULL,
+    status TEXT NOT NULL, attemptId TEXT UNIQUE, reason TEXT, output TEXT
+  );
+  CREATE TABLE links (
+    conversationId TEXT REFERENCES conversations, taskId TEXT REFERENCES tasks,
+    PRIMARY KEY(conversationId, taskId)
+  );
+  CREATE TABLE events (cursor INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, objectId TEXT NOT NULL, at INTEGER NOT NULL);
+  CREATE TABLE commands (
+    device TEXT NOT NULL, commandId TEXT NOT NULL, digest TEXT NOT NULL,
+    cursor INTEGER NOT NULL REFERENCES events, PRIMARY KEY(device,commandId)
+  );
+  PRAGMA user_version=1;
+`;
+
+/** 单机单写者。仅在获得 agent 实例锁后打开，禁止与普通会话共用库。 */
+export class SuperStore {
+  readonly #db: Database;
+
+  constructor(home: string, private readonly now = Date.now) {
+    const dir = join(home, 'super-agent');
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const db = this.#db = new Database(join(dir, 'state.sqlite'), { create: true, strict: true });
+    try {
+      db.exec('PRAGMA foreign_keys=ON');
+      db.transaction(() => {
+        const version = db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version;
+        if (version === 0) {
+          db.exec(schema);
+          db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
+        }
+        else if (version !== 1) throw Error('Unsupported Super Agent database');
+        // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
+        this.#suspend('interrupted');
+      }).immediate();
+    } catch (err) {
+      db.close();
+      throw err;
+    }
+  }
+
+  readonly #running = new Map<string, AbortController>();
+  #closed = false;
+
+  #stop() {
+    const active = [...this.#running.values()];
+    this.#running.clear();
+    for (const controller of active) controller.abort();
+  }
+
+  close() {
+    this.#closed = true;
+    this.#db.close();
+    this.#stop();
+  }
+
+  settings() {
+    const row = this.#db.query<{ enabled: number; revision: number }, []>(
+      'SELECT enabled, revision FROM settings',
+    ).get()!;
+    return { enabled: row.enabled === 1, revision: row.revision };
+  }
+
+  watermark() {
+    return this.#db.query<{ epoch: string; cursor: number }, []>(
+      'SELECT epoch, (SELECT COALESCE(MAX(cursor),0) FROM events) AS cursor FROM settings',
+    ).get()!;
+  }
+
+  changes(epoch: string, after: number, limit: number) {
+    const head = this.watermark();
+    if (epoch !== head.epoch || after > head.cursor) {
+      return { epoch: head.epoch, reset: true, cursor: 0, changes: [] };
+    }
+    const changes = this.#db.query<SuperChange, [number, number]>(
+      'SELECT cursor, kind, objectId, at FROM events WHERE cursor>? ORDER BY cursor LIMIT ?',
+    ).all(after, limit);
+    return { epoch, reset: false, cursor: changes.at(-1)?.cursor ?? after, changes };
+  }
+
+  #record(kind: SuperChange['kind'], id: string) {
+    return Number(this.#db.run('INSERT INTO events(kind,objectId,at) VALUES (?,?,?)', [kind, id, this.now()]).lastInsertRowid);
+  }
+
+  #suspend(reason: string) {
+    const rows = this.#db.query<{ id: string }, [string]>(
+      "UPDATE tasks SET status='waiting', reason=? WHERE status='running' RETURNING id",
+    ).all(reason);
+    for (const row of rows) this.#record('task.waiting', row.id);
+  }
+
+  // device 来自已验证的发送者。环境快照由本机读取，事务内不启动进程。
+  apply(device: string, input: SuperCommand, resolve?: (projectId: string) => Environment | undefined): Result {
+    const command = SuperCommandSchema.parse(input);
+    const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
+    const { commandId, expiresAt, action } = command;
+    const db = this.#db;
+    const result = db.transaction((): Result => {
+      const prior = db.query<{ digest: string; id: string; cursor: number }, [string, string]>(
+        'SELECT digest, objectId AS id, cursor FROM commands JOIN events USING(cursor) WHERE device=? AND commandId=?',
+      ).get(device, commandId);
+      if (prior) return prior.digest === digest
+        ? { ok: true, id: prior.id, cursor: prior.cursor }
+        : { ok: false, reason: 'conflict' };
+      if (expiresAt <= this.now()) return { ok: false, reason: 'expired' };
+      const settings = this.settings();
+      if (!settings.enabled && action.type !== 'configure') return { ok: false, reason: 'disabled' };
+      let id: string = randomUUID();
+      switch (action.type) {
+        case 'configure':
+          if (action.expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
+          db.run('UPDATE settings SET enabled=?, revision=revision+1', [Number(action.enabled)]);
+          if (!action.enabled) this.#suspend('disabled');
+          id = 'settings';
+          break;
+        case 'conversation.create':
+          db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
+          break;
+        case 'task.create':
+        case 'task.link':
+          if (!db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId)) {
+            return { ok: false, reason: 'unavailable' };
+          }
+          if (action.type === 'task.create') {
+            const env = resolve?.(action.projectId);
+            if (!env?.fingerprint || env.projectId !== action.projectId || env.revision !== action.environmentRevision) {
+              return { ok: false, reason: 'unavailable' };
+            }
+            db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
+                    VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
+          } else {
+            id = action.taskId;
+            if (!this.task(id)) return { ok: false, reason: 'unavailable' };
+          }
+          db.run('INSERT OR IGNORE INTO links VALUES (?,?)', [action.conversationId, id]);
+          break;
+      }
+      const cursor = this.#record(action.type, id);
+      db.run('INSERT INTO commands VALUES (?,?,?,?)', [device, commandId, digest, cursor]);
+      return { ok: true, id, cursor };
+    }).immediate();
+    if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
+    return result;
+  }
+
+  task(id: string) {
+    return this.#db.query<Task, [string]>('SELECT * FROM tasks WHERE id=?').get(id);
+  }
+
+  linked(conversationId: string) {
+    return this.#db.query<{ taskId: string }, [string]>('SELECT taskId FROM links WHERE conversationId=?').all(conversationId);
+  }
+
+  async execute(id: string, executor?: IsolatedExecutor): Promise<boolean> {
+    if (!executor || this.#closed || !this.settings().enabled) return false;
+    const task = this.task(id);
+    if (task?.status !== 'queued' || task.fingerprint !== executor.verifiedFingerprint) return false;
+    const checks = executor.verified;
+    if (!checks.identity || !checks.privateHistory || !checks.privateProcess ||
+        !checks.toolsDisabled || !checks.descendantsDisabled) return false;
+    const env = inspect(executor);
+    const claim = this.#claim(id, env);
+    if (!claim) return false;
+    const controller = new AbortController();
+    this.#running.set(id, controller);
+    let output: string | undefined;
+    try {
+      try {
+        output = await executor.run({ ...claim, signal: controller.signal });
+      } catch {
+        // 原生错误可能包含敏感信息，只保留失败类别。
+      }
+      if (controller.signal.aborted) return false;
+      const current = inspect(executor);
+      return this.#finish(id, claim.attemptId, current, output);
+    } finally {
+      this.#running.delete(id);
+    }
+  }
+
+  #claim(id: string, env: Environment | undefined) {
+    return this.#db.transaction(() => {
+      const task = this.task(id);
+      if (!this.settings().enabled || task?.status !== 'queued') return;
+      if (!env || !matches(task, env)) {
+        this.#db.run("UPDATE tasks SET status='waiting', reason='environment_changed' WHERE id=?", [id]);
+        this.#record('task.waiting', id);
+        return;
+      }
+      const attemptId = randomUUID();
+      this.#db.run("UPDATE tasks SET status='running', attemptId=? WHERE id=?", [attemptId, id]);
+      this.#record('task.running', id);
+      return { attemptId, goal: task.goal };
+    }).immediate();
+  }
+
+  #finish(id: string, attemptId: string, env: Environment | undefined, output?: string) {
+    return this.#db.transaction(() => {
+      const task = this.task(id);
+      if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
+      const reason = !env || !matches(task, env) ? 'environment_changed'
+        : !output?.trim() || output.length > 8192 ? 'execution_failed' : null;
+      // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
+      const status = reason ? 'waiting' : 'verifying';
+      this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?', [status, reason, reason ? null : output!, id]);
+      this.#record(reason ? 'task.waiting' : 'task.verifying', id);
+      return true;
+    }).immediate();
+  }
+}
+
+function matches(task: Task, env: Environment) {
+  return env.projectId === task.projectId && env.revision === task.environmentRevision && env.fingerprint === task.fingerprint;
+}
+
+// 无法识别环境时阻止派发或丢弃返回值，不把原生异常传给设备。
+function inspect(executor: IsolatedExecutor) {
+  try {
+    return executor.inspect();
+  } catch {
+    return undefined;
+  }
+}
