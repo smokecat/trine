@@ -756,7 +756,7 @@ export class SuperStore {
     const observe = this.#checks.get(task.fingerprint)?.delivery;
     let captured: ReturnType<typeof snapshot> | undefined;
     try {
-      if (observe) captured = snapshot(observe(task.attemptId!));
+      if (observe) captured = snapshot(observe(task.attemptId!), task.fingerprint);
     } catch {
       // An inaccessible export is never a text-only candidate.
       return;

@@ -1,3 +1,4 @@
+import { verifyGit, type GitSource } from './git-delivery.ts';
 import { verifyCommits, type CommitPair } from './git-proof.ts';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
@@ -6,6 +7,7 @@ import { join, resolve } from 'node:path';
 // Supplied by trusted machine setup for one attempt. Both trees are private
 // exports, without Git metadata. A worker cannot nominate a path or method.
 export interface DeliverySource {
+  git?: GitSource;
   commits?: CommitPair;
   base: string;
   candidate: string;
@@ -37,7 +39,7 @@ function requireValid(ok: boolean) {
 
 // Bound synchronous work in the store. Walk relative to pinned directory
 // descriptors and never open a symlink, device, FIFO or multiply linked file.
-function capture(root: string) {
+function capture(root: string, checkout = false) {
   requireValid(process.platform === 'linux' && resolve(root) === root && root !== '/' &&
     realpathSync.native(root) === root);
   const files: FileImage[] = [];
@@ -64,6 +66,7 @@ function capture(root: string) {
         try {
           for (let entry; (entry = dir.readSync());) {
             const part = entry.name;
+            if (checkout && depth === 0 && part === '.git') continue;
             requireValid(!/[\x00-\x1f\x7f\\\ufffd]/.test(part) && part.toLowerCase() !== '.git');
             visit(join(pinned, part), name ? name + '/' + part : part, depth + 1);
           }
@@ -95,7 +98,7 @@ function capture(root: string) {
   return { identity, files: Object.freeze(files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) };
 }
 
-export function snapshot(source: DeliverySource) {
+export function snapshot(source: DeliverySource, expected?: string) {
   const { base, candidate, baseCommit, candidateCommit, reviewVersion, testsVersion } = source;
   requireValid([baseCommit, candidateCommit].every(s => typeof s === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s)) &&
     [reviewVersion, testsVersion].every(s => typeof s === 'string' && !!s.trim() && s.length <= 128));
@@ -107,7 +110,11 @@ export function snapshot(source: DeliverySource) {
     baseCommit, candidateCommit, reviewVersion, testsVersion, before: before.files, after: after.files,
   });
   const identities = [before.identity, after.identity];
-  if (source.commits !== undefined) {
+  if (source.git !== undefined) {
+    if (!expected || source.commits !== undefined) throw Error('Invalid Git source');
+    const binding = verifyGit(source.git, expected, delivery, [base, candidate], path => capture(path, true).files);
+    identities.push('git-v1', binding);
+  } else if (source.commits !== undefined) {
     verifyCommits(delivery, source.commits);
     identities.push('git-commit-pair-v1');
   }

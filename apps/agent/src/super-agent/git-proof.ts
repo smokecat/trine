@@ -16,7 +16,14 @@ function object(type: string, bytes: Buffer, algorithm: string) {
 
 type Directory = Map<string, Directory | { mode: string; oid: Buffer }>;
 
-function tree(files: Delivery['before'], algorithm: string) {
+type CheckObject = (type: 'tree' | 'blob', id: string, bytes: Buffer) => void;
+
+function tree(files: Delivery['before'], algorithm: string, inspect?: CheckObject) {
+  function checked(type: 'tree' | 'blob', bytes: Buffer) {
+    const id = object(type, bytes, algorithm);
+    inspect?.(type, id.toString('hex'), bytes);
+    return id;
+  }
   const root: Directory = new Map();
   for (const file of files) {
     const parts = file.path.split('/');
@@ -30,7 +37,7 @@ function tree(files: Delivery['before'], algorithm: string) {
     }
     if (dir.has(name) || (file.mode !== 0o644 && file.mode !== 0o755)) invalid();
     dir.set(name, { mode: file.mode === 0o755 ? '100755' : '100644',
-      oid: object('blob', Buffer.from(file.base64, 'base64'), algorithm) });
+      oid: checked('blob', Buffer.from(file.base64, 'base64')) });
   }
   function write(dir: Directory): Buffer {
     // Git orders a subtree as if its name ended with a slash.
@@ -41,12 +48,12 @@ function tree(files: Delivery['before'], algorithm: string) {
       return { key: Buffer.from(name + (folder ? '/' : '')), bytes: Buffer.concat([Buffer.from(mode + ' ' + name + '\0'), oid]) };
     });
     entries.sort((a, b) => Buffer.compare(a.key, b.key));
-    return object('tree', Buffer.concat(entries.map(e => e.bytes)), algorithm);
+    return checked('tree', Buffer.concat(entries.map(e => e.bytes)));
   }
   return write(root).toString('hex');
 }
 
-export function verifyCommits(delivery: Delivery, pair: CommitPair) {
+export function verifyCommits(delivery: Delivery, pair: CommitPair, inspect?: CheckObject) {
   const { baseCommit, candidateCommit } = delivery;
   if (baseCommit.length !== candidateCommit.length) invalid();
   const algorithm = baseCommit.length === 40 ? 'sha1' : 'sha256';
@@ -57,7 +64,7 @@ export function verifyCommits(delivery: Delivery, pair: CommitPair) {
     const end = bytes.indexOf('\n\n');
     if (end < 0 || bytes.includes(0)) invalid();
     const lines = bytes.subarray(0, end).toString('latin1').split('\n');
-    if (lines.shift() !== 'tree ' + tree(files, algorithm)) invalid();
+    if (lines.shift() !== 'tree ' + tree(files, algorithm, inspect)) invalid();
     if (parent && lines.shift() !== 'parent ' + parent) invalid();
     if (!parent) while (lines[0]?.startsWith('parent ')) {
       const id = lines.shift()!.slice(7);

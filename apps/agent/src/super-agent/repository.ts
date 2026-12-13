@@ -46,7 +46,7 @@ function pointer(file: string, expected: string, prefix = '') {
   return value;
 }
 
-function head(root: string, commit: string) {
+export function head(root: string, commit: string, resolveBranch = false) {
   const value = line(join(root, 'HEAD'));
   if (value === commit) return value;
   const prefix = 'ref: refs/heads/';
@@ -55,6 +55,10 @@ function head(root: string, commit: string) {
       /[\x00-\x20\x7f~^:?*\[\\]/.test(branch) || branch.endsWith('.') ||
       branch.split('/').some(part => !part || part.startsWith('.') || part.endsWith('.lock')))
     throw Error('Unsupported Git HEAD');
+  if (resolveBranch) {
+    const ref = join(root, 'refs', 'heads', branch);
+    if (realpathSync.native(ref) !== ref || line(ref) !== commit) throw Error('Unexpected Git branch');
+  }
   return value;
 }
 

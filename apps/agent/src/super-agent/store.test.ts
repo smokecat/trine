@@ -1,3 +1,5 @@
+import { execFileSync } from 'node:child_process';
+import { snapshot } from './delivery.ts';
 import type { Repository } from './repository.ts';
 import { fingerprint } from './environment.ts';
 import type { Step } from './development.ts';
@@ -2216,4 +2218,149 @@ test('an unavailable or oversized export never falls back to text', async () => 
   const w = workflow(undefined, undefined, () => source);
   await w.start();
   expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+});
+
+function gitFixture(format = 'sha1') {
+  const { source, file } = exportFixture();
+  chmodSync(join(source.base, 'removed'), 0o644);
+  const mainRoot = join(home, 'work', 'repo');
+  const directory = join(home, 'work', 'result');
+  const git = (cwd: string, ...args: string[]) => execFileSync('git',
+    ['-c', 'core.hooksPath=/dev/null', '-c', 'user.name=Synthetic', '-c', 'user.email=test@example.invalid', ...args],
+    { cwd, encoding: 'utf8', env: { PATH: process.env.PATH, HOME: home, GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: '/dev/null', GIT_ATTR_NOSYSTEM: '1', GIT_INDEX_VERSION: '2' } }).trim();
+  git(mainRoot, 'init', '-q', '--template=', '--initial-branch=main', '--object-format=' + format);
+  writeFileSync(join(mainRoot, 'removed'), 'old');
+  git(mainRoot, 'add', '.');
+  git(mainRoot, 'commit', '-qm', 'base');
+  source.baseCommit = git(mainRoot, 'rev-parse', 'HEAD');
+  git(mainRoot, 'worktree', 'add', '-q', '--detach', directory);
+  unlinkSync(join(directory, 'removed'));
+  mkdirSync(join(directory, 'src'));
+  const live = join(directory, 'src', 'item');
+  writeFileSync(live, 'new');
+  chmodSync(live, 0o755);
+  chmodSync(file, 0o755);
+  git(directory, 'add', '-A');
+  git(directory, 'commit', '-qm', 'candidate');
+  source.candidateCommit = git(directory, 'rev-parse', 'HEAD');
+  repository = { mainRoot, remote: 'synthetic', author: 'author', signer: 'signer', commit: source.baseCommit };
+  const baseline = evidence();
+  env.fingerprint = fingerprint(baseline)!;
+  return { git, mainRoot, live, file, source: { ...source, git: { baseline, directory, worktreeId: 'result' } } };
+}
+
+linuxExportTest('Git-backed delivery survives restart and rejects staged changes hidden by restored bytes', async () => {
+  const { git, source, live } = gitFixture();
+  const w = workflow(async c => c.delivery?.candidateCommit === source.candidateCommit, undefined, () => source);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  w.reopen();
+  expect(w.view().status).toBe('delivered');
+  writeFileSync(live, 'staged');
+  git(source.git.directory, 'add', '.');
+  writeFileSync(live, 'new');
+  expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+linuxExportTest('Git-backed approval retires on untracked changes before either check runs', async () => {
+  const { source } = gitFixture();
+  let calls = 0;
+  const check = async () => { calls++; return true; };
+  const w = workflow(check, async () => check(), () => source);
+  await w.start();
+  const ticket = w.request();
+  writeFileSync(join(source.git.directory, 'extra'), 'untracked');
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+  expect(calls).toBe(0);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+linuxExportTest('Git-backed snapshots require both clean trees, the admitted repository and a direct child', () => {
+  const { source, git, mainRoot, file, live } = gitFixture();
+  const { directory } = source.git;
+  const capture = () => snapshot(source, env.fingerprint);
+  capture();
+  expect(() => snapshot(source, 'other')).toThrow();
+  for (const path of [file, live, join(source.base, 'removed'), join(mainRoot, 'removed')]) {
+    const original = readFileSync(path);
+    writeFileSync(path, 'changed');
+    expect(capture).toThrow();
+    writeFileSync(path, original);
+  }
+  for (const path of [file, live]) {
+    chmodSync(path, 0o644);
+    expect(capture).toThrow();
+    chmodSync(path, 0o755);
+  }
+  const other = join(home, 'work', 'other');
+  git(mainRoot, 'init', '-q', '--template=', other);
+  git(other, 'commit', '--allow-empty', '-qm', 'other');
+  const foreign = join(home, 'work', 'foreign');
+  git(other, 'worktree', 'add', '-q', '--detach', foreign);
+  expect(() => snapshot({ ...source, git: { ...source.git, directory: foreign, worktreeId: 'foreign' } },
+    env.fingerprint)).toThrow();
+  capture();
+  git(directory, 'commit', '--allow-empty', '-qm', 'grandchild');
+  source.candidateCommit = git(directory, 'rev-parse', 'HEAD');
+  expect(capture).toThrow();
+});
+
+linuxExportTest('Git-backed snapshots reject false refs, missing objects, and forged loose commits', () => {
+  const { source, mainRoot } = gitFixture();
+  const common = join(mainRoot, '.git');
+  const ref = join(common, 'refs', 'heads', 'main');
+  const capture = () => snapshot(source, env.fingerprint);
+  writeFileSync(ref, source.candidateCommit);
+  expect(capture).toThrow();
+  writeFileSync(ref, source.baseCommit);
+  capture();
+  const object = (id: string) => join(common, 'objects', id.slice(0, 2), id.slice(2));
+  const path = object(source.candidateCommit);
+  unlinkSync(path);
+  expect(capture).toThrow();
+  writeFileSync(path, readFileSync(object(source.baseCommit)));
+  expect(capture).toThrow();
+});
+
+linuxExportTest('matching staged files and exports cannot substitute for committed blobs or modes', () => {
+  const { git, source, file, live } = gitFixture();
+  const capture = () => snapshot(source, env.fingerprint);
+  capture();
+  for (const path of [file, live]) chmodSync(path, 0o644);
+  git(source.git.directory, 'add', '.');
+  expect(capture).toThrow();
+  for (const path of [file, live]) {
+    chmodSync(path, 0o755);
+    writeFileSync(path, 'substitute');
+  }
+  git(source.git.directory, 'add', '.');
+  expect(capture).toThrow();
+});
+
+linuxExportTest('removing Git verification cannot revive a pending approval as a plain export', async () => {
+  const { source } = gitFixture();
+  const { git, ...plain } = source;
+  let verified = true;
+  const w = workflow(undefined, undefined, () => verified ? source : plain);
+  await w.start();
+  const ticket = w.request();
+  verified = false;
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+  verified = true;
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+});
+
+linuxExportTest('SHA-256 worktrees require local loose blobs even with matching exports', () => {
+  const { git, mainRoot, source } = gitFixture('sha256');
+  const capture = () => snapshot(source, env.fingerprint);
+  capture();
+  const oid = git(source.git.directory, 'rev-parse', 'HEAD:src/item');
+  expect(oid.length).toBe(64);
+  unlinkSync(join(mainRoot, '.git', 'objects', oid.slice(0, 2), oid.slice(2)));
+  expect(capture).toThrow();
 });
