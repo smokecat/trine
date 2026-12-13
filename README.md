@@ -290,6 +290,7 @@ snapshot or downgrade to bypass the check. Old cursors can replay commands.
 There is no automatic backup recovery or way to detect every stale v1 file.
 If the current state cannot be verified, review outstanding inputs before
 choosing a [reset](SECURITY.md#lost-devices-and-recovery).
+For experimental v7 ledgers, see [offline review](docs/RECOVERY-REVIEW.md).
 
 Attachments: the default limit is 10 files and 64 MB per message, adjustable in
 Settings → Attachments up to the relay's per-file cap (`TRINE_BLOB_MAX_BYTES`, default

@@ -314,7 +314,10 @@ v1 or receive direct delivery. It stays offline for ordinary sessions.
 There is no production enrollment or fallback. Never downgrade the version
 or restore an older relay to bypass this restriction.
 
-The agent-only POST endpoint /recovery/v1 requires a bearer token. A new
+The experimental agent-only POST endpoint /recovery/v2 requires a bearer
+token. Each response must echo a fresh request UUID, including on page and
+receipt retries. Upgrade both experimental peers together. The previous HTTP
+endpoint is retired. Ordinary WebSocket v1 remains unchanged. A new
 lease invalidates earlier tickets. Each machine has one unresolved immutable
 batch of retained ciphertext, queue records and high-water marks. Traffic
 arriving later waits for the next batch. The relay preserves unresolved
@@ -339,6 +342,11 @@ legacy sender, uncertain witness state or storage errors block progress.
 A matching manifest cannot establish history before pruning. The receiver
 has no dispatch authority. An optional single-writer sender journal retains signed ciphertext in an injected key-value store until a machine-signed registration arrives. It does not enable automatic retransmission. No production witness or sender history service
 is provided.
+
+The [offline review tool](docs/RECOVERY-REVIEW.md) compares snapshots with
+an independently retained checkpoint and records follow-up under local OS
+account authority. It cannot release a hold, establish complete history after
+a coordinated restore or verify external outcomes.
 
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,

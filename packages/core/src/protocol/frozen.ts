@@ -63,6 +63,11 @@ export const RecoveryRequest = z.discriminatedUnion('op', [
   z.strictObject({ op: z.literal('decide'), ...batch }),
   z.strictObject({ op: z.literal('confirm'), ...batch, digest: z.hash('sha256') }),
 ]);
+// The lease binds server operations. A fresh request ID also fences delayed
+// HTTP responses, including decision arrays and confirmation receipts.
+export const recoveryPath = '/recovery/v2';
+export const RecoveryCall = z.strictObject({ requestId: z.uuid(), body: RecoveryRequest });
+export const RecoveryReply = z.strictObject({ requestId: z.uuid(), result: z.unknown() });
 export const RecoveryLease = z.strictObject({ ...lease, machine: key.min(1) });
 export const RecoveryHeader = z.strictObject({ cut: CutSchema, seal: batch.seal, count: seq.max(pageCount) });
 export const RecoveryDecisions = z.array(z.enum(['accepted', 'expired', 'recalled'])).max(rowLimit);

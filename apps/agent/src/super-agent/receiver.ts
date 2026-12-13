@@ -3,7 +3,7 @@ import { verifyCoverage, type Coverage } from './coverage.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import {
-  cutPage, cutLimit, registrationMessage, pageLimit, CutSchema, RecoveryLease, RecoveryHeader,
+  RecoveryReply, recoveryPath, cutPage, cutLimit, registrationMessage, pageLimit, CutSchema, RecoveryLease, RecoveryHeader,
   RecoveryPage, RecoveryReceipt, RecoveryDecisions, type Cut,
 } from '@trine/core/protocol';
 import { stage } from './stage.ts';
@@ -37,7 +37,7 @@ export function initializeReceiver(db: Database, witness: Witness, machine: stri
   }).immediate();
 }
 
-function checkpoint(db: Database) {
+export function checkpoint(db: Database) {
   const digest = createHash('sha256').update('receiver-v1');
   for (const table of ['receiver','batches','attestations','inbox','cursors','staged_cuts','staged_pages']) {
     digest.update(table);
@@ -145,12 +145,13 @@ export async function receive(db: Database, witness: Witness, request: Transport
 }
 
 export function recoveryTransport(origin: string, token: string, signal: AbortSignal): Transport {
-  const url = new URL('/recovery/v1', origin);
+  const url = new URL(recoveryPath, origin);
   hold(url.protocol === 'https:' || (url.protocol === 'http:' && url.hostname === '127.0.0.1'));
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(30000)]);
   return async body => {
+    const requestId = randomUUID();
     const reply = await fetch(url, { method: 'POST', redirect: 'error', signal: deadline,
-      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+      headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify({ requestId, body }) });
     hold(reply.ok && reply.body);
     const reader = reply.body.getReader();
     const data = Buffer.alloc(pageLimit * 2 + 4096);
@@ -162,7 +163,10 @@ export function recoveryTransport(origin: string, token: string, signal: AbortSi
       data.set(value, used);
       used += value.length;
     }
-    return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, used)));
+    const response = RecoveryReply.parse(JSON.parse(
+      new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, used))));
+    hold(response.requestId === requestId);
+    return response.result;
   };
 }
 
