@@ -22,6 +22,7 @@
 import { randomBytes } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { currentSnapshot, readJsonFile, readMatchingPreferences, snapshot } from './preferences.ts';
 import { z } from 'zod';
 import { PermissionModeSchema } from '@trine/core';
 import type { SeqScope } from '../bridge/types.ts';
@@ -81,6 +82,18 @@ export const AgentStateFileSchema = z.object({
 });
 export type AgentStateFile = z.infer<typeof AgentStateFileSchema>;
 
+const ConfigSchema = AgentStateFileSchema.pick({ machineId: true, sessions: true, rewinds: true });
+
+/** 离线核对不能调用 load，它会重建备份。可读的配置优先于残留的旧摘要。 */
+export async function reviewPreferences(path: string, machineId: string) {
+  const raw = await readJsonFile(path);
+  const config = ConfigSchema.safeParse(raw);
+  if (config.success && !currentSnapshot(config.data, raw)) {
+    throw new Error('配置与备份摘要不匹配');
+  }
+  return readMatchingPreferences(path, machineId, raw);
+}
+
 /** 机器级 scope 在 outSeq 里的键（与 emitter.ts 的 MACHINE_SCOPE_KEY 一致） */
 const MACHINE_SCOPE_KEY = '';
 
@@ -97,27 +110,38 @@ export class AgentState {
   readonly #debounceMs: number;
   #data: AgentStateFile;
   #dirty = false;
+  #configDirty = false;
+  #queuedWrites = 0;
+  #snapshot: ReturnType<typeof snapshot>;
+  // 只在主文件发布后排入备份。新的已提交配置替代旧重试。
+  #published: ReturnType<typeof snapshot> | undefined;
+  #pendingBackup: string | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined = undefined;
   /** 串行化写盘：上一次还没写完就不开始下一次，避免 tmp 文件互相覆盖 */
   #writing: Promise<void> = Promise.resolve();
 
-  private constructor(options: AgentStateOptions, data: AgentStateFile) {
+  private constructor(options: AgentStateOptions, data: AgentStateFile, backup = snapshot(data)) {
     this.#path = options.path;
     this.#log = options.log ?? (() => {});
     this.#debounceMs = options.debounceMs ?? STATE_WRITE_DEBOUNCE_MS;
     this.#data = data;
+    this.#snapshot = backup;
   }
 
   /** 只供刚生成的新身份调用。先落盘再允许连接，不能覆盖残留状态。 */
   static async initialize(options: AgentStateOptions): Promise<AgentState> {
     const data = emptyState(options.machineId);
+    const state = new AgentState(options, data);
     try {
-      await writeAtomic(options.path, JSON.stringify(data, null, 2), true);
+      await writeAtomic(options.path, JSON.stringify({ ...data, recovery: state.#snapshot.stamp }, null, 2), true);
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
       throw new Error(`[state] 新身份初始化 state.json 失败（${code}），请核对身份和目录，勿覆盖原件`);
     }
-    return new AgentState(options, data);
+    state.#published = state.#snapshot;
+    state.#pendingBackup = state.#snapshot.payload;
+    await state.#writeBackup();
+    return state;
   }
 
   static async load(options: AgentStateOptions): Promise<AgentState> {
@@ -148,12 +172,25 @@ export class AgentState {
     if (Object.keys(parsed.data.inCursors).some(key => key.indexOf('\0') < 1)) {
       return blocked('入站游标损坏');
     }
-    return new AgentState(options, parsed.data);
+    const current = currentSnapshot(parsed.data, value);
+    const state = new AgentState(options, parsed.data, current);
+    if (current) {
+      state.#published = current;
+      const saved = await readFile(options.path + '.preferences').catch(() => undefined);
+      if (saved?.equals(Buffer.from(current.payload))) return state;
+      state.#pendingBackup = current.payload;
+      await state.#writeBackup();
+    } else {
+      // 旧版写回会丢失代次。以合法主文件重新建代，保留未知加法字段。
+      state.#enqueueWrite(value as object);
+      await state.#writing;
+    }
+    return state;
   }
 
   /** 是否有尚未落盘的改动（测试用） */
   get dirty(): boolean {
-    return this.#dirty;
+    return this.#dirty || this.#pendingBackup !== undefined;
   }
 
   // -------------------------------------------------------------------------
@@ -223,7 +260,7 @@ export class AgentState {
       return;
     }
     this.#data.sessions[sessionId] = { ...params };
-    this.#markDirty();
+    this.#markDirty(true);
   }
 
   /** 部分更新（setModel / setPermissionMode / setCwd 之后） */
@@ -242,7 +279,7 @@ export class AgentState {
     this.setPendingRewind(sessionId, undefined);
     if (!Object.hasOwn(this.#data.sessions, sessionId)) return;
     delete this.#data.sessions[sessionId];
-    this.#markDirty();
+    this.#markDirty(true);
   }
 
   // -------------------------------------------------------------------------
@@ -266,7 +303,7 @@ export class AgentState {
       if (current?.resumeAt === point.resumeAt && current.dropFrom === point.dropFrom) return;
       this.#data.rewinds = { ...this.#data.rewinds, [sessionId]: { ...point } };
     }
-    this.#markDirty();
+    this.#markDirty(true);
   }
 
   // -------------------------------------------------------------------------
@@ -280,10 +317,14 @@ export class AgentState {
       this.#timer = undefined;
     }
     if (this.#dirty) this.#enqueueWrite();
+    else if (this.#pendingBackup !== undefined) {
+      this.#writing = this.#writing.then(() => this.#writeBackup());
+    }
     await this.#writing;
   }
 
-  #markDirty(): void {
+  #markDirty(config = false): void {
+    this.#configDirty ||= config;
     this.#dirty = true;
     if (this.#timer !== undefined) return;
     this.#timer = setTimeout(() => {
@@ -294,17 +335,37 @@ export class AgentState {
     (this.#timer as { unref?: () => void }).unref?.();
   }
 
-  #enqueueWrite(): void {
-    // 先复位 dirty 再序列化：写盘期间新来的改动会重新置脏、触发下一轮
+  #enqueueWrite(source: object = this.#data): void {
     this.#dirty = false;
-    const payload = JSON.stringify(this.#data, null, 2);
-    this.#writing = this.#writing
-      .then(() => writeAtomic(this.#path, payload))
-      .catch((err: unknown) => {
-        // 保留内存中的最新状态，下次改动或 flush 重试。
+    if (this.#configDirty) this.#snapshot = snapshot(this.#data);
+    this.#configDirty = false;
+    const backup = this.#snapshot;
+    const payload = JSON.stringify({ ...source, recovery: backup.stamp }, null, 2);
+    const ticket = ++this.#queuedWrites;
+    this.#writing = this.#writing.then(async () => {
+      try {
+        await writeAtomic(this.#path, payload);
+      } catch (err) {
         this.#log(`[state] 落盘失败：${(err as Error).message}`);
-        this.#dirty = true;
-      });
+        if (this.#queuedWrites === ticket) this.#dirty = true;
+        return;
+      }
+      if (this.#published !== backup) {
+        this.#published = backup;
+        this.#pendingBackup = backup.payload;
+      }
+      await this.#writeBackup();
+    });
+  }
+
+  async #writeBackup(): Promise<void> {
+    if (this.#pendingBackup === undefined) return;
+    try {
+      await writeAtomic(this.#path + '.preferences', this.#pendingBackup);
+      this.#pendingBackup = undefined;
+    } catch (err) {
+      this.#log(`[state] 配置备份失败（${(err as NodeJS.ErrnoException).code}），下次写入或 flush 重试`);
+    }
   }
 }
 

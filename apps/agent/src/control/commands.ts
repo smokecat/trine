@@ -11,6 +11,10 @@
 import { join } from 'node:path';
 import { sodiumReady } from '@trine/core/crypto';
 import { acquireInstanceLock, InstanceLockError, lockHolder } from '../app/instance-lock.ts';
+import { readIdentity } from '../net/identity.ts';
+import { reviewPreferences } from '../app/state.ts';
+import { readJsonFile } from '../app/preferences.ts';
+import { SessionFlagsFileSchema } from '../app/session-flags.ts';
 import { agentPaths } from '../app/config.ts';
 import { RecipientBookStore } from '../net/recipients.ts';
 import { formatPairingPrompt, renderPairingPayload } from '../net/qr.ts';
@@ -26,6 +30,7 @@ export type Subcommand =
   | { name: 'devices.list' }
   | { name: 'devices.revoke'; device: string }
   | { name: 'selfcheck' }
+  | { name: 'review-preferences' }
   | { name: 'restart'; now: boolean; sessionId?: string; note?: string; continuePrompt?: string }
   | { name: 'restart.cancel' }
   | ExtSubcommand;
@@ -53,6 +58,8 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
     io.print('pair 需要在交互式终端里运行：配对必须由人比对两端的校验码后确认。');
     return 2;
   }
+
+  if (command.name === 'review-preferences') return runOffline(command, home, io);
 
   // selfcheck：能跑到这里说明整个模块图都加载成功了（cli.ts 静态导入了全部代码）
   if (command.name === 'selfcheck') {
@@ -347,6 +354,26 @@ async function runOffline(command: Subcommand, home: string, io: CommandIO): Pro
     throw err;
   }
   try {
+    if (command.name === 'review-preferences') {
+      const paths = agentPaths(home);
+      try {
+        const identity = await readIdentity(paths.identity);
+        if (!identity) throw new Error();
+        const rows = await reviewPreferences(paths.state, identity.machineId);
+        // 不走 SessionFlagsStore.load，它会移动损坏的文件。初装可能尚无标记。
+        const flags = await readJsonFile(paths.sessions).catch((err: unknown) => {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+          return undefined;
+        });
+        const deleted = flags === undefined ? {} : SessionFlagsFileSchema.parse(flags).deleted;
+        io.print('仅供人工核对，未恢复。请确认原生会话归属、删除状态、模型与强度支持及未决输入。');
+        io.print(JSON.stringify(rows.filter(row => !Object.hasOwn(deleted, row.sessionId)), null, 2));
+        return 0;
+      } catch {
+        io.print('无法核对身份、主文件代次、配置备份或会话标记。请保留原件，勿回拷旧状态。');
+        return 1;
+      }
+    }
     if (command.name.startsWith('ext.')) {
       return await runExtOffline(command as ExtSubcommand, agentPaths(home).extensions, (line) => io.print(line));
     }

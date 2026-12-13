@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from '../bridge/emitter.ts';
 import { SeqCursors } from '../net/envelope.ts';
-import { AgentState, RESTART_GAP } from './state.ts';
+import { AgentState, RESTART_GAP, reviewPreferences } from './state.ts';
 
 let dir: string;
 let path: string;
@@ -137,7 +137,7 @@ describe('AgentState · 恢复', () => {
     await state.flush();
     expect(state.dirty).toBe(true);
     expect(logs.some(l => l.includes('落盘失败'))).toBe(true);
-    expect((await readdir(dir)).sort()).toEqual(['state.json', 'state.json.original']);
+    expect((await readdir(dir)).sort()).toEqual(['state.json', 'state.json.original', 'state.json.preferences']);
     await rm(path, { recursive: true });
     await rename(path + '.original', path);
     expect((await readJson()).outSeq).toEqual({});
@@ -159,7 +159,7 @@ describe('AgentState · 恢复', () => {
     const state = await load();
     state.noteOutSeq('s1', 10);
     await state.flush();
-    expect(await readJson()).toEqual({ ...file, outSeq: { s1: 10 } });
+    expect(await readJson()).toEqual({ ...file, recovery: expect.any(Object), outSeq: { s1: 10 } });
     expect((await load()).sessionParams('s1')).toEqual(file.sessions.s1);
   });
 
@@ -240,6 +240,118 @@ describe('AgentState · 引擎字段', () => {
       expect(reloaded.sessionParams('t')).toMatchObject({ engine: 'codex', engineMode: 'read-only', permissionMode: 'plan' });
     } finally {
       await rm(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('配置快照', () => {
+  const prefs = () => path + '.preferences';
+  const params = { cwd: '/project', engine: 'codex', engineMode: 'full', started: true,
+    permissionMode: 'bypassPermissions' as const, model: 'sample', effort: 'high' };
+  const review = () => reviewPreferences(path, 'mbp');
+  const row = { sessionId: 's', engine: 'codex', model: 'sample', effort: 'high' };
+
+  test('旧 v1 首次建快照，仅保留核对字段，游标写和重启不重写备份', async () => {
+    await writeFile(path, JSON.stringify({ v: 1, machineId: 'mbp', outSeq: {}, inCursors: {},
+      sessions: { s: params }, extra: true }));
+    const state = await load();
+    expect((await readJson()).extra).toBe(true);
+    expect(await review()).toEqual([row]);
+    const before = await stat(prefs());
+    expect(before.mode & 0o777).toBe(0o600);
+    expect(await readFile(prefs(), 'utf8')).not.toMatch(/cwd|permission|engineMode|started|Cursors|outSeq/);
+    state.noteOutSeq(null, 1);
+    state.setInCursors({ 'phone\0s': 3 });
+    await state.flush();
+    expect((await load()).sessionParams('s')).toEqual(params);
+    expect((await stat(prefs())).ino).toBe(before.ino);
+  });
+
+  test('旧版写回和备份损坏均以合法主文件为准，重建后可核对', async () => {
+    const state = await initialize();
+    state.rememberSession('s', params);
+    await state.flush();
+    const { recovery, ...legacy } = await readJson();
+    // 人工删除参数但保留了旧代次，即使游标也已损坏，仍以可读配置为准。
+    await writeFile(path, JSON.stringify({ ...legacy, recovery, sessions: {}, inCursors: null }));
+    await expect(review()).rejects.toThrow();
+    await writeFile(path, JSON.stringify({ ...legacy, sessions: { s: { ...params, model: 'changed' } } }));
+    await expect(review()).rejects.toThrow();
+    expect((await load()).sessionParams('s')?.model).toBe('changed');
+    expect((await readJson()).recovery).not.toEqual(recovery);
+    await writeFile(prefs(), '{');
+    await expect(review()).rejects.toThrow();
+    const before = await stat(path);
+    await load();
+    expect((await stat(path)).ino).toBe(before.ino);
+    expect(await review()).toEqual([{ ...row, model: 'changed' }]);
+  });
+
+  test('主写失败不提前发布，串行重试取最新不可变快照', async () => {
+    const state = await initialize();
+    const old = await readFile(prefs(), 'utf8');
+    await rename(path, path + '.old');
+    await mkdir(path);
+    state.rememberSession('s', params);
+    await state.flush();
+    expect(state.dirty).toBe(true);
+    expect(await readFile(prefs(), 'utf8')).toBe(old);
+    await rm(path, { recursive: true });
+    const first = state.flush();
+    state.updateSession('s', { model: 'latest' });
+    await Promise.all([first, state.flush()]);
+    expect(await review()).toEqual([{ ...row, model: 'latest' }]);
+    expect((await load()).sessionParams('s')?.model).toBe('latest');
+  });
+
+  test('删除已提交但备份失败，拒绝旧代，单独重试不改主文件', async () => {
+    const state = await initialize();
+    state.rememberSession('s', params);
+    await state.flush();
+    await rename(prefs(), prefs() + '.old');
+    await mkdir(prefs());
+    state.forgetSession('s');
+    await state.flush();
+    expect((await readJson()).sessions).toEqual({});
+    expect(state.dirty).toBe(true);
+    expect(logs.join()).toContain('备份失败');
+    const ino = (await stat(path)).ino;
+    await rm(prefs(), { recursive: true });
+    await rename(prefs() + '.old', prefs());
+    await expect(review()).rejects.toThrow();
+    await state.flush();
+    expect((await stat(path)).ino).toBe(ino);
+    expect(await review()).toEqual([]);
+    expect(state.dirty).toBe(false);
+  });
+
+  test('回退和清除均换代，已损坏主文件只读核对，身份、代次或摘要不明则拒绝', async () => {
+    const state = await initialize();
+    state.rememberSession('s', params);
+    await state.flush();
+    const first = await readFile(prefs(), 'utf8');
+    state.setPendingRewind('s', { resumeAt: 'a', dropFrom: 'b' });
+    await state.flush();
+    expect(await review()).toEqual([]);
+    state.setPendingRewind('s', undefined);
+    await state.flush();
+    const latest = await readFile(prefs(), 'utf8');
+    expect(latest).not.toBe(first);
+    const broken = { ...await readJson(), inCursors: null };
+    await writeFile(path, JSON.stringify(broken));
+    await expect(load()).rejects.toThrow('损坏');
+    expect(await review()).toEqual([row]);
+    await expect(reviewPreferences(path, 'other')).rejects.toThrow();
+    await writeFile(path, JSON.stringify({ ...broken, sessions: null }));
+    expect(await review()).toEqual([row]);
+    for (const data of [first, latest.replace('sample', 'other'), latest.replace('mbp', 'other')]) {
+      await writeFile(prefs(), data);
+      await expect(review()).rejects.toThrow();
+    }
+    await writeFile(prefs(), latest);
+    for (const patch of [{ recovery: undefined }, { v: 2 }, { machineId: 'other' }]) {
+      await writeFile(path, JSON.stringify({ ...broken, ...patch }));
+      await expect(review()).rejects.toThrow();
     }
   });
 });

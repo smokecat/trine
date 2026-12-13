@@ -29,7 +29,8 @@ import { FakeTranscripts } from '../testing/fake-transcripts.ts';
 import { MockClient } from '../testing/mock-client.ts';
 import type { AgentApp, AgentAppDeps } from './app.ts';
 import type { SpawnedProcess, SpawnFn } from './claude-cli.ts';
-import { agentPaths } from './config.ts';
+import { runSubcommand } from '../control/commands.ts';
+import { agentPaths, parseSubcommand } from './config.ts';
 import { AGENT_VERSION } from './machine-info.ts';
 import { FakeAppServer, fakeThread, rpcError } from '../engine/codex/fake-app-server.ts';
 import { FakeAcp, fakeSessionResponse } from '../engine/gemini/fake-acp.ts';
@@ -294,6 +295,37 @@ describe('agent 接线 · 端到端', () => {
       (e) => e.type === 'run.state' && e.sessionId === sid && e.state === 'idle',
     );
     expect(idleReplay.length).toBeGreaterThanOrEqual(2);
+    client.close();
+  });
+
+  test('仅游标损坏时可离线核对偏好，过滤墓碑，保留原件和待发输入', async () => {
+    const client = await pairAndConnect();
+    const sessionId = await createSession(client);
+    await app.stop();
+    await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
+    send(client, { type: 'input.send', sessionId, clientMsgId: 'pending', text: 'queued' });
+    await waitFor(() => server.hub.parked.pendingCount('mbp') === 1, '输入排队');
+    const paths = agentPaths(home);
+    const broken = JSON.stringify({ ...await Bun.file(paths.state).json(), inCursors: null });
+    await writeFile(paths.state, broken);
+    const sub = parseSubcommand(['review-preferences', '--home', home], {})!;
+    const lines: string[] = [];
+    const review = () => runSubcommand(sub.command, sub.home, {
+      print: l => lines.push(l), ask: async () => null, interactive: false,
+    });
+    expect(await review()).toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toEqual([{ sessionId, engine: 'claude', model: 'test-model' }]);
+    await writeFile(paths.sessions, JSON.stringify({
+      v: 1, archived: {}, deleted: { [sessionId]: 1 }, pendingTitle: {},
+    }));
+    expect(await review()).toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toEqual([]);
+    await writeFile(paths.sessions, '{');
+    expect(await review()).toBe(1);
+    expect(await readFile(paths.sessions, 'utf8')).toBe('{');
+    await expect(createApp()).rejects.toThrow('损坏');
+    expect(await readFile(paths.state, 'utf8')).toBe(broken);
+    expect(server.hub.parked.pendingCount('mbp')).toBe(1);
     client.close();
   });
 

@@ -261,6 +261,24 @@ existing identity, a missing, unreadable, invalid, unsupported or mismatched
 file stops startup before the relay can deliver queued inputs. This also applies
 if the initial setup stopped after creating the identity but before saving state.
 
+On first load of a valid legacy v1 file, the agent adds a generation ID and
+SHA-256 digest and writes a private (0600) `state.json.preferences` alongside it.
+This local plaintext copy lists session IDs, engines, models and optional effort.
+Sessions with pending rewinds are omitted. Configuration changes replace the
+main file first, then the copy. Cursor updates skip an up-to-date copy.
+A failed backup is retried on the next write, flush or start. An older agent can
+drop the generation on write. The next upgrade rebuilds from the valid main file.
+
+With the agent stopped, run `trine-agent review-preferences --home <dir>` in a
+private terminal. If the v1 header still identifies the matching machine,
+generation and digest, this prints preferences for manual review, excluding
+known deletions. Check the native session, branch, deletion status and current
+model and effort support before reselecting settings. The command never starts
+engines, contacts the relay or applies settings. It cannot recover permissions,
+directories, rewind points, replay cursors or execution outcomes. The files
+are replaced separately without fsync. A crash can lose recent changes and a
+matching pair can still be stale. Keep both files private.
+
 Keep the agent stopped and preserve the original files. Check the selected
 `--home`, file permissions, free space and agent version. Retry after fixing
 access to the current matching state. Do not delete the file, restore an old
