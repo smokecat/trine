@@ -207,6 +207,14 @@ expire within five minutes, bounded by the task deadline and the earliest
 executor evidence expiry. Replacing or renewing a participating executor's
 admission invalidates approval. Restart and disable revoke pending tickets. Prior goals
 and verdicts remain in the local database after revisions.
+The agent stores a SHA-256 digest of each synthetic candidate, its task,
+environment and reference versions. It binds both verdicts to that candidate,
+the approval ticket and the registered callback pair. Digests and bindings stay
+on the agent. These checks cover the returned text only. They cannot establish
+the contents of a working tree or protect against a writer replacing the entire
+database. Upgrading to schema 15 retires pending and delivered candidates
+without original digests. Prior verdicts remain historical. Retrying requires
+an explicit command.
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,
 history isolation, tool restrictions and child process policy for that exact

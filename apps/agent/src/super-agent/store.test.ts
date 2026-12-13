@@ -242,7 +242,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE worker_calls; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE candidates; DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE worker_calls; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -644,7 +644,15 @@ test('withdrawal aborts in-flight planning and fences late proposals', async () 
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
 });
 
+const dropEvidence = `
+  DROP INDEX attempt_sources;
+  DROP TABLE candidates;
+  ALTER TABLE reports DROP COLUMN binding;
+  ALTER TABLE task_history DROP COLUMN binding;
+`;
+
 const dropMetering = `
+  ${dropEvidence}
   DROP TABLE worker_calls;
   ALTER TABLE controllers DROP COLUMN totalLimit;
   ALTER TABLE controllers DROP COLUMN plannerLimit;
@@ -679,7 +687,7 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
     PRAGMA user_version=5`);
   db.close();
   store = open();
-  expect(store.task(id)?.status).toBe('verifying');
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'verification_failed', output: null });
   accepted(command({ type: 'message.withdraw', ...ref }));
   expect(store.task(id)?.reason).toBe('reference_changed');
   expect(store.context.read(scope, false).recent).toEqual([]);
@@ -1017,7 +1025,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   ]);
   expect(store.task(id)?.status).toBe('verifying');
   const check = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
-  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 14 });
+  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 15 });
   expect(check.query('SELECT sources FROM context_segments').all()).toHaveLength(1);
   check.close();
   accepted(command({ type: 'message.correct', ...ref, text: 'Revised.' }));
@@ -1527,7 +1535,7 @@ for (const mode of ['disable', 'restart', 'overrun', 'repriced', 'missing', 'v12
     if (mode === 'v12') {
       store.close();
       const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-      db.exec('DROP TABLE worker_calls; ALTER TABLE controllers DROP COLUMN totalLimit; PRAGMA user_version=12');
+      db.exec(`${dropEvidence} DROP TABLE worker_calls; ALTER TABLE controllers DROP COLUMN totalLimit; PRAGMA user_version=12`);
       db.close();
       policy.maxTotalMicros = 100;
       store = open();
@@ -1936,9 +1944,85 @@ test('v13 upgrades without an existing marker and preserves the original receipt
   store.close();
   unlinkSync(join(home, 'super-agent.epoch'));
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('PRAGMA user_version=13');
+  db.exec(`${dropEvidence} PRAGMA user_version=13`);
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark().epoch).toBe(epoch);
   expect(accepted(create)).toBe(id);
 });
+
+function changeEvidence(sql: string) {
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+  try { db.exec(sql); } finally { db.close(); }
+}
+
+for (const [change, sql] of Object.entries({
+  output: "UPDATE tasks SET output='replacement'",
+  goal: "UPDATE tasks SET goal='replacement'",
+  source: 'INSERT INTO plan_sources SELECT 42,1,attemptId FROM tasks',
+  missing: 'DELETE FROM reports',
+  binding: "UPDATE reports SET binding='old'",
+  candidate: 'DELETE FROM candidates',
+  stale: "UPDATE reports SET attemptId='other'",
+  prefilled: 'UPDATE reports SET review=1, tests=1',
+  ignored: 'CREATE TRIGGER skip_verdict BEFORE UPDATE OF review ON reports BEGIN SELECT RAISE(IGNORE); END',
+})) {
+  test('verification rejects changed evidence during checks: ' + change, async () => {
+    const gate = Promise.withResolvers<boolean>();
+    linkedRepository();
+    const w = change === 'output' ? workflow(async () => true, async () => gate.promise)
+      : workflow(async () => gate.promise);
+    await w.start();
+    expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+    await Bun.sleep(0);
+    changeEvidence(sql);
+    gate.resolve(true);
+    await Bun.sleep(0);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+    expect(w.view().evidence.review).toBeUndefined();
+    w.reopen();
+    expect(w.view().status).toBe('waiting');
+  });
+}
+
+for (const phase of ['request', 'approval', 'restart']) {
+  test('verification rejects changed evidence before ' + phase, async () => {
+    let calls = 0;
+    const w = workflow(async () => { calls++; return true; });
+    await w.start();
+    const ticket = phase === 'approval' ? w.request() : undefined;
+    changeEvidence("UPDATE tasks SET output='replacement'");
+    if (phase === 'restart') w.reopen();
+    const result = ticket ? w.send(command({ ...ticket, allow: true }))
+      : w.send(command({ type: 'task.request', ...w.target() }));
+    expect(result.ok).toBe(false);
+    expect(calls).toBe(0);
+  });
+}
+
+for (const [change, sql] of Object.entries({
+  legacy: `${dropEvidence} PRAGMA user_version=14`,
+  binding: "UPDATE reports SET binding='old'",
+  missing: 'DELETE FROM reports',
+  output: "UPDATE tasks SET output='replacement'",
+})) {
+  test('restart retires unbound delivery: ' + change, async () => {
+    const w = workflow();
+    await w.start();
+    const approval = command({ ...w.request(), allow: true });
+    const receipt = w.send(approval);
+    await Bun.sleep(0);
+    expect(w.view().status).toBe('delivered');
+    store.close();
+    changeEvidence(sql);
+    w.reopen();
+    expect(w.send(approval)).toEqual(receipt);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed',
+      evidence: { candidate: false, independent: false } });
+    if (change === 'legacy') expect(w.view().previous).toMatchObject({ review: true, tests: true });
+    expect(w.send(command({ type: 'task.retry', ...w.target() })).ok).toBe(true);
+    await Bun.sleep(0);
+    expect(w.view().status).toBe('verifying');
+    expect(w.view().evidence.review).toBeUndefined();
+  });
+}
