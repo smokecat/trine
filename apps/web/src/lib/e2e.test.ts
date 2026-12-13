@@ -16,7 +16,7 @@ import { createInvitation } from '../../../server/src/auth/invitations.ts';
  * @trine/agent / @trine/server 以 devDependency 引入（无 exports 字段，直接引源文件路径）。
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
-import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -1416,10 +1416,19 @@ describe('Super Agent · Web', () => {
     await agent.stop();
     const packets: string[] = [];
     const planning = Promise.withResolvers<void>();
-    const store = new SuperStore(home, Date.now, new Map([['synthetic', {
+    const { fingerprint } = await import('@trine/agent/src/super-agent/environment.ts');
+    const projectId = crypto.randomUUID();
+    const root = realpathSync(home);
+    const observation = (role: 'integration' | 'implementation' | 'samples') => ({
+      projectId, role, allowedRoot: root, directory: root, engine: 'echo', version: 'v1',
+      account: 'synthetic-user', configuration: 'private-config', policy: 'no-tools',
+    });
+    const env = { projectId, revision: 1, fingerprint: fingerprint(observation('integration'))!,
+      preparation: { implementation: fingerprint(observation('implementation'))!, samples: fingerprint(observation('samples'))! } };
+    const store = new SuperStore(home, Date.now, new Map([[env.fingerprint, {
       review: async candidate => candidate.goal === 'Shared',
       tests: async candidate => candidate.output === 'private candidate',
-    }]]), new Map([['synthetic', {
+    }]]), new Map([[env.fingerprint, {
       maxCalls: 1, maxTotalCalls: 6, maxInput: 1000, timeoutMs: 60000, maxConcurrent: 2,
       models: [{ id: 'alpha', version: 'v1', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
         meter: { countInput: () => 10, maxInputTokens: 100, maxOutputTokens: 5, inputMicros: 1, outputMicros: 2 },
@@ -1431,9 +1440,6 @@ describe('Super Agent · Web', () => {
           return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
         } }],
     }]]));
-    const projectId = crypto.randomUUID();
-    const env = { projectId, revision: 1, fingerprint: 'synthetic',
-      preparation: { implementation: 'synthetic-code', samples: 'synthetic-data' } };
     const goals: string[] = [];
     const candidate = Promise.withResolvers<string>();
     const executors = new Map<string, import('@trine/agent/src/super-agent/store.ts').IsolatedExecutor>([
@@ -1479,8 +1485,9 @@ describe('Super Agent · Web', () => {
     const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1, expectedRevision: enabled.revision } as const;
     env.revision++;
     const expiresAt = Date.now() + 60000;
-    for (const [fingerprint, worker] of executors) {
-      store.admissions.admit(worker, () => ({ projectId, revision: env.revision, fingerprint, expiresAt,
+    for (const role of ['integration', 'implementation', 'samples'] as const) {
+      const worker = executors.get(fingerprint(observation(role))!)!;
+      store.admissions.admit(worker, () => ({ ...observation(role), revision: env.revision, expiresAt,
         identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true }));
     }
     await expect(a.command(create)).rejects.toThrow('操作未生效');

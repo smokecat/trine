@@ -1,9 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import type { Environment, IsolatedExecutor } from './store.ts';
+import { fingerprint, type Observation } from './environment.ts';
+import type { Step } from './development.ts';
+import type { IsolatedExecutor } from './store.ts';
 
 // Machine-only observation. The fingerprint covers the effective root, account,
 // engine version and configuration. No probe is installed in production.
-export interface IsolationEvidence extends Environment {
+export interface IsolationEvidence extends Observation {
+  revision: number;
   expiresAt: number;
   identity: boolean;
   privateHistory: boolean;
@@ -17,11 +20,13 @@ type Probe = (worker: IsolatedExecutor) => IsolationEvidence | undefined;
 function observe(worker: IsolatedExecutor, probe: Probe, now: number) {
   const proof = probe(worker);
   if (!proof || !Number.isSafeInteger(now) || !Number.isSafeInteger(proof.expiresAt) ||
-      proof.expiresAt <= now || !proof.fingerprint || proof.identity !== true ||
+      proof.expiresAt <= now || !Number.isSafeInteger(proof.revision) || proof.revision < 0 || proof.identity !== true ||
       proof.privateHistory !== true || proof.privateProcess !== true ||
       proof.toolsDisabled !== true || proof.descendantsDisabled !== true) return;
-  const { projectId, revision, fingerprint, expiresAt } = proof;
-  return { projectId, revision, fingerprint, expiresAt };
+  const digest = fingerprint(proof);
+  if (!digest) return;
+  const { projectId, revision, role, expiresAt } = proof;
+  return { projectId, revision, role, fingerprint: digest, expiresAt };
 }
 
 // Each store starts empty. A failed probe permanently invalidates that grant,
@@ -30,7 +35,7 @@ export class Admissions {
   readonly #grants = new WeakMap<IsolatedExecutor, {
     id: string;
     expiresAt: number;
-    valid(project: string, revision: number, fingerprint: string): boolean;
+    valid(project: string, revision: number, role: Step, fingerprint: string): boolean;
   }>();
 
   constructor(private readonly now: () => number) {}
@@ -48,7 +53,7 @@ export class Admissions {
       const run = worker.run;
       const grant = {
         id: randomUUID(), expiresAt: initial.expiresAt,
-        valid: (project: string, revision: number, fingerprint: string) => {
+        valid: (project: string, revision: number, role: Step, fingerprint: string) => {
           if (this.#grants.get(worker) !== grant) return false;
           try {
             const now = this.now();
@@ -57,7 +62,7 @@ export class Admissions {
             if (current && now >= issued && current.expiresAt === initial.expiresAt &&
                 current.projectId === initial.projectId && current.revision === initial.revision &&
                 current.fingerprint === initial.fingerprint && worker.run === run) {
-              return project === initial.projectId && revision === initial.revision && fingerprint === initial.fingerprint;
+              return role === initial.role && project === initial.projectId && revision === initial.revision && fingerprint === initial.fingerprint;
             }
           } catch {
             // Probe errors may contain local identity or path information.

@@ -1,8 +1,10 @@
+import { fingerprint } from './environment.ts';
+import type { Step } from './development.ts';
 import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
@@ -12,7 +14,7 @@ import { SuperStore, type IsolatedExecutor } from './store.ts';
 let home: string;
 let store: SuperStore;
 let now: number;
-const env = { projectId: randomUUID(), revision: 1, fingerprint: 'synthetic-a' };
+const env = { projectId: randomUUID(), revision: 1, fingerprint: '' };
 const device = 'synthetic-device';
 const command = (action: SuperCommand['action']) => ({ commandId: randomUUID(), expiresAt: now + 100, action });
 const enable = () => command({ type: 'configure', enabled: true, expectedRevision: 0 });
@@ -33,12 +35,14 @@ function setup() {
 function fake(run: IsolatedExecutor['run']): IsolatedExecutor {
   return { inspect: () => env, run };
 }
-function evidence(fingerprint = env.fingerprint) {
-  return { ...env, fingerprint, identity: true, privateHistory: true, privateProcess: true,
+function evidence(role: Step = 'integration') {
+  return { projectId: env.projectId, revision: env.revision, role, allowedRoot: join(home, 'work'), directory: join(home, 'work', 'current'),
+    account: 'synthetic-user', engine: 'fake', version: 'v1', configuration: 'private-config', policy: 'no-tools',
+    identity: true, privateHistory: true, privateProcess: true,
     toolsDisabled: true, descendantsDisabled: true, expiresAt: now + 600000 };
 }
-function admit(worker: IsolatedExecutor, fingerprint = env.fingerprint) {
-  const proof = evidence(fingerprint);
+function admit(worker: IsolatedExecutor, role: Step = 'integration') {
+  const proof = evidence(role);
   if (!store.admissions.admit(worker, () => proof)) throw Error('Synthetic admission failed');
   return proof;
 }
@@ -48,7 +52,10 @@ function execute(id: string, executor?: IsolatedExecutor) {
 }
 beforeEach(() => {
   now = 100;
-  home = mkdtempSync(join(tmpdir(), 'synthetic-'));
+  home = realpathSync(mkdtempSync(join(tmpdir(), 'synthetic-')));
+  mkdirSync(join(home, 'work', 'repo'), { recursive: true });
+  symlinkSync('repo', evidence().directory, 'dir');
+  env.fingerprint = fingerprint(evidence())!;
   store = new SuperStore(home, () => now);
 });
 afterEach(() => {
@@ -92,7 +99,7 @@ test('unverified engines and drift before launch never start work', async () => 
     expect(await store.execute(blocked, registry, () => env)).toBe(false);
     expect(store.task(blocked)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', attemptId: null });
   }
-  admit(executor, 'unknown');
+  admit(executor, 'samples');
   expect(await store.execute(accepted(command(create.action)), registry, () => env)).toBe(false);
   expect(await execute(id, { ...executor, inspect: () => ({ ...env, fingerprint: 'synthetic-b' }) })).toBe(false);
   expect(store.task(id)?.reason).toBe('environment_changed');
@@ -171,6 +178,9 @@ test('two devices reconnect and recover one shared task without copying topic me
     const base = { dir: 'c2a', ts: now, seq: 1, reqId: randomUUID() } as const;
     const open = api.handle({ ...base, type: 'super.open.request', version: 1 }, sender);
     if (open?.type !== 'super.open.response') throw Error('open');
+    for (const value of [home, evidence().account, evidence().configuration, env.fingerprint]) {
+      expect(JSON.stringify(open)).not.toContain(value);
+    }
     const { token, epoch } = open;
     return {
       write(input: SuperCommand) {
@@ -209,7 +219,7 @@ test('two devices reconnect and recover one shared task without copying topic me
   const result = reconnected.read(query);
   expect(result).toMatchObject({ view: { id, status: 'verifying', evidence: { candidate: true, independent: false },
     conversationIds: [first, second].sort() } });
-  for (const value of ['only', 'internal candidate', env.fingerprint, store.task(id)!.attemptId!]) {
+  for (const value of ['only', 'internal candidate', home, evidence().account, evidence().configuration, env.fingerprint, store.task(id)!.attemptId!]) {
     expect(JSON.stringify(result)).not.toContain(value);
   }
   for (const [conversation, text] of [[first, 'first only'], [second, 'second only']] as const) {
@@ -426,7 +436,7 @@ for (const boundary of ['disable', 'restart', 'drift']) {
 function development() {
   accepted(enable());
   const conversationId = accepted(topic());
-  const project = { ...env, preparation: { implementation: 'impl', samples: 'data' } };
+  const project = { ...env, preparation: { implementation: fingerprint(evidence('implementation'))!, samples: fingerprint(evidence('samples'))! } };
   const created = store.apply(device, command({
     type: 'task.create', expectedRevision: 1, conversationId, projectId: env.projectId, environmentRevision: 1, goal: 'Build',
   }), () => project);
@@ -436,16 +446,18 @@ function development() {
   const implementation = Promise.withResolvers<string>();
   const samples = Promise.withResolvers<string>();
   const registry = new Map<string, IsolatedExecutor>();
-  for (const [fingerprint, result] of [
-    [env.fingerprint, Promise.resolve('integrated')], ['impl', implementation.promise], ['data', samples.promise],
+  const proofs = new Map<Step, ReturnType<typeof evidence>>();
+  for (const [role, result] of [
+    ['integration', Promise.resolve('integrated')], ['implementation', implementation.promise], ['samples', samples.promise],
   ] as const) {
+    const fingerprint = role === 'integration' ? project.fingerprint : project.preparation[role];
     registry.set(fingerprint, {
       ...fake(input => { calls.push(input); return result; }),
       inspect: () => ({ ...env, fingerprint }),
     });
-    admit(registry.get(fingerprint)!, fingerprint);
+    proofs.set(role, admit(registry.get(fingerprint)!, role));
   }
-  return { id, calls, registry, implementation, samples, project,
+  return { id, calls, registry, implementation, samples, project, proofs,
     start: () => store.execute(id, registry, () => project),
     view: () => store.read({ type: 'task', id, limit: 1 }) };
 }
@@ -473,11 +485,11 @@ test('parallel workers feed one pinned integration, with private artifacts and s
 for (const mode of ['missing', 'drift', 'removed', 'failure', 'restart', 'pause']) {
   test(`no fallback or integration after team ${mode}`, async () => {
     const w = development();
-    if (mode === 'missing') w.registry.delete('data');
+    if (mode === 'missing') w.registry.delete(w.project.preparation.samples);
     const done = w.start();
     if (mode === 'missing') expect(w.calls).toHaveLength(0);
     if (mode === 'drift') w.project.preparation.samples = 'replacement';
-    if (mode === 'removed') w.registry.delete('impl');
+    if (mode === 'removed') w.registry.delete(w.project.preparation.implementation);
     if (mode === 'restart') {
       store.close();
       store = new SuperStore(home, () => now);
@@ -1585,7 +1597,7 @@ for (const mode of ['expired', 'renewed', 'identity', 'fingerprint', 'probe erro
     if (mode === 'expired') now = proof.expiresAt;
     if (mode === 'renewed') admit(worker);
     if (mode === 'identity') proof.identity = false;
-    if (mode === 'fingerprint') proof.fingerprint = 'different';
+    if (mode === 'fingerprint') proof.account = 'different';
     if (mode === 'probe error') throws = true;
     if (mode === 'run changed') worker.run = async () => 'replacement';
     if (mode === 'revoked') store.admissions.revoke(worker);
@@ -1595,7 +1607,7 @@ for (const mode of ['expired', 'renewed', 'identity', 'fingerprint', 'probe erro
     if (mode !== 'renewed') {
       throws = false;
       proof.identity = true;
-      proof.fingerprint = env.fingerprint;
+      proof.account = 'synthetic-user';
       expect(await store.execute(accepted(command(create.action)), registry, () => env)).toBe(false);
     }
   });
@@ -1606,7 +1618,7 @@ test('lost preparation evidence prevents integration even when both workers retu
   const pending = w.start();
   w.implementation.resolve('patch');
   await Bun.sleep(0);
-  store.admissions.revoke(w.registry.get('impl')!);
+  store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
   w.samples.resolve('samples');
   await pending;
   expect(w.calls.map(c => c.step)).toEqual(['implementation', 'samples']);
@@ -1669,4 +1681,62 @@ test('verification tickets expire with the earliest machine evidence', async () 
   expect(w.view().approval?.expiresAt).toBe(expiresAt);
   now = expiresAt;
   expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'expired' });
+});
+
+test('machine snapshots tolerate file edits and reject ambiguous or escaping directories', () => {
+  const proof = evidence();
+  const { allowedRoot, directory } = proof;
+  writeFileSync(join(directory, 'file'), 'synthetic');
+  expect(fingerprint({ ...proof })).toBe(env.fingerprint);
+  const sibling = join(home, 'work-other');
+  mkdirSync(sibling);
+  const link = join(allowedRoot, 'outside');
+  symlinkSync(sibling, link, 'dir');
+  for (const path of [sibling, link, 'repo', directory + '/../repo', join(directory, 'file'), join(directory, 'missing')]) {
+    expect(fingerprint({ ...proof, directory: path })).toBeUndefined();
+  }
+  expect(fingerprint({ ...proof, allowedRoot: directory })).toBeUndefined();
+  expect(fingerprint({ ...proof, account: ' ' })).toBeUndefined();
+  expect(fingerprint({ ...proof, version: '' })).toBeUndefined();
+  expect(fingerprint({ ...proof, projectId: randomUUID() })).not.toBe(env.fingerprint);
+  expect(fingerprint({ ...proof, account: 'a:b', version: 'c' }))
+    .not.toBe(fingerprint({ ...proof, account: 'a', version: 'b:c' }));
+});
+
+for (const field of ['account', 'engine', 'version', 'configuration', 'policy', 'retarget', 'replace', 'escape'] as const) {
+  for (const phase of ['launch', 'handoff']) {
+    test(`machine snapshot blocks ${phase} on ${field} drift despite unchanged worker claims`, async () => {
+      const w = development();
+      const proof = w.proofs.get('samples')!;
+      const pending = phase === 'handoff' ? w.start() : undefined;
+      if (field === 'retarget' || field === 'escape') {
+        const target = join(field === 'escape' ? home : proof.allowedRoot, 'other');
+        mkdirSync(target);
+        unlinkSync(proof.directory);
+        symlinkSync(target, proof.directory, 'dir');
+      } else if (field === 'replace') {
+        const repo = join(proof.allowedRoot, 'repo');
+        renameSync(repo, join(proof.allowedRoot, 'old'));
+        mkdirSync(repo);
+      } else {
+        proof[field] += '-changed';
+      }
+      w.implementation.resolve('patch');
+      w.samples.resolve('samples');
+      await (pending ?? w.start());
+      expect(w.calls.map(c => c.step)).toEqual(pending ? ['implementation', 'samples'] : []);
+      expect(store.task(w.id)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', output: null });
+      expect(store.admissions.bind(w.registry.get(w.project.preparation.samples))).toBeUndefined();
+    });
+  }
+}
+
+test('a changed policy invalidates a pending verification before either check starts', async () => {
+  let calls = 0;
+  const w = workflow(async () => { calls++; return true; }, async () => { calls++; return true; });
+  await w.start();
+  const ticket = w.request();
+  w.proof.policy = 'changed';
+  expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'unavailable' });
+  expect(calls).toBe(0);
 });

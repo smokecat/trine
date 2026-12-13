@@ -134,6 +134,14 @@ disabled tools and disabled native descendants. The agent checks the same
 project, environment revision, fingerprint, run function and expiry before
 dispatch and before accepting results. Revocation takes effect at the next
 check. It cannot undo work already started. Only synthetic probes exist.
+
+The agent recomputes each role's fingerprint from the approved root, working
+directory, resolved directory identities, project, role, account identifier,
+engine version, configuration and policy. The probes supply synthetic identity
+and configuration data. The agent checks lexical and resolved containment in
+temporary directories. Raw observations stay in memory on the machine. The
+agent stops dispatch when stored fingerprints no longer match. These checks
+cannot detect every filesystem identity reuse or changes between observations.
 This mechanism assumes trusted in-process code and provides no OS sandbox.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts

@@ -1044,10 +1044,10 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
   const samples = task.samples && registry.get(task.samples);
   const team: Team | undefined = implementation && samples && executor
     ? { implementation, samples, integration: executor } : undefined;
-  const bind = (fingerprint: string, worker?: IsolatedExecutor) =>
-    ({ fingerprint, worker, grant: admissions.bind(worker) });
-  const roles = [bind(task.fingerprint, executor)];
-  if (team) roles.push(bind(task.implementation!, team.implementation), bind(task.samples!, team.samples));
+  const bind = (role: Step, fingerprint: string, worker?: IsolatedExecutor) =>
+    ({ role, fingerprint, worker, grant: admissions.bind(worker) });
+  const roles = [bind('integration', task.fingerprint, executor)];
+  if (team) roles.push(bind('implementation', task.implementation!, team.implementation), bind('samples', task.samples!, team.samples));
   const generation = roles.map(role => role.grant?.id).join('/');
   const validUntil = Math.min(...roles.map(role => role.grant?.expiresAt ?? 0));
 
@@ -1060,12 +1060,14 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
       const problem = inspectWorker(task, fingerprint, worker);
       if (problem) return problem;
     }
-    // Recheck machine observations after all executor-provided inspections.
-    for (const { fingerprint, worker, grant } of roles) {
-      if (registry.get(fingerprint) !== worker ||
-          !grant?.valid(task.projectId, task.environmentRevision, fingerprint)) return 'executor_unavailable';
+    // A shared root may have changed for multiple roles. Probe every grant
+    // so that restoring the root cannot revive any observed stale admission.
+    let available = true;
+    for (const { role, fingerprint, worker, grant } of roles) {
+      if (!grant?.valid(task.projectId, task.environmentRevision, role, fingerprint) ||
+          registry.get(fingerprint) !== worker) available = false;
     }
-    return null;
+    return available ? null : 'executor_unavailable';
   }
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
