@@ -227,6 +227,17 @@ without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.
 Reopening the store moves the task to waiting. Prior verdicts remain historical. Retrying requires
 an explicit command.
+Fresh test stores can opt into schema 16 by supplying a separate,
+machine-specific witness with durable compare-and-swap semantics. Default
+stores stay on schema 15. Existing stores cannot opt in retroactively.
+Opening a witnessed store checks the ordered command receipts against the
+independent checkpoint and fences older writers. Each new command and
+execution claim advances the witness before local commit. An uncertain
+advance blocks further claims. Keep both sides for manual reconciliation.
+Never reset the witness from a backup of the agent. This experiment cannot
+detect coordinated rollback, prove relay completeness or certify external
+effects. No production witness is configured.
+
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,
 history isolation, tool restrictions and child process policy for that exact

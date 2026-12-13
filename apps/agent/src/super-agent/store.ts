@@ -1,3 +1,4 @@
+import { Continuity, type Witness } from './continuity.ts';
 import { snapshot, type Delivery } from './delivery.ts';
 import { Admissions } from './admission.ts';
 import { amount, CallCharge, type CallBudget } from './metering.ts';
@@ -70,6 +71,7 @@ const schema = `
 /** 单机单写者。仅在获得 agent 实例锁后打开，禁止与普通会话共用库。 */
 export class SuperStore {
   readonly #db: Database;
+  #continuity?: Continuity;
 
   readonly #checks: ReadonlyMap<string, Checks & { instance: string }>;
 
@@ -79,7 +81,7 @@ export class SuperStore {
 
   constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
     private readonly policies: ReadonlyMap<string, Policy> = new Map(),
-    private readonly schedule: Schedule = scheduleAlarm) {
+    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness) {
     this.admissions = new Admissions(now);
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
@@ -97,7 +99,9 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 15 || version < 0) throw Error('Unsupported Super Agent database');
+        const witnessed = !!db.query("SELECT 1 FROM sqlite_schema WHERE name='continuity'").get();
+        if (version > 16 || version < 0 || (version === 16) !== witnessed ||
+            (version !== 0 && witnessed !== !!witness)) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -223,6 +227,7 @@ export class SuperStore {
           ALTER TABLE task_history ADD COLUMN binding TEXT;
           PRAGMA user_version=15;
         `);
+        if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
         this.#suspend('interrupted');
@@ -379,6 +384,7 @@ export class SuperStore {
     const { commandId, expiresAt, action } = command;
     const db = this.#db;
     const result = db.transaction((): Result => {
+      this.#continuity?.check();
       const prior = db.query<{ digest: string; id: string; cursor: number }, [string, string]>(
         'SELECT digest, objectId AS id, cursor FROM commands JOIN events USING(cursor) WHERE device=? AND commandId=?',
       ).get(device, commandId);
@@ -572,6 +578,7 @@ export class SuperStore {
         }
       }
       db.run('INSERT INTO commands VALUES (?,?,?,?)', [device, commandId, digest, cursor]);
+      this.#continuity?.advance(['command', device, commandId, digest, cursor, id]);
       return { ok: true, id, cursor };
     }).immediate();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
@@ -657,6 +664,7 @@ export class SuperStore {
   #guard(task: Task, { group = [], planning = false, slots = group.length || Number(planning) }: {
     group?: CallCharge[]; planning?: boolean; slots?: number;
   } = {}): Task['reason'] {
+    this.#continuity?.check();
     const binding = this.#binding(task.id);
     if (!binding) return null;
     if (binding.deadline !== null && this.now() >= binding.deadline) return 'deadline_exceeded';
@@ -1093,7 +1101,8 @@ export class SuperStore {
       }
       const attemptId = randomUUID();
       this.#db.run("UPDATE tasks SET status='running', attemptId=? WHERE id=?", [attemptId, id]);
-      this.#record('task.running', id);
+      const cursor = this.#record('task.running', id);
+      this.#continuity?.advance(['claim', id, attemptId, cursor]);
       return { attemptId, goal: task.goal };
     }).immediate();
   }
