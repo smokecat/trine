@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import type { ExportQuota } from './export-inventory.ts';
 import { snapshot } from './delivery.ts';
 import type { Repository } from './repository.ts';
 import { fingerprint } from './environment.ts';
@@ -321,12 +322,14 @@ test('catalog drift between insertion and claim prevents launch', () => {
 });
 
 function workflow(review: Checks['review'] = async (_input: import('./checks.ts').Candidate) => true,
-                  tests: Checks['tests'] = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery'], archive?: Checks['archive']) {
+                  tests: Checks['tests'] = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery'], archive?: Checks['archive'],
+                  quota?: ExportQuota) {
   store.close();
   const checks = new Map([[env.fingerprint, { review, tests, delivery, archive }]]);
   const worker = fake(async () => 'candidate');
-  const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); admit(worker); };
-  store = new SuperStore(home, () => now, checks);
+  const open = () => new SuperStore(home, () => now, checks, undefined, undefined, undefined, quota);
+  const reopen = () => { store.close(); store = open(); admit(worker); };
+  store = open();
   const { id } = setup();
   const proof = admit(worker);
   const registry = new Map([[env.fingerprint, worker]]);
@@ -2471,6 +2474,7 @@ linuxExportTest('generated Git exports remain separate on retry and reject a cha
   expect(w.view().status).toBe('verifying');
   const next = root(store.task(w.id)!.attemptId!);
   expect(next).not.toBe(first);
+  expect(store.exportInventory()).toMatchObject({ attempts: 2, matched: 2, unmatched: 0 });
   expect(readFileSync(file, 'utf8')).toBe('changed');
   expect(readFileSync(join(next, 'candidate', 'src', 'item'), 'utf8')).toBe('new');
   expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
@@ -2621,4 +2625,130 @@ linuxExportTest('program drift revokes the pending approval even if restored', a
   expect(w.view().status).toBe('waiting');
   expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
   expect(db.query('SELECT * FROM verdicts').all()).toEqual([]);
+});
+
+const exactQuota = { maxAttempts: 1, maxFiles: 2, maxBytes: 6 };
+
+linuxExportTest('export inventory includes unmatched partial trees without opening unrelated directories', () => {
+  const dir = join(home, 'super-agent');
+  const partial = join(dir, 'export-' + randomUUID());
+  mkdirSync(partial, { mode: 0o700 });
+  mkdirSync(join(partial, 'base'));
+  writeFileSync(join(partial, 'base', 'pending'), 'test');
+  symlinkSync(partial, join(dir, 'external'));
+  expect(store.exportInventory()).toEqual({ attempts: 1, matched: 0, unmatched: 1, entries: 3, files: 1, bytes: 4 });
+  changeEvidence('PRAGMA user_version=14');
+  expect(() => store.exportInventory()).toThrow('inventory unavailable');
+});
+
+for (const problem of ['name', 'private', 'symlink', 'hardlink', 'depth', 'budget']) {
+  linuxExportTest('unsafe inventory blocks new exports without touching existing data: ' + problem, async () => {
+    const { request, root } = generatedFixture();
+    const w = workflow(undefined, undefined, () => request, undefined, { maxAttempts: 10, maxFiles: 100, maxBytes: 100 });
+    const path = root(problem === 'name' ? 'bad' : randomUUID());
+    mkdirSync(path, { mode: 0o700 });
+    const keep = join(path, 'keep');
+    writeFileSync(keep, 'saved');
+    if (problem === 'private') chmodSync(path, 0o755);
+    if (problem === 'symlink') symlinkSync(keep, join(path, 'link'));
+    if (problem === 'hardlink') linkSync(keep, join(path, 'link'));
+    if (problem === 'depth') mkdirSync(join(path, 'dir/'.repeat(14)), { recursive: true });
+    if (problem === 'budget') for (let i = 0; i < 129; i++) writeFileSync(join(home, 'super-agent', 'extra' + i), '');
+    expect(() => store.exportInventory()).toThrow('inventory unavailable');
+    await w.start();
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+    expect(existsSync(root(store.task(w.id)!.attemptId!))).toBe(false);
+    expect(readFileSync(keep, 'utf8')).toBe('saved');
+  });
+}
+
+for (const key of ['maxFiles', 'maxBytes', 'maxAttempts'] as const) {
+  linuxExportTest('export quota counts each copy, including identical blobs: ' + key, async () => {
+    const { request, root, live, amend } = generatedFixture();
+    writeFileSync(live, 'old');
+    amend();
+    const quota = { ...exactQuota, [key]: exactQuota[key] - 1 };
+    const w = workflow(undefined, undefined, () => request, undefined, quota);
+    quota[key]++;
+    await w.start();
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+    expect(existsSync(root(store.task(w.id)!.attemptId!))).toBe(false);
+    w.reopen();
+    expect(w.send(command({ type: 'task.retry', ...w.target() })).ok).toBe(true);
+    await Bun.sleep(0);
+    expect(w.view().status).toBe('verifying');
+    expect(store.exportInventory()).toEqual({ attempts: 1, matched: 1, unmatched: 0, files: 2, bytes: 6, entries: 6 });
+  });
+}
+
+linuxExportTest('export quota spans tasks and preserves delivered evidence when lowered', async () => {
+  const { request, root } = generatedFixture();
+  const quota = { ...exactQuota };
+  const w = workflow(undefined, undefined, () => request, undefined, quota);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  quota.maxBytes = 0;
+  w.reopen();
+  expect(w.view().status).toBe('delivered');
+  quota.maxBytes = 6;
+  w.reopen();
+  const next = accepted(command({ type: 'task.create', expectedRevision: 1, conversationId: accepted(topic()),
+    projectId: env.projectId, environmentRevision: 1, goal: 'Next' }));
+  await execute(next, w.worker);
+  expect(store.task(next)?.reason).toBe('execution_failed');
+  expect(existsSync(root(store.task(next)!.attemptId!))).toBe(false);
+  expect(w.view().status).toBe('delivered');
+});
+
+linuxExportTest('unmatched empty directories consume attempts even without a candidate', async () => {
+  const { request, root } = generatedFixture();
+  const w = workflow(undefined, undefined, () => request, undefined, exactQuota);
+  const path = root(randomUUID());
+  mkdirSync(path, { mode: 0o700 });
+  await w.start();
+  expect(w.view().reason).toBe('execution_failed');
+  expect(store.exportInventory()).toMatchObject({ attempts: 1, unmatched: 1, files: 0 });
+  expect(existsSync(path)).toBe(true);
+});
+
+for (const cut of ['root', 'base', 'candidate', 'before-commit', 'after-commit']) {
+  linuxExportTest('recover export inventory after process exit at ' + cut, () => {
+    const { request } = generatedFixture();
+    accepted(enable());
+    const conversationId = accepted(topic());
+    store.close();
+    const child = Bun.spawnSync([process.execPath, join(import.meta.dir, 'export-crash.fixture.ts')], {
+      stdin: Buffer.from(JSON.stringify({ home, cut, request, env, conversationId })),
+      env: { PATH: process.env.PATH, HOME: home }, timeout: 5000,
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(73);
+    const checks = { delivery: () => request, review: async () => true, tests: async () => true };
+    store = new SuperStore(home, () => now, new Map([[env.fingerprint, checks]]));
+    const committed = cut === 'after-commit';
+    const files = cut === 'root' ? 0 : cut === 'base' ? 1 : 2;
+    expect(store.exportInventory()).toEqual({ attempts: 1, matched: +committed, unmatched: +!committed,
+      entries: [1, 3, 6][files]!, files, bytes: files * 3 });
+    const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+    try {
+      expect(db.query<{ status: string; reason: string | null }, []>('SELECT status, reason FROM tasks').all()).toEqual([
+        committed ? { status: 'verifying', reason: null } : { status: 'waiting', reason: 'interrupted' },
+      ]);
+    } finally { db.close(); }
+  });
+}
+
+test('export quota rejects invalid machine limits before opening storage', () => {
+  for (const maxBytes of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(() => new SuperStore(home, () => now, undefined, undefined, undefined, undefined,
+      { ...exactQuota, maxBytes })).toThrow('Invalid export quota');
+  }
+});
+
+linuxExportTest('zero export quota leaves supplied Git evidence outside the inventory', async () => {
+  const { source } = gitFixture();
+  const w = workflow(undefined, undefined, () => source, undefined, { maxFiles: 0, maxAttempts: 0, maxBytes: 0 });
+  await w.start();
+  expect(w.view().status).toBe('verifying');
+  expect(store.exportInventory()).toMatchObject({ attempts: 0, files: 0, bytes: 0 });
 });

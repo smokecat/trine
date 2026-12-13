@@ -1,7 +1,7 @@
 import { verifyGit, type GitSource } from './git-delivery.ts';
 import { verifyCommits, type CommitPair } from './git-proof.ts';
 import { createHash } from 'node:crypto';
-import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
+import { type BigIntStats, closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
 // Supplied by trusted machine setup for one attempt. Both trees are private
@@ -39,17 +39,15 @@ function requireValid(ok: boolean) {
 
 // Bound synchronous work in the store. Walk relative to pinned directory
 // descriptors and never open a symlink, device, FIFO or multiply linked file.
-function capture(root: string, checkout = false) {
+export function walkTree(root: string, depthLimit: number, entryLimit: number,
+  skipRoot: (part: string) => boolean,
+  inspect: (name: string, depth: number, stat: BigIntStats, fd: number) => void) {
   requireValid(process.platform === 'linux' && resolve(root) === root && root !== '/' &&
     realpathSync.native(root) === root);
-  const files: FileImage[] = [];
-  // Keep local filesystem identities out of both callbacks. Include directories
-  // so replacing an empty subtree cannot preserve an outstanding approval.
-  const identities: string[] = [];
-  let remaining = 1024 * 1024;
+  let entries = 0;
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   function visit(path: string, name: string, depth: number) {
-    requireValid(depth <= 12 && identities.length < 256);
+    requireValid(depth <= depthLimit && ++entries <= entryLimit);
     const prior = lstatSync(path, { bigint: true });
     const directory = prior.isDirectory();
     requireValid(depth === 0 ? directory : directory || (prior.isFile() && prior.nlink === 1n));
@@ -58,34 +56,18 @@ function capture(root: string, checkout = false) {
       const stat = fstatSync(fd, { bigint: true });
       requireValid(stat.dev === prior.dev && stat.ino === prior.ino && stat.ctimeNs === prior.ctimeNs);
       requireValid(stat.ino !== 0n && (directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n));
-      identities.push(JSON.stringify([name, stat.dev.toString(), stat.ino.toString(),
-        stat.birthtimeNs.toString(), stat.ctimeNs.toString(), stat.mtimeNs.toString()]));
+      inspect(name, depth, stat, fd);
       if (directory) {
         const pinned = '/proc/self/fd/' + fd;
         const dir = opendirSync(pinned);
         try {
           for (let entry; (entry = dir.readSync());) {
             const part = entry.name;
-            if (checkout && depth === 0 && part === '.git') continue;
+            if (depth === 0 && skipRoot(part)) continue;
             requireValid(!/[\x00-\x1f\x7f\\\ufffd]/.test(part) && part.toLowerCase() !== '.git');
             visit(join(pinned, part), name ? name + '/' + part : part, depth + 1);
           }
         } finally { dir.closeSync(); }
-      } else {
-        const size = Number(stat.size);
-        requireValid(size <= remaining);
-        remaining -= size;
-        const bytes = Buffer.alloc(size + 1);
-        let used = 0;
-        while (used < bytes.length) {
-          const n = readSync(fd, bytes, used, bytes.length - used, null);
-          if (!n) break;
-          used += n;
-        }
-        requireValid(used === size);
-        const data = bytes.subarray(0, used);
-        files.push(Object.freeze({ path: name, mode: Number(stat.mode & 0o7777n),
-          sha256: createHash('sha256').update(data).digest('hex'), base64: data.toString('base64') }));
       }
       const end = fstatSync(fd, { bigint: true });
       const current = lstatSync(path, { bigint: true });
@@ -94,6 +76,33 @@ function capture(root: string, checkout = false) {
     } finally { closeSync(fd); }
   }
   visit(root, '', 0);
+}
+
+function capture(root: string, checkout = false) {
+  const files: FileImage[] = [];
+  // Keep local filesystem identities out of both callbacks. Include directories
+  // so replacing an empty subtree cannot preserve an outstanding approval.
+  const identities: string[] = [];
+  let remaining = 1024 * 1024;
+  walkTree(root, 12, 256, part => checkout && part === '.git', (name, _, stat, fd) => {
+    identities.push(JSON.stringify([name, stat.dev.toString(), stat.ino.toString(),
+      stat.birthtimeNs.toString(), stat.ctimeNs.toString(), stat.mtimeNs.toString()]));
+    if (stat.isDirectory()) return;
+    const size = Number(stat.size);
+    requireValid(size <= remaining);
+    remaining -= size;
+    const bytes = Buffer.alloc(size + 1);
+    let used = 0;
+    while (used < bytes.length) {
+      const n = readSync(fd, bytes, used, bytes.length - used, null);
+      if (!n) break;
+      used += n;
+    }
+    requireValid(used === size);
+    const data = bytes.subarray(0, used);
+    files.push(Object.freeze({ path: name, mode: Number(stat.mode & 0o7777n),
+      sha256: createHash('sha256').update(data).digest('hex'), base64: data.toString('base64') }));
+  });
   const identity = createHash('sha256').update(JSON.stringify([root, identities.sort()])).digest('hex');
   return { identity, files: Object.freeze(files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) };
 }

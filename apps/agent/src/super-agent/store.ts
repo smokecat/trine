@@ -1,3 +1,4 @@
+import { inventory, pinQuota, type ExportQuota } from './export-inventory.ts';
 import { exportSnapshot } from './git-export.ts';
 import { Continuity, type Witness } from './continuity.ts';
 import { snapshot, type Delivery } from './delivery.ts';
@@ -73,6 +74,7 @@ const schema = `
 export class SuperStore {
   readonly #db: Database;
   #continuity?: Continuity;
+  readonly #exportQuota?: ExportQuota;
 
   readonly #checks: ReadonlyMap<string, Checks & { instance: string }>;
 
@@ -82,7 +84,8 @@ export class SuperStore {
 
   constructor(private readonly home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
     private readonly policies: ReadonlyMap<string, Policy> = new Map(),
-    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness) {
+    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness, exportQuota?: ExportQuota) {
+    if (exportQuota !== undefined) this.#exportQuota = pinQuota(exportQuota);
     this.admissions = new Admissions(now);
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
@@ -300,6 +303,21 @@ export class SuperStore {
     this.#cancelAlarm?.();
     this.#db.close();
     this.#stop();
+  }
+
+  #inventory() {
+    const version = this.#db.query('PRAGMA user_version').values()[0]?.[0];
+    if (version !== (this.#continuity ? 16 : 15)) throw Error('Unsupported Super Agent database');
+    const candidate = this.#db.query('SELECT 1 FROM candidates WHERE attemptId=?');
+    return inventory(this.home, attempt => !!candidate.get(attempt));
+  }
+
+  exportInventory() {
+    return this.#db.transaction(() => {
+      this.checkContinuity();
+      try { return this.#inventory(); }
+      catch { throw Error('Export inventory unavailable'); }
+    }).immediate();
   }
 
   checkContinuity() { this.#continuity?.check(); }
@@ -773,7 +791,8 @@ export class SuperStore {
       if (observe) {
         const source = observe(task.attemptId!);
         captured = 'generate' in source
-          ? exportSnapshot(source, task.fingerprint, this.home, task.attemptId!, onCreate)
+          ? exportSnapshot(source, task.fingerprint, this.home, task.attemptId!, onCreate,
+            onCreate && this.#exportQuota ? { quota: this.#exportQuota, scan: () => this.#inventory() } : undefined)
           : snapshot(source, task.fingerprint);
       }
     } catch {
@@ -1139,6 +1158,7 @@ export class SuperStore {
       const saved = this.#db.transaction(() => {
         const task = this.task(id);
         if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
+        this.checkContinuity();
         const evidence = !failure && validOutput(output) ? this.#evidence(task, output, cleanup => { discard = cleanup; }) : undefined;
         const reason = failure ?? (!evidence ? 'execution_failed' : null);
         // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。

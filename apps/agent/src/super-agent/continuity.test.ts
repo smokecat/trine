@@ -158,3 +158,15 @@ test('witness refusal rolls back claim before worker launch', async () => {
   expect(calls).toBe(0);
   expect(store.task(id)).toMatchObject({ status: 'queued', attemptId: null });
 });
+
+test('witness loss blocks inventory and completion even without a new command', async () => {
+  const { id, proof, env } = queued();
+  const worker = { inspect: () => env, run: async () => {
+    other.run('DELETE FROM slot');
+    return 'late';
+  } };
+  expect(store.admissions.admit(worker, () => proof)).toBe(true);
+  await expect(store.execute(id, new Map([[env.fingerprint, worker]]), () => env)).rejects.toThrow('continuity');
+  expect(() => store.exportInventory()).toThrow('continuity');
+  expect(store.task(id)?.output).toBeNull();
+});

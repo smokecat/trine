@@ -267,9 +267,22 @@ up to 2 MiB of file contents per attempt. They may contain sensitive project
 files. Checks receive only the in-memory snapshots. A retry gets a fresh
 directory. Reads and restarts never regenerate missing evidence. A failed
 write or rolled-back transaction removes only the newly created directory.
-A process crash can leave unreferenced files. There is no automatic
-retention limit or garbage collection yet. Keep this state private and
+A process crash can leave unreferenced files. Keep this state private and
 separate from any executor's accessible directories.
+
+Trusted Linux test setup can set cumulative limits on generated attempts,
+regular files and logical bytes when opening the store. By default there
+is no cumulative limit. With limits configured, each new export requires
+a bounded metadata scan under the store write lock. Unsafe or excessive
+trees and over-budget additions block creation. Both copies count even
+when their contents match. Logical bytes exclude filesystem overhead and
+cannot guarantee free space. Existing evidence remains readable under
+lower limits. Supplied snapshots and Git worktrees stay outside the reserved
+`export-` namespace. The machine-only inventory counts incomplete and
+unmatched directories too. An attempt ID match alone cannot establish
+origin or integrity. The schema 16 witness does not cover candidate rows.
+There is no automatic cleanup or inference that an unmatched tree is safe
+to delete.
 
 Test setups can require a separate signed check archive. Machine setup
 pins a distinct Ed25519 public key, method version, ordered list of required
