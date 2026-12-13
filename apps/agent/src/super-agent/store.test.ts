@@ -7,7 +7,7 @@ import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
@@ -2363,6 +2363,117 @@ linuxExportTest('SHA-256 worktrees require local loose blobs even with matching 
   expect(oid.length).toBe(64);
   unlinkSync(join(mainRoot, '.git', 'objects', oid.slice(0, 2), oid.slice(2)));
   expect(capture).toThrow();
+});
+
+function generatedFixture(format = 'sha1') {
+  const { source, git, live } = gitFixture(format);
+  const { base, candidate, ...metadata } = source;
+  // Machine-generated exports must not depend on the supplied fixture trees.
+  rmSync(base, { recursive: true });
+  rmSync(candidate, { recursive: true });
+  const request = { ...metadata, generate: true as const };
+  const root = (attempt: string) => join(home, 'super-agent', 'export-' + attempt);
+  const amend = () => {
+    git(source.git.directory, 'add', '-A');
+    git(source.git.directory, 'commit', '--amend', '-qm', 'candidate');
+    request.candidateCommit = git(source.git.directory, 'rev-parse', 'HEAD');
+  };
+  return { request, root, live, amend };
+}
+
+linuxExportTest('generated Git exports freeze binary additions, removals and executable modes across restart', async () => {
+  const { request, root, live, amend } = generatedFixture('sha256');
+  const data = Buffer.from([0, 255, 32, 10]);
+  writeFileSync(live, data);
+  writeFileSync(join(request.git.directory, '说明'), 'notes');
+  amend();
+  const seen: unknown[] = [];
+  const check: Checks['review'] = async c => {
+    seen.push(c.delivery);
+    return c.delivery?.before[0]?.path === 'removed' && c.delivery.after.length === 2 &&
+      c.delivery.after[0]?.base64 === data.toString('base64') && c.delivery.after[0].mode === 0o755;
+  };
+  const w = workflow(check, async c => check(c), () => request);
+  await w.start();
+  const path = root(store.task(w.id)!.attemptId!);
+  const file = join(path, 'candidate', 'src', 'item');
+  expect(statSync(path).mode & 0o777).toBe(0o700);
+  expect(statSync(file).ino).not.toBe(statSync(live).ino);
+  expect(readFileSync(file)).toEqual(data);
+  expect(readFileSync(join(path, 'base', 'removed'), 'utf8')).toBe('old');
+  expect(existsSync(join(path, 'candidate', 'removed'))).toBe(false);
+  expect(statSync(join(path, 'candidate', '说明')).mode & 0o777).toBe(0o644);
+  const identity = statSync(file).ino;
+  w.reopen();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  w.reopen();
+  expect(w.view().status).toBe('delivered');
+  expect(seen).toHaveLength(2);
+  expect(seen[0]).toBe(seen[1]);
+  expect(statSync(file).ino).toBe(identity);
+  unlinkSync(file);
+  expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+  expect(existsSync(file)).toBe(false);
+});
+
+linuxExportTest('generated Git exports never overwrite or remove a pre-existing attempt', async () => {
+  const { request, root } = generatedFixture();
+  let path = '';
+  const w = workflow(undefined, undefined, attempt => {
+    path = root(attempt);
+    mkdirSync(path);
+    writeFileSync(join(path, 'keep'), 'existing');
+    return request;
+  });
+  await w.start();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+  expect(readFileSync(join(path, 'keep'), 'utf8')).toBe('existing');
+});
+
+for (const problem of ['size', 'name', 'symlink', 'method', 'rollback', 'ignored']) {
+  linuxExportTest('generated Git exports leave no new directory on failure: ' + problem, async () => {
+    const { request, root, live, amend } = generatedFixture();
+    if (problem === 'size') writeFileSync(live, Buffer.alloc(1024 * 1024 + 1));
+    if (problem === 'name') renameSync(live, live + '\\invalid');
+    if (problem === 'symlink') symlinkSync('item', live + '-link');
+    if (problem === 'method') request.testsVersion = '';
+    if (['size', 'name', 'symlink'].includes(problem)) amend();
+    let path = '';
+    const w = workflow(undefined, undefined, id => { path = root(id); return request; });
+    if (problem === 'rollback' || problem === 'ignored') {
+      const action = problem === 'rollback' ? "ABORT,'fixture'" : 'IGNORE';
+      changeEvidence('CREATE TRIGGER abort_candidate BEFORE INSERT ON candidates BEGIN SELECT RAISE(' + action + '); END');
+      await expect(w.start()).rejects.toThrow();
+    } else {
+      await w.start();
+      expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+    }
+    expect(path).not.toBe('');
+    expect(existsSync(path)).toBe(false);
+  });
+}
+
+linuxExportTest('generated Git exports remain separate on retry and reject a changed approval', async () => {
+  const { request, root } = generatedFixture();
+  const w = workflow(undefined, undefined, () => request);
+  await w.start();
+  const first = root(store.task(w.id)!.attemptId!);
+  const ticket = w.request();
+  const file = join(first, 'candidate', 'src', 'item');
+  writeFileSync(file, 'changed');
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+  expect(w.send(command({ type: 'task.retry', ...w.target() })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view().status).toBe('verifying');
+  const next = root(store.task(w.id)!.attemptId!);
+  expect(next).not.toBe(first);
+  expect(readFileSync(file, 'utf8')).toBe('changed');
+  expect(readFileSync(join(next, 'candidate', 'src', 'item'), 'utf8')).toBe('new');
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
 });
 
 test.skipIf(process.env.TRINE_TEST_CGROUP !== '1')('closing a store during an isolated turn retains the reservation', async () => {

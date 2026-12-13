@@ -98,6 +98,10 @@ function capture(root: string, checkout = false) {
   return { identity, files: Object.freeze(files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) };
 }
 
+export function checkoutFiles(path: string) {
+  return capture(path, true).files;
+}
+
 export function snapshot(source: DeliverySource, expected?: string) {
   const { base, candidate, baseCommit, candidateCommit, reviewVersion, testsVersion } = source;
   requireValid([baseCommit, candidateCommit].every(s => typeof s === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s)) &&
@@ -112,7 +116,7 @@ export function snapshot(source: DeliverySource, expected?: string) {
   const identities = [before.identity, after.identity];
   if (source.git !== undefined) {
     if (!expected || source.commits !== undefined) throw Error('Invalid Git source');
-    const binding = verifyGit(source.git, expected, delivery, [base, candidate], path => capture(path, true).files);
+    const { binding } = verifyGit(source.git, expected, delivery, [base, candidate], checkoutFiles);
     identities.push('git-v1', binding);
   } else if (source.commits !== undefined) {
     verifyCommits(delivery, source.commits);
