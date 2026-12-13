@@ -27,6 +27,7 @@ import {
 import type { AuthService } from '../auth/index.ts';
 import type { ServerConfig } from '../config.ts';
 import type { PushDispatcher } from '../push/index.ts';
+import { SocketWriter } from './writer.ts';
 import { NO_SENDER, ParkedQueue } from '../store/parked.ts';
 import { NO_RECIPIENT, type FrameDir, type ParkedRow, type Store } from '../store/index.ts';
 import type {
@@ -87,6 +88,7 @@ export interface HubDeps<T extends Sendable = Sendable> {
   auth?: AuthService;
   push?: PushDispatcher;
   now?: () => number;
+  drainTimeoutMs?: number;
   log?: (line: string) => void;
 }
 
@@ -146,6 +148,7 @@ export class RelayHub<T extends Sendable = Sendable> {
   }
 
   handleFrame(conn: Conn<T>, frame: TransportFrame): HandleOutcome {
+    if (this.writers.get(conn.ws)?.closed) return { kind: 'ignored', reason: 'closed' };
     switch (frame.type) {
       case 'hello':
         // 握手在连接建立时已完成，重复的 hello 无意义但也无害
@@ -314,7 +317,9 @@ export class RelayHub<T extends Sendable = Sendable> {
     now: number,
   ): HandleOutcome {
     const agent = this.deps.registry.agent(frame.machineId);
-    if (agent && this.send(agent, encodeTransportFrame(frame))) {
+    // 背压期间会话帧先持久排队，断线时仍能找回。机器级帧只进内存。
+    const defer = agent && this.writer(agent.ws).paused && frame.sessionId !== undefined;
+    if (agent && !defer && this.send(agent, encodeTransportFrame(frame))) {
       return { kind: 'relayed', dir: 'c2a', targets: 1 };
     }
 
@@ -354,6 +359,7 @@ export class RelayHub<T extends Sendable = Sendable> {
       }),
     );
     this.broadcastParkedCount(frame.machineId, now);
+    if (defer && agent) this.sendParked(agent, result.row, encodeTransportFrame(frame));
     return { kind: 'parked', seq: frame.seq };
   }
 
@@ -433,6 +439,7 @@ export class RelayHub<T extends Sendable = Sendable> {
       this.now(),
     );
 
+    if (connectionLost) return { kind: 'resent', count: sent };
     // 补发结束标记：必须在补发帧**之后**、任何后续帧之前发出。
     //
     // 连接是同一条，补发进行期间 agent 新产生的 live 帧也在往这里发，且
@@ -479,6 +486,7 @@ export class RelayHub<T extends Sendable = Sendable> {
   ): { sent: number; cursor: number; connectionLost: boolean } {
     let sent = 0;
     let cursor = frame.sinceSeq;
+    let lastSent = cursor;
     for (;;) {
       const batch = this.deps.store.framesSince(
         frame.machineId,
@@ -490,9 +498,17 @@ export class RelayHub<T extends Sendable = Sendable> {
         // framesSince 的 undefined 表示「不过滤」，这里要的是精确的那一条
         peer ?? NO_RECIPIENT,
       );
-      if (batch.length === 0) return { sent, cursor, connectionLost: false };
+      if (batch.length === 0) return { sent, cursor: lastSent, connectionLost: false };
 
       for (const stored of batch) {
+        // pending 由 sendParked 负责，不能让同步副本绕过 drain 前的撤回或过期。
+        if (dir === 'c2a' && stored.sessionId !== undefined) {
+          const row = this.parked.get(stored.machineId, stored.sessionId, stored.seq, peer);
+          if (row && row.state !== 'delivered') {
+            cursor = stored.seq;
+            continue;
+          }
+        }
         const ok = this.send(
           conn,
           encodeTransportFrame({
@@ -514,9 +530,9 @@ export class RelayHub<T extends Sendable = Sendable> {
           }),
         );
         // 连接断了，后面的发出去也是白发
-        if (!ok) return { sent, cursor, connectionLost: true };
+        if (!ok) return { sent, cursor: lastSent, connectionLost: true };
         sent++;
-        cursor = stored.seq;
+        lastSent = cursor = stored.seq;
       }
     }
   }
@@ -848,8 +864,9 @@ export class RelayHub<T extends Sendable = Sendable> {
         }
         continue;
       }
-      const ok = this.send(
+      const ok = this.sendParked(
         conn,
+        row,
         encodeTransportFrame({
           type: 'relay',
           machineId: stored.machineId,
@@ -860,14 +877,12 @@ export class RelayHub<T extends Sendable = Sendable> {
           nonce: stored.nonce,
           ciphertext: stored.ciphertext,
         }),
+        () => delivered++,
       );
       // 发送失败即停，**有意为之**：连接刚断，后面的帧发出去也是白发。
       // 剩下的保持 pending，等 agent 下次上线再整批投递——排队帧的价值
       // 就在于「等得起」，这里不该为了跑完循环而把它们标成已投递。
       if (!ok) break;
-      // 终态防覆盖：只有仍是 pending 才会真的转 delivered
-      if (this.parked.markDelivered(row.machineId, row.sessionId, row.seq, now, row.senderId))
-        delivered++;
     }
     if (delivered > 0) this.broadcastParkedCount(machineId, now);
     return { delivered };
@@ -1043,11 +1058,45 @@ export class RelayHub<T extends Sendable = Sendable> {
 
   /** 同上，但只要一个 socket——pair.* 要发给不在注册表里的 pairing 连接 */
   private sendTo(ws: T, payload: string): boolean {
-    try {
-      ws.send(payload);
-      return true;
-    } catch {
-      return false;
+    return this.writer(ws).send({ payload });
+  }
+
+  private sendParked(conn: Conn<T>, row: ParkedRow, payload: string, immediate?: () => void): boolean {
+    const deferred = this.writer(conn.ws).paused;
+    const { machineId, sessionId, seq, senderId, expiresAt } = row;
+    return this.writer(conn.ws).send({
+      payload,
+      eligible: () => expiresAt > this.now() &&
+        this.parked.get(machineId, sessionId, seq, senderId)?.state === 'pending',
+      accepted: () => {
+        const now = this.now();
+        if (!this.parked.markDelivered(machineId, sessionId, seq, now, senderId)) return;
+        if (deferred) this.broadcastParkedCount(machineId, now);
+        else immediate?.();
+      },
+    });
+  }
+
+  private readonly writers = new WeakMap<T, SocketWriter>();
+
+  private writer(ws: T): SocketWriter {
+    let writer = this.writers.get(ws);
+    if (!writer) {
+      writer = new SocketWriter(ws, this.deps.drainTimeoutMs);
+      this.writers.set(ws, writer);
     }
+    return writer;
+  }
+
+  onDrain(ws: T): void {
+    if (!this.deps.registry.get(ws) && !this.pairingConns().some((peer) => peer.ws === ws)) {
+      this.onClose(ws);
+      return;
+    }
+    this.writers.get(ws)?.drain();
+  }
+
+  onClose(ws: T): void {
+    this.writer(ws).stop();
   }
 }

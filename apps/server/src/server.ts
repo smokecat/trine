@@ -321,7 +321,12 @@ export async function startServer(
         if (ws.data.pairing) ws.data.pairing.lastSeenAt = Date.now();
       },
 
+      drain(ws: WS) {
+        hub.onDrain(ws);
+      },
+
       close(ws: WS) {
+        hub.onClose(ws);
         if (ws.data.pairing) {
           hub.removePairingConn(ws.data.pairing);
           ws.data.pairing = null;
@@ -539,6 +544,7 @@ function handleHello(
     const replaced = deps.registry.addAgent(conn);
     if (replaced) {
       replaced.ws.data.conn = null;
+      deps.hub.onClose(replaced.ws);
       closeQuietly(replaced.ws, CLOSE.REPLACED, 'replaced by new connection');
     }
     deps.hub.onAgentOnline(conn);
