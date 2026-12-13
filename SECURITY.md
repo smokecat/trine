@@ -428,3 +428,7 @@ Do not publish logs, QR payloads or real transcripts in bug reports.
 
 The tests and CI are useful checks, not an independent security audit or a claim
 that this project is suitable for high-assurance environments.
+
+### Local session commands
+
+`TRINE_SESSION_CONTROL=on` lets processes with access to the agent's local control socket create sessions and submit prompts. This includes tools invoked by a model under the same OS account. Prompts can trigger paid calls and tool execution with the target session's permissions. The full-access flag confirms intent but cannot authenticate a human. Leave this option disabled (the default) if those processes are untrusted. The CLI badge identifies the submission path only.

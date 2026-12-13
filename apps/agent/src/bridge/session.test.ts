@@ -2471,3 +2471,14 @@ describe('ClaudeSession · 恢复成本', () => {
     await session.close();
   });
 });
+
+test('CLI 消息的转录 uuid 与回显一致', async () => {
+  const { session, events, calls } = makeSession([[resultMessage()]]);
+  const cliId = crypto.randomUUID();
+  session.send(cliId, 'test', { content: 'test', attachments: [], cliId });
+  await waitFor(() => events.some(e => e.type === 'run.done'));
+  expect(events.find(e => e.type === 'user.message')).toMatchObject({ origin: 'cli', uuid: cliId });
+  expect(calls[0]?.userMessages[0]?.uuid).toBe(cliId);
+  expect(calls[0]?.userMessages[0]?.origin).toEqual({ kind: 'unclassified' });
+  await session.close();
+});

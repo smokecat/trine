@@ -1,3 +1,4 @@
+import { CliOrigins } from '../control/origins.ts';
 /**
  * 入站路由：路由表每一行、resolveSession 三级来源、并发去重、命令链串行、
  * 未知会话 / 满额 → 机器级 fatal、setCwd 忙时拒绝。
@@ -262,6 +263,7 @@ async function makeHarness(options: {
   records?: SessionRecordsStore;
   codexEngine?: RouterCodexEngine;
   missingExternalFactory?: boolean;
+  sessionControl?: boolean;
   /** 原始转录的来源信息；省略 = 不注入（注入了假转录时 router 不读真文件） */
   readTranscriptOriginsFn?: RouterDeps['readTranscriptOriginsFn'];
 } = {}) {
@@ -318,6 +320,8 @@ async function makeHarness(options: {
   const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
   const renames: string[] = [];
   router = new Router({
+    cliOrigins: new CliOrigins(dir),
+    sessionControl: options.sessionControl === true,
     ...(options.superAgent ? { superAgent: options.superAgent } : {}),
     ...(options.codexEngine === undefined ? {} : { codexEngine: options.codexEngine }),
     manager,
@@ -3323,5 +3327,40 @@ describe('Router · Super Agent', () => {
     } finally {
       store.close();
     }
+  });
+});
+
+describe('CLI 来源', () => {
+  const send = { op: 'session.send', text: 'same', sessionId: 'old', allowBypass: false } as const;
+  test('默认禁用，开启后恢复历史会话，重启后按 uuid 标注，不推断同文消息', async () => {
+    const disabled = await makeHarness();
+    await expect(disabled.router.cliSession(send)).rejects.toThrow('TRINE_SESSION_CONTROL');
+    const h = await makeHarness({ sessionControl: true, listed: [listed('old', dir)] });
+    const receipt = await h.router.cliSession(send);
+    expect(h.created[0]?.args.resume).toBe(true);
+    expect(receipt.clientMsgId).toBe(h.created[0]?.sent[0]?.prepared?.cliId!);
+    const line = (id: string) => tline('user', id, { role: 'user', content: send.text }, 0);
+    const reboot = await makeHarness({ transcripts: { old: [line(receipt.clientMsgId), line('web')] } });
+    await reboot.router.handle({ type: 'session.history.request', ...c2a('old'), reqId: 'history' }, phone);
+    const response = reboot.byType('session.history.response')[0];
+    if (response?.type !== 'session.history.response') throw new Error('missing history');
+    expect(response.items.filter(item => item.kind === 'user').map(item => item.origin)).toEqual(['cli', undefined]);
+  });
+  test('不唤醒不支持来源标注的引擎或未授权的完全访问会话', async () => {
+    const h = await makeHarness({ sessionControl: true });
+    h.state.rememberSession('old', { ...params, engine: 'gemini' });
+    await expect(h.router.cliSession(send)).rejects.toThrow('来源');
+    h.state.rememberSession('old', { ...params, engine: 'codex', engineMode: 'full' });
+    await expect(h.router.cliSession(send)).rejects.toThrow('allow-bypass');
+    expect(h.created).toHaveLength(0);
+  });
+  test('新建和向已有完全访问会话发送均检查显式授权', async () => {
+    const h = await makeHarness({ sessionControl: true });
+    const create = { op: 'session.new', text: 'hello', permissionMode: 'bypassPermissions', engine: 'claude', allowBypass: false, cwd: dir } as const;
+    await expect(h.router.cliSession(create)).rejects.toThrow('allow-bypass');
+    expect(h.created).toHaveLength(0);
+    const { sessionId } = await h.router.cliSession({ ...create, allowBypass: true });
+    await expect(h.router.cliSession({ ...send, sessionId })).rejects.toThrow('allow-bypass');
+    expect(h.created[0]?.sent).toHaveLength(1);
   });
 });

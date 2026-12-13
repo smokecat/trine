@@ -307,6 +307,7 @@ export type SubagentInfo = z.infer<typeof SubagentInfoSchema>;
 export const HistoryItemSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('user'),
+    origin: z.literal('cli').optional(),
     id: z.string().min(1),
     text: z.string(),
     /** 附件（agent ≥ 0.11.0）；下标即 `attachment.fetch.request` 的 index */

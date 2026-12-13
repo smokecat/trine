@@ -417,3 +417,7 @@ These optional frames run on the authenticated client socket. They carry relay m
 - The encrypted push contains a short machine label, event description, recipient, route identifiers and a tag scoped to machine, session and pending/result class. Only the browser reads the cached title. Separate Bark delivery retains its existing policy.
 
 Delivery is best effort. Concurrent identical device/machine/session/hint events share one attempt, and success suppresses repeats for 30 seconds. This can coalesce distinct same-kind events within the window. A replayed approval with a new frame after that interval may notify again. HTTP 404/410 removes the matching subscription. Other failures allow the next event to try again.
+
+### 本机命令的消息来源
+
+agent 在 `user.message` 与历史 user 项中可附加 `origin: "cli"`。缺失表示来源未标注。客户端不能通过 input.send 指定此字段。历史标记按引擎、会话和 Claude uuid 或 Codex clientUserMessageId 匹配。控制命令只走本机套接字，relay 不接受 session.new 或 session.send。

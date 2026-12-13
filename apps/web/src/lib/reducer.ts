@@ -108,6 +108,7 @@ const entryBase = {
 
 export const UserEntrySchema = z.object({
   kind: z.literal('user'),
+  origin: z.literal('cli').optional(),
   /** 本地条目 = clientMsgId；其他设备发的 = messageId */
   id: z.string().min(1),
   text: z.string(),
@@ -569,6 +570,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
               status,
               messageId: event.messageId,
               text: event.text,
+              ...(event.origin && { origin: event.origin }),
               ...(event.attachments === undefined ? {} : { attachments: event.attachments }),
               ...(event.uuid === undefined ? {} : { uuid: event.uuid }),
               seq,
@@ -590,6 +592,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
             kind: 'user',
             id: event.messageId,
             text: event.text,
+            ...(event.origin && { origin: event.origin }),
             local: false,
             messageId: event.messageId,
             ...(event.attachments === undefined ? {} : { attachments: event.attachments }),
@@ -1202,6 +1205,7 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
         kind: 'user',
         id: item.id,
         text: item.text,
+        ...(item.origin && { origin: item.origin }),
         local: false,
         messageId: item.id,
         uuid: item.id,

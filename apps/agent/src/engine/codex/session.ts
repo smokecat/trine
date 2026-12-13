@@ -386,13 +386,13 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       this.#emit({ type: 'input.queued', clientMsgId });
       return { duplicate: true };
     }
-    this.#attachments.set(clientMsgId, prepared?.attachments ?? []);
+    this.#attachments.set(clientMsgId, { attachments: prepared?.attachments ?? [], cli: !!prepared?.cliId });
     if (this.#running) this.#emit({ type: 'input.queued', clientMsgId });
     else void this.#runNext();
     return { duplicate: false };
   }
 
-  readonly #attachments = new Map<string, NonNullable<PreparedInput['attachments']>>();
+  readonly #attachments = new Map<string, { attachments: PreparedInput['attachments']; cli: boolean }>();
 
   recall(clientMsgId: string): boolean {
     this.#touch();
@@ -412,13 +412,15 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     this.#turnStartedAt = this.#now();
     this.#toolCount = 0;
     this.#permissionCount = 0;
-    const attachments = this.#attachments.get(next.clientMsgId) ?? [];
+    const prepared = this.#attachments.get(next.clientMsgId);
+    const attachments = prepared?.attachments ?? [];
     // 带附件就是普通消息：压缩接口不接受输入，附件会被吞掉
     const compact = next.text.trim() === COMPACT_COMMAND && attachments.length === 0;
     if (!compact) this.#firstPrompt ??= toSingleLine(next.text);
     this.#attachments.delete(next.clientMsgId);
     this.#emit({
       type: 'user.message',
+      ...(prepared?.cli && { origin: 'cli' as const }),
       messageId: next.clientMsgId,
       clientMsgId: next.clientMsgId,
       text: next.text,

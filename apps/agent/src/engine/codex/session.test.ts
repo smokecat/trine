@@ -1396,3 +1396,17 @@ describe('CodexSession · 子 agent thread（spike S2）', () => {
     h.engine.dispose();
   });
 });
+
+test('CLI 回显跟随排队并沿用 Codex clientUserMessageId', async () => {
+  const h = harness();
+  const cliId = crypto.randomUUID();
+  try {
+    h.session.send('web', 'x');
+    await h.flush();
+    h.session.send(cliId, 'x', { content: 'x', attachments: [], cliId });
+    expect(h.of('user.message').map(e => e.origin)).toEqual([undefined]);
+    await h.finish();
+    expect(h.of('user.message')[1]).toMatchObject({ origin: 'cli', clientMsgId: cliId });
+    expect(h.callsOf('turn/start')[1]).toMatchObject({ params: { clientUserMessageId: cliId } });
+  } finally { h.engine.dispose(); }
+});

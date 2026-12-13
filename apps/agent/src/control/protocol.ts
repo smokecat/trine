@@ -14,10 +14,10 @@
  */
 import { z } from 'zod';
 
-export const CONTROL_SOCKET = 'control.sock';
+import { MAX_LINE_BYTES, sessionNew, sessionSend } from './session.ts';
 
-/** 单行上限：协议里最大的是配对 payload（几百字节），留足余量即可 */
-export const MAX_LINE_BYTES = 64 * 1024;
+export const CONTROL_SOCKET = 'control.sock';
+export { MAX_LINE_BYTES };
 
 const PeerSchema = z.object({
   clientDeviceId: z.string().min(1).max(128),
@@ -26,6 +26,7 @@ const PeerSchema = z.object({
 });
 
 export const ControlRequestSchema = z.discriminatedUnion('op', [
+  sessionNew, sessionSend,
   z.object({ op: z.literal('status') }),
   z.object({ op: z.literal('devices.list') }),
   z.object({ op: z.literal('devices.revoke'), deviceId: z.string().min(1).max(128) }),
@@ -75,6 +76,7 @@ export const ExtListItemSchema = z.object({
 export type ExtListItem = z.infer<typeof ExtListItemSchema>;
 
 export const ControlEventSchema = z.discriminatedUnion('ev', [
+  z.object({ ev: z.literal('session.accepted'), sessionId: z.string(), clientMsgId: z.string(), queued: z.boolean() }),
   z.object({
     ev: z.literal('status'),
     pid: z.number(),

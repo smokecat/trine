@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { acquireInstanceLock } from '../app/instance-lock.ts';
 import type { RestartNotice, RestartOutcome } from '../app/restart.ts';
-import { agentPaths } from '../app/config.ts';
+import { agentPaths, parseSubcommand } from '../app/config.ts';
 import type { PairingSession, PeerIdentity } from '../net/pairing.ts';
 import { RecipientBookStore } from '../net/recipients.ts';
 import { ScriptIO } from '../testing/script-io.ts';
@@ -420,5 +420,39 @@ describe('agent 没在运行', () => {
     } finally {
       lock.release();
     }
+  });
+});
+
+describe('本地会话命令', () => {
+  test('默认权限、文件大小、保留缩进和显式授权', () => {
+    const parse = (...args: string[]) => parseSubcommand(['session', ...args], {})!.command;
+    const path = join(home, 'input');
+    writeFileSync(path, '  hello\n');
+    expect(parse('new', '--cwd', home, '--text-file', path)).toMatchObject({
+      name: 'session', request: { op: 'session.new', text: '  hello', permissionMode: 'default', allowBypass: false },
+    });
+    writeFileSync(path, ' '.repeat(32769));
+    expect(() => parse('send', '--id', 's', '--text-file', path)).toThrow('32 KiB');
+    expect(() => parse('send', '--id', 's', '--text', 'hello', '--text-file', path)).toThrow();
+    const args = ['new', '--cwd', home, '--permission-mode', 'bypassPermissions', '--prompt', 'test'];
+    expect(() => parse(...args)).toThrow('--allow-bypass-permissions');
+    expect(parse(...args, '--allow-bypass-permissions')).toMatchObject({ request: { allowBypass: true } });
+  });
+
+  test('agent 离线提示，socket 服务端单独验证授权', async () => {
+    const request = { op: 'session.new', cwd: home, text: 'hello', permissionMode: 'bypassPermissions', engine: 'claude', allowBypass: false } as const;
+    const io = new ScriptIO([]);
+    expect(await run({ name: 'session', request }, io)).toBe(1);
+    expect(io.output).toContain('没有在运行');
+    const calls: string[] = [];
+    await startServer(Object.assign(new FakeHost(), { session: async () => {
+      calls.push('new');
+      return { sessionId: 'new', clientMsgId: 'id', queued: false };
+    }}));
+    expect(await run({ name: 'session', request }, io)).toBe(1);
+    expect(calls).toHaveLength(0);
+    expect(await run({ name: 'session', request: { ...request, allowBypass: true } }, io)).toBe(0);
+    expect(calls).toEqual(['new']);
+    expect(io.output).toContain('"sessionId":"new"');
   });
 });

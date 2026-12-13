@@ -18,6 +18,7 @@
  * 一切外部依赖都可注入：假 ClaudeSession 工厂（不起真子进程）、假 listSessions、
  * 假 socket、假 fetch。集成测试用进程内真服务端 + 真 AgentNode + 假会话跑整条链。
  */
+import { CliOrigins } from '../control/origins.ts';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { CLAUDE_ENGINE_ID, FS_READ_DEFAULT_MAX_BYTES, type AgentToClientEvent, type EngineSummary, type MachineInfo, type SessionMeta, type TransportFrame } from '@trine/core';
@@ -480,6 +481,8 @@ export class AgentApp {
       }
     }
     router = new Router({
+      cliOrigins: new CliOrigins(config.home),
+      sessionControl: config.sessionControl === true,
       ...(superAgent ? { superAgent } : {}),
       manager,
       emitter,

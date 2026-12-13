@@ -171,6 +171,7 @@ export const ThinkingStartSchema = z.object({
 /** 用户消息回显：多客户端设备时，别的设备发的消息本设备也要看到 */
 export const UserMessageSchema = z.object({
   type: z.literal('user.message'),
+  origin: z.literal('cli').optional(),
   ...a2cBase,
   messageId: z.string().min(1),
   /** 发起端的 clientMsgId，发起设备据此把本地暂存条目升级为已确认 */

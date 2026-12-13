@@ -6,6 +6,7 @@ import { ControlServer, type ControlHost } from './server.ts';
 
 export function agentControlHost(app: AgentApp): ControlHost {
   return {
+    session: request => app.router.cliSession(request),
     status: () => ({
       machineId: app.node.machineId,
       name: app.node.identity.name,

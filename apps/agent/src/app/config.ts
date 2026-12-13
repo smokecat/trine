@@ -8,9 +8,11 @@
 import { assertEnrollmentUrl, httpBase } from '@trine/core/net';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { parseSession } from '../control/session.ts';
 import type { Subcommand } from '../control/commands.ts';
 
 export interface AgentConfig {
+  sessionControl?: boolean;
   /** 服务端根地址（https:// 或 wss://；本地开发允许 http://） */
   serverUrl: string;
   /** 身份 / 名册 / 状态 / 目录收藏的落盘目录，默认 `~/.trine` */
@@ -102,6 +104,9 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
       trine-agent ext <list | add DIR | remove ID | reload [ID] | validate DIR | test ID OP [...]> [--home DIR]
       trine-agent restart [--now] [--note TEXT] [--continue PROMPT] [--session ID] [--home DIR]
       trine-agent restart cancel [--home DIR]
+      trine-agent session new --cwd DIR (--prompt TEXT | --text-file FILE) [--engine claude|codex] [--model MODEL] [--permission-mode MODE]
+      trine-agent session send --id SESSION (--text TEXT | --text-file FILE)
+      完全访问需加 --allow-bypass-permissions。仅限启用 TRINE_SESSION_CONTROL=on 的 agent。
 
   --enroll        未注册时从隐藏终端输入（或 stdin 一行）读取短期邀请，不保存
   --pair          启动后打出配对二维码，等 client 扫码并在终端确认 SAS
@@ -157,6 +162,12 @@ export function parseSubcommand(
   const first = argv[0];
   if (first === undefined || first.startsWith('--')) return null;
 
+  if (first === 'session') {
+    try {
+      const { request, home } = parseSession(argv.slice(1));
+      return { command: { name: 'session', request }, home: home ?? env['TRINE_HOME'] ?? join(homedir(), '.trine') };
+    } catch (err) { throw new ConfigError(err instanceof Error ? err.message : '无效的会话命令'); }
+  }
   const positional: string[] = [];
   const extFlags: Record<string, string> = {};
   let allowWrite = false;
@@ -301,6 +312,7 @@ export function loadAgentConfig(
     name: name === '' ? undefined : name,
     pair: flags.has('pair'),
     enroll: flags.has('enroll'),
+    ...(env['TRINE_SESSION_CONTROL'] === 'on' ? { sessionControl: true } : {}),
     defaultModel: nonEmpty(env['TRINE_DEFAULT_MODEL']) ?? DEFAULT_MODEL,
     maxSessions: envInt(env, 'TRINE_MAX_SESSIONS'),
     idleTimeoutMs: envInt(env, 'TRINE_IDLE_TIMEOUT_MS'),

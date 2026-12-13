@@ -17,6 +17,7 @@ import {
   ControlRequestSchema,
   encodeLine,
   LineDecoder,
+  MAX_LINE_BYTES,
   type ControlEvent,
   type ControlRequest,
   type DeviceInfo,
@@ -26,6 +27,7 @@ import type { RestartNotice, RestartOutcome } from '../app/restart.ts';
 
 /** daemon 暴露给控制通道的能力（生产由 AgentApp 适配，测试可替换） */
 export interface ControlHost {
+  session?(request: import('./session.ts').SessionRequest): Promise<import('./session.ts').SessionReceipt>;
   status(): { machineId: string; name: string; online: boolean; devices: number };
   listDevices(): DeviceInfo[];
   revokeDevice(deviceId: string): Promise<boolean>;
@@ -187,7 +189,7 @@ export class ControlServer {
     const decoder = new LineDecoder();
     socket.on('data', (chunk: string) => {
       const { lines, overflow } = decoder.push(chunk);
-      if (overflow) {
+      if (overflow || lines.some(line => Buffer.byteLength(line) > MAX_LINE_BYTES)) {
         this.#fatal(conn, '请求过长');
         return;
       }
@@ -223,6 +225,13 @@ export class ControlServer {
 
   async #handle(conn: Connection, request: ControlRequest): Promise<void> {
     switch (request.op) {
+      case 'session.new':
+      case 'session.send':
+        if (!this.host.session) throw new Error('当前 agent 未启用本地会话命令');
+        if (request.op === 'session.new' && request.permissionMode === 'bypassPermissions' && !request.allowBypass)
+          throw new Error('完全访问需要 --allow-bypass-permissions');
+        this.#send(conn, { ev: 'session.accepted', ...await this.host.session(request) });
+        return;
       case 'status':
         this.#send(conn, { ev: 'status', pid: this.#pid, ...this.host.status() });
         return;

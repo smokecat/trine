@@ -58,6 +58,7 @@ export function UserMessage({
       data-status={entry.status ?? 'remote'}
       className="group flex max-w-[85%] flex-col items-end gap-1 self-end"
     >
+      {entry.origin === 'cli' && <span className="text-text-2 font-mono text-xs" title="由本机命令行发送">CLI</span>}
       {entry.attachments !== undefined && entry.attachments.length > 0 && (
         <MessageAttachments
           attachments={entry.attachments}

@@ -25,6 +25,7 @@ import { AGENT_VERSION } from '../app/machine-info.ts';
 import { SELFCHECK_PREFIX } from '../app/restart.ts';
 
 export type Subcommand =
+  | { name: 'session'; request: import('./session.ts').SessionRequest }
   | { name: 'pair' }
   | { name: 'status' }
   | { name: 'devices.list' }
@@ -99,6 +100,12 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
 
 async function runOnline(command: Subcommand, client: ControlClient, io: CommandIO): Promise<number> {
   switch (command.name) {
+    case 'session': {
+      const event = await client.request(command.request);
+      if (event?.ev !== 'session.accepted') return unexpected(event, io);
+      io.print(JSON.stringify({ sessionId: event.sessionId, clientMsgId: event.clientMsgId, queued: event.queued }));
+      return 0;
+    }
     case 'status': {
       const event = await client.request({ op: 'status' });
       if (event?.ev !== 'status') return unexpected(event, io);
@@ -331,6 +338,10 @@ async function pairRound(client: ControlClient, io: CommandIO): Promise<RoundRes
 // ---------------------------------------------------------------------------
 
 async function runOffline(command: Subcommand, home: string, io: CommandIO): Promise<number> {
+  if (command.name === 'session') {
+    io.print('agent 没有在运行，请启动后再发送会话命令。');
+    return 1;
+  }
   if (command.name === 'restart' || command.name === 'restart.cancel') {
     io.print('agent 没有在运行，无需重启。启动它即可（例如 systemctl --user start trine-agent）。');
     return 1;

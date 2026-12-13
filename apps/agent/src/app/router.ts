@@ -110,7 +110,10 @@ import type {
 } from '@trine/core';
 import { CLAUDE_ENGINE_ID } from '@trine/core';
 import { CODEX_DEFAULT_MODEL, CODEX_ENGINE_ID } from '../engine/codex/ids.ts';
-import { isCodexMode } from '../engine/codex/modes.ts';
+import { stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
+import type { SessionReceipt, SessionRequest } from '../control/session.ts';
+import { isCodexMode, modeFromLegacy } from '../engine/codex/modes.ts';
 import { AttachmentError, type AttachmentStore, type PreparedInput } from '../bridge/attachments.ts';
 import { FileAccessError } from '../files/access.ts';
 import { TrustError, type FileService } from '../files/service.ts';
@@ -306,6 +309,8 @@ export interface RouterEngineEntry {
 }
 
 export interface RouterDeps {
+  cliOrigins?: import('../control/origins.ts').CliOrigins;
+  sessionControl?: boolean;
   superAgent?: import('../super-agent/api.ts').SuperApi;
   /** Codex 引擎；不给 = 没有 Codex */
   codexEngine?: RouterCodexEngine | undefined;
@@ -960,6 +965,12 @@ export class Router {
       return;
     }
     const page = paginateHistory(items, { before: event.before, limit: event.limit });
+    if (this.#deps.cliOrigins) {
+      try {
+        const engine = this.#deps.state.sessionParams(sessionId)?.engine ?? this.#deps.manager.metaOf(sessionId)?.engine ?? CLAUDE_ENGINE_ID;
+        page.items = this.#deps.cliOrigins.mark(engine, sessionId, page.items);
+      } catch { this.#log('[cli] 消息来源索引不可读'); }
+    }
     this.#deps.emitter.emit(
       {
         type: 'session.history.response',
@@ -2055,14 +2066,57 @@ export class Router {
     return result.value;
   }
 
+  async cliSession(request: SessionRequest): Promise<SessionReceipt> {
+    if (!this.#deps.sessionControl || !this.#deps.cliOrigins) throw new Error('请先为 agent 设置 TRINE_SESSION_CONTROL=on');
+    const sessionId = request.op === 'session.send' ? request.sessionId : await this.#onChain(MACHINE_CHAIN, async () => {
+      if (request.permissionMode === 'bypassPermissions' && !request.allowBypass)
+        throw new Error('完全访问需要 --allow-bypass-permissions');
+      if (!isAbsolute(request.cwd) || !(await stat(request.cwd)).isDirectory()) throw new Error('无效的会话目录');
+      if (request.engine === 'claude')
+        return this.#createSession(request.cwd, request.model ?? this.#deps.defaultModel, request.permissionMode);
+      const entry = this.#engines.get(request.engine);
+      if (!entry) throw new Error('此引擎不可用');
+      if (request.permissionMode === 'acceptEdits') throw new Error('Codex 不支持 acceptEdits');
+      return this.#createEngineSession(entry, request.cwd, request.model ?? entry.defaultModel, modeFromLegacy(request.permissionMode), undefined);
+    });
+    const pending = this.#inputPrep.get(sessionId);
+    if (pending) await pending;
+    try {
+      const sent = await this.#onChain(sessionId, () => this.#sendNow(sessionId, request.text, request));
+      return { sessionId, ...sent };
+    } catch (err) {
+      if (request.op === 'session.new') throw new Error(`会话 ${sessionId} 已创建，首条消息未确认：${String(err)}`);
+      throw err;
+    }
+  }
+
   /** 代发一条消息（调用方已在该会话链上）：与 input.send 相同的路径 */
-  async #sendNow(sessionId: string, text: string): Promise<{ clientMsgId: string; queued: boolean }> {
+  async #sendNow(sessionId: string, text: string, cli?: SessionRequest): Promise<{ clientMsgId: string; queued: boolean }> {
     if (this.#deps.flags.isDeleted(sessionId)) throw new Error('会话已删除');
+    if (cli) {
+      const known = this.#deps.state.sessionParams(sessionId);
+      if (known?.engine && known.engine !== CLAUDE_ENGINE_ID && known.engine !== CODEX_ENGINE_ID)
+        throw new Error('无法确认该引擎的 CLI 消息来源');
+      if (!cli.allowBypass && (known?.permissionMode === 'bypassPermissions' || known?.engineMode === 'full'))
+        throw new Error('完全访问需要 --allow-bypass-permissions');
+    }
     const session = await this.resolveSession(sessionId);
     if (session === undefined) throw new Error('无法打开这个会话（会话不存在，或活跃会话已达上限）');
     const clientMsgId = randomUUID();
     const queued = session.state === 'running' || session.state === 'waiting_permission';
-    session.send(clientMsgId, text);
+    if (cli) {
+      const meta = this.#deps.manager.metaOf(sessionId);
+      const params = this.#deps.state.sessionParams(sessionId);
+      const engine = meta?.engine ?? params?.engine ?? CLAUDE_ENGINE_ID;
+      if (!meta || !params || (params.engine ?? CLAUDE_ENGINE_ID) !== engine ||
+          (engine !== CLAUDE_ENGINE_ID && engine !== CODEX_ENGINE_ID))
+        throw new Error('无法确认该引擎的 CLI 消息来源');
+      if ((!cli.allowBypass || (cli.op === 'session.new' && cli.permissionMode !== 'bypassPermissions')) && (session.permissionMode === 'bypassPermissions' || params.permissionMode === 'bypassPermissions'
+        || meta.engineMode === 'full' || (engine === CODEX_ENGINE_ID && !meta.engineMode)))
+        throw new Error('完全访问需要 --allow-bypass-permissions');
+      this.#deps.cliOrigins!.record(engine, sessionId, clientMsgId);
+      session.send(clientMsgId, text, { content: text, attachments: [], cliId: clientMsgId });
+    } else session.send(clientMsgId, text);
     this.#deps.state.updateSession(sessionId, { started: true });
     if (this.#deps.flags.pendingTitle(sessionId) !== undefined) await this.#mutations.flushPendingTitle(sessionId);
     return { clientMsgId, queued };

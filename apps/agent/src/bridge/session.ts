@@ -672,12 +672,13 @@ export class ClaudeSession implements EngineSession {
     }
 
     // 转录 uuid 入队时就定下来（推送时沿用），随回显发出去供回退指认
-    const uuid = randomUUID();
+    const uuid = prepared?.cliId ?? randomUUID();
     this.#rememberUuid(clientMsgId, uuid);
     // 回显给所有客户端设备（协议 §1.1 user.message）：出队时由 #drain 发出。
     // 空闲时 #startDrain 同步取走它，回显仍在本次 send() 内发出
     this.#pendingEchoes.set(clientMsgId, {
       type: 'user.message',
+      ...(prepared?.cliId && { origin: 'cli' as const }),
       messageId: clientMsgId,
       clientMsgId,
       text,
@@ -890,8 +891,9 @@ export class ClaudeSession implements EngineSession {
       // 同宏任务内新来的消息（见下面的代际守卫），跑着时 run 状态仍归它
       this.#drainBusy = true;
       this.#currentMsgId = next.clientMsgId;
+      const cli = this.#pendingEchoes.get(next.clientMsgId)?.origin === 'cli';
       this.#flushEcho(next.clientMsgId);
-      await this.#runOne(next.content ?? next.text, next.clientMsgId, generation);
+      await this.#runOne(next.content ?? next.text, next.clientMsgId, generation, cli);
     }
 
     // —— 代际守卫：只有「当代」循环才有资格收尾 ——
@@ -929,7 +931,7 @@ export class ClaudeSession implements EngineSession {
   }
 
   /** 跑一条消息，含瞬时错误自动续跑 */
-  async #runOne(content: UserContent, clientMsgId: string, generation: number): Promise<void> {
+  async #runOne(content: UserContent, clientMsgId: string, generation: number, cli: boolean): Promise<void> {
     this.#queue.setRunning(true);
     this.#setState('running');
     this.#heartbeat.start();
@@ -943,7 +945,7 @@ export class ClaudeSession implements EngineSession {
     let msgId: string | undefined = clientMsgId;
     for (;;) {
       try {
-        await this.#pumpOnce(prompt, msgId);
+        await this.#pumpOnce(prompt, msgId, cli);
         this.#transientRetries = 0;
         return;
       } catch (err) {
@@ -1031,7 +1033,7 @@ export class ClaudeSession implements EngineSession {
    * 只等 `#inflight` 被解开：result 归它 → resolve；错误型 result / 流意外结束 /
    * query 被拆 → reject，交给 #runOne 分类。
    */
-  async #pumpOnce(content: UserContent, clientMsgId: string | undefined): Promise<void> {
+  async #pumpOnce(content: UserContent, clientMsgId: string | undefined, cli: boolean): Promise<void> {
     if (this.#query === undefined) {
       const resume = this.#resumeRequested;
       this.#startQuery();
@@ -1046,7 +1048,7 @@ export class ClaudeSession implements EngineSession {
 
     // 用户消息沿用 send() 时定下的 uuid；续跑提示等内部推送现生成
     const known = clientMsgId === undefined ? undefined : this.#userMessageUuids.get(clientMsgId);
-    const uuid = known ?? randomUUID();
+    const uuid = known ?? (cli && clientMsgId !== undefined ? clientMsgId : randomUUID());
     if (clientMsgId !== undefined && known === undefined) this.#rememberUuid(clientMsgId, uuid);
     // 先登记在途、再推送：读取循环处理本轮第一帧时必须已经能看到它
     const settled = new Promise<void>((resolve, reject) => {
@@ -1057,12 +1059,8 @@ export class ClaudeSession implements EngineSession {
       uuid,
       message: { role: 'user', content },
       parent_tool_use_id: null,
-      // SDK（SDKMessageOrigin 的说明）："A host wrapping keyboard input must stamp
-      // {kind:'human'} explicitly — absent origin is treated as unattributed and
-      // fails closed at strict isHuman() trust gates."——trine 转发的就是用户在
-      // 客户端敲的键盘输入，与本机交互式 claude 的输入同属 human；续跑提示是宿主
-      // 代用户发的「继续」，同样按 human 标注。
-      origin: { kind: 'human' },
+      // 本地命令可由自动化调用，不能赋予 SDK 的人工键入信任。
+      origin: cli ? { kind: 'unclassified' } : { kind: 'human' },
     });
 
     await settled;

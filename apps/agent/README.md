@@ -16,3 +16,17 @@
 ### 引擎与会话标识
 
 [多引擎会话控制 #9](https://github.com/smokecat/trine/issues/9) 的前置保护适用于现有入口。显式选择的引擎不可用时创建失败。外部引擎返回空标识、已记录的标识、活动会话标识或删除记录中的标识时，agent 拒绝本次创建，保留原有设置。外部引擎已经创建的空会话可能仍留在其原生列表。
+
+### 本机会话命令
+
+常驻 agent 设置 `TRINE_SESSION_CONTROL=on` 后，同一系统用户可以通过控制套接字向 Claude 和 Codex 会话发送文字。默认关闭。Gemini 历史缺少可用于核对来源的稳定消息 ID，暂不支持。
+
+```sh
+trine-agent session new --cwd . --prompt '说明项目结构'
+trine-agent session new --engine codex --cwd . --text-file prompt.txt
+trine-agent session send --id SESSION --text '补充测试'
+```
+
+新建默认使用 Claude 和 default 权限，支持 `--model` 和 `--permission-mode`。Codex 默认使用 workspace，plan 对应 read-only，不支持 acceptEdits。新建或向完全访问会话发送时须显式加 `--allow-bypass-permissions`。两条命令均可用 UTF-8 普通文件代替行内文本，上限 32 KiB，去掉末尾空白。行内文本可能进入 shell 历史和进程列表。
+
+成功输出 JSON，含 sessionId、clientMsgId 和 queued。忙碌时消息排队，空闲时交给引擎，回执不代表模型已完成。连接中断时先检查会话，重复提交可能再次计费。网页在实时消息和历史中显示 CLI。agent 的 cli-origins.sqlite 持久保存引擎、会话与消息 ID，不含正文。清除此索引会使历史失去标记，原生转录不受影响。

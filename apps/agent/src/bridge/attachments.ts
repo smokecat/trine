@@ -101,6 +101,8 @@ export interface AttachmentStoreOptions {
 }
 
 export interface PreparedInput {
+  /** Internal only. Never populate from an input.send frame. */
+  cliId?: ReturnType<typeof import('node:crypto').randomUUID>;
   content: UserContent;
   /** 回显给各设备的引用（与 input.send 带来的一致） */
   attachments: AttachmentRef[];
