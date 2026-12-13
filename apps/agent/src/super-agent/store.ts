@@ -87,7 +87,7 @@ export class SuperStore {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
-      [key, Object.freeze({ instance: randomUUID(), delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
+      [key, Object.freeze({ instance: randomUUID(), archive: pair.archive, delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
     const storage = openStorage(home);
     const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
@@ -762,7 +762,9 @@ export class SuperStore {
   }
 
   #evidence(task: Task, output: string, onCreate?: (cleanup: () => void) => void) {
-    const observe = this.#checks.get(task.fingerprint)?.delivery;
+    const checks = this.#checks.get(task.fingerprint);
+    const observe = checks?.delivery;
+    const methods = checks?.archive?.methods;
     let captured: ReturnType<typeof snapshot> | undefined;
     try {
       if (observe) {
@@ -775,6 +777,8 @@ export class SuperStore {
       // An inaccessible export is never a text-only candidate.
       return;
     }
+    if (methods && (!captured || methods.review.version !== captured.delivery.reviewVersion ||
+        methods.tests.version !== captured.delivery.testsVersion)) return;
     const sources = this.#db.query<{ source: number; sourceRevision: number }, [string | null]>(
       'SELECT source, sourceRevision FROM plan_sources WHERE attemptId=? ORDER BY source, sourceRevision',
     ).values(task.attemptId);
@@ -782,6 +786,7 @@ export class SuperStore {
       'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
       task.fingerprint, task.implementation, task.samples, sources, output,
       ...(captured ? [captured.delivery, captured.identities] : []),
+      ...(methods ? [methods] : []),
     ])).digest('hex');
     return { digest, delivery: captured?.delivery };
   }
@@ -796,7 +801,10 @@ export class SuperStore {
 
   #deliveryIntact(task: Task, report = this.#report(task.id)) {
     const candidate = this.#candidate(task);
-    return !!candidate?.binding && report?.binding === candidate.binding &&
+    const archive = this.#checks.get(task.fingerprint)?.archive;
+    return !!candidate?.binding && (!archive || archive.intact({
+      attempt: task.attemptId!, candidate: candidate.digest, binding: candidate.binding,
+    })) && report?.binding === candidate.binding &&
       report.attemptId === task.attemptId && report.review === 1 && report.tests === 1 &&
       report.ticket === null && report.expiresAt === null;
   }
@@ -889,6 +897,7 @@ export class SuperStore {
     let blocked: Task['reason'] = null;
     try {
       const { review, tests } = await verify(checks, {
+        ...(checks.archive ? { context: Object.freeze({ attempt: task.attemptId!, candidate: digest, binding: seal }) } : {}),
         delivery, goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
       }, { review: binding ? charges.review.budget : undefined, tests: binding ? charges.tests.budget : undefined },
       () => !validate(), role => {
@@ -914,7 +923,8 @@ export class SuperStore {
           this.#expire(id);
           return;
         }
-        const reason = failure ?? (review && tests ? null : 'verification_failed');
+        const intact = !checks.archive || checks.archive.intact({ attempt: task.attemptId!, candidate: digest, binding: seal });
+        const reason = failure ?? (review && tests && intact ? null : 'verification_failed');
         const candidate = this.#candidate(current);
         if (candidate?.digest !== digest || candidate.binding !== seal || (!failure && this.#db.run(
           `UPDATE reports SET review=?, tests=? WHERE taskId=? AND attemptId=? AND binding=?

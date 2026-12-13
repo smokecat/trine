@@ -262,6 +262,14 @@ A process crash can leave unreferenced files. There is no automatic
 retention limit or garbage collection yet. Keep this state private and
 separate from any executor's accessible directories.
 
+Test setups can require a separate signed check archive. Two distinct
+checker keys and implementation digests bind method versions to the candidate.
+Each signed verdict includes the attempt, candidate digest, approval binding
+and role. Delivery and later reads require both passing signatures. Losing
+the archive invalidates delivery. Signatures cannot prove that the checker
+actually ran the intended program. No checker private keys are provisioned
+by default.
+
 Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.

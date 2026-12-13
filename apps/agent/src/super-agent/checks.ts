@@ -1,3 +1,4 @@
+import type { CheckArchive, CheckContext, Verdict } from './check-archive.ts';
 import type { Delivery, DeliverySource } from './delivery.ts';
 import type { GitExport } from './git-export.ts';
 import type { CallBudget } from './metering.ts';
@@ -5,6 +6,7 @@ import type { CallBudget } from './metering.ts';
 // paired device may supply verdicts or choose the callbacks.
 export interface Candidate {
   readonly delivery?: Delivery;
+  readonly context?: CheckContext;
   goal: string;
   output: string;
   attemptId: string;
@@ -12,10 +14,11 @@ export interface Candidate {
 }
 
 export interface Checks {
+  archive?: CheckArchive;
   delivery?: (attemptId: string) => DeliverySource | GitExport;
   maxMicros?: Partial<Record<'review' | 'tests', number>>;
-  review(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean>;
-  tests(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean>;
+  review(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean | Verdict>;
+  tests(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean | Verdict>;
 }
 
 export async function verify(checks: Checks, candidate: Candidate,
@@ -27,7 +30,13 @@ export async function verify(checks: Checks, candidate: Candidate,
       if (input.signal.aborted || !valid()) return false;
       const check = checks[role];
       const result = await check(input, budgets[role]);
-      return !input.signal.aborted && valid() && typeof result === 'boolean' && finish(role) && result;
+      if (input.signal.aborted || !valid()) return false;
+      if (checks.archive) {
+        if (!input.context || typeof result !== 'object' || !result) return false;
+        const passed = checks.archive.record(input.context, role, result);
+        return finish(role) && passed;
+      }
+      return typeof result === 'boolean' && finish(role) && result;
     } catch {
       return false;
     }

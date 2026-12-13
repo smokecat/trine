@@ -320,10 +320,10 @@ test('catalog drift between insertion and claim prevents launch', () => {
   expect(calls).toBe(0);
 });
 
-function workflow(review = async (_input: import('./checks.ts').Candidate) => true,
-                  tests = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery']) {
+function workflow(review: Checks['review'] = async (_input: import('./checks.ts').Candidate) => true,
+                  tests: Checks['tests'] = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery'], archive?: Checks['archive']) {
   store.close();
-  const checks = new Map([[env.fingerprint, { review, tests, delivery }]]);
+  const checks = new Map([[env.fingerprint, { review, tests, delivery, archive }]]);
   const worker = fake(async () => 'candidate');
   const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); admit(worker); };
   store = new SuperStore(home, () => now, checks);
@@ -2494,3 +2494,43 @@ test.skipIf(process.env.TRINE_TEST_CGROUP !== '1')('closing a store during an is
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'interrupted', output: null });
   expect(totalUsage(id)).toMatchObject({ settledMicros: 12, pendingCalls: 1, pendingMicros: 10 });
 }, 8000);
+
+for (const mode of ['pass', 'fail', 'forged', 'missing', 'changed', 'dropped']) {
+  linuxExportTest('signed check archive: ' + mode, async () => {
+    const { CheckArchive, checkMessage } = await import('./check-archive.ts');
+    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+    await sodiumReady();
+    const { source } = exportFixture();
+    const db = new Database(join(home, 'checks.sqlite'));
+    try {
+      const keys = { review: generateSignKeyPair(), tests: generateSignKeyPair() };
+      const archive = new CheckArchive(db, {
+        review: { version: 'review-1', implementation: 'a'.repeat(64), signer: keys.review.publicKey },
+        tests: { version: 'test-1', implementation: 'b'.repeat(64), signer: keys.tests.publicKey },
+      }, true);
+      const run = (role: 'review'|'tests'): Checks['review'] => async c => {
+        if (role === 'tests' && mode === 'missing') return true;
+        const passed = role === 'review' || mode !== 'fail';
+        const key = mode === 'forged' ? keys.review : keys[role];
+        return { passed, signature: signDetached(checkMessage(c.context!,role,archive.methods[role],passed),key.secretKey) };
+      };
+      const w = workflow(run('review'),run('tests'),()=>source,archive);
+      await w.start();
+      expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+      await Bun.sleep(0);
+      if (['fail','forged','missing'].includes(mode)) {
+        expect(w.view().status).toBe('waiting');
+        if (mode === 'fail') expect(db.query("SELECT passed FROM verdicts WHERE role='tests'").values()).toEqual([[0]]);
+        return;
+      }
+      w.reopen();
+      expect(w.view().status).toBe('delivered');
+      if (mode === 'pass') return;
+      if (mode === 'changed') db.exec("UPDATE verdicts SET method='other' WHERE role='review'");
+      else db.exec("DELETE FROM verdicts WHERE role='tests'");
+      expect(store.read({type:'task',id:w.id,limit:1})).toBeUndefined();
+      w.reopen();
+      expect(w.view().status).toBe('waiting');
+    } finally { db.close(); }
+  });
+}
