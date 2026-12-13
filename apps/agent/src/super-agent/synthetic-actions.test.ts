@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
+import { getEventListeners } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -189,3 +190,142 @@ for (const failure of ['lost reply', 'negative reply', 'lost completion']) {
     expect(calls).toBe(1);
   });
 }
+
+function timed(db: Database) {
+  const alarms: { delay: number; fire: () => void; cancelled: boolean }[] = [];
+  const worker = new AbortController();
+  const connection = new AbortController();
+  const input = scope();
+  let now = 100;
+  let calls = 0;
+  const actions = new SyntheticActions(db, () => 'paired', async () => {
+    calls++;
+    return true;
+  }, () => now, (delay, fire) => {
+    const alarm = { delay, fire, cancelled: false };
+    alarms.push(alarm);
+    return () => { alarm.cancelled = true; };
+  });
+  const request = () => actions.request(() => input, worker.signal, connection.signal);
+  const initial = request()!;
+  return { actions, initial, alarms, request, connection, worker, calls: () => calls,
+    advance: (delay: number) => { now += delay; } };
+}
+
+for (const mode of ['expire', 'rollback', 'disconnect', 'abort', 'revoke', 'deny', 'close', 'storage error']) {
+  test('waiting step wakes without polling on ' + mode, async () => {
+    using db = new Database(':memory:');
+    const w = timed(db);
+    const { ticket, decision } = w.initial;
+    const alarm = w.alarms[0]!;
+    expect(alarm.delay).toBe(60000);
+    if (mode === 'expire' || mode === 'rollback') {
+      w.advance(mode === 'expire' ? 60000 : -1);
+      alarm.fire();
+    }
+    if (mode === 'disconnect') w.connection.abort();
+    if (mode === 'abort') w.worker.abort();
+    if (mode === 'close') w.actions.close();
+    if (mode === 'deny') expect(w.actions.decide(ticket, 'first', false)).toBe(true);
+    if (mode === 'revoke') expect(w.actions.revoke(ticket)).toBe(true);
+    if (mode === 'storage error') {
+      db.exec("CREATE TRIGGER fail BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(ABORT,'busy'); END");
+      w.worker.abort();
+      db.exec('DROP TRIGGER fail');
+    }
+    expect(await decision).toBe(false);
+    expect(alarm.cancelled).toBe(true);
+    alarm.fire();
+    expect(w.actions.decide(ticket, 'first', true)).toBe(false);
+    expect(await w.actions.run(ticket)).toBe(false);
+    expect(w.actions.status(ticket)).toBe(mode === 'deny' ? 'denied' : 'revoked');
+    expect(w.calls()).toBe(0);
+    if (mode === 'close' || mode === 'disconnect' || mode === 'abort') expect(w.request()).toBeUndefined();
+  });
+}
+
+test('early alarm rechecks time and a cancelled callback cannot revoke the next approval', async () => {
+  using db = new Database(':memory:');
+  const w = timed(db);
+  const first = w.alarms[0]!;
+  w.advance(59999);
+  first.fire();
+  const second = w.alarms[1]!;
+  expect(second.delay).toBe(1);
+  expect(w.actions.status(w.initial.ticket)).toBe('pending');
+  w.advance(1);
+  second.fire();
+  expect(await w.initial.decision).toBe(false);
+  const next = w.request()!;
+  first.fire();
+  second.fire();
+  expect(w.alarms).toHaveLength(3);
+  expect(w.actions.decide(next.ticket, 'first', true)).toBe(true);
+  expect(await next.decision).toBe(true);
+  expect(w.alarms[2]!.cancelled).toBe(false);
+  expect(await w.actions.run(next.ticket)).toBe(true);
+  expect(w.alarms[2]!.cancelled).toBe(true);
+  w.worker.abort();
+  w.connection.abort();
+  expect(w.actions.status(next.ticket)).toBe('completed');
+  expect(w.calls()).toBe(1);
+});
+
+for (const mode of ['disconnect', 'timeout', 'close']) {
+  test('approval can expire between wake and consumption: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const w = timed(db);
+    const { ticket, decision } = w.initial;
+    expect(w.actions.decide(ticket, 'first', true)).toBe(true);
+    if (mode === 'disconnect') w.connection.abort();
+    if (mode === 'timeout') {
+      w.advance(60000);
+      w.alarms[0]!.fire();
+    }
+    if (mode === 'close') w.actions.close();
+    expect(await decision).toBe(true);
+    expect(w.alarms[0]!.cancelled).toBe(true);
+    expect(await w.actions.run(ticket)).toBe(false);
+    expect(w.actions.status(ticket)).toBe('revoked');
+    expect(w.calls()).toBe(0);
+  });
+}
+
+for (const mode of ['alarm failure', 'cleanup failure', 'consumed', 'revoked']) {
+  test('approval removes the worker abort listener: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const worker = new AbortController();
+    const input = scope();
+    const actions = new SyntheticActions(db, () => 'paired', async () => true, () => 10, () => {
+      if (mode === 'alarm failure') throw Error('unavailable');
+      return () => { if (mode === 'cleanup failure') throw Error('unavailable'); };
+    });
+    const request = actions.request(() => input, worker.signal)!;
+    if (mode !== 'alarm failure') expect(getEventListeners(worker.signal, 'abort')).toHaveLength(1);
+    if (mode === 'consumed') {
+      expect(actions.decide(request.ticket, 'first', true)).toBe(true);
+      expect(await actions.run(request.ticket)).toBe(true);
+    } else if (mode !== 'alarm failure') expect(actions.revoke(request.ticket)).toBe(true);
+    expect(await request.decision).toBe(mode === 'consumed');
+    expect(getEventListeners(worker.signal, 'abort')).toHaveLength(0);
+    actions.close();
+  });
+}
+
+test('a failed expiry write cannot block a new request after storage recovers', async () => {
+  using db = new Database(':memory:');
+  const w = timed(db);
+  const { ticket } = w.initial;
+  expect(w.actions.decide(ticket, 'first', true)).toBe(true);
+  db.exec("CREATE TRIGGER fail BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(ABORT,'busy'); END");
+  w.advance(60000);
+  w.alarms[0]!.fire();
+  db.exec('DROP TRIGGER fail');
+  const next = w.request()!;
+  expect(next.ticket).not.toBe(ticket);
+  expect(w.actions.status(ticket)).toBe('revoked');
+  expect(await w.actions.run(ticket)).toBe(false);
+  expect(w.actions.status(next.ticket)).toBe('pending');
+  w.actions.close();
+  expect(await next.decision).toBe(false);
+});

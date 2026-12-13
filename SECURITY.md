@@ -177,6 +177,12 @@ Its 60-second tickets bind the task, plan, step and attempt, project and
 environment, account, change, target, resource version and permission scope.
 The first authenticated decision wins. The fixture checks the approving
 device's connection generation and live step again before invocation.
+The worker waits for a committed decision. Expiry, cancellation, fixture
+shutdown or loss of an injected approval channel wakes a pending worker
+and invalidates unused approval. A connection abort signal is optional
+in local tests. Without it, identity changes are detected on recheck.
+A timer cannot cancel an action already invoked. Capacity remains reserved
+until both parallel workers exit, including any ignoring cancellation.
 Candidate acceptance tickets cannot approve actions. Neither the paired
 protocol nor production executors expose this simulation.
 

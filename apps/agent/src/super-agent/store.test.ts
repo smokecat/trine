@@ -3305,7 +3305,6 @@ for (const mode of ['approved', 'denied', 'unknown'] as const) {
     using db = new Database(':memory:');
     const w = development();
     const worker = w.registry.get(w.project.preparation.implementation)!;
-    const decision = Promise.withResolvers<boolean>();
     let calls = 0;
     const actions = new SyntheticActions(db, () => 'paired', async () => {
       calls++;
@@ -3315,7 +3314,7 @@ for (const mode of ['approved', 'denied', 'unknown'] as const) {
     worker.run = async input => {
       const request = actions.request(syntheticCommit(w, input.attemptId), input.signal)!;
       ticket = request.ticket;
-      if (!await decision.promise || !await actions.run(ticket)) throw Error('Action unavailable');
+      if (!await request.decision || !await actions.run(ticket)) throw Error('Action unavailable');
       return 'patch';
     };
     expect(store.admissions.admit(worker, () => w.proofs.get('implementation'))).toBe(true);
@@ -3325,11 +3324,75 @@ for (const mode of ['approved', 'denied', 'unknown'] as const) {
     expect(actions.status(ticket)).toBe('pending');
     expect(calls).toBe(0);
     expect(w.calls.map(c => c.step)).toEqual(['samples']);
-    decision.resolve(actions.decide(ticket, device, mode !== 'denied'));
+    expect(actions.decide(ticket, device, mode !== 'denied')).toBe(true);
     await pending;
     expect(actions.status(ticket)).toBe(mode === 'approved' ? 'completed' : mode);
     expect(calls).toBe(mode === 'denied' ? 0 : 1);
     expect(w.calls.map(c => c.step)).toEqual(mode === 'approved' ? ['samples', 'integration'] : ['samples']);
     expect(w.view()).toMatchObject({ status: mode === 'approved' ? 'verifying' : 'waiting' });
+  });
+}
+
+for (const mode of ['timeout', 'pause', 'disconnect', 'sibling failure']) {
+  test('approval wait releases team capacity after both workers exit: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const { policy } = priced(undefined, undefined, true);
+    policy.maxConcurrent = 2;
+    const w = development();
+    const connection = new AbortController();
+    let fire!: () => void;
+    let calls = 0, wakes = 0;
+    const actions = new SyntheticActions(db, () => 'paired', async () => { calls++; return true; },
+      () => now, (_, alarm) => { fire = alarm; return () => {}; });
+    const worker = w.registry.get(w.project.preparation.implementation)!;
+    const started = Promise.withResolvers<string>();
+    worker.run = async input => {
+      const request = actions.request(syntheticCommit(w, input.attemptId), input.signal, connection.signal)!;
+      started.resolve(request.ticket);
+      const approved = await request.decision;
+      wakes++;
+      if (!approved || !await actions.run(request.ticket)) throw Error('Action unavailable');
+      return 'patch';
+    };
+    expect(store.admissions.admit(worker, () => w.proofs.get('implementation'))).toBe(true);
+    const pending = w.start();
+    const ticket = await started.promise;
+    const target = (taskId: string) => ({ taskId, expectedRevision: 1, taskRevision: store.task(taskId)!.taskRevision });
+    if (mode === 'timeout') {
+      now += 60000;
+      fire();
+    }
+    if (mode === 'pause') accepted(command({ type: 'task.pause', ...target(w.id) }));
+    if (mode === 'disconnect') connection.abort();
+    if (mode === 'sibling failure') w.samples.reject(Error('synthetic'));
+    await Bun.sleep(0);
+    expect(wakes).toBe(1);
+    expect(actions.status(ticket)).toBe('revoked');
+    expect(actions.decide(ticket, device, true)).toBe(false);
+    const other = store.apply(device, command({
+      type: 'task.create', expectedRevision: 1, conversationId: accepted(topic()),
+      projectId: env.projectId, environmentRevision: 1, goal: 'Build',
+    }), () => w.project);
+    if (!other.ok) throw Error('missing task');
+    const executeOther = () => store.execute(other.id, w.registry, () => w.project);
+    if (mode !== 'sibling failure') {
+      // The sample worker is still running even though the approval wait ended.
+      await executeOther();
+      expect(store.task(other.id)?.reason).toBe('concurrency_limit');
+      w.samples.resolve('samples');
+    }
+    await pending;
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    for (const role of ['implementation', 'samples'] as const) {
+      const next = w.registry.get(w.project.preparation[role])!;
+      next.run = async () => role;
+      expect(store.admissions.admit(next, () => w.proofs.get(role))).toBe(true);
+    }
+    if (mode !== 'sibling failure') accepted(command({ type: 'task.retry', ...target(other.id) }));
+    await executeOther();
+    expect(store.task(other.id)?.status).toBe('verifying');
+    fire();
+    expect(wakes).toBe(1);
+    expect(calls).toBe(0);
   });
 }

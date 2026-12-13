@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { scheduleAlarm, type Schedule } from './runtime.ts';
 
 // Machine-only simulation. No native tools, shell arguments or device protocol.
 const hash = z.hash('sha256');
@@ -35,10 +36,15 @@ function requireChange(changes: number) {
 // The controller probe returns a binding to an authenticated device and its
 // current pairing/connection generation. Only the machine can supply probes.
 export class SyntheticActions {
-  readonly #live = new Map<string, { probe: Probe; signal: AbortSignal; device?: string }>();
+  readonly #live = new Map<string, {
+    probe: Probe; signal: AbortSignal; device?: string;
+    wake?: (approved: boolean) => void; cleanup: () => void;
+  }>();
+  #closed = false;
 
   constructor(private readonly db: Database, private readonly controller: Controller,
-    private readonly invoke: (scope: ActionScope) => Promise<boolean>, private readonly now = Date.now) {
+    private readonly invoke: (scope: ActionScope) => Promise<boolean>, private readonly now = Date.now,
+    private readonly schedule: Schedule = scheduleAlarm) {
     this.#write(() => {
       db.exec(`CREATE TABLE IF NOT EXISTS synthetic_actions (
         ticket TEXT PRIMARY KEY, task TEXT NOT NULL, operation TEXT NOT NULL,
@@ -84,31 +90,73 @@ export class SyntheticActions {
     });
   }
 
-  request(probe: Probe, signal: AbortSignal) {
+  #release(ticket: string) {
+    const live = this.#live.get(ticket);
+    if (!live) return;
+    this.#live.delete(ticket);
+    live.wake?.(false);
+    try { live.cleanup(); } catch { /* A late alarm cannot revive a removed ticket. */ }
+  }
+
+  // Alarm and abort callbacks must always release the waiting worker, even
+  // when a closed or busy database prevents recording the revocation.
+  #stop(ticket: string) {
+    if (!this.#live.has(ticket)) return;
+    try { this.revoke(ticket); }
+    catch { this.#release(ticket); }
+  }
+
+  close() {
+    this.#closed = true;
+    for (const ticket of this.#live.keys()) this.#stop(ticket);
+  }
+
+  request(probe: Probe, worker: AbortSignal, connection?: AbortSignal) {
+    if (this.#closed) return;
+    const signal = connection ? AbortSignal.any([worker, connection]) : worker;
+    if (signal.aborted) return;
     const scope = observe(probe);
     const issued = this.now(), expires = issued + 60000;
     if (!scope || signal.aborted || !Number.isSafeInteger(issued) || !Number.isSafeInteger(expires)) return;
-    this.#write(() => {
-      for (const id of this.#live.keys()) {
-        const row = this.#row(id);
-        if (!row || (row.status !== 'pending' && row.status !== 'approved')) this.#live.delete(id);
-        else if (issued >= row.expires || issued < row.issued ||
-            (row.task === scope.taskId && !this.#current(id, row))) this.#invalidate(id);
-      }
-    });
     const ticket = 'action:' + randomUUID();
     // An interrupted task cannot sidestep an uncertain result by retrying
     // with fresh step IDs or an updated resource version.
     const operation = operationId(scope);
     const binding = digest([ticket, scope, issued, expires]);
-    const created = this.#write(() => this.db.run(`INSERT INTO synthetic_actions
-      SELECT ?,?,?,?,?,?,'pending',NULL WHERE NOT EXISTS (
-        SELECT 1 FROM synthetic_actions WHERE (task=? AND status='unknown')
-          OR (operation=? AND status IN ('pending','approved','completed')))`,
-      [ticket, scope.taskId, operation, binding, issued, expires, scope.taskId, operation]).changes);
+    const created = this.#write(() => {
+      // An abort may have released the worker while storage was unavailable.
+      // Retire stranded approvals before checking this task for duplicates.
+      const pending = this.db.query<Row & { ticket: string }, [string]>(
+        "SELECT * FROM synthetic_actions WHERE task=? AND status IN ('pending','approved')").all(scope.taskId);
+      for (const row of pending) {
+        if (!this.#current(row.ticket, row)) this.#invalidate(row.ticket);
+      }
+      return this.db.run(`INSERT INTO synthetic_actions
+        SELECT ?,?,?,?,?,?,'pending',NULL WHERE NOT EXISTS (
+          SELECT 1 FROM synthetic_actions WHERE (task=? AND status='unknown')
+            OR (operation=? AND status IN ('pending','approved','completed')))`,
+        [ticket, scope.taskId, operation, binding, issued, expires, scope.taskId, operation]).changes;
+    });
     if (created !== 1) return;
-    this.#live.set(ticket, { probe, signal });
-    return Object.freeze({ ticket, scope, expires });
+    const decision = Promise.withResolvers<boolean>();
+    const stop = () => this.#stop(ticket);
+    let cancel: (() => void) | undefined;
+    const arm = () => {
+      if (!this.#live.has(ticket)) return;
+      try {
+        const now = this.now();
+        if (!Number.isSafeInteger(now) || now < issued || now >= expires) return stop();
+        cancel = this.schedule(expires - now, arm);
+      } catch { stop(); }
+    };
+    this.#live.set(ticket, { probe, signal, wake: decision.resolve, cleanup: () => {
+      signal.removeEventListener('abort', stop);
+      cancel?.();
+    } });
+    signal.addEventListener('abort', stop, { once: true });
+    if (signal.aborted || this.#closed) stop();
+    else arm();
+    return Object.freeze({ ticket, scope, expires, decision: decision.promise });
   }
 
   #current(ticket: string, row: Row) {
@@ -123,7 +171,7 @@ export class SyntheticActions {
 
   #invalidate(ticket: string) {
     const changed = this.db.run("UPDATE synthetic_actions SET status='revoked' WHERE ticket=? AND status IN ('pending','approved')", [ticket]);
-    this.#live.delete(ticket);
+    this.#release(ticket);
     return changed.changes === 1;
   }
 
@@ -132,7 +180,7 @@ export class SyntheticActions {
   }
 
   decide(ticket: string, device: string, allow: boolean) {
-    return this.#write(() => {
+    const accepted = this.#write(() => {
       const row = this.#row(ticket);
       if (row?.status !== 'pending' || typeof allow !== 'boolean') return false;
       const authority = this.#authority(device);
@@ -143,10 +191,19 @@ export class SyntheticActions {
       }
       requireChange(this.db.run(`UPDATE synthetic_actions SET status=?, authority=?
         WHERE ticket=? AND status='pending'`, [allow ? 'approved' : 'denied', authority, ticket]).changes);
-      if (allow) this.#live.get(ticket)!.device = device;
-      else this.#live.delete(ticket);
       return true;
     });
+    // Only wake on approval after commit. Keep the alarm and abort listener
+    // until redemption, which independently checks the device and live scope.
+    if (accepted) {
+      const live = this.#live.get(ticket);
+      if (allow && live) {
+        live.device = device;
+        live.wake?.(true);
+        live.wake = undefined;
+      } else this.#release(ticket);
+    }
+    return accepted;
   }
 
   async run(ticket: string) {
@@ -167,7 +224,7 @@ export class SyntheticActions {
     // committed uncertainty intact, even if invocation never started.
     const spent = this.#row(ticket);
     const valid = spent?.status === 'unknown' && this.#current(ticket, spent);
-    this.#live.delete(ticket);
+    this.#release(ticket);
     if (!valid) return false;
     try {
       if (await this.invoke(scope) !== true) return false;
