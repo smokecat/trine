@@ -56,23 +56,25 @@ export class SuperApi {
 
   handle(event: Request, sender: Recipient): Response | undefined {
     const { reqId } = event;
-    const { deviceId, boxPubKey } = sender;
+    const { deviceId, boxPubKey, signPubKey, pairedAt } = sender;
+    // A device can be paired again with the same encryption key.
+    const key = JSON.stringify([boxPubKey, signPubKey, pairedAt]);
     try {
       const generation = this.connection(sender);
       if (generation === undefined) return;
       if (event.type === 'super.open.request') {
         const prior = this.#opened.get(deviceId);
-        const token = prior?.generation === generation && prior.key === boxPubKey ? prior.token : randomUUID();
+        const token = prior?.generation === generation && prior.key === key ? prior.token : randomUUID();
         const settings = this.store.settings();
         const response = {
           type: 'super.open.response', reqId, version: 1, token, ...settings, ...this.store.watermark(),
           ...(settings.enabled ? { projects: this.#summaries() } : {}),
         } as const;
-        this.#opened.set(deviceId, { generation, token, key: boxPubKey });
+        this.#opened.set(deviceId, { generation, token, key });
         return response;
       }
       const opened = this.#opened.get(deviceId);
-      if (!opened || opened.generation !== generation || opened.token !== event.token || opened.key !== boxPubKey) {
+      if (!opened || opened.generation !== generation || opened.token !== event.token || opened.key !== key) {
         return { type: 'super.error', reqId, reason: 'reopen' };
       }
       if (event.type === 'super.read.request') {

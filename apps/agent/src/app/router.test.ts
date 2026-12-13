@@ -3191,6 +3191,26 @@ describe('Router · Super Agent', () => {
     expect(h.byType('session.list.response')).toHaveLength(1);
   });
 
+  test('a new pairing cannot inherit a Super Agent token even with the same encryption key', () => {
+    const store = new SuperStore(dir);
+    const api = new SuperApi(store, () => 1);
+    try {
+      const opened = api.handle(open, phone);
+      if (opened?.type !== 'super.open.response') throw Error('missing token');
+      const request = { ...open, type: 'super.command.request', token: opened.token,
+        command: { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
+          action: { type: 'configure', enabled: true, expectedRevision: 0 } } } as const;
+      for (const change of [{ pairedAt: 2 }, { signPubKey: 'other' }]) {
+        const sender = { ...phone, ...change };
+        expect(api.handle(request, sender)).toMatchObject({ reason: 'reopen' });
+        const next = api.handle(open, sender);
+        if (next?.type !== 'super.open.response') throw Error('missing replacement token');
+        expect(next.token).not.toBe(opened.token);
+      }
+      expect(store.settings().enabled).toBe(false);
+    } finally { api.close(); }
+  });
+
   test('directed machine replies, reconnect and revocation, no ordinary task history', async () => {
     const store = new SuperStore(dir);
     let generation: number | undefined = 1;
