@@ -304,6 +304,35 @@ describe('标记文件', () => {
     expect(await takeRestartMarker(path, 6_000)).toBeUndefined();
   });
 
+  const resume = { ...marker, notices: [{ sessionId: 's1', continuePrompt: 'fixture' }] };
+
+  test('续跑只交接一次，恢复相同标记或旧版标记都不重发', async () => {
+    const path = join(dir, 'restart.json');
+    await writeRestartMarker(path, resume);
+    const saved = readFileSync(path);
+    expect(JSON.parse(saved.toString()).v).toBe(2);
+    expect(await takeRestartMarker(path, 6_000)).toEqual(resume);
+    for (const copy of [saved, JSON.stringify(resume)]) {
+      writeFileSync(path, copy);
+      expect(await takeRestartMarker(path, 6_001)).toBeUndefined();
+    }
+  });
+
+  test('改动提示、换目录、时钟倒退均不能续跑', async () => {
+    const path = join(dir, 'restart.json');
+    await writeRestartMarker(path, resume);
+    const saved = readFileSync(path, 'utf8');
+    const clone = join(dir, 'copy.json');
+    writeFileSync(clone, saved);
+    expect(await takeRestartMarker(clone, 6_000)).toBeUndefined();
+    writeFileSync(path, saved.replace('fixture', 'changed'));
+    expect(await takeRestartMarker(path, 6_000)).toBeUndefined();
+    writeFileSync(path, saved);
+    expect(await takeRestartMarker(path, 4_999)).toBeUndefined();
+    writeFileSync(path, saved);
+    expect(await takeRestartMarker(path, 6_000)).toBeUndefined();
+  });
+
   test('过期 / 坏文件：忽略并删除', async () => {
     const path = join(dir, 'restart.json');
     await writeRestartMarker(path, marker);

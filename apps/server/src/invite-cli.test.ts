@@ -45,3 +45,25 @@ test('wrong database path is not created; invalid TTL prints no secret', async (
   expect(bad.exit).toBe(1);
   expect(bad.stdout).toBe('');
 });
+
+test('恢复隔离在启动和邀请操作打开库之前生效', async () => {
+  const missing = join(dir, 'missing.sqlite');
+  const env = { ...process.env, TRINE_RECOVERY_HOLD: '1', TRINE_DB: missing, TRINE_PORT: '0', TRINE_BLOB_DIR: join(dir, 'blobs') };
+  const result = Bun.spawnSync([process.execPath, join(import.meta.dir, 'index.ts')], {
+    env, stdout: 'pipe', stderr: 'pipe', timeout: 3000,
+  });
+  expect(result.exitCode).toBe(1);
+  expect(result.stderr.toString()).toContain('TRINE_RECOVERY_HOLD');
+  expect(await Bun.file(missing).exists()).toBe(false);
+  const invite = Bun.spawnSync([process.execPath, join(import.meta.dir, 'invite-cli.ts'), 'create', '--db', db], {
+    env, stdout: 'pipe', stderr: 'pipe',
+  });
+  expect(invite.exitCode).toBe(1);
+  expect(invite.stdout.length).toBe(0);
+  const store = new Store(db);
+  try {
+    expect(store.db.query('SELECT count(*) FROM agent_invitations').values()).toEqual([[0]]);
+  } finally {
+    store.close();
+  }
+});

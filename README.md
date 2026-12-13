@@ -279,6 +279,10 @@ directories, rewind points, replay cursors or execution outcomes. The files
 are replaced separately without fsync. A crash can lose recent changes and a
 matching pair can still be stale. Keep both files private.
 
+For restored data or uncertain history, follow [recovery isolation](apps/server/deploy/README.md#recovery-isolation)
+before startup. Set `TRINE_RECOVERY_HOLD=1` for both services. Restarts with
+`--continue` now require a one-use temporary file. Legacy continuations are skipped.
+
 Keep the agent stopped and preserve the original files. Check the selected
 `--home`, file permissions, free space and agent version. Retry after fixing
 access to the current matching state. Do not delete the file, restore an old
@@ -354,8 +358,9 @@ apps ignore the new receipts, so messages dropped by a stop would stay marked as
 
 The relay keeps successful recall and expiry records for at least as long as the
 matching encrypted frames. It removes a queue-full rejection from replay before
-notifying the sender. This relay-only change needs no database migration. Older
-relays may have already discarded the records needed to distinguish these inputs
+notifying the sender. Schema v6 adds a database guard for these records.
+Older relays refuse the upgraded database. See [backup and rollback](apps/server/deploy/README.md#7-backups)
+before upgrading. Older relays may have already discarded the records needed to distinguish these inputs
 from ordinary undelivered messages. Upgrading cannot identify those cases. Check
 the session before resending an uncertain input.
 

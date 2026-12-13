@@ -159,6 +159,26 @@ describe('schema 迁移', () => {
     expect(() => store.appendRelayFrame(frame({ senderDeviceId: 'phone' }))).toThrow();
   });
 
+  test('v5 → v6：旧清理语句不能删除仍可补发的终态，裁剪后可清理', () => {
+    const db = new Database(':memory:');
+    migrate(db as never, { upTo: 5 });
+    for (const [seq, state] of [[1, 'recalled'], [2, 'expired'], [3, 'delivered']] as const) {
+      db.run("INSERT INTO relay_frames VALUES ('m','s','a',?,'c2a','n','c',NULL,1)", [seq]);
+      db.run("INSERT INTO parked_frames VALUES ('m','s','a',?,?,1,2,3)", [seq, state]);
+    }
+    const upgraded = new Store(db);
+    try {
+      expect(db.query('PRAGMA user_version').get()).toEqual({ user_version: SCHEMA_VERSION });
+      const sweep = () => db.run("DELETE FROM parked_frames WHERE state != 'pending' AND settled_at < 4").changes;
+      expect(sweep()).toBe(1);
+      expect(db.query('SELECT state FROM parked_frames ORDER BY seq').values()).toEqual([['recalled'], ['expired']]);
+      db.run('DELETE FROM relay_frames');
+      expect(sweep()).toBe(2);
+    } finally {
+      upgraded.close();
+    }
+  });
+
   test('migrate 的 upTo 不能超过已定义的迁移数', () => {
     const db = new Database(':memory:');
     expect(() => migrate(db as never, { upTo: SCHEMA_VERSION + 1 })).toThrow();

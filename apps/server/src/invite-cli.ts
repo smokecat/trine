@@ -19,6 +19,7 @@ export async function main(args: string[]): Promise<void> {
       (values.ttl !== undefined && command !== 'create')) {
     throw new Error('Use agent:invite --help; --db must name the existing relay database');
   }
+  if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw new Error('TRINE_RECOVERY_HOLD');
   // Never silently create a different database or migrate a running older relay.
   const db = new Database(values.db, { readwrite: true });
   const version = db.query('PRAGMA user_version').get() as { user_version: number };

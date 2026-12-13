@@ -55,6 +55,11 @@ async function main(): Promise<void> {
   let config;
   try {
     const sub = parseSubcommand(argv, process.env);
+    if (process.env.TRINE_RECOVERY_HOLD !== undefined &&
+        sub?.command.name !== 'review-preferences' && sub?.command.name !== 'selfcheck') {
+      console.error('TRINE_RECOVERY_HOLD 已设置，已阻止启动和控制操作，请离线核对恢复状态');
+      process.exit(1);
+    }
     if (sub) {
       process.exit(await runCommand(sub.command, sub.home));
     }

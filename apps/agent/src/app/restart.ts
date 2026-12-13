@@ -20,7 +20,9 @@
  *
  * agent 不做 git 操作：「升级」是触发方先把工作区更新好，agent 只负责安全地换上它。
  */
-import { existsSync, readFileSync, statSync } from 'node:fs';
+import { createHash, randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
+import { existsSync, lstatSync, readFileSync, statSync } from 'node:fs';
 import { rename, unlink, writeFile } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { AGENT_RESTART_OUTPUT_MAX, type AgentRestartErrorCode, type MachineRestartInfo } from '@trine/core';
@@ -341,16 +343,31 @@ export class RestartCoordinator {
 // 标记文件
 // ---------------------------------------------------------------------------
 
-export async function writeRestartMarker(path: string, marker: RestartMarker): Promise<void> {
-  const tmp = `${path}.tmp-${process.pid}`;
-  await writeFile(tmp, JSON.stringify(marker, null, 2), { mode: 0o600 });
-  await rename(tmp, path);
+// 续跑意图只在本机交接一次。旧版不认识 v2，无法绕过凭据直接执行。
+// 临时目录只存空文件，文件名绑定随机代次、标记内容和位置，不存提示语。
+const ContinuationSchema = RestartMarkerSchema.extend({ v: z.literal(2), nonce: z.string().uuid() });
+
+function ticketPath(path: string, raw: string): string {
+  const id = createHash('sha256').update(resolve(path)).update('\0').update(raw).digest('hex');
+  return join(tmpdir(), `trine-continue-${id}`);
 }
 
-/**
- * 读出并删掉标记（先删再处理：通知过程中崩溃也不会反复续跑）。
- * 没有 / 坏了 / 太旧 → undefined。
- */
+export async function writeRestartMarker(path: string, marker: RestartMarker): Promise<void> {
+  const resume = marker.notices.some(n => n.continuePrompt?.trim());
+  const raw = JSON.stringify(resume ? { ...marker, v: 2, nonce: randomUUID() } : marker, null, 2);
+  const tmp = `${path}.tmp-${randomUUID()}`;
+  const ticket = resume ? ticketPath(path, raw) : undefined;
+  if (ticket) await writeFile(ticket, '', { mode: 0o600, flag: 'wx' });
+  try {
+    await writeFile(tmp, raw, { mode: 0o600, flag: 'wx' });
+    await rename(tmp, path);
+  } catch (err) {
+    await unlink(tmp).catch(() => {});
+    if (ticket) await unlink(ticket).catch(() => {});
+    throw err;
+  }
+}
+
 export async function takeRestartMarker(
   path: string,
   now: number,
@@ -359,19 +376,44 @@ export async function takeRestartMarker(
   let raw: string;
   try {
     raw = readFileSync(path, 'utf8');
-  } catch {
+    await unlink(path);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') log('[restart] 无法读取或消费重启标记，跳过续跑');
     return undefined;
   }
-  await unlink(path).catch(() => {});
   let marker: RestartMarker;
   try {
-    marker = RestartMarkerSchema.parse(JSON.parse(raw));
+    const value = JSON.parse(raw);
+    if (value?.v === 2) {
+      const { nonce, ...data } = ContinuationSchema.parse(value);
+      marker = { ...data, v: 1 };
+    } else {
+      marker = RestartMarkerSchema.parse(value);
+      if (marker.notices.some(n => n.continuePrompt?.trim())) {
+        log('[restart] 旧版续跑标记缺少一次性凭据，请人工核对');
+        return undefined;
+      }
+    }
   } catch {
     log('[restart] 重启标记无法解析，忽略');
     return undefined;
   }
-  if (now - marker.requestedAt > RESTART_MARKER_MAX_AGE_MS) {
-    log('[restart] 重启标记已过期，忽略');
+  if (marker.notices.some(n => n.continuePrompt?.trim())) {
+    try {
+      const ticket = ticketPath(path, raw);
+      const stat = lstatSync(ticket);
+      if (!stat.isFile() || (process.getuid && stat.uid !== process.getuid())) {
+        log('[restart] 续跑凭据归属异常，跳过续跑，请人工核对');
+        return undefined;
+      }
+      await unlink(ticket);
+    } catch {
+      log('[restart] 续跑凭据缺失或已消费，跳过续跑，请人工核对');
+      return undefined;
+    }
+  }
+  if (now < marker.requestedAt || now - marker.requestedAt > RESTART_MARKER_MAX_AGE_MS) {
+    log('[restart] 重启标记时间异常或已过期，忽略');
     return undefined;
   }
   return marker;

@@ -150,11 +150,12 @@ are ignored; without a trusted proxy all HTTP sources share a conservative bucke
 Limits can temporarily deny enrollment under abuse; they do not bypass validation.
 Existing agents authenticate without using the registration budget.
 
-Upgrade the relay first (additive schema v4), preserving existing device records,
+Upgrade the relay first (invitations in v4, replay protection trigger in v6), preserving existing device records,
 tokens and pairing state. Previously enrolled older agents remain compatible;
 unregistered older agents must upgrade to accept invitations. Old relay code
-rejects the newer schema; rollback requires a matching backup and can lose newer
-state. A pre-upgrade empty relay must remain isolated until the secure version is
+can reject the newer schema. Restoring a backup can lose newer decisions and
+replay inputs. Follow [recovery isolation](apps/server/deploy/README.md#recovery-isolation)
+before starting either service. A pre-upgrade empty relay must remain isolated until the secure version is
 running. Restored backups can resurrect still-valid invitations: revoke all listed
 invitations after restoration before restoring public access. See the
 [deployment and recovery guide](apps/server/deploy/README.md#4-enroll-the-first-agent-and-pair-a-browser)

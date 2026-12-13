@@ -230,6 +230,20 @@ const MIGRATIONS: string[] = [
   CREATE INDEX idx_parked_machine_state ON parked_frames (machine_id, state);
   CREATE INDEX idx_parked_expiry ON parked_frames (state, expires_at);
   `,
+  // v6：旧 relay 读到更高版本会拒绝启动。触发器同时防止旧清理语句
+  // 误删仍能补发的终态，允许正常清理 delivered 和已经裁去密文的记录。
+  `
+  CREATE TRIGGER preserve_replay_decision
+  BEFORE DELETE ON parked_frames
+  WHEN OLD.state IN ('recalled', 'expired') AND EXISTS (
+    SELECT 1 FROM relay_frames r
+    WHERE r.machine_id = OLD.machine_id AND r.session_id = OLD.session_id
+      AND r.dir = 'c2a' AND r.recipient_id = OLD.sender_id AND r.seq = OLD.seq
+  )
+  BEGIN
+    SELECT RAISE(IGNORE);
+  END;
+  `,
 ];
 
 /** 当前 schema 版本 = 迁移条数 */

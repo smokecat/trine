@@ -183,6 +183,9 @@ export function isWsOriginAllowed(req: Request, config: ServerConfig): boolean {
 export async function startServer(
   overrides: Partial<ServerConfig> = {},
 ): Promise<TrineServer> {
+  if (process.env.TRINE_RECOVERY_HOLD !== undefined) {
+    throw new Error('TRINE_RECOVERY_HOLD 已设置，停止启动，未打开 relay 数据库');
+  }
   // E2E 加密库虽由三端各自使用，服务端只用到 sign 的验签与随机数，
   // 但同样依赖 libsodium WASM 就绪
   await sodiumReady();
