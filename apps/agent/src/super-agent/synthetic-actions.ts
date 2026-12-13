@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { ActionLedger, type ActionStorage } from './action-ledger.ts';
 import { scheduleAlarm, type Schedule } from './runtime.ts';
 
 // Machine-only simulation. No native tools, shell arguments or device protocol.
@@ -41,26 +42,15 @@ export class SyntheticActions {
     wake?: (approved: boolean) => void; cleanup: () => void;
   }>();
   #closed = false;
+  readonly #ledger: ActionLedger;
 
-  constructor(private readonly db: Database, private readonly controller: Controller,
+  constructor(private readonly db: Database, storage: ActionStorage, private readonly controller: Controller,
     private readonly invoke: (scope: ActionScope) => Promise<boolean>, private readonly now = Date.now,
     private readonly schedule: Schedule = scheduleAlarm) {
-    this.#write(() => {
-      db.exec(`CREATE TABLE IF NOT EXISTS synthetic_actions (
-        ticket TEXT PRIMARY KEY, task TEXT NOT NULL, operation TEXT NOT NULL,
-        digest TEXT NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
-        status TEXT NOT NULL, authority TEXT
-      );
-      CREATE UNIQUE INDEX IF NOT EXISTS consumed_action ON synthetic_actions(operation)
-        WHERE status IN ('unknown','completed');
-      UPDATE synthetic_actions SET status='revoked' WHERE status IN ('pending','approved');`);
+    this.#ledger = new ActionLedger(db, storage, () => {
+      this.#closed = true;
+      for (const ticket of this.#live.keys()) this.#release(ticket);
     });
-  }
-
-  #write<T>(change: () => T) {
-    // A savepoint can still be rolled back after the callback starts.
-    if (this.db.inTransaction) throw Error('Synthetic action requires an independent commit');
-    return this.db.transaction(change).immediate();
   }
 
   #authority(device: string) {
@@ -75,12 +65,12 @@ export class SyntheticActions {
   }
 
   uncertain() {
-    return this.db.query<{ task: string; ticket: string }, []>(
-      "SELECT task,ticket FROM synthetic_actions WHERE status='unknown' ORDER BY rowid").all();
+    return this.#ledger.transaction(() => this.db.query<{ task: string; ticket: string }, []>(
+      "SELECT task,ticket FROM synthetic_actions WHERE status='unknown' ORDER BY rowid").all());
   }
 
   status(ticket: string) {
-    return this.#write(() => {
+    return this.#ledger.transaction(() => {
       const row = this.#row(ticket);
       if (row && (row.status === 'pending' || row.status === 'approved') && !this.#current(ticket, row)) {
         this.#invalidate(ticket);
@@ -123,7 +113,7 @@ export class SyntheticActions {
     // with fresh step IDs or an updated resource version.
     const operation = operationId(scope);
     const binding = digest([ticket, scope, issued, expires]);
-    const created = this.#write(() => {
+    const created = this.#ledger.transaction(() => {
       // An abort may have released the worker while storage was unavailable.
       // Retire stranded approvals before checking this task for duplicates.
       const pending = this.db.query<Row & { ticket: string }, [string]>(
@@ -176,11 +166,11 @@ export class SyntheticActions {
   }
 
   revoke(ticket: string) {
-    return this.#write(() => this.#invalidate(ticket));
+    return this.#ledger.transaction(() => this.#invalidate(ticket));
   }
 
   decide(ticket: string, device: string, allow: boolean) {
-    const accepted = this.#write(() => {
+    const accepted = this.#ledger.transaction(() => {
       const row = this.#row(ticket);
       if (row?.status !== 'pending' || typeof allow !== 'boolean') return false;
       const authority = this.#authority(device);
@@ -207,7 +197,7 @@ export class SyntheticActions {
   }
 
   async run(ticket: string) {
-    const scope = this.#write(() => {
+    const claim = this.#ledger.transaction(() => {
       const row = this.#row(ticket);
       if (row?.status !== 'approved') return;
       const current = this.#current(ticket, row);
@@ -217,18 +207,24 @@ export class SyntheticActions {
         return;
       }
       requireChange(this.db.run("UPDATE synthetic_actions SET status='unknown' WHERE ticket=? AND status='approved'", [ticket]).changes);
-      return current;
+      return { scope: current, spent: { ...row, status: 'unknown' as const } };
     });
-    if (!scope) return false;
+    if (!claim) return false;
     // Storage can stall past expiry. A failed final check leaves the
     // committed uncertainty intact, even if invocation never started.
-    const spent = this.#row(ticket);
-    const valid = spent?.status === 'unknown' && this.#current(ticket, spent);
+    const signal = this.#live.get(ticket)?.signal;
+    const valid = this.#current(ticket, claim.spent);
     this.#release(ticket);
-    if (!valid) return false;
+    if (!valid || this.#closed) return false;
+    // Recheck the independent head after running all local probes.
+    if (!this.#ledger.transaction(() => this.#row(ticket)?.status === 'unknown')) return false;
+    // A full ledger scan or a busy witness can outlast the remaining lease.
+    const now = this.now();
+    if (!signal || signal.aborted || this.#closed || !Number.isSafeInteger(now) ||
+        now < claim.spent.issued || now >= claim.spent.expires) return false;
     try {
-      if (await this.invoke(scope) !== true) return false;
-      this.#write(() => requireChange(this.db.run(
+      if (await this.invoke(claim.scope) !== true) return false;
+      this.#ledger.transaction(() => requireChange(this.db.run(
         "UPDATE synthetic_actions SET status='completed' WHERE ticket=? AND status='unknown'", [ticket]).changes));
       return true;
     } catch {

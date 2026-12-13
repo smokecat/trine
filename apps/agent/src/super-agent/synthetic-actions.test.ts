@@ -1,5 +1,7 @@
+import { freshActionStorage } from './action-storage.fixture.ts';
 import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
+import { provisionWitness, openWitness } from './witness-store.ts';
 import { getEventListeners } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -22,11 +24,12 @@ function fixture(db: Database) {
   const abort = new AbortController();
   const paired = new Map([['first', 'generation-1'], ['second', 'generation-2']]);
   const calls: ActionScope[] = [];
-  const open = () => new SyntheticActions(db, device => paired.get(device), async input => {
+  const { witness } = freshActionStorage();
+  const open = (mode: 'create' | 'reopen' = 'reopen') => new SyntheticActions(db, { mode, witness }, device => paired.get(device), async input => {
     calls.push(input);
     return true;
   }, () => now);
-  const actions = open();
+  const actions = open('create');
   const request = () => actions.request(() => current, abort.signal);
   const initial = request()!;
   return { actions, open, initial, request, calls, paired, abort,
@@ -49,7 +52,7 @@ test('first authenticated decision wins and only one concurrent redemption invok
   expect(calls).toEqual([initial.scope]);
   expect(request()).toBeUndefined();
   expect(open().status(ticket)).toBe('completed');
-  expect(await actions.run(ticket)).toBe(false);
+  await expect(actions.run(ticket)).rejects.toThrow();
 });
 
 for (const field of Object.keys(scope()) as (keyof ActionScope)[]) {
@@ -79,7 +82,14 @@ for (const mode of ['deny','cancel','abort','expired','rollback','disconnect','r
     if (mode === 'rollback') w.tick(-1);
     if (mode === 'disconnect') w.paired.delete('first');
     if (mode === 'repaired') w.paired.set('first', 'generation-3');
-    if (mode === 'restart') expect(await w.open().run(ticket)).toBe(false);
+    if (mode === 'restart') {
+      const next = w.open();
+      expect(await next.run(ticket)).toBe(false);
+      expect(next.status(ticket)).toBe('revoked');
+      await expect(actions.run(ticket)).rejects.toThrow();
+      expect(w.calls).toHaveLength(0);
+      return;
+    }
     if (mode === 'probe error') w.paired.get = () => { throw Error('private'); };
     expect(await actions.run(ticket)).toBe(false);
     w.paired.set('first', 'generation-1');
@@ -94,7 +104,7 @@ test('skipped consumption cannot invoke even with a valid decision', async () =>
   using db = new Database(':memory:');
   const { actions, initial: { ticket }, calls } = fixture(db);
   expect(actions.decide(ticket, 'first', true)).toBe(true);
-  db.exec("CREATE TRIGGER skip BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(IGNORE); END");
+  db.exec("CREATE TEMP TRIGGER skip BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(IGNORE); END");
   await expect(actions.run(ticket)).rejects.toThrow();
   expect(calls).toHaveLength(0);
 });
@@ -104,21 +114,26 @@ test('process exit during invocation leaves durable uncertainty across attempts'
   try {
     const input = scope();
     const path = join(home, 'actions.sqlite');
+    const slotPath = join(home, 'slot.sqlite');
+    using slots = new Database(slotPath);
+    const id = provisionWitness(slots);
     const child = Bun.spawnSync([process.execPath, '-e', `
       import { Database } from 'bun:sqlite';
       import { SyntheticActions } from './synthetic-actions.ts';
-      const { input, path } = await Bun.stdin.json();
-      const actions = new SyntheticActions(new Database(path), () => 'paired', async () => process.exit(73));
+      import { openWitness } from './witness-store.ts';
+      const { input, path, slotPath, id } = await Bun.stdin.json();
+      const witness = openWitness(new Database(slotPath), id);
+      const actions = new SyntheticActions(new Database(path), { mode: 'create', witness }, () => 'paired', async () => process.exit(73));
       const { ticket } = actions.request(() => input, new AbortController().signal);
       actions.decide(ticket, 'first', true);
       await actions.run(ticket);
-    `], { cwd: import.meta.dir, stdin: Buffer.from(JSON.stringify({ input, path })),
+    `], { cwd: import.meta.dir, stdin: Buffer.from(JSON.stringify({ input, path, slotPath, id })),
       env: { PATH: process.env.PATH, HOME: home }, timeout: 5000 });
     expect(child.exitCode, child.stderr.toString()).toBe(73);
     using db = new Database(path);
     const { ticket } = db.query<{ ticket: string }, []>('SELECT ticket FROM synthetic_actions').get()!;
     let calls = 0;
-    const actions = new SyntheticActions(db, () => 'paired', async () => { calls++; return true; });
+    const actions = new SyntheticActions(db, { mode: 'reopen', witness: openWitness(slots, id) }, () => 'paired', async () => { calls++; return true; });
     expect(actions.status(ticket)).toBe('unknown');
     expect(await actions.run(ticket)).toBe(false);
     expect(actions.request(() => ({ ...input, attemptId: randomUUID(), workerId: randomUUID() }),
@@ -170,7 +185,7 @@ for (const failure of ['lost reply', 'negative reply', 'lost completion']) {
     const input = scope();
     const signal = new AbortController().signal;
     let calls = 0;
-    const actions = new SyntheticActions(db, () => 'paired', async () => {
+    const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => {
       calls++;
       if (failure === 'lost reply') throw Error('private');
       return failure !== 'negative reply';
@@ -178,7 +193,7 @@ for (const failure of ['lost reply', 'negative reply', 'lost completion']) {
     const { ticket } = actions.request(() => input, signal)!;
     expect(actions.decide(ticket, 'first', true)).toBe(true);
     if (failure === 'lost completion') {
-      db.exec(`CREATE TRIGGER skip BEFORE UPDATE ON synthetic_actions
+      db.exec(`CREATE TEMP TRIGGER skip BEFORE UPDATE ON synthetic_actions
         WHEN NEW.status='completed' BEGIN SELECT RAISE(IGNORE); END`);
     }
     expect(await actions.run(ticket)).toBe(false);
@@ -198,7 +213,7 @@ function timed(db: Database) {
   const input = scope();
   let now = 100;
   let calls = 0;
-  const actions = new SyntheticActions(db, () => 'paired', async () => {
+  const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => {
     calls++;
     return true;
   }, () => now, (delay, fire) => {
@@ -229,7 +244,7 @@ for (const mode of ['expire', 'rollback', 'disconnect', 'abort', 'revoke', 'deny
     if (mode === 'deny') expect(w.actions.decide(ticket, 'first', false)).toBe(true);
     if (mode === 'revoke') expect(w.actions.revoke(ticket)).toBe(true);
     if (mode === 'storage error') {
-      db.exec("CREATE TRIGGER fail BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(ABORT,'busy'); END");
+      db.exec("CREATE TEMP TRIGGER fail BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(ABORT,'busy'); END");
       w.worker.abort();
       db.exec('DROP TRIGGER fail');
     }
@@ -296,7 +311,7 @@ for (const mode of ['alarm failure', 'cleanup failure', 'consumed', 'revoked']) 
     using db = new Database(':memory:');
     const worker = new AbortController();
     const input = scope();
-    const actions = new SyntheticActions(db, () => 'paired', async () => true, () => 10, () => {
+    const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => true, () => 10, () => {
       if (mode === 'alarm failure') throw Error('unavailable');
       return () => { if (mode === 'cleanup failure') throw Error('unavailable'); };
     });
@@ -317,7 +332,7 @@ test('a failed expiry write cannot block a new request after storage recovers', 
   const w = timed(db);
   const { ticket } = w.initial;
   expect(w.actions.decide(ticket, 'first', true)).toBe(true);
-  db.exec("CREATE TRIGGER fail BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(ABORT,'busy'); END");
+  db.exec("CREATE TEMP TRIGGER fail BEFORE UPDATE ON synthetic_actions BEGIN SELECT RAISE(ABORT,'busy'); END");
   w.advance(60000);
   w.alarms[0]!.fire();
   db.exec('DROP TRIGGER fail');
@@ -329,3 +344,197 @@ test('a failed expiry write cannot block a new request after storage recovers', 
   w.actions.close();
   expect(await next.decision).toBe(false);
 });
+
+test('creation needs an empty database and an independent unused slot', () => {
+  using db = new Database(':memory:');
+  using slots = new Database(':memory:');
+  const witness = openWitness(slots, provisionWitness(slots));
+  const other = openWitness(slots, provisionWitness(slots));
+  const open = (file: Database, mode: 'create' | 'reopen', slot = witness) =>
+    new SyntheticActions(file, { mode, witness: slot }, () => 'paired', async () => true);
+  expect(() => open(db, 'reopen')).toThrow();
+  expect(witness.current()).toBeNull();
+  open(db, 'create');
+  const head = witness.current();
+  expect(head).toMatch(/^[a-f0-9]{64}$/);
+  expect(() => open(db, 'reopen', other)).toThrow();
+  expect(() => open(db, 'create', other)).toThrow();
+  expect(other.current()).toBeNull();
+  using empty = new Database(':memory:');
+  expect(() => open(empty, 'create')).toThrow();
+  expect(() => open(empty, 'reopen')).toThrow();
+  empty.exec('CREATE TABLE synthetic_actions(ticket TEXT PRIMARY KEY)');
+  expect(() => open(empty, 'create', other)).toThrow();
+  expect(() => open(empty, 'reopen', other)).toThrow();
+  expect(witness.current()).toBe(head);
+  expect(other.current()).toBeNull();
+  open(db, 'reopen');
+  expect(witness.current()).not.toBe(head);
+});
+
+for (const mutation of [
+  "UPDATE synthetic_actions SET digest=lower(hex(randomblob(32))) WHERE status='approved'",
+  "UPDATE synthetic_actions SET authority='other' WHERE status='approved'",
+  "UPDATE synthetic_actions SET status='revoked' WHERE status='approved'",
+  "UPDATE synthetic_actions SET expires=expires+1 WHERE status='approved'",
+  "UPDATE synthetic_actions SET ticket='other' WHERE status='approved'",
+  "DELETE FROM synthetic_actions WHERE status='approved'",
+  "UPDATE action_epoch SET id='replacement'",
+  "CREATE TRIGGER extra AFTER UPDATE ON synthetic_actions BEGIN DELETE FROM synthetic_actions; END",
+]) {
+  test('verify every record before recovery or invocation: ' + mutation, async () => {
+    using db = new Database(':memory:');
+    const storage = freshActionStorage();
+    let calls = 0;
+    const open = (mode: 'create' | 'reopen') =>
+      new SyntheticActions(db, { ...storage, mode }, () => 'paired', async () => { calls++; return true; });
+    const actions = open('create');
+    const signal = new AbortController().signal;
+    const a = scope(), b = scope();
+    const { ticket } = actions.request(() => a, signal)!;
+    const waiting = actions.request(() => b, signal)!;
+    expect(actions.decide(ticket, 'first', true)).toBe(true);
+    const head = storage.witness.current();
+    db.exec(mutation);
+    expect(() => open('reopen')).toThrow();
+    expect(db.query("SELECT status FROM synthetic_actions WHERE ticket=?").get(waiting.ticket)).toEqual({ status: 'pending' });
+    await expect(actions.run(ticket)).rejects.toThrow();
+    expect(await waiting.decision).toBe(false);
+    expect(() => actions.uncertain()).toThrow();
+    expect(storage.witness.current()).toBe(head);
+    expect(calls).toBe(0);
+  });
+}
+
+test('restoring a pre-invocation backup or deleting the action file cannot reset the slot', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'synthetic-'));
+  try {
+    const file = join(home, 'actions.sqlite');
+    using slots = new Database(join(home, 'slot.sqlite'));
+    const witness = openWitness(slots, provisionWitness(slots));
+    let calls = 0;
+    const open = (db: Database, mode: 'create' | 'reopen') =>
+      new SyntheticActions(db, { mode, witness }, () => 'paired', async () => { calls++; return true; });
+    const input = scope();
+    {
+      using db = new Database(file);
+      const actions = open(db, 'create');
+      const { ticket } = actions.request(() => input, new AbortController().signal)!;
+      expect(actions.decide(ticket, 'first', true)).toBe(true);
+      db.run('VACUUM INTO ?', [join(home, 'backup.sqlite')]);
+      expect(await actions.run(ticket)).toBe(true);
+    }
+    const head = witness.current();
+    using backup = new Database(join(home, 'backup.sqlite'));
+    expect(() => open(backup, 'reopen')).toThrow();
+    rmSync(file);
+    using replacement = new Database(file);
+    expect(() => open(replacement, 'reopen')).toThrow();
+    expect(() => open(replacement, 'create')).toThrow();
+    expect(witness.current()).toBe(head);
+    expect(calls).toBe(1);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('a failed local commit after witness advancement fences redemption and wakes waiters', async () => {
+  using db = new Database(':memory:');
+  using slots = new Database(':memory:');
+  const slot = openWitness(slots, provisionWitness(slots));
+  let failCommit = false, calls = 0;
+  const witness = {
+    current: slot.current,
+    compareAndSwap(previous: string | null, next: string) {
+      const saved = slot.compareAndSwap(previous, next);
+      if (failCommit) db.run('INSERT INTO child VALUES(1)');
+      return saved;
+    },
+  };
+  const open = (mode: 'create' | 'reopen') =>
+    new SyntheticActions(db, { mode, witness }, () => 'paired', async () => { calls++; return true; });
+  const actions = open('create');
+  db.exec(`PRAGMA foreign_keys=ON;
+    CREATE TEMP TABLE parent(id INTEGER PRIMARY KEY);
+    CREATE TEMP TABLE child(id INTEGER REFERENCES parent(id) DEFERRABLE INITIALLY DEFERRED);`);
+  const signal = new AbortController().signal;
+  const a = scope(), b = scope();
+  const { ticket } = actions.request(() => a, signal)!;
+  const waiting = actions.request(() => b, signal)!;
+  expect(actions.decide(ticket, 'first', true)).toBe(true);
+  const head = slot.current();
+  failCommit = true;
+  await expect(actions.run(ticket)).rejects.toThrow();
+  expect(await waiting.decision).toBe(false);
+  expect(db.inTransaction).toBe(false);
+  expect(db.query('SELECT status FROM synthetic_actions WHERE ticket=?').get(ticket)).toEqual({ status: 'approved' });
+  expect(slot.current()).not.toBe(head);
+  failCommit = false;
+  await expect(actions.run(ticket)).rejects.toThrow();
+  expect(() => open('reopen')).toThrow();
+  expect(calls).toBe(0);
+});
+
+for (const phase of ['decision', 'consumption', 'final probe', 'completion']) {
+  test('action witness loss during ' + phase, async () => {
+    using db = new Database(':memory:');
+    using slots = new Database(':memory:');
+    const id = provisionWitness(slots);
+    const witness = openWitness(slots, id);
+    const lose = () => slots.run('DELETE FROM witnesses WHERE id=?', [id]);
+    let calls = 0;
+    const actions = new SyntheticActions(db, { mode: 'create', witness }, () => {
+      if (phase === 'final probe' && !db.inTransaction) lose();
+      return 'paired';
+    }, async () => {
+      calls++;
+      if (phase === 'completion') lose();
+      return true;
+    });
+    const signal = new AbortController().signal;
+    const a = scope(), b = scope();
+    const request = actions.request(() => a, signal)!;
+    const waiting = actions.request(() => b, signal)!;
+    if (phase === 'decision') {
+      lose();
+      expect(() => actions.decide(request.ticket, 'first', true)).toThrow();
+      expect(await request.decision).toBe(false);
+    } else {
+      expect(actions.decide(request.ticket, 'first', true)).toBe(true);
+      if (phase === 'consumption') lose();
+      if (phase === 'completion') expect(await actions.run(request.ticket)).toBe(false);
+      else await expect(actions.run(request.ticket)).rejects.toThrow();
+    }
+    expect(await waiting.decision).toBe(false);
+    expect(() => actions.uncertain()).toThrow();
+    expect(calls).toBe(phase === 'completion' ? 1 : 0);
+    if (phase === 'completion' || phase === 'final probe') {
+      expect(db.query('SELECT status FROM synthetic_actions WHERE ticket=?').get(request.ticket)).toEqual({ status: 'unknown' });
+    }
+  });
+}
+
+for (const mode of ['timeout', 'abort']) {
+  test('final witness read cannot extend action authority: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const storage = freshActionStorage();
+    const current = storage.witness.current;
+    const worker = new AbortController();
+    let final = false, now = 0, calls = 0;
+    storage.witness.current = () => {
+      if (final && mode === 'timeout') now = 60000;
+      if (final && mode === 'abort') worker.abort();
+      return current();
+    };
+    const actions = new SyntheticActions(db, storage, () => {
+      if (!db.inTransaction) final = true;
+      return 'paired';
+    }, async () => { calls++; return true; }, () => now);
+    const input = scope();
+    const { ticket } = actions.request(() => input, worker.signal)!;
+    expect(actions.decide(ticket, 'first', true)).toBe(true);
+    expect(await actions.run(ticket)).toBe(false);
+    expect(actions.uncertain()).toEqual([{ ticket, task: input.taskId }]);
+    expect(calls).toBe(0);
+  });
+}

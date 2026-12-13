@@ -191,9 +191,22 @@ timestamps and status. It commits an unknown outcome before invoking the
 callback. Only explicit success completes the record. Unknown outcomes
 block further simulated actions on that task, including after a retry.
 Completion blocks repeating the same target and change on the task.
-Reopening revokes pending and unused approvals. This fixture has no
-independent rollback witness, operator reconciliation or real tool isolation.
-It does not migrate task storage or change the text pilot.
+
+The simulation requires a dedicated witness slot in a separate storage
+domain. Creating a ledger requires an empty database and an unused slot.
+Existing unwitnessed test databases cannot be enrolled. Reopening checks
+the schema, ledger identity, writer and every ticket against the independent
+digest before revoking unused approvals and replacing the writer. The
+fixture scans the full ledger on each transaction. It advances the witness
+before committing changes locally and rechecks it before invocation.
+A mismatch or unavailable witness stops the writer and wakes waiting
+workers. A local commit failure after witness advancement requires manual
+investigation. Never reset the slot from the action database.
+
+This protects against rollback of the action database alone. Restoring
+both storage domains together defeats the check. The fixture has no
+operator reconciliation, real tool isolation or independent proof that a
+callback completed. It does not migrate task storage or change the text pilot.
 
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,

@@ -1,3 +1,4 @@
+import { freshActionStorage } from './action-storage.fixture.ts';
 import { SyntheticActions } from './synthetic-actions.ts';
 import { execFileSync } from 'node:child_process';
 import type { ExportQuota } from './export-inventory.ts';
@@ -3262,7 +3263,7 @@ for (const mode of ['live', 'pause', 'disabled', 'finished', 'revoke', 'account'
     const pending = w.start();
     const worker = w.calls[0]!;
     const calls: string[] = [];
-    const actions = new SyntheticActions(db, sender => sender === device ? 'paired' : undefined,
+    const actions = new SyntheticActions(db, freshActionStorage(), sender => sender === device ? 'paired' : undefined,
       async scope => { calls.push(scope.workerId); return true; }, () => now);
     const request = actions.request(syntheticCommit(w, worker.attemptId), worker.signal)!;
     expect(request.scope).toMatchObject({ taskId: w.id, role: 'implementation', workerId: worker.attemptId,
@@ -3295,7 +3296,7 @@ test('a candidate acceptance ticket cannot approve a synthetic action', async ()
   const w = workflow();
   await w.start();
   const { ticket } = w.request();
-  const actions = new SyntheticActions(db, () => 'paired', async () => true);
+  const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => true);
   expect(actions.decide(ticket, device, true)).toBe(false);
   expect(await actions.run(ticket)).toBe(false);
 });
@@ -3306,7 +3307,7 @@ for (const mode of ['approved', 'denied', 'unknown'] as const) {
     const w = development();
     const worker = w.registry.get(w.project.preparation.implementation)!;
     let calls = 0;
-    const actions = new SyntheticActions(db, () => 'paired', async () => {
+    const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => {
       calls++;
       return mode !== 'unknown';
     }, () => now);
@@ -3342,7 +3343,7 @@ for (const mode of ['timeout', 'pause', 'disconnect', 'sibling failure']) {
     const connection = new AbortController();
     let fire!: () => void;
     let calls = 0, wakes = 0;
-    const actions = new SyntheticActions(db, () => 'paired', async () => { calls++; return true; },
+    const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => { calls++; return true; },
       () => now, (_, alarm) => { fire = alarm; return () => {}; });
     const worker = w.registry.get(w.project.preparation.implementation)!;
     const started = Promise.withResolvers<string>();
