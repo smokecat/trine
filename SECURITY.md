@@ -124,7 +124,10 @@ revisions with paired devices. Use non-sensitive display names. Raw candidate
 outputs and environment fingerprints stay on the agent.
 In tests, creating or explicitly retrying a task can start an injected synthetic executor after the
 agent checks the settings revision and project environment. Posting messages
-and linking existing tasks do not start work. The registry defaults to empty.
+and linking existing tasks do not start work. A project may bind two additional
+synthetic workers to prepare implementation and sample data concurrently.
+Only the integration worker receives both intermediate results in memory.
+The registry defaults to empty.
 Any paired device may revise or cancel tasks and decide pending synthetic
 verification requests. Approval grants two local test callbacks one read of
 the goal and candidate. It grants no tool or network access. Approval tickets

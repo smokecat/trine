@@ -220,7 +220,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -408,5 +408,80 @@ for (const boundary of ['disable', 'restart', 'drift']) {
       reason: boundary === 'restart' ? 'interrupted' : boundary === 'disable' ? 'disabled' : 'executor_unavailable',
     });
     expect(w.view().approval).toBeUndefined();
+  });
+}
+
+function development() {
+  accepted(enable());
+  const conversationId = accepted(topic());
+  const project = { ...env, preparation: { implementation: 'impl', samples: 'data' } };
+  const created = store.apply(device, command({
+    type: 'task.create', expectedRevision: 1, conversationId, projectId: env.projectId, environmentRevision: 1, goal: 'Build',
+  }), () => project);
+  if (!created.ok) throw Error('missing task');
+  const id = created.id;
+  const calls: Parameters<IsolatedExecutor['run']>[0][] = [];
+  const implementation = Promise.withResolvers<string>();
+  const samples = Promise.withResolvers<string>();
+  const registry = new Map<string, IsolatedExecutor>();
+  for (const [fingerprint, result] of [
+    [env.fingerprint, Promise.resolve('integrated')], ['impl', implementation.promise], ['data', samples.promise],
+  ] as const) {
+    registry.set(fingerprint, {
+      ...fake(input => { calls.push(input); return result; }),
+      verifiedFingerprint: fingerprint,
+      inspect: () => ({ ...env, fingerprint }),
+    });
+  }
+  return { id, calls, registry, implementation, samples, project,
+    start: () => store.execute(id, registry, () => project),
+    view: () => store.read({ type: 'task', id, limit: 1 }) };
+}
+
+test('parallel workers feed one pinned integration, with private artifacts and separate worker IDs', async () => {
+  const w = development();
+  const done = w.start();
+  expect(w.calls.map(c => c.step)).toEqual(['implementation', 'samples']);
+  w.samples.resolve('private data');
+  await Bun.sleep(0);
+  expect(w.calls).toHaveLength(2);
+  expect(w.view()).toMatchObject({ status: 'running', steps: [
+    { step: 'implementation', status: 'running' }, { step: 'samples', status: 'succeeded' },
+  ] });
+  w.implementation.resolve('private patch');
+  await done;
+  expect(w.calls[2]).toMatchObject({ step: 'integration', goal: 'Build',
+    artifacts: { implementation: 'private patch', samples: 'private data' } });
+  expect(new Set(w.calls.map(c => c.attemptId)).size).toBe(3);
+  expect(store.task(w.id)?.output).toBe('integrated');
+  expect(w.view()).toMatchObject({ status: 'verifying', evidence: { independent: false } });
+  expect(JSON.stringify(w.view())).not.toContain('private');
+});
+
+for (const mode of ['missing', 'drift', 'removed', 'failure', 'restart', 'pause']) {
+  test(`no fallback or integration after team ${mode}`, async () => {
+    const w = development();
+    if (mode === 'missing') w.registry.delete('data');
+    const done = w.start();
+    if (mode === 'missing') expect(w.calls).toHaveLength(0);
+    if (mode === 'drift') w.project.preparation.samples = 'replacement';
+    if (mode === 'removed') w.registry.delete('impl');
+    if (mode === 'restart') {
+      store.close();
+      store = new SuperStore(home, () => now);
+    }
+    if (mode === 'pause') {
+      accepted(command({ type: 'task.pause', taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision }));
+    }
+    if (mode === 'failure') {
+      w.samples.reject(Error('private failure'));
+      await Bun.sleep(0);
+      expect(w.calls[0]?.signal.aborted).toBe(true);
+    } else w.samples.resolve('sample');
+    w.implementation.resolve('patch');
+    await done;
+    expect(w.calls.some(c => c.step === 'integration')).toBe(false);
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    expect(JSON.stringify(w.view())).not.toContain('running');
   });
 }

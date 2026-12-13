@@ -5,6 +5,9 @@ import { Button } from '@/components/ui/button.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
 type Task = SuperSnapshot['tasks'][number];
+const stepLabel = { implementation: '实现', samples: '样本', integration: '集成' };
+const stepState = { running: '进行中', succeeded: '已返回', failed: '失败', interrupted: '已中断' };
+
 type Action = SuperCommand['action'];
 
 export function TaskControls({ task, revision, busy, send }: {
@@ -25,6 +28,9 @@ export function TaskControls({ task, revision, busy, send }: {
   };
   if (status === 'cancelled') return null;
   return <>
+    {task.steps && task.steps.length > 0 && <ol className="text-text-2 flex flex-wrap gap-3">
+      {task.steps.map(item => <li key={item.step}>{stepLabel[item.step]} · {stepState[item.status]}</li>)}
+    </ol>}
     {evidence.review !== undefined && <p>独立审查{evidence.review ? '通过' : '未通过'} · 测试{evidence.tests ? '通过' : '未通过'}</p>}
     {task.previous && <p className="text-text-2">旧版 #{task.previous.revision} 证据已失效 · 审查{task.previous.review ? '通过' : '未通过'} · 测试{task.previous.tests ? '通过' : '未通过'}</p>}
     {status === 'verifying' && !task.checksAvailable && <p>本机未配置独立验收。</p>}

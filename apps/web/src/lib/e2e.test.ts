@@ -1419,7 +1419,8 @@ describe('Super Agent · Web', () => {
       tests: async candidate => candidate.output === 'private candidate',
     }]]));
     const projectId = crypto.randomUUID();
-    const env = { projectId, revision: 1, fingerprint: 'synthetic' };
+    const env = { projectId, revision: 1, fingerprint: 'synthetic',
+      preparation: { implementation: 'synthetic-code', samples: 'synthetic-data' } };
     const goals: string[] = [];
     const candidate = Promise.withResolvers<string>();
     const executors = new Map<string, import('@trine/agent/src/super-agent/store.ts').IsolatedExecutor>([
@@ -1427,9 +1428,20 @@ describe('Super Agent · Web', () => {
         verifiedFingerprint: env.fingerprint,
         verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
         inspect: () => env,
-        run: ({ goal }) => { goals.push(goal); return candidate.promise; },
+        run: ({ goal, artifacts }) => {
+          if (artifacts?.implementation !== 'private patch' || artifacts.samples !== 'private samples') throw Error('Missing input');
+          goals.push(goal);
+          return candidate.promise;
+        },
       }],
     ]);
+    for (const fingerprint of Object.values(env.preparation)) {
+      executors.set(fingerprint, {
+        ...executors.get(env.fingerprint)!, verifiedFingerprint: fingerprint,
+        inspect: () => ({ ...env, fingerprint }),
+        run: async ({ step }) => step === 'samples' ? 'private samples' : 'private patch',
+      });
+    }
     agent = await startEchoAgent({
       home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
       createSuperAgent: connection => new SuperApi(store, connection, () => [{
@@ -1462,6 +1474,11 @@ describe('Super Agent · Web', () => {
     expect(view.messages.map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
     expect(view.tasks[0]?.conversationIds).toEqual([first]);
     expect(view.tasks[0]?.status).toBe('running');
+    expect(view.tasks[0]?.steps).toEqual([
+      { step: 'implementation', status: 'succeeded' }, { step: 'samples', status: 'succeeded' },
+      { step: 'integration', status: 'running' },
+    ]);
+    expect(JSON.stringify(view)).not.toContain('private');
     expect(goals).toEqual(['Shared']);
     candidate.resolve('private candidate');
     const verified = await a.refresh(first);

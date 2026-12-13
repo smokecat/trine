@@ -46,7 +46,7 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
   kind: z.enum(['configure', 'conversation.create', 'message.append', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
-    'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered']),
+    'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered', 'task.step']),
   objectId: z.union([id, z.literal('settings')]),
   title: text.max(120).optional(),
   at: revision,
@@ -69,6 +69,10 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
     checksAvailable: z.boolean(),
+    steps: z.array(z.strictObject({
+      step: z.enum(['implementation', 'samples', 'integration']),
+      status: z.enum(['running', 'succeeded', 'failed', 'interrupted']),
+    })).max(3).optional(),
     previous: z.strictObject({ revision, review: z.boolean(), tests: z.boolean() }).optional(),
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),

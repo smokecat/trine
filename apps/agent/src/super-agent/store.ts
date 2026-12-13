@@ -1,3 +1,4 @@
+import { develop, validOutput, type Artifacts, type Step, type Team } from './development.ts';
 import { verify, type Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
@@ -10,6 +11,8 @@ export interface Environment {
   revision: number;
   // 本机计算，覆盖真实根目录、账号、配置、引擎及版本。禁止用客户端提供的值。
   fingerprint: string;
+  // Optional, machine-only worker fingerprints. The project executor integrates.
+  preparation?: { implementation: string; samples: string };
 }
 
 // 仅供机器本地注入。按已核验的环境指纹注册，版本或权限变化后须重新准入。
@@ -24,7 +27,7 @@ export interface IsolatedExecutor {
     descendantsDisabled: boolean;
   };
   inspect(): Environment | undefined;
-  run(request: { attemptId: string; goal: string; signal: AbortSignal }): Promise<string>;
+  run(request: { attemptId: string; goal: string; signal: AbortSignal; step?: Step; artifacts?: Artifacts }): Promise<string>;
 }
 
 type ResolveProject = (projectId: string) => Environment | undefined;
@@ -37,6 +40,8 @@ interface Task {
   fingerprint: string;
   status: Extract<SuperView, { type: 'task' }>['status'];
   taskRevision: number;
+  implementation: string | null;
+  samples: string | null;
   attemptId: string | null;
   reason: Extract<SuperView, { type: 'task' }>['reason'];
   output: string | null;
@@ -85,7 +90,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 3 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 4 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -107,6 +112,16 @@ export class SuperStore {
             PRIMARY KEY(taskId, revision)
           );
           PRAGMA user_version=3;
+        `);
+        if (version < 4) db.exec(`
+          CREATE TABLE teams (
+            taskId TEXT PRIMARY KEY REFERENCES tasks, implementation TEXT NOT NULL, samples TEXT NOT NULL
+          );
+          CREATE TABLE steps (
+            attemptId TEXT NOT NULL, step TEXT NOT NULL, workerId TEXT UNIQUE NOT NULL,
+            status TEXT NOT NULL, PRIMARY KEY(attemptId, step)
+          );
+          PRAGMA user_version=4;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#suspend('interrupted');
@@ -163,6 +178,7 @@ export class SuperStore {
   }
 
   #suspend(reason: string) {
+    this.#db.run("UPDATE steps SET status='interrupted' WHERE status='running'");
     const tickets = this.#db.query<{taskId: string}, []>(
       'DELETE FROM reports WHERE ticket IS NOT NULL RETURNING taskId',
     ).all();
@@ -228,7 +244,7 @@ export class SuperStore {
             } else if (report?.ticket && report.expiresAt! > this.now()) return conflict;
             const checks = this.#checks.get(task.fingerprint);
             if (!checks || checks.review === checks.tests || !resolve ||
-                checkEnvironment(task, executors?.get(task.fingerprint), resolve)) return { ok: false, reason: 'unavailable' };
+                !executors || bindWorkers(task, executors, resolve).validate()) return { ok: false, reason: 'unavailable' };
             if (action.type === 'task.request') {
               db.run('INSERT OR REPLACE INTO reports(taskId,attemptId,ticket,expiresAt) VALUES (?,?,?,?)',
                 [id, task.attemptId, randomUUID(), this.now() + 300000]);
@@ -251,12 +267,13 @@ export class SuperStore {
             if (action.type === 'task.cancel') {
               db.run("UPDATE tasks SET status='cancelled', reason=NULL, output=NULL WHERE id=?", [id]);
             } else if (action.type === 'task.revise') {
-              db.run("UPDATE tasks SET goal=?, status='waiting', reason='revised', output=NULL WHERE id=?", [action.goal, id]);
+              db.run("UPDATE tasks SET goal=?, status='waiting', reason='revised', attemptId=NULL, output=NULL WHERE id=?", [action.goal, id]);
             } else {
               if (task.status === 'waiting') return conflict;
               db.run("UPDATE tasks SET status='waiting', reason='paused', output=NULL WHERE id=?", [id]);
             }
           }
+          db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [task.attemptId]);
           // Preserve the prior requirement and verdicts for audit, never as
           // evidence for the new attempt. Do not copy private output.
           db.run(`INSERT INTO task_history
@@ -285,9 +302,15 @@ export class SuperStore {
             if (!env?.fingerprint || env.projectId !== action.projectId || env.revision !== action.environmentRevision) {
               return { ok: false, reason: 'unavailable' };
             }
+            const plan = env.preparation;
+            if (plan && (!plan.implementation || !plan.samples ||
+                new Set([plan.implementation, plan.samples, env.fingerprint]).size !== 3)) {
+              return { ok: false, reason: 'unavailable' };
+            }
             dispatch = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
+            if (plan) db.run('INSERT INTO teams VALUES (?,?,?)', [id, plan.implementation, plan.samples]);
           } else {
             id = action.taskId;
             if (!this.task(id)) return { ok: false, reason: 'unavailable' };
@@ -319,8 +342,8 @@ export class SuperStore {
   }
 
   task(id: string) {
-    return this.#db.query<Task, [string]>(`SELECT *, (SELECT MAX(cursor) FROM events WHERE objectId=tasks.id) AS taskRevision
-      FROM tasks WHERE id=?`).get(id);
+    return this.#db.query<Task, [string]>(`SELECT tasks.*, implementation, samples, (SELECT MAX(cursor) FROM events WHERE objectId=tasks.id) AS taskRevision
+      FROM tasks LEFT JOIN teams ON teams.taskId=tasks.id WHERE tasks.id=?`).get(id);
   }
 
   #report(id: string) {
@@ -352,6 +375,9 @@ export class SuperStore {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
         taskRevision: task.taskRevision,
         checksAvailable: this.#checks.has(task.fingerprint),
+        ...(task.implementation ? { steps: db.query<{
+          step: Step; status: 'running' | 'succeeded' | 'failed' | 'interrupted';
+        }, [string | null]>('SELECT step, status FROM steps WHERE attemptId=? ORDER BY rowid').all(task.attemptId) } : {}),
         ...(previous ? { previous: {
           revision: previous.revision, review: !!previous.review, tests: !!previous.tests,
         } } : {}),
@@ -380,7 +406,7 @@ export class SuperStore {
 
   async #verify(id: string, checks: Checks, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
     const task = this.task(id)!;
-    const executor = executors.get(task.fingerprint);
+    const { validate } = bindWorkers(task, executors, resolve);
     const controller = new AbortController();
     this.#running.set(id, controller);
     try {
@@ -388,8 +414,7 @@ export class SuperStore {
         goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
       });
       if (controller.signal.aborted) return;
-      const failure = executors.get(task.fingerprint) !== executor
-        ? 'executor_unavailable' : checkEnvironment(task, executor, resolve);
+      const failure = validate();
       this.#db.transaction(() => {
         const current = this.task(id);
         if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return;
@@ -408,8 +433,8 @@ export class SuperStore {
     if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
-    const executor = executors.get(task.fingerprint);
-    const reason = checkEnvironment(task, executor, resolve);
+    const { executor, team, validate } = bindWorkers(task, executors, resolve);
+    const reason = validate();
     const claim = this.#claim(id, reason);
     if (!claim || !executor) return false;
     const controller = new AbortController();
@@ -417,13 +442,30 @@ export class SuperStore {
     let output: string | undefined;
     try {
       try {
-        output = await executor.run({ ...claim, signal: controller.signal });
+        if (team) {
+          const record = (step: Step, success?: boolean) => this.#db.transaction(() => {
+            const current = this.task(id);
+            if (current?.status !== 'running' || current.attemptId !== claim.attemptId) throw Error('Stale attempt');
+            if (success !== false && validate()) throw Error('Team unavailable');
+            const workerId = randomUUID();
+            if (success === undefined) {
+              this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]);
+            } else {
+              this.#db.run('UPDATE steps SET status=? WHERE attemptId=? AND step=?',
+                [success ? 'succeeded' : 'failed', claim.attemptId, step]);
+            }
+            this.#record('task.step', id);
+            return workerId;
+          }).immediate();
+          output = await develop(team, claim.goal, controller.signal, record, record);
+        } else {
+          output = await executor.run({ ...claim, signal: controller.signal });
+        }
       } catch {
         // 原生错误可能包含敏感信息，只保留失败类别。
       }
       if (controller.signal.aborted) return false;
-      const failure = executors.get(task.fingerprint) === executor
-        ? checkEnvironment(task, executor, resolve) : 'executor_unavailable';
+      const failure = validate();
       return this.#finish(id, claim.attemptId, failure, output);
     } finally {
       this.#running.delete(id);
@@ -450,7 +492,7 @@ export class SuperStore {
     return this.#db.transaction(() => {
       const task = this.task(id);
       if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
-      const reason = failure ?? (typeof output !== 'string' || !output.trim() || output.length > 8192 ? 'execution_failed' : null);
+      const reason = failure ?? (!validOutput(output) ? 'execution_failed' : null);
       // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
       const status = reason ? 'waiting' : 'verifying';
       this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?', [status, reason, reason ? null : output!, id]);
@@ -460,6 +502,30 @@ export class SuperStore {
   }
 }
 
+// Snapshot all role bindings before any asynchronous work. Never fall back
+// to the single executor if a required worker is absent.
+function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
+  const executor = registry.get(task.fingerprint);
+  const implementation = task.implementation && registry.get(task.implementation);
+  const samples = task.samples && registry.get(task.samples);
+  const team: Team | undefined = implementation && samples && executor
+    ? { implementation, samples, integration: executor } : undefined;
+  function validate(): Task['reason'] {
+    if (registry.get(task.fingerprint) !== executor) return 'executor_unavailable';
+    const main = checkEnvironment(task, executor, resolve);
+    if (main || (!task.implementation && !task.samples)) return main;
+    if (!team) return 'executor_unavailable';
+    for (const step of ['implementation', 'samples'] as const) {
+      const fingerprint = task[step]!;
+      if (registry.get(fingerprint) !== team[step]) return 'executor_unavailable';
+      const failure = inspectWorker(task, fingerprint, team[step]);
+      if (failure) return failure;
+    }
+    return null;
+  }
+  return { executor, team, validate };
+}
+
 function matches(task: Task, env: Environment) {
   return env.projectId === task.projectId && env.revision === task.environmentRevision && env.fingerprint === task.fingerprint;
 }
@@ -467,14 +533,24 @@ function matches(task: Task, env: Environment) {
 // 无法识别环境时阻止派发或丢弃返回值，不把原生异常传给设备。
 function checkEnvironment(task: Task, executor: IsolatedExecutor | undefined, resolve: ResolveProject): Task['reason'] {
   try {
-    if (!executor || executor.verifiedFingerprint !== task.fingerprint) return 'executor_unavailable';
+    const project = resolve(task.projectId);
+    if (!project || !matches(task, project) || (project.preparation?.implementation ?? null) !== task.implementation ||
+        (project.preparation?.samples ?? null) !== task.samples) return 'environment_changed';
+    return inspectWorker(task, task.fingerprint, executor);
+  } catch {
+    return 'environment_changed';
+  }
+}
+
+function inspectWorker(task: Task, fingerprint: string, executor?: IsolatedExecutor): Task['reason'] {
+  try {
+    if (!executor || executor.verifiedFingerprint !== fingerprint) return 'executor_unavailable';
     const checks = executor.verified;
     if (!checks.identity || !checks.privateHistory || !checks.privateProcess ||
         !checks.toolsDisabled || !checks.descendantsDisabled) return 'executor_unavailable';
-    const project = resolve(task.projectId);
-    if (!project || !matches(task, project)) return 'environment_changed';
     const env = executor.inspect();
-    return env && matches(task, env) ? null : 'environment_changed';
+    return env && env.projectId === task.projectId && env.revision === task.environmentRevision &&
+      env.fingerprint === fingerprint ? null : 'environment_changed';
   } catch {
     return 'environment_changed';
   }
