@@ -769,6 +769,7 @@ export class SuperStore {
     const methods = checks?.archive?.methods;
     let captured: ReturnType<typeof snapshot> | undefined;
     try {
+      checks?.archive?.validate();
       if (observe) {
         const source = observe(task.attemptId!);
         captured = 'generate' in source
@@ -804,9 +805,9 @@ export class SuperStore {
   #deliveryIntact(task: Task, report = this.#report(task.id)) {
     const candidate = this.#candidate(task);
     const archive = this.#checks.get(task.fingerprint)?.archive;
-    return !!candidate?.binding && (!archive || archive.intact({
+    return !!candidate?.binding && (!archive || !!candidate.delivery && archive.intact({
       attempt: task.attemptId!, candidate: candidate.digest, binding: candidate.binding,
-    })) && report?.binding === candidate.binding &&
+    }, candidate.delivery)) && report?.binding === candidate.binding &&
       report.attemptId === task.attemptId && report.review === 1 && report.tests === 1 &&
       report.ticket === null && report.expiresAt === null;
   }
@@ -925,7 +926,9 @@ export class SuperStore {
           this.#expire(id);
           return;
         }
-        const intact = !checks.archive || checks.archive.intact({ attempt: task.attemptId!, candidate: digest, binding: seal });
+        const intact = !checks.archive || !!delivery && checks.archive.intact({
+          attempt: task.attemptId!, candidate: digest, binding: seal,
+        }, delivery);
         const reason = failure ?? (review && tests && intact ? null : 'verification_failed');
         const candidate = this.#candidate(current);
         if (candidate?.digest !== digest || candidate.binding !== seal || (!failure && this.#db.run(

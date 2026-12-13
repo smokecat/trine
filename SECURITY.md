@@ -271,13 +271,22 @@ A process crash can leave unreferenced files. There is no automatic
 retention limit or garbage collection yet. Keep this state private and
 separate from any executor's accessible directories.
 
-Test setups can require a separate signed check archive. Two distinct
-checker keys and implementation digests bind method versions to the candidate.
-Each signed verdict includes the attempt, candidate digest, approval binding
-and role. Delivery and later reads require both passing signatures. Losing
-the archive invalidates delivery. Signatures cannot prove that the checker
-actually ran the intended program. No checker private keys are provisioned
-by default.
+Test setups can require a separate signed check archive. Machine setup
+pins a distinct Ed25519 public key, method version, ordered list of required
+IDs and SHA-256 of a UTF-8 file check program per role. The built-in
+interpreter checks the exact program bytes against the pin before use.
+Programs can compare an exported file's digest, verify that its bytes and
+mode are unchanged, or check that a file is absent. They cannot run project
+code. Both signatures bind the attempt, candidate, approval, role, method,
+item results and verdict. The agent repeats these checks on delivery, reads
+and restart. Missing or changed evidence blocks delivery. Earlier signed
+candidates need a fresh attempt. No historical verdict is upgraded in place.
+
+The interpreter, program loaders, required items and key provisioning are
+trusted machine inputs. These checks cannot prove that separate people
+control the keys or that an external test suite ran. The archive contains
+item IDs and results. Keep IDs free of secrets and paths. No checker private
+keys are provisioned by default.
 
 Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes

@@ -28,13 +28,15 @@ export async function verify(checks: Checks, candidate: Candidate,
   const run = async (role: 'review' | 'tests') => {
     try {
       if (input.signal.aborted || !valid()) return false;
+      checks.archive?.validate();
       const check = checks[role];
       const result = await check(input, budgets[role]);
       if (input.signal.aborted || !valid()) return false;
       if (checks.archive) {
-        if (!input.context || typeof result !== 'object' || !result) return false;
-        const passed = checks.archive.record(input.context, role, result);
-        return finish(role) && passed;
+        // A malformed signature does not undo a completed, metered call.
+        const settled = finish(role);
+        if (!input.context || !input.delivery || typeof result !== 'object' || !result) return false;
+        return checks.archive.record(input.context, role, input.delivery, result) && settled;
       }
       return typeof result === 'boolean' && finish(role) && result;
     } catch {

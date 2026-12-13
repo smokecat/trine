@@ -6,7 +6,7 @@ import type { Step } from './development.ts';
 import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -2495,42 +2495,130 @@ test.skipIf(process.env.TRINE_TEST_CGROUP !== '1')('closing a store during an is
   expect(totalUsage(id)).toMatchObject({ settledMicros: 12, pendingCalls: 1, pendingMicros: 10 });
 }, 8000);
 
-for (const mode of ['pass', 'fail', 'forged', 'missing', 'changed', 'dropped']) {
+const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+
+async function signedFixture(db: Database) {
+  const { CheckArchive, checkMessage } = await import('./check-archive.ts');
+  const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+  await sodiumReady();
+  const keys = { review: generateSignKeyPair(), tests: generateSignKeyPair() };
+  const code = {
+    review: JSON.stringify([['removed', 'absent', 'removed']]),
+    tests: JSON.stringify([['content', 'sha256', 'src/item', hash('new')], ['clean', 'absent', 'debug']]),
+  };
+  const programs = {
+    review: { version: 'review-1', implementation: hash(code.review), signer: keys.review.publicKey,
+      required: ['removed'], load: () => code.review },
+    tests: { version: 'test-1', implementation: hash(code.tests), signer: keys.tests.publicKey,
+      required: ['content', 'clean'], load: () => code.tests },
+  };
+  const archive = new CheckArchive(db, programs, true);
+  const { source, file } = exportFixture();
+  const run = (role: 'review' | 'tests', mode = 'pass'): Checks['review'] => async (c, budget) => {
+    budget?.reportMicros(1);
+    if (role === 'tests' && mode === 'missing') return true;
+    const results = archive.evaluate(role, c.delivery!);
+    const passed = mode === 'override' || (mode !== 'fail' && results.every(([, ok]) => ok));
+    const context = mode === 'attempt' ? { ...c.context!, attempt: randomUUID() } : c.context!;
+    const signed = mode === 'omit' ? results.slice(1) : mode === 'duplicate' ? [...results, ...results] : results;
+    const message = checkMessage(context, mode === 'role' ? 'review' : role, archive.methods[role], passed, signed);
+    if (mode === 'drift') code.tests += ' ';
+    if (mode === 'edit') writeFileSync(file, 'changed');
+    return { passed, signature: signDetached(message, keys[mode === 'forged' ? 'review' : role].secretKey) };
+  };
+  return { source, file, code, archive, run, programs, CheckArchive };
+}
+
+linuxExportTest('machine pins require exact program bytes, independent keys and complete instructions', async () => {
+  using db = new Database(':memory:');
+  const { programs, CheckArchive, code } = await signedFixture(db);
+  const check = (changes: Partial<typeof programs.tests>) =>
+    new CheckArchive(db, { ...programs, tests: { ...programs.tests, ...changes } });
+  expect(() => check({ signer: programs.review.signer })).toThrow();
+  expect(() => check({ required: [] })).toThrow();
+  expect(() => check({ required: ['content', 'content'] })).toThrow();
+  expect(() => check({ required: ['clean', 'content'] })).toThrow();
+  expect(() => check({ load: () => code.tests + ' ' })).toThrow();
+  for (const bad of ['[]', 'null', '["content"]', '[["content","absent","../file"]]',
+    '[["content","unknown","file"]]', '[["content","sha256","file"]]']) {
+    expect(() => check({ required: ['content'], load: () => bad, implementation: hash(bad) })).toThrow();
+  }
+});
+
+for (const mode of ['pass', 'fail', 'forged', 'missing', 'changed', 'dropped', 'attempt', 'role',
+  'omit', 'duplicate', 'drift', 'edit', 'override', 'mismatch', 'downgrade', 'replaced', 'version']) {
   linuxExportTest('signed check archive: ' + mode, async () => {
-    const { CheckArchive, checkMessage } = await import('./check-archive.ts');
-    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
-    await sodiumReady();
-    const { source } = exportFixture();
-    const db = new Database(join(home, 'checks.sqlite'));
-    try {
-      const keys = { review: generateSignKeyPair(), tests: generateSignKeyPair() };
-      const archive = new CheckArchive(db, {
-        review: { version: 'review-1', implementation: 'a'.repeat(64), signer: keys.review.publicKey },
-        tests: { version: 'test-1', implementation: 'b'.repeat(64), signer: keys.tests.publicKey },
-      }, true);
-      const run = (role: 'review'|'tests'): Checks['review'] => async c => {
-        if (role === 'tests' && mode === 'missing') return true;
-        const passed = role === 'review' || mode !== 'fail';
-        const key = mode === 'forged' ? keys.review : keys[role];
-        return { passed, signature: signDetached(checkMessage(c.context!,role,archive.methods[role],passed),key.secretKey) };
-      };
-      const w = workflow(run('review'),run('tests'),()=>source,archive);
-      await w.start();
-      expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
-      await Bun.sleep(0);
-      if (['fail','forged','missing'].includes(mode)) {
-        expect(w.view().status).toBe('waiting');
-        if (mode === 'fail') expect(db.query("SELECT passed FROM verdicts WHERE role='tests'").values()).toEqual([[0]]);
-        return;
-      }
-      w.reopen();
-      expect(w.view().status).toBe('delivered');
-      if (mode === 'pass') return;
-      if (mode === 'changed') db.exec("UPDATE verdicts SET method='other' WHERE role='review'");
-      else db.exec("DELETE FROM verdicts WHERE role='tests'");
-      expect(store.read({type:'task',id:w.id,limit:1})).toBeUndefined();
-      w.reopen();
-      expect(w.view().status).toBe('waiting');
-    } finally { db.close(); }
+    const path = join(home, 'checks.sqlite');
+    using db = new Database(path);
+    const { source, file, code, archive, run, programs, CheckArchive } = await signedFixture(db);
+    if (mode === 'override' || mode === 'mismatch') writeFileSync(file, 'incorrect');
+    const checks: Checks = { review: run('review'), tests: run('tests', mode), delivery: () => source,
+      archive, maxMicros: { review: 2, tests: 2 } };
+    const { open } = priced(100, checks);
+    const { id } = setup();
+    const worker = { ...fake(async ({ budget }) => { budget!.reportMicros(2); return 'candidate'; }), maxMicros: 10 };
+    await execute(id, worker);
+    approve(id, worker);
+    await Bun.sleep(0);
+    expect(totalUsage(id)).toMatchObject({ settledMicros: 16, pendingCalls: 0 });
+    if (!['pass', 'changed', 'dropped', 'downgrade', 'replaced', 'version'].includes(mode)) {
+      expect(store.task(id)?.status).toBe('waiting');
+      if (mode === 'fail' || mode === 'mismatch')
+        expect(db.query("SELECT passed FROM verdicts WHERE role='tests'").values()).toEqual([[0]]);
+      return;
+    }
+    expect(store.task(id)?.status).toBe('delivered');
+    store.close();
+    db.close();
+    using reopened = new Database(path);
+    checks.archive = new CheckArchive(reopened, programs);
+    store = open();
+    expect(store.task(id)?.status).toBe('delivered');
+    if (mode === 'pass') return;
+    if (mode === 'changed') reopened.exec("UPDATE verdicts SET method='other' WHERE role='review'");
+    if (mode === 'dropped') reopened.exec("DELETE FROM verdicts WHERE role='tests'");
+    if (mode === 'replaced') code.review += ' ';
+    if (mode === 'version') source.testsVersion = 'test-2';
+    if (mode === 'downgrade') delete checks.archive;
+    else expect(store.read({ type: 'task', id, limit: 1 })).toBeUndefined();
+    store.close();
+    store = open();
+    expect(store.task(id)?.status).toBe('waiting');
   });
 }
+
+linuxExportTest('unchanged requires a file on both sides with the same bytes and mode', async () => {
+  using db = new Database(':memory:');
+  const { programs, CheckArchive, source, file } = await signedFixture(db);
+  const code = JSON.stringify([['keep', 'unchanged', 'src/item']]);
+  const archive = new CheckArchive(db, { ...programs, review: { ...programs.review,
+    required: ['keep'], implementation: hash(code), load: () => code } });
+  const check = () => archive.evaluate('review', snapshot(source).delivery);
+  expect(check()).toEqual([['keep', false]]);
+  mkdirSync(join(source.base, 'src'));
+  const base = join(source.base, 'src/item');
+  writeFileSync(base, 'new');
+  chmodSync(base, 0o644);
+  chmodSync(file, 0o644);
+  expect(check()).toEqual([['keep', true]]);
+  chmodSync(file, 0o755);
+  expect(check()).toEqual([['keep', false]]);
+  chmodSync(file, 0o644);
+  writeFileSync(file, 'old');
+  expect(check()).toEqual([['keep', false]]);
+});
+
+linuxExportTest('program drift revokes the pending approval even if restored', async () => {
+  using db = new Database(':memory:');
+  const { archive, source, code, run } = await signedFixture(db);
+  const w = workflow(run('review'), run('tests'), () => source, archive);
+  await w.start();
+  const ticket = w.request();
+  const saved = code.review;
+  code.review = '[]';
+  w.send(command({ ...ticket, allow: true }));
+  code.review = saved;
+  expect(w.view().status).toBe('waiting');
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+  expect(db.query('SELECT * FROM verdicts').all()).toEqual([]);
+});
