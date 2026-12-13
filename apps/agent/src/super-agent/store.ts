@@ -733,11 +733,13 @@ export class SuperStore {
           const scope = { topic: binding.topic, project: task.projectId, revision: task.environmentRevision,
             fingerprint: task.fingerprint };
           const memory = policy()?.memory === true;
+          const retrieval = policy()?.retrieval === true;
           const recall = policy()?.recall;
           const summarize = policy()?.summarize;
           const anchor = summarize?.({ ...scope }, claim.goal);
           const sources = recall?.({ ...scope }, claim.goal) ?? [];
-          const { constraints, recent, required, missing, version } = this.context.read(scope, memory, sources);
+          const { constraints, recent, related, required, missing, version } =
+            this.context.read(scope, memory, sources, retrieval ? claim.goal : undefined);
           const segment = anchor && this.context.segment(scope, anchor);
           if (missing || (anchor && !segment)) return this.#finish(id, claim.attemptId, 'reference_changed');
           if (segment && !segment.cached) {
@@ -747,23 +749,22 @@ export class SuperStore {
           }
           const valid = () => !controller.signal.aborted && !validate() && !this.#guard(task) &&
             policy()?.summarize === summarize && this.context.version(scope) === version &&
+            (!retrieval || policy()?.retrieval === true) &&
             (!memory || policy()?.memory === true) && policy()?.recall === recall;
           const decision = await decide({
-            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent, segment,
+            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
             reserve: (row, max, consumed) => this.#db.transaction(() => {
               if (this.#guard(task, { reserve: 1, planning: true }) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
               for (const entry of consumed) {
                 if (!/^message-[1-9]\d*$/.test(entry.id)) continue;
-                const revision = required.find(source => source.id === entry.id)?.sourceRevision ??
-                  segment?.originals.find(source => source.id === entry.id)?.sourceRevision;
                 const recorded = this.#db.run(`INSERT OR REPLACE INTO plan_sources
                   SELECT cursor,sourceRevision,? FROM message_context JOIN messages USING(cursor)
                   WHERE cursor=? AND conversationId=? AND projectId=? AND environmentRevision=? AND fingerprint=?
                     AND withdrawn=0 AND sourceRevision=COALESCE(?,sourceRevision)`,
                   [claim.attemptId, Number(entry.id.slice(8)), scope.topic, scope.project, scope.revision,
-                    scope.fingerprint, revision ?? null]);
+                    scope.fingerprint, entry.sourceRevision ?? null]);
                 if (!recorded.changes) throw Error('Reference no longer matches its source');
               }
               this.#db.run('INSERT INTO controller_calls VALUES (?,?,?,?,?,?,?,?)',

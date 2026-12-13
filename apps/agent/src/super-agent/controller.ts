@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { assemble, inputCeiling, capacity, type Limits, type Preset, type Request, type Scope, type Segment, type Source } from './context.ts';
+import { assemble, inputCeiling, capacity, type Entry, type Match, type Limits, type Preset, type Request, type Scope, type Segment, type Source } from './context.ts';
 
 export type Tier = 'fast' | 'standard' | 'deep';
 interface Model {
@@ -14,6 +14,7 @@ export interface Policy {
   models: readonly Model[];
   preset?: Preset;
   memory?: boolean;
+  retrieval?: boolean;
   summarize?(scope: Readonly<Scope>, goal: string): Pick<Source, 'id' | 'sourceRevision'> | undefined;
   recall?(scope: Readonly<Scope>, goal: string): readonly Source[];
   maxCalls: number;
@@ -33,10 +34,11 @@ interface Decision {
   pin?: string;
   request: Request;
   segment?: Segment;
-  recent: Request['constraints'];
+  recent: Entry[];
+  related?: Match[];
   signal: AbortSignal;
   valid(): boolean;
-  reserve(row: Reservation, maxCalls: number, sources: Request['constraints']): boolean;
+  reserve(row: Reservation, maxCalls: number, sources: (Entry & { sourceRevision?: number })[]): boolean;
 }
 
 const result = z.discriminatedUnion('type', [
@@ -104,13 +106,13 @@ export async function decide(d: Decision): Promise<Block | Reply | null> {
         if (!summary) return 'needs_clarification';
         continue decision;
       }
-      const packet = assemble({ ...d.request, summary, escalation }, d.recent, model.tier, preset, available);
+      const packet = assemble({ ...d.request, summary, escalation }, d.recent, model.tier, preset, available, d.related);
       if (!packet) {
         failure = 'budget_exhausted';
         continue;
       }
       const { body, used, budget } = packet;
-      const sources = [...(segment?.originals ?? []), ...(d.request.references ?? []), ...packet.history];
+      const sources = [...(segment?.originals ?? []), ...(d.request.references ?? []), ...packet.related, ...packet.history];
       if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
         reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, sources)) return 'budget_exhausted';
       const response = result.safeParse(await model.run({ body, signal: d.signal }));

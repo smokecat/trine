@@ -170,3 +170,47 @@ test('segment summaries bind quotes to current originals and expire on reorderin
   expect(pending.save(items)).toBeUndefined();
   db.close();
 });
+
+test('10k turns rank scoped older matches once and follow corrections and withdrawals', () => {
+  const db = new Database(':memory:');
+  db.exec(contextSchema);
+  const journal = new ContextJournal(db);
+  const query = '修复导出 CACHE cache';
+  for (const other of [{ project: 'other' }, { topic: 'b' }, { fingerprint: 'two' }, { revision: 2 }]) {
+    journal.put({ ...scope, ...other }, 'foreign', 'turn', query);
+  }
+  journal.put(scope, 'memo', 'memory', query);
+  journal.put(scope, 'rule', 'constraint', query);
+  journal.put(scope, 'first', 'turn', '导出 Cache');
+  journal.put(scope, 'second', 'turn', '缓存导出');
+  journal.put(scope, 'third', 'turn', 'cache cache cache');
+  journal.put(scope, 'explicit', 'turn', query);
+  for (let i = 0; i < 10000; i++) journal.put(scope, String(i), 'turn', 'background');
+  journal.put(scope, 'latest', 'turn', query);
+  expect(journal.read(scope, false, [], 'background').related.map(r => r.id))
+    .toEqual(['9988', '9987', '9986', '9985']);
+  const read = (goal?: string) => journal.read(scope, false, [{ id: 'explicit', sourceRevision: 1 }], goal);
+  expect(read().related).toEqual([]);
+  expect(read('uncached').related).toEqual([]);
+  const matches = () => read(query).related;
+  expect(matches().map(r => r.id)).toEqual(['first', 'third', 'second']);
+  expect(new ContextJournal(db).read(scope, false, [{ id: 'explicit', sourceRevision: 1 }], query).related)
+    .toEqual(matches());
+  journal.put(scope, 'first', 'turn', 'unrelated');
+  journal.put(scope, 'second', 'turn', '修复导出');
+  journal.remove(scope, 'third');
+  expect(matches()).toEqual([{ id: 'second', sourceRevision: 2, text: '修复导出' }]);
+  db.close();
+}, 15000);
+
+test('optional matches skip oversized or already quoted records without expanding the budget', () => {
+  const source = { id: 'quoted', sourceRevision: 1, text: 'quote' };
+  const small = { ...source, id: 'small', text: '导出' };
+  const mandatory = { ...request, constraints: [{ id: 'rule', text: 'keep' }],
+    references: [{ ...source, id: 'explicit' }], summary: [{ ...source, kind: 'fact' as const }] };
+  const packet = assemble(mandatory, [], 'fast', 'balanced', 32000,
+    [source, { ...source, id: 'large', text: 'x'.repeat(8000) }, small])!;
+  expect(packet.budget).toBe(8000);
+  expect(packet.used).toBe(Buffer.byteLength(packet.body));
+  expect(JSON.parse(packet.body)).toEqual({ ...mandatory, history: [], related: [small] });
+});

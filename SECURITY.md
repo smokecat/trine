@@ -136,6 +136,9 @@ the local context index. Only planning for tasks originating in that topic
 and matching the project and environment can include this reference. Ordinary
 messages are excluded. A local synthetic policy can request older references
 by ID and version, including explicitly marked first-sentence excerpts.
+An opt-in local keyword search can add up to four older full references
+from that same scope to the planning input. Search uses the task goal,
+adds no model call or persistent copy, and is disabled by default.
 The index caches excerpt offsets. A synthetic policy can also explicitly
 select a complete group of 12 references for extractive summarization.
 On a cache miss this costs one additional planning call within the same

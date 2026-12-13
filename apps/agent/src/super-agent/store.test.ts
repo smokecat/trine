@@ -911,7 +911,7 @@ test('old references are mandatory, deduplicated and invalidate dependent candid
   const { scope, id, policies, open } = planned(async ({ body }) => { calls.push(body); return proposal; });
   const ref = reference(scope.topic, 'first');
   accepted(command({ type: 'message.correct', ...ref, text: 'corrected' }));
-  const omitted = reference(scope.topic, 'unused');
+  const omitted = reference(scope.topic, 'Example unused');
   for (let i = 0; i < 12; i++) reference(scope.topic, 'later');
   const source = { id: 'message-' + ref.source, sourceRevision: 2 };
   policies.get(env.fingerprint)!.recall = (s, goal) => {
@@ -1106,4 +1106,59 @@ test('concurrent tasks cannot charge twice for the same pending segment', async 
   expect(store.task(second)?.reason).toBe('concurrency_limit');
   expect(store.task(id)?.status).toBe('verifying');
   expect(calls).toBe(2);
+});
+
+for (const tier of ['standard', 'deep']) {
+  test('retrieval tracks only packed references and revokes approval on a change to ' + tier, async () => {
+    const packets: string[] = [];
+    const { scope, policies, create } = planned(async ({ body }) => {
+      packets.push(body);
+      return { type: 'escalate' };
+    });
+    const policy = policies.get(env.fingerprint)!;
+    policy.retrieval = true;
+    policy.maxCalls = 2;
+    policy.models = [...policy.models, { id: 'beta', version: 'v1', tier: 'deep',
+      limits: { input: 900, overhead: 0, output: 100 }, run: async ({ body }) => {
+        packets.push(body);
+        return proposal;
+      } }];
+    const id = accepted(command(create.action));
+    const deep = reference(scope.topic, 'example ' + 'd'.repeat(500));
+    const standard = reference(scope.topic, 'Example ' + 's'.repeat(3600));
+    const skipped = reference(scope.topic, 'Example ' + 'x'.repeat(5000));
+    for (let i = 0; i < 12; i++) reference(scope.topic, 'later');
+    store.close();
+    store = new SuperStore(home, () => now, new Map([[env.fingerprint, {
+      review: async () => true, tests: async () => true,
+    }]]), policies);
+    accepted(command({ type: 'task.retry', taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision }));
+    const worker = fake(async () => 'candidate');
+    await execute(id, worker);
+    expect(packets.map(body => JSON.parse(body).related.map((item: { id: string }) => item.id)))
+      .toEqual([[`message-${standard.source}`], [`message-${deep.source}`]]);
+    const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+    const send = (input: SuperCommand) => store.apply(device, input, () => env, new Map([[env.fingerprint, worker]]));
+    expect(send(command({ type: 'task.request', ...target() })).ok).toBe(true);
+    const view = store.read({ type: 'task', id, limit: 1 });
+    if (view?.type !== 'task' || !view.approval) throw Error('Expected ticket');
+    accepted(command({ type: 'message.withdraw', ...skipped }));
+    expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({ status: 'verifying', approval: view.approval });
+    if (tier === 'standard') accepted(command({ type: 'message.withdraw', ...standard }));
+    else accepted(command({ type: 'message.correct', ...deep, text: 'corrected' }));
+    expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
+    expect(send(command({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true })).ok).toBe(false);
+  });
+}
+
+test('disabling retrieval fences a proposal in flight', async () => {
+  const { scope, id, policies } = planned(async () => {
+    delete policies.get(env.fingerprint)!.retrieval;
+    return proposal;
+  });
+  policies.get(env.fingerprint)!.retrieval = true;
+  reference(scope.topic, 'Example');
+  for (let i = 0; i < 12; i++) reference(scope.topic, 'later');
+  await execute(id, fake(async () => 'unexpected'));
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'model_unavailable', output: null });
 });

@@ -3,8 +3,11 @@ import type { Database } from 'bun:sqlite';
 import type { Tier } from './controller.ts';
 
 export type Scope = { topic: string; project: string; fingerprint: string; revision: number };
-type Entry = { id: string; text: string };
+export type Entry = { id: string; text: string };
 export type Source = { id: string; sourceRevision: number; excerpt?: boolean };
+export type Match = Entry & Source;
+const recentTurns = 12;
+const matchLimit = 4;
 const summarySchema = z.array(z.strictObject({
   kind: z.enum(['fact', 'decision', 'open']), id: z.string().min(1).max(128),
   sourceRevision: z.number().int().positive(), text: z.string().trim().min(1).max(512),
@@ -60,6 +63,23 @@ export const contextSchema = initialContextSchema + recallSchema + summaryMigrat
 
 function key(s: Scope) {
   return JSON.stringify([s.topic, s.project, s.fingerprint, s.revision]);
+}
+
+// Count distinct words and adjacent Han pairs, independent of the host locale.
+function terms(text: string) {
+  const tokens = new Set<string>();
+  for (const run of text.normalize('NFKC').toLowerCase().match(/\p{Script=Han}+|(?:(?!\p{Script=Han})[\p{L}\p{N}_])+/gu) ?? []) {
+    if (!/^\p{Script=Han}/u.test(run)) {
+      if ([...run].length > 1) tokens.add(run);
+      continue;
+    }
+    let previous = '';
+    for (const char of run) {
+      if (previous) tokens.add(previous + char);
+      previous = char;
+    }
+  }
+  return tokens;
 }
 
 // Machine-authored synthetic records only. A turn is atomic. Replacing a
@@ -158,7 +178,34 @@ export class ContextJournal {
     };
   }
 
-  read(scope: Scope, memory: boolean, sources: readonly Source[] = []) {
+  private related(scope: Scope, goal: string, required: Map<string, Match>) {
+    const target = terms(goal);
+    if (!target.size) return [];
+    // Stream older turns newest first. Equal scores keep their source order.
+    const rows = this.db.prepare<Match, [string]>(
+      `SELECT id,text,sourceRevision FROM context_entries WHERE scope=? AND kind='turn'
+       ORDER BY sequence DESC LIMIT -1 OFFSET ${recentTurns}`);
+    const best: { row: Match; score: number }[] = [];
+    try {
+      for (const row of rows.iterate(key(scope))) {
+        if (required.has(row.id)) continue;
+        let score = 0;
+        for (const term of terms(row.text)) if (target.has(term)) score++;
+        if (!score || (best.length === matchLimit && score <= best.at(-1)!.score)) continue;
+        best.push({ row, score });
+        best.sort((a, b) => b.score - a.score);
+        if (best.length > matchLimit) best.pop();
+        // No older turn can outrank a full set of perfect matches.
+        if (best.length === matchLimit && best.at(-1)!.score === target.size) break;
+      }
+    } finally {
+      // Breaking out of iterate() can leave the statement active on Bun 1.3.
+      rows.finalize();
+    }
+    return best.map(item => item.row);
+  }
+
+  read(scope: Scope, memory: boolean, sources: readonly Source[] = [], goal?: string) {
     this.seal(key(scope));
     return this.db.transaction(() => {
       const list = (kind: string, count: number) => this.db.query<Entry, [string, string, number]>(
@@ -167,7 +214,7 @@ export class ContextJournal {
       const constraints = list('constraint', 257);
       if (constraints.length > 256) throw Error('Too many mandatory records');
       const version = this.version(scope);
-      const missing = { version, constraints, recent: [], required: [], missing: true };
+      const missing = { version, constraints, recent: [], required: [], related: [], missing: true };
       if (sources.length > 32) return missing;
       const required = new Map<string, Entry & Source>();
       for (const { id, sourceRevision, excerpt } of sources) {
@@ -185,8 +232,9 @@ export class ContextJournal {
           ? { id, sourceRevision, excerpt: true, text: row.text.slice(0, row.excerptEnd!) }
           : { id, sourceRevision, text: row.text });
       }
-      const recent = [...list('turn', 12), ...(memory ? list('memory', 4) : [])];
+      const recent = [...list('turn', recentTurns), ...(memory ? list('memory', 4) : [])];
       return { version, constraints, required: [...required.values()], missing: false,
+        related: goal ? this.related(scope, goal, required) : [],
         recent: recent.filter(entry => !required.has(entry.id)) };
     })();
   }
@@ -219,7 +267,8 @@ export function inputCeiling(tier: Tier, preset: Preset, available: number) {
 
 // Synthetic adapters count UTF-8 bytes over the exact serialized request.
 // Never infer a real tokenizer's capacity from this measure.
-export function assemble(request: Request, recent: Entry[], tier: Tier, preset: Preset, available: number) {
+export function assemble(request: Request, recent: Entry[], tier: Tier, preset: Preset, available: number,
+  matches: Match[] = []) {
   const hard = inputCeiling(tier, preset, available);
   const history: Entry[] = [];
   let body = JSON.stringify({ ...request, history });
@@ -227,12 +276,22 @@ export function assemble(request: Request, recent: Entry[], tier: Tier, preset: 
   if (!Number.isSafeInteger(hard) || used > hard) return;
   const budget = Math.min(hard, [start[tier], 16000, 32000, 64000, 128000, 256000, 512000]
     .find(size => size >= used) ?? hard);
+  const related: Match[] = [];
+  for (const entry of matches) {
+    if (request.summary?.some(item => item.id === entry.id)) continue;
+    const next = JSON.stringify({ ...request, related: [...related, entry], history });
+    if (Buffer.byteLength(next) > budget) continue;
+    related.push(entry);
+    body = next;
+    used = Buffer.byteLength(body);
+  }
+  const base = related.length ? { ...request, related } : request;
   for (const entry of recent) {
-    const next = JSON.stringify({ ...request, history: [entry, ...history] });
+    const next = JSON.stringify({ ...base, history: [entry, ...history] });
     if (Buffer.byteLength(next) > budget) break;
     history.unshift(entry);
     body = next;
     used = Buffer.byteLength(body);
   }
-  return { body, used, budget, history };
+  return { body, used, budget, history, related };
 }
