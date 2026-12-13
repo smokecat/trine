@@ -127,7 +127,14 @@ agent checks the settings revision and project environment. Posting messages
 and linking existing tasks do not start work. A project may bind two additional
 synthetic workers to prepare implementation and sample data concurrently.
 Only the integration worker receives both intermediate results in memory.
-The registry defaults to empty.
+The registry defaults to empty. Each store also starts with no executor
+admissions. Trusted test setup supplies a separate machine probe for each
+instance. It must confirm identity, private history and process isolation,
+disabled tools and disabled native descendants. The agent checks the same
+project, environment revision, fingerprint, run function and expiry before
+dispatch and before accepting results. Revocation takes effect at the next
+check. It cannot undo work already started. Only synthetic probes exist.
+This mechanism assumes trusted in-process code and provides no OS sandbox.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
 and reserved call counts. An optional synthetic adapter can enforce an
@@ -175,7 +182,9 @@ No production provider or paid account is connected.
 Any paired device may revise or cancel tasks and decide pending synthetic
 verification requests. Approval grants two local test callbacks one read of
 the goal and candidate. It grants no tool or network access. Approval tickets
-expire after five minutes and are revoked on restart or disable. Prior goals
+expire within five minutes, bounded by the task deadline and the earliest
+executor evidence expiry. Replacing or renewing a participating executor's
+admission invalidates approval. Restart and disable revoke pending tickets. Prior goals
 and verdicts remain in the local database after revisions.
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,

@@ -16,14 +16,14 @@ export interface Checks {
 
 export async function verify(checks: Checks, candidate: Candidate,
   budgets: Record<'review' | 'tests', CallBudget | undefined>,
-  finish: (role: 'review' | 'tests') => boolean) {
+  valid: () => boolean, finish: (role: 'review' | 'tests') => boolean) {
   const input = Object.freeze(candidate);
   const run = async (role: 'review' | 'tests') => {
     try {
-      if (input.signal.aborted) return false;
+      if (input.signal.aborted || !valid()) return false;
       const check = checks[role];
       const result = await check(input, budgets[role]);
-      return !input.signal.aborted && typeof result === 'boolean' && finish(role) && result;
+      return !input.signal.aborted && valid() && typeof result === 'boolean' && finish(role) && result;
     } catch {
       return false;
     }

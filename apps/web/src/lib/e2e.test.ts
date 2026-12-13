@@ -1438,8 +1438,6 @@ describe('Super Agent · Web', () => {
     const candidate = Promise.withResolvers<string>();
     const executors = new Map<string, import('@trine/agent/src/super-agent/store.ts').IsolatedExecutor>([
       [env.fingerprint, {
-        verifiedFingerprint: env.fingerprint,
-        verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
         inspect: () => env,
         maxMicros: 8,
         run: ({ goal, artifacts, budget }) => {
@@ -1452,7 +1450,7 @@ describe('Super Agent · Web', () => {
     ]);
     for (const fingerprint of Object.values(env.preparation)) {
       executors.set(fingerprint, {
-        ...executors.get(env.fingerprint)!, verifiedFingerprint: fingerprint,
+        ...executors.get(env.fingerprint)!,
         inspect: () => ({ ...env, fingerprint }),
         run: async ({ step, budget }) => {
           budget!.reportMicros(3);
@@ -1480,6 +1478,11 @@ describe('Super Agent · Web', () => {
     const second = await a.command({ type: 'conversation.create', title: 'Beta' });
     const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1, expectedRevision: enabled.revision } as const;
     env.revision++;
+    const expiresAt = Date.now() + 60000;
+    for (const [fingerprint, worker] of executors) {
+      store.admissions.admit(worker, () => ({ projectId, revision: env.revision, fingerprint, expiresAt,
+        identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true }));
+    }
     await expect(a.command(create)).rejects.toThrow('操作未生效');
     const updated = await a.refresh(first);
     expect(updated.tasks).toEqual([]);

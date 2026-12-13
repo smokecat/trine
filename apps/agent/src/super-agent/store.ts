@@ -1,3 +1,4 @@
+import { Admissions } from './admission.ts';
 import { amount, CallCharge, type CallBudget } from './metering.ts';
 import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
 import { ContextJournal, initialContextSchema, recallSchema, segmentSchema, summaryMigration } from './context.ts';
@@ -22,14 +23,6 @@ export interface Environment {
 // 仅供机器本地注入。按已核验的环境指纹注册，版本或权限变化后须重新准入。
 // 首个切片仅允许无工具、无原生后代、独立进程与历史的执行器。生产注册表为空。
 export interface IsolatedExecutor {
-  verifiedFingerprint: string;
-  verified: {
-    identity: boolean;
-    privateHistory: boolean;
-    privateProcess: boolean;
-    toolsDisabled: boolean;
-    descendantsDisabled: boolean;
-  };
   inspect(): Environment | undefined;
   maxMicros?: number;
   run(request: { budget?: CallBudget; attemptId: string; goal: string; signal: AbortSignal; step?: Step; artifacts?: Artifacts }): Promise<string>;
@@ -81,10 +74,13 @@ export class SuperStore {
   readonly #checks: ReadonlyMap<string, Checks>;
 
   readonly context: ContextJournal;
+  readonly admissions: Admissions;
+  readonly #tickets = new Map<string, { generation: string; expiresAt: number }>();
 
   constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
     private readonly policies: ReadonlyMap<string, Policy> = new Map(),
     private readonly schedule: Schedule = scheduleAlarm) {
+    this.admissions = new Admissions(now);
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
@@ -356,7 +352,7 @@ export class SuperStore {
     let dispatch = false;
     let stop = false;
     let affected: { id: string }[] = [];
-    let check: { pair: Checks; charges: CheckCharges } | undefined;
+    let check: { pair: Checks; charges: CheckCharges; validate: () => Task['reason'] } | undefined;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const { commandId, expiresAt, action } = command;
@@ -408,13 +404,21 @@ export class SuperStore {
               }
             } else if (report?.ticket && report.expiresAt! > this.now()) return conflict;
             const checks = this.#checks.get(task.fingerprint);
-            if (!checks || checks.review === checks.tests || !resolve ||
-                !executors || bindWorkers(task, executors, resolve).validate()) return { ok: false, reason: 'unavailable' };
+            const unavailable = { ok: false, reason: 'unavailable' } as const;
+            if (!checks || checks.review === checks.tests || !resolve || !executors) return unavailable;
+            const { validate, generation, validUntil } = bindWorkers(task, executors, resolve, this.admissions);
+            if (validate()) return unavailable;
             if (action.type === 'task.request') {
+              const ticket = randomUUID();
+              const now = this.now();
+              const expiresAt = Math.min(now + 300000, validUntil, this.#binding(id)?.deadline ?? Infinity);
               db.run('INSERT OR REPLACE INTO reports(taskId,attemptId,ticket,expiresAt) VALUES (?,?,?,?)',
-                [id, task.attemptId, randomUUID(), Math.min(this.now() + 300000, this.#binding(id)?.deadline ?? Infinity)]);
+                [id, task.attemptId, ticket, expiresAt]);
+              for (const [key, entry] of this.#tickets) if (entry.expiresAt <= now) this.#tickets.delete(key);
+              this.#tickets.set(ticket, { generation, expiresAt });
               db.run('UPDATE tasks SET reason=NULL WHERE id=?', [id]);
             } else {
+              if (this.#tickets.get(action.ticket)?.generation !== generation) return unavailable;
               if (this.#running.has(id)) return conflict;
               const charges = {
                 review: new CallCharge('review', checks.maxMicros?.review),
@@ -431,7 +435,7 @@ export class SuperStore {
                 db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
                 break;
               }
-              check = { pair: checks, charges };
+              check = { pair: checks, charges, validate };
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
             }
@@ -544,8 +548,8 @@ export class SuperStore {
     // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
     for (const { id } of affected) this.#running.get(id)?.abort();
     if (result.ok && stop) this.#running.get(result.id)?.abort();
-    if (result.ok && check && executors && resolve) {
-      void this.#verify(result.id, check.pair, check.charges, executors, resolve).catch(() => {
+    if (result.ok && check) {
+      void this.#verify(result.id, check.pair, check.charges, check.validate).catch(() => {
         // As with execution, recover an interrupted check on next open.
       });
     }
@@ -788,9 +792,8 @@ export class SuperStore {
       }) };
   }
 
-  async #verify(id: string, checks: Checks, charges: CheckCharges, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
+  async #verify(id: string, checks: Checks, charges: CheckCharges, validate: () => Task['reason']) {
     const task = this.task(id)!;
-    const { validate } = bindWorkers(task, executors, resolve);
     const controller = new AbortController();
     this.#running.set(id, controller);
     const binding = this.#binding(id);
@@ -799,12 +802,13 @@ export class SuperStore {
     try {
       const { review, tests } = await verify(checks, {
         goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
-      }, { review: binding ? charges.review.budget : undefined, tests: binding ? charges.tests.budget : undefined }, role => {
+      }, { review: binding ? charges.review.budget : undefined, tests: binding ? charges.tests.budget : undefined },
+      () => !validate(), role => {
         if (!binding) return true;
         return this.#db.transaction(() => {
           const current = this.task(id);
           if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return false;
-          const failure = validate() ?? this.#guard(task);
+          const failure = this.#guard(task);
           if (failure || !this.#settle(task, charges[role], checks.maxMicros?.[role])) {
             blocked = failure ?? 'budget_exhausted';
             return false;
@@ -838,7 +842,7 @@ export class SuperStore {
     if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
-    const { executor, team, validate } = bindWorkers(task, executors, resolve);
+    const { executor, team, validate } = bindWorkers(task, executors, resolve, this.admissions);
     const reason = validate() ?? this.#guard(task, { slots: 1 });
     const claim = this.#claim(id, reason);
     if (!claim || !executor) return false;
@@ -1034,26 +1038,39 @@ function catalog(policy: Policy) {
 
 // Snapshot all role bindings before any asynchronous work. Never fall back
 // to the single executor if a required worker is absent.
-function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
+function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject, admissions: Admissions) {
   const executor = registry.get(task.fingerprint);
   const implementation = task.implementation && registry.get(task.implementation);
   const samples = task.samples && registry.get(task.samples);
   const team: Team | undefined = implementation && samples && executor
     ? { implementation, samples, integration: executor } : undefined;
-  function validate(): Task['reason'] {
-    if (registry.get(task.fingerprint) !== executor) return 'executor_unavailable';
-    const main = checkEnvironment(task, executor, resolve);
-    if (main || (!task.implementation && !task.samples)) return main;
-    if (!team) return 'executor_unavailable';
-    for (const step of ['implementation', 'samples'] as const) {
-      const fingerprint = task[step]!;
-      if (registry.get(fingerprint) !== team[step]) return 'executor_unavailable';
-      const failure = inspectWorker(task, fingerprint, team[step]);
-      if (failure) return failure;
+  const bind = (fingerprint: string, worker?: IsolatedExecutor) =>
+    ({ fingerprint, worker, grant: admissions.bind(worker) });
+  const roles = [bind(task.fingerprint, executor)];
+  if (team) roles.push(bind(task.implementation!, team.implementation), bind(task.samples!, team.samples));
+  const generation = roles.map(role => role.grant?.id).join('/');
+  const validUntil = Math.min(...roles.map(role => role.grant?.expiresAt ?? 0));
+
+  function inspect(): Task['reason'] {
+    const failure = checkEnvironment(task, resolve);
+    if (failure) return failure;
+    if ((task.implementation || task.samples) && !team) return 'executor_unavailable';
+    for (const { fingerprint, worker, grant } of roles) {
+      if (!worker || !grant || registry.get(fingerprint) !== worker) return 'executor_unavailable';
+      const problem = inspectWorker(task, fingerprint, worker);
+      if (problem) return problem;
+    }
+    // Recheck machine observations after all executor-provided inspections.
+    for (const { fingerprint, worker, grant } of roles) {
+      if (registry.get(fingerprint) !== worker ||
+          !grant?.valid(task.projectId, task.environmentRevision, fingerprint)) return 'executor_unavailable';
     }
     return null;
   }
-  return { executor, team, validate };
+  // Once a boundary fails, restoring the catalog cannot revive this attempt.
+  let failure: Task['reason'] = null;
+  const validate = () => failure ??= inspect();
+  return { executor, team, validate, generation, validUntil };
 }
 
 function matches(task: Task, env: Environment) {
@@ -1061,23 +1078,19 @@ function matches(task: Task, env: Environment) {
 }
 
 // 无法识别环境时阻止派发或丢弃返回值，不把原生异常传给设备。
-function checkEnvironment(task: Task, executor: IsolatedExecutor | undefined, resolve: ResolveProject): Task['reason'] {
+function checkEnvironment(task: Task, resolve: ResolveProject): Task['reason'] {
   try {
     const project = resolve(task.projectId);
     if (!project || !matches(task, project) || (project.preparation?.implementation ?? null) !== task.implementation ||
         (project.preparation?.samples ?? null) !== task.samples) return 'environment_changed';
-    return inspectWorker(task, task.fingerprint, executor);
+    return null;
   } catch {
     return 'environment_changed';
   }
 }
 
-function inspectWorker(task: Task, fingerprint: string, executor?: IsolatedExecutor): Task['reason'] {
+function inspectWorker(task: Task, fingerprint: string, executor: IsolatedExecutor): Task['reason'] {
   try {
-    if (!executor || executor.verifiedFingerprint !== fingerprint) return 'executor_unavailable';
-    const checks = executor.verified;
-    if (!checks.identity || !checks.privateHistory || !checks.privateProcess ||
-        !checks.toolsDisabled || !checks.descendantsDisabled) return 'executor_unavailable';
     const env = executor.inspect();
     return env && env.projectId === task.projectId && env.revision === task.environmentRevision &&
       env.fingerprint === fingerprint ? null : 'environment_changed';

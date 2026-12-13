@@ -31,14 +31,19 @@ function setup() {
   return { conversationId, create, id: accepted(create) };
 }
 function fake(run: IsolatedExecutor['run']): IsolatedExecutor {
-  return {
-    verifiedFingerprint: env.fingerprint,
-    verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
-    inspect: () => env,
-    run,
-  };
+  return { inspect: () => env, run };
+}
+function evidence(fingerprint = env.fingerprint) {
+  return { ...env, fingerprint, identity: true, privateHistory: true, privateProcess: true,
+    toolsDisabled: true, descendantsDisabled: true, expiresAt: now + 600000 };
+}
+function admit(worker: IsolatedExecutor, fingerprint = env.fingerprint) {
+  const proof = evidence(fingerprint);
+  if (!store.admissions.admit(worker, () => proof)) throw Error('Synthetic admission failed');
+  return proof;
 }
 function execute(id: string, executor?: IsolatedExecutor) {
+  if (executor && !store.admissions.bind(executor)) admit(executor);
   return store.execute(id, new Map(executor ? [[env.fingerprint, executor]] : []), () => env);
 }
 beforeEach(() => {
@@ -80,14 +85,15 @@ test('unverified engines and drift before launch never start work', async () => 
   const { id, create } = setup();
   let calls = 0;
   const executor = fake(async () => { calls++; return 'unexpected'; });
-  for (const candidate of [
-    undefined, { ...executor, verifiedFingerprint: 'unknown' },
-    ...Object.keys(executor.verified).map(key => ({ ...executor, verified: { ...executor.verified, [key]: false } })),
-  ]) {
+  const registry = new Map([[env.fingerprint, executor]]);
+  for (const key of ['identity', 'privateHistory', 'privateProcess', 'toolsDisabled', 'descendantsDisabled']) {
     const blocked = accepted(command(create.action));
-    expect(await execute(blocked, candidate)).toBe(false);
+    expect(store.admissions.admit(executor, () => ({ ...evidence(), [key]: false }))).toBe(false);
+    expect(await store.execute(blocked, registry, () => env)).toBe(false);
     expect(store.task(blocked)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', attemptId: null });
   }
+  admit(executor, 'unknown');
+  expect(await store.execute(accepted(command(create.action)), registry, () => env)).toBe(false);
   expect(await execute(id, { ...executor, inspect: () => ({ ...env, fingerprint: 'synthetic-b' }) })).toBe(false);
   expect(store.task(id)?.reason).toBe('environment_changed');
   expect(calls).toBe(0);
@@ -157,6 +163,7 @@ test('two devices reconnect and recover one shared task without copying topic me
   let generation = 1;
   let calls = 0;
   const executor = fake(async () => { calls++; return 'internal candidate'; });
+  admit(executor);
   const api = new SuperApi(store, () => generation, () => [{ ...env, label: 'Synthetic' }],
     new Map([[env.fingerprint, executor]]));
   function connect(deviceId: string) {
@@ -267,6 +274,7 @@ for (const change of ['catalog', 'registry', 'verification'] as const) {
     let project = { ...env };
     let calls = 0;
     const executor = fake(async () => { calls++; return 'discard'; });
+    const proof = admit(executor);
     const registry = new Map([[env.fingerprint, executor]]);
     const input = command(create.action);
     const submit = () => store.apply(device, input, () => project, registry);
@@ -275,7 +283,7 @@ for (const change of ['catalog', 'registry', 'verification'] as const) {
     expect(store.task(result.id)?.status).toBe('running');
     if (change === 'catalog') project = { ...env, revision: 2 };
     if (change === 'registry') registry.clear();
-    if (change === 'verification') executor.verified.identity = false;
+    if (change === 'verification') proof.identity = false;
     expect(submit()).toEqual(result);
     await Promise.resolve();
     expect(calls).toBe(1);
@@ -301,10 +309,12 @@ function workflow(review = async (_input: import('./checks.ts').Candidate) => tr
                   tests = async (_input: import('./checks.ts').Candidate) => true) {
   store.close();
   const checks = new Map([[env.fingerprint, { review, tests }]]);
-  const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); };
+  const worker = fake(async () => 'candidate');
+  const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); admit(worker); };
   store = new SuperStore(home, () => now, checks);
   const { id } = setup();
-  const registry = new Map([[env.fingerprint, fake(async () => 'candidate')]]);
+  const proof = admit(worker);
+  const registry = new Map([[env.fingerprint, worker]]);
   const view = () => {
     const result = store.read({ type: 'task', id, limit: 1 });
     if (result?.type !== 'task') throw Error('missing task');
@@ -316,7 +326,7 @@ function workflow(review = async (_input: import('./checks.ts').Candidate) => tr
     expect(send(command({ type: 'task.request', ...target() })).ok).toBe(true);
     return { type: 'task.decide', ...target(), ticket: view().approval!.ticket } as const;
   };
-  return { id, registry, view, target, send, request, reopen, start: () => store.execute(id, registry, () => env) };
+  return { id, registry, worker, proof, view, target, send, request, reopen, start: () => store.execute(id, registry, () => env) };
 }
 
 test('one approval wins, two concurrent checks bind the same candidate and survive restart', async () => {
@@ -431,9 +441,9 @@ function development() {
   ] as const) {
     registry.set(fingerprint, {
       ...fake(input => { calls.push(input); return result; }),
-      verifiedFingerprint: fingerprint,
       inspect: () => ({ ...env, fingerprint }),
     });
+    admit(registry.get(fingerprint)!, fingerprint);
   }
   return { id, calls, registry, implementation, samples, project,
     start: () => store.execute(id, registry, () => project),
@@ -1540,4 +1550,123 @@ test('a task ceiling alone requires priced planning, even with a free worker', a
   expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({
     reason: 'budget_exhausted', controller: { calls: 0, totalCalls: 0 },
   });
+});
+
+test('self assertions, cloned workers and grants from a previous store cannot authorize dispatch', async () => {
+  const { id, create } = setup();
+  let calls = 0;
+  const worker = { ...fake(async () => { calls++; return 'unexpected'; }),
+    verifiedFingerprint: env.fingerprint, verified: evidence() };
+  const run = (taskId: string, candidate: IsolatedExecutor) =>
+    store.execute(taskId, new Map([[env.fingerprint, candidate]]), () => env);
+  expect(await run(id, worker)).toBe(false);
+  admit(worker);
+  expect(await run(accepted(command(create.action)), { ...worker })).toBe(false);
+  store.close();
+  store = new SuperStore(home, () => now);
+  expect(await run(accepted(command(create.action)), worker)).toBe(false);
+  expect(calls).toBe(0);
+});
+
+for (const mode of ['expired', 'renewed', 'identity', 'fingerprint', 'probe error', 'run changed', 'revoked']) {
+  test('machine evidence fences a late result: ' + mode, async () => {
+    const { id, create } = setup();
+    const done = Promise.withResolvers<string>();
+    const worker = fake(async () => done.promise);
+    const registry = new Map([[env.fingerprint, worker]]);
+    const proof = evidence();
+    let throws = false;
+    expect(store.admissions.admit(worker, instance => {
+      if (throws || instance !== worker) throw Error('private probe detail');
+      return proof;
+    })).toBe(true);
+    const pending = store.execute(id, registry, () => env);
+    expect(store.task(id)?.status).toBe('running');
+    if (mode === 'expired') now = proof.expiresAt;
+    if (mode === 'renewed') admit(worker);
+    if (mode === 'identity') proof.identity = false;
+    if (mode === 'fingerprint') proof.fingerprint = 'different';
+    if (mode === 'probe error') throws = true;
+    if (mode === 'run changed') worker.run = async () => 'replacement';
+    if (mode === 'revoked') store.admissions.revoke(worker);
+    done.resolve('discard');
+    await pending;
+    expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', output: null });
+    if (mode !== 'renewed') {
+      throws = false;
+      proof.identity = true;
+      proof.fingerprint = env.fingerprint;
+      expect(await store.execute(accepted(command(create.action)), registry, () => env)).toBe(false);
+    }
+  });
+}
+
+test('lost preparation evidence prevents integration even when both workers return valid artifacts', async () => {
+  const w = development();
+  const pending = w.start();
+  w.implementation.resolve('patch');
+  await Bun.sleep(0);
+  store.admissions.revoke(w.registry.get('impl')!);
+  w.samples.resolve('samples');
+  await pending;
+  expect(w.calls.map(c => c.step)).toEqual(['implementation', 'samples']);
+  expect(store.task(w.id)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', output: null });
+});
+
+test('replacement admission cannot inherit an outstanding verification ticket', async () => {
+  let runs = 0;
+  const w = workflow(async () => { runs++; return true; });
+  await w.start();
+  const ticket = w.request();
+  const replacement = { ...w.worker };
+  admit(replacement);
+  w.registry.set(env.fingerprint, replacement);
+  expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'unavailable' });
+  expect(runs).toBe(0);
+});
+
+test('revocation in the first check prevents the second check from reading the candidate', async () => {
+  let reads = 0;
+  const w = workflow(async () => { store.admissions.revoke(w.worker); return true; },
+    async () => { reads++; return true; });
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(reads).toBe(0);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', evidence: { independent: false } });
+});
+
+test('expired machine evidence prevents publication of late check results', async () => {
+  const gate = Promise.withResolvers<boolean>();
+  const w = workflow(async () => gate.promise);
+  await w.start();
+  w.send(command({ ...w.request(), allow: true }));
+  now = w.proof.expiresAt;
+  gate.resolve(true);
+  await Bun.sleep(0);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', evidence: { independent: false } });
+});
+
+test('an executor cannot replace the admitted run function during inspection', async () => {
+  const { id } = setup();
+  let calls = 0;
+  const worker = fake(async () => 'original');
+  worker.inspect = () => {
+    worker.run = async () => { calls++; return 'replacement'; };
+    return env;
+  };
+  expect(await execute(id, worker)).toBe(false);
+  expect(calls).toBe(0);
+});
+
+test('verification tickets expire with the earliest machine evidence', async () => {
+  const w = workflow();
+  await w.start();
+  const expiresAt = now + 5;
+  const proof = { ...evidence(), expiresAt };
+  store.admissions.admit(w.worker, () => proof);
+  const ticket = w.request();
+  expect(w.view().approval?.expiresAt).toBe(expiresAt);
+  now = expiresAt;
+  expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'expired' });
 });
