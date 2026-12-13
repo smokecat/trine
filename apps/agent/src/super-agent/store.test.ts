@@ -220,7 +220,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -483,5 +483,93 @@ for (const mode of ['missing', 'drift', 'removed', 'failure', 'restart', 'pause'
     expect(w.calls.some(c => c.step === 'integration')).toBe(false);
     expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
     expect(JSON.stringify(w.view())).not.toContain('running');
+  });
+}
+
+function planned(run: (input: { body: string; signal: AbortSignal }) => Promise<unknown>, pin?: string) {
+  store.close();
+  const policies = new Map([[env.fingerprint, {
+    maxCalls: 1, maxInput: 4000,
+    models: [{ id: 'alpha', tier: 'standard' as const, limits: { input: 8000, overhead: 100, output: 500 }, run }],
+  }]]);
+  const open = () => new SuperStore(home, () => now, new Map(), policies);
+  store = open();
+  accepted(enable());
+  const topicId = accepted(topic());
+  const scope = { topic: topicId, project: env.projectId, fingerprint: env.fingerprint, revision: 1 };
+  const create = command({ type: 'task.create', conversationId: topicId, projectId: env.projectId,
+    environmentRevision: 1, expectedRevision: 1, goal: 'Example', model: pin });
+  const id = accepted(create);
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+  return { id, create, policies, open, scope, target };
+}
+
+const proposal = { type: 'propose', goal: 'Example', steps: ['implementation'], checks: ['review', 'tests'] };
+
+test('status, message, link and replay never call the planner; only scoped inputs reach it', async () => {
+  const calls: string[] = [];
+  const { id, create, scope } = planned(async ({ body }) => {
+    calls.push(body);
+    return proposal;
+  }, 'alpha');
+  const other = accepted(topic());
+  accepted(command({ type: 'message.append', conversationId: scope.topic, text: 'unscoped' }));
+  accepted(command({ type: 'task.link', conversationId: other, taskId: id }));
+  accepted(create);
+  store.context.put({ ...scope, topic: other }, 'source', 'constraint', 'foreign');
+  store.context.put(scope, 'source', 'constraint', 'current');
+  const note = { type: 'message.append', conversationId: scope.topic, text: 'scoped data',
+    context: { projectId: scope.project, environmentRevision: 1, expectedRevision: 1 } } as const;
+  expect(store.apply(device, command({ ...note, context: { ...note.context, environmentRevision: 2 } }), () => env).ok).toBe(false);
+  accepted(command(note));
+  expect(store.read({ type: 'messages', id: scope.topic, after: 0, limit: 10 })).toMatchObject({
+    messages: [{ text: 'unscoped' }, { text: 'scoped data', context: { projectId: scope.project } }],
+  });
+  const query = { type: 'task', id, limit: 10 } as const;
+  expect(store.read(query)).toMatchObject({ controller: { pin: 'alpha', calls: 0 } });
+  expect(calls).toHaveLength(0);
+  await execute(id, fake(async () => 'candidate'));
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toContain('current');
+  expect(calls[0]).toContain('scoped data');
+  expect(calls[0]).not.toMatch(/unscoped|foreign/);
+  expect(store.read(query)).toMatchObject({ status: 'verifying',
+    controller: { pin: 'alpha', calls: 1, last: { model: 'alpha', tier: 'standard', reason: 'pinned' } } });
+});
+
+test('interrupted calls consume a durable reservation, even after a restart and explicit retry', async () => {
+  let release!: () => void;
+  const { id, open, target } = planned(() => new Promise(resolve => { release = () => resolve(proposal); }));
+  let workers = 0;
+  const worker = fake(async () => { workers++; return 'unexpected'; });
+  const pending = execute(id, worker);
+  store.close();
+  store = open();
+  release();
+  await pending;
+  accepted(command({ type: 'task.retry', ...target() }));
+  await execute(id, worker);
+  expect(store.task(id)?.reason).toBe('budget_exhausted');
+  expect(workers).toBe(0);
+});
+
+for (const change of ['pause', 'removed', 'limits', 'deleted', 'malformed', 'clarify'] as const) {
+  test('planning stops before dispatch on ' + change, async () => {
+    let release!: () => void;
+    const { id, policies, scope, target } = planned(() => new Promise(resolve => {
+      release = () => resolve(change === 'malformed' ? { ...proposal, tools: true } :
+        change === 'clarify' ? { type: 'clarify', text: 'Which?' } : proposal);
+    }), 'alpha');
+    store.context.put(scope, 'one', 'turn', 'Synthetic');
+    let workers = 0;
+    const pending = execute(id, fake(async () => { workers++; return 'unexpected'; }));
+    if (change === 'pause') accepted(command({ type: 'task.pause', ...target() }));
+    if (change === 'removed') policies.clear();
+    if (change === 'limits') policies.get(env.fingerprint)!.maxInput = 1;
+    if (change === 'deleted') store.context.remove(scope, 'one');
+    release();
+    await pending;
+    expect(store.task(id)).toMatchObject({ status: 'waiting', output: null });
+    expect(workers).toBe(0);
   });
 }

@@ -4,12 +4,16 @@ const id = z.uuid();
 const revision = z.int().nonnegative();
 const text = z.string().trim().min(1).max(8192);
 
+const model = z.string().regex(/^[a-zA-Z0-9._-]{1,48}$/);
+const tier = z.enum(['fast', 'standard', 'deep']);
 export const SuperProjectsSchema = z.array(z.strictObject({
   projectId: id, label: text.max(120), revision,
+  models: z.array(z.strictObject({ id: model, tier })).max(12).optional(),
 })).max(100).refine(items => new Set(items.map(item => item.projectId)).size === items.length);
 export type SuperProject = z.infer<typeof SuperProjectsSchema>[number];
 
 // 设备只引用 agent 已认可的项目版本。运行目录、账号、引擎配置由机器解析。
+const projectScope = { projectId: id, environmentRevision: revision };
 const target = { taskId: id, taskRevision: revision, expectedRevision: revision };
 export const SuperCommandSchema = z.strictObject({
   commandId: id,
@@ -17,14 +21,15 @@ export const SuperCommandSchema = z.strictObject({
   action: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('configure'), enabled: z.boolean(), expectedRevision: revision }),
     z.strictObject({ type: z.literal('conversation.create'), title: text.max(120) }),
-    z.strictObject({ type: z.literal('message.append'), conversationId: id, text }),
+    z.strictObject({ type: z.literal('message.append'), conversationId: id, text,
+      context: z.strictObject({ ...projectScope, expectedRevision: revision }).optional() }),
     z.strictObject({
       type: z.literal('task.create'),
       conversationId: id,
       projectId: id,
       environmentRevision: revision,
       expectedRevision: revision.optional(),
-      goal: text,
+      goal: text, model: model.optional(), requireController: z.literal(true).optional(),
     }),
     z.strictObject({ type: z.literal('task.pause'), ...target }),
     z.strictObject({ type: z.literal('task.cancel'), ...target }),
@@ -68,6 +73,11 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
+    controller: z.strictObject({
+      pin: model.optional(), calls: revision,
+      last: z.strictObject({ model, tier, used: revision, budget: revision,
+        reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan']) }).optional(),
+    }).optional(),
     checksAvailable: z.boolean(),
     steps: z.array(z.strictObject({
       step: z.enum(['implementation', 'samples', 'integration']),
@@ -77,14 +87,14 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
     reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
-      'paused', 'revised', 'denied', 'verification_failed']).nullable(),
+      'budget_exhausted', 'model_unavailable', 'needs_clarification', 'paused', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),
     conversationIds: z.array(id).max(100),
   }),
   z.strictObject({
     type: z.literal('messages'), id,
-    messages: z.array(z.strictObject({ cursor: revision, at: revision, text })).max(10),
+    messages: z.array(z.strictObject({ cursor: revision, at: revision, text, context: z.strictObject(projectScope).optional() })).max(10),
   }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;

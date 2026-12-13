@@ -16,7 +16,11 @@ interface Props {
 }
 
 const statusLabel = { checking: '验收中', delivered: '验收通过 · 未合并', cancelled: '已取消', queued: '排队中', running: '执行中', verifying: '待验收', waiting: '等待处理' };
+const tiers = { fast: '快速', standard: '标准', deep: '深度' };
+const routes = { initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
 const reasonLabel = {
+  budget_exhausted: '主控调用或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
+  needs_clarification: '计划未确认，请检查任务要求和主控档位',
   denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',
   disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化', execution_failed: '执行失败',
   executor_unavailable: '本机没有通过验证的执行器',
@@ -50,6 +54,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const [confirm, setConfirm] = useState(false);
   const [title, setTitle] = useState(page.title);
   const [drafts, setDrafts] = useState(page.drafts);
+  const [model, setModel] = useState('');
   const [project, setProject] = useState('');
   const selected = useRef(page.selected);
   const run = useRef<Run>(() => {});
@@ -73,7 +78,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       setDrafts({});
     }
     setState(undefined);
-    setProject('');
+    setProject(''); setModel('');
     if (!enabled) reset();
     setConfirm(false);
     setError('');
@@ -91,9 +96,10 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           if (disposed) return;
           if (action.type === 'conversation.create') {
             id = result;
-            setProject('');
+            setProject(''); setModel('');
             setTitle('');
           } else if (action.type === 'message.append' || action.type === 'task.create') {
+            if (action.type === 'task.create') setModel('');
             setDrafts(old => ({ ...old, [action.conversationId]: '' }));
           }
         }
@@ -167,17 +173,24 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
         </form>
         {id && <>
           <select aria-label="当前话题" className="bg-surface border-border w-full rounded-lg border p-2" value={id}
-            disabled={busy} onChange={e => { setProject(''); run.current(e.target.value); }}>
+            disabled={busy} onChange={e => { setProject(''); setModel(''); run.current(e.target.value); }}>
             {state.topics.map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
           </select>
           <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
             className="bg-surface-2 max-h-72 shrink-0 overflow-auto rounded-xl p-3 text-sm">
             {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
-            {state.messages.map(m => <p className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>{m.text}</p>)}
+            {state.messages.map(m => <p className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
+              {m.context && <span className="text-text-2">[主控参考 · {state.projects.find(p => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v{m.context.environmentRevision}] </span>}
+              {m.text}</p>)}
           </div>
           {state.tasks.map(task => (
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
               <h3 className="font-medium break-words">{task.goal}</h3>
+              {task.controller && <p className="text-text-2 break-words">
+                主控{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · 已调用 {task.controller.calls} 次
+                {task.controller.last && <> · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}
+                  （{routes[task.controller.last.reason]}）· 输入 {task.controller.last.used}/{task.controller.last.budget} 字节</>}
+              </p>}
               <p>{statusLabel[task.status]}{task.reason && ' · ' + reasonLabel[task.reason]}</p>
               <p className="text-text-2">{task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}{!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}</p>
               <p className="text-text-2">关联 {task.conversationIds.length} 个话题 · {state.projects.find(p => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本 {task.environmentRevision}</p>
@@ -200,13 +213,24 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() })}>记录消息</Button>
             {state.projects.length > 0 && <>
               <select aria-label="任务项目" className="bg-surface border-border max-w-full rounded-lg border px-2" value={target ? project : ''}
-                disabled={busy} onChange={e => setProject(e.target.value)}>
+                disabled={busy} onChange={e => { setProject(e.target.value); setModel(''); }}>
                 <option value="">选择项目</option>
                 {state.projects.map(p => <option key={p.projectId} value={p.projectId + '/' + p.revision}>{p.label} · v{p.revision}</option>)}
               </select>
-              <Button variant="outline" disabled={busy || !target || !draft.trim()} onClick={() => target &&
+              {target?.models && <Button variant="outline" disabled={busy || !draft.trim()} onClick={() =>
+                run.current(id, { type: 'message.append', conversationId: id, text: draft.trim(),
+                  context: { projectId: target.projectId, environmentRevision: target.revision, expectedRevision: state.revision } })}>
+                记录为本话题的项目主控参考
+              </Button>}
+              {target && (target.models || model) && <select aria-label="任务主控" value={model} disabled={busy}
+                className="bg-surface border-border max-w-full rounded-lg border px-2" onChange={e => setModel(e.target.value)}>
+                <option value="">自动选择主控</option>
+                {model && !target.models?.some(m => m.id === model) && <option disabled value={model}>{model} 已下架</option>}
+                {target.models?.map(m => <option key={m.id} value={m.id}>{tiers[m.tier]} · {m.id}</option>)}
+              </select>}
+              <Button variant="outline" disabled={busy || !target || !draft.trim() || (!!model && !target.models?.some(m => m.id === model))} onClick={() => target &&
                 run.current(id, { type: 'task.create', conversationId: id, projectId: target.projectId,
-                  environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>创建任务</Button>
+                  ...(model ? { model } : target.models ? { requireController: true } : {}), environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>创建任务</Button>
             </>}
           </div>
           </div>

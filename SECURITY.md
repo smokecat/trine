@@ -128,6 +128,14 @@ and linking existing tasks do not start work. A project may bind two additional
 synthetic workers to prepare implementation and sample data concurrently.
 Only the integration worker receives both intermediate results in memory.
 The registry defaults to empty.
+Tests can inject synthetic planning callbacks per environment. Paired devices
+see local model aliases, tiers and input byte counts. Explicitly marking a
+message as project reference material stores an additional plaintext copy in
+the local context index. Only planning for tasks originating in that topic
+and matching the project and environment can include this reference. Ordinary
+messages are excluded. The planner can block dispatch or request escalation.
+It cannot change worker bindings, tool permissions, goals or acceptance checks.
+No production provider or paid account is connected.
 Any paired device may revise or cancel tasks and decide pending synthetic
 verification requests. Approval grants two local test callbacks one read of
 the goal and candidate. It grants no tool or network access. Approval tickets

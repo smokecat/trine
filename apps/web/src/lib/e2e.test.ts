@@ -1414,9 +1414,17 @@ describe('Super Agent · Web', () => {
     const { SuperApi } = await import('@trine/agent/src/super-agent/api.ts');
     const { SuperStore } = await import('@trine/agent/src/super-agent/store.ts');
     await agent.stop();
+    const packets: string[] = [];
     const store = new SuperStore(home, Date.now, new Map([['synthetic', {
       review: async candidate => candidate.goal === 'Shared',
       tests: async candidate => candidate.output === 'private candidate',
+    }]]), new Map([['synthetic', {
+      maxCalls: 1, maxInput: 1000,
+      models: [{ id: 'alpha', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
+        run: async ({ body }) => {
+          packets.push(body);
+          return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
+        } }],
     }]]));
     const projectId = crypto.randomUUID();
     const env = { projectId, revision: 1, fingerprint: 'synthetic',
@@ -1457,7 +1465,7 @@ describe('Super Agent · Web', () => {
     await a.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
     expect(initial.projects).toEqual([]);
     const enabled = await a.refresh();
-    expect(enabled.projects).toEqual([{ label: 'Demo', projectId, revision: 1 }]);
+    expect(enabled.projects).toEqual([{ label: 'Demo', projectId, revision: 1, models: [{ id: 'alpha', tier: 'deep' }] }]);
     const first = await a.command({ type: 'conversation.create', title: 'Alpha' });
     const second = await a.command({ type: 'conversation.create', title: 'Beta' });
     const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1, expectedRevision: enabled.revision } as const;
@@ -1465,13 +1473,19 @@ describe('Super Agent · Web', () => {
     await expect(a.command(create)).rejects.toThrow('操作未生效');
     const updated = await a.refresh(first);
     expect(updated.tasks).toEqual([]);
-    const taskId = await a.command({ ...create, environmentRevision: updated.projects[0]!.revision });
+    const context = { projectId, environmentRevision: updated.projects[0]!.revision, expectedRevision: enabled.revision };
+    await a.command({ type: 'message.append', conversationId: first, text: 'reference', context });
+    expect(packets).toHaveLength(0);
+    const taskId = await a.command({ ...create, environmentRevision: context.environmentRevision, model: 'alpha' });
     for (let i = 0; i < 101; i++) {
       store.apply('synthetic', { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
         action: { type: 'message.append', conversationId: first, text: String(i) } });
     }
     const view = await a.refresh(first);
-    expect(view.messages.map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
+    expect(packets).toHaveLength(1);
+    expect(packets[0]).toContain('reference');
+    expect(view.messages[0]?.context).toEqual({ projectId, environmentRevision: 2 });
+    expect(view.messages.slice(1).map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
     expect(view.tasks[0]?.conversationIds).toEqual([first]);
     expect(view.tasks[0]?.status).toBe('running');
     expect(view.tasks[0]?.steps).toEqual([
@@ -1497,6 +1511,7 @@ describe('Super Agent · Web', () => {
       expect((await a.refresh(first)).tasks[0]?.conversationIds).toEqual([first, second].sort());
       const shared = await b.refresh(second);
       expect(shared.tasks[0]).toMatchObject({
+        controller: { pin: 'alpha', calls: 1, last: { tier: 'deep', model: 'alpha', budget: 1000 } },
         id: taskId, goal: 'Shared', status: 'verifying', evidence: { candidate: true, independent: false },
       });
       expect(JSON.stringify(shared)).not.toContain('private candidate');
@@ -1523,7 +1538,8 @@ describe('Super Agent · Web', () => {
         status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false },
       });
       expect(goals).toEqual(['Shared']);
-      expect((await a.refresh(first)).messages).toHaveLength(101);
+      expect((await a.refresh(first)).messages).toHaveLength(102);
+      expect(packets).toHaveLength(1);
       env.revision = -1;
       expect((await b.refresh(second)).projects).toEqual([]);
       await b.command({ type: 'configure', enabled: false, expectedRevision: beta.revision });

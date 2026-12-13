@@ -1,0 +1,102 @@
+import type { Database } from 'bun:sqlite';
+import type { Tier } from './controller.ts';
+
+export type Scope = { topic: string; project: string; fingerprint: string; revision: number };
+type Entry = { id: string; text: string };
+export type Request = { goal: string; steps: string[]; constraints: Entry[]; escalation?: string };
+export type Preset = 'balanced' | 'conservative' | 'aggressive';
+
+export const contextSchema = `
+  CREATE TABLE context_versions (scope TEXT PRIMARY KEY, version INTEGER NOT NULL);
+  CREATE TABLE context_entries (
+    scope TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
+    sequence INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(scope,id)
+  );
+  CREATE INDEX context_order ON context_entries(scope,kind,sequence);
+`;
+
+function key(s: Scope) {
+  return JSON.stringify([s.topic, s.project, s.fingerprint, s.revision]);
+}
+
+// Machine-authored synthetic records only. A turn is atomic. Replacing a
+// stable source ID also removes the old text from the retrieval index.
+export class ContextJournal {
+  constructor(private db: Database) {}
+
+  put(scope: Scope, id: string, kind: 'constraint' | 'turn' | 'memory', text: string) {
+    if (!id.trim() || id.length > 128 || !text.trim() || text.length > 8192) throw Error('Invalid record');
+    this.change(scope, () => this.db.run(
+      'INSERT OR REPLACE INTO context_entries(scope,id,kind,text) VALUES (?,?,?,?)', [key(scope), id, kind, text]));
+  }
+
+  remove(scope: Scope, id: string) {
+    this.change(scope, () => this.db.run('DELETE FROM context_entries WHERE scope=? AND id=?', [key(scope), id]));
+  }
+
+  private change(scope: Scope, write: () => void) {
+    this.db.transaction(() => {
+      write();
+      this.db.run(`INSERT INTO context_versions VALUES (?,1)
+        ON CONFLICT(scope) DO UPDATE SET version=version+1`, [key(scope)]);
+    }).immediate();
+  }
+
+  version(scope: Scope) {
+    return this.db.query<{ version: number }, [string]>('SELECT version FROM context_versions WHERE scope=?')
+      .get(key(scope))?.version ?? 0;
+  }
+
+  read(scope: Scope, memory: boolean) {
+    return this.db.transaction(() => {
+      const list = (kind: string, count: number) => this.db.query<Entry, [string, string, number]>(
+        'SELECT id,text FROM context_entries WHERE scope=? AND kind=? ORDER BY sequence DESC LIMIT ?',
+      ).all(key(scope), kind, count);
+      const constraints = list('constraint', 257);
+      if (constraints.length > 256) throw Error('Too many mandatory records');
+      return { version: this.version(scope), constraints,
+        recent: [...list('turn', 12), ...(memory ? list('memory', 4) : [])] };
+    })();
+  }
+}
+
+// All limits except total are input ceilings after any native reserves.
+// Output includes shared reasoning. Overhead includes tools and safety margin.
+export interface Limits {
+  total?: number;
+  input?: number;
+  compact?: number;
+  output: number;
+  overhead: number;
+}
+
+export function capacity(limits: Limits) {
+  const { total, input, compact, output, overhead } = limits;
+  if (![output, overhead, total ?? 0, input ?? 0, compact ?? 0].every(n => Number.isSafeInteger(n) && n >= 0)) return 0;
+  if (total === undefined && input === undefined) return 0;
+  return Math.max(0, Math.min(total === undefined ? Infinity : total - output,
+    input ?? Infinity, compact ?? Infinity) - overhead);
+}
+
+const start = { fast: 8000, standard: 24000, deep: 48000 };
+const balanced = { fast: 32000, standard: 128000, deep: 256000 };
+
+// Synthetic adapters count UTF-8 bytes over the exact serialized request.
+// Never infer a real tokenizer's capacity from this measure.
+export function assemble(request: Request, recent: Entry[], tier: Tier, preset: Preset, available: number) {
+  const hard = Math.min(available, balanced[tier] * { conservative: 0.5, balanced: 1, aggressive: 2 }[preset]);
+  const history: Entry[] = [];
+  let body = JSON.stringify({ ...request, history });
+  let used = Buffer.byteLength(body);
+  if (!Number.isSafeInteger(hard) || used > hard) return;
+  const budget = Math.min(hard, [start[tier], 16000, 32000, 64000, 128000, 256000, 512000]
+    .find(size => size >= used) ?? hard);
+  for (const entry of recent) {
+    const next = JSON.stringify({ ...request, history: [entry, ...history] });
+    if (Buffer.byteLength(next) > budget) break;
+    history.unshift(entry);
+    body = next;
+    used = Buffer.byteLength(body);
+  }
+  return { body, used, budget };
+}

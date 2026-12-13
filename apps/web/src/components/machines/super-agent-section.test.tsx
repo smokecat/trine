@@ -28,7 +28,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
         case 'super.open.request':
           opens++;
           return { type: 'super.open.response', token, epoch, enabled, revision: 3, cursor: 2,
-            projects: [{ projectId, label: 'Demo', revision: 7 }] };
+            projects: [{ projectId, label: 'Demo', revision: 7, models: [{ id: 'alpha', tier: 'deep' }] }] };
         case 'super.command.request':
           submitted = body.command?.action;
           return { type: 'super.command.response', result: { ok: true, id: taskId, cursor: 3 } };
@@ -72,9 +72,14 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'New task');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    const model = host.querySelector<HTMLSelectElement>('select[aria-label="任务主控"]')!;
+    act(() => {
+      model.value = 'alpha';
+      model.dispatchEvent(new Event('change', { bubbles: true }));
+    });
     await act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '创建任务')!.click());
     expect(submitted).toEqual({ type: 'task.create', conversationId: id, projectId,
-      goal: 'New task', environmentRevision: 7, expectedRevision: 3 });
+      goal: 'New task', model: 'alpha', environmentRevision: 7, expectedRevision: 3 });
     await act(async () => release());
     expect(host.textContent).not.toContain('first message');
     await render('second', false);

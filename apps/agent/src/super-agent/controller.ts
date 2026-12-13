@@ -1,0 +1,100 @@
+import { z } from 'zod';
+import { assemble, capacity, type Limits, type Preset, type Request } from './context.ts';
+
+export type Tier = 'fast' | 'standard' | 'deep';
+interface Model {
+  id: string; // immutable local alias for one verified version and tier
+  tier: Tier;
+  limits: Limits;
+  run(input: { body: string; signal: AbortSignal }): Promise<unknown>;
+}
+
+export interface Policy {
+  models: readonly Model[];
+  preset?: Preset;
+  memory?: boolean;
+  maxCalls: number;
+  maxInput: number;
+  defaultModel?: string;
+}
+
+export type Block = 'model_unavailable' | 'budget_exhausted' | 'needs_clarification' | 'execution_failed';
+export type Reservation = { model: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' };
+
+interface Decision {
+  policy(): Policy | undefined;
+  pin?: string;
+  request: Request;
+  recent: Request['constraints'];
+  signal: AbortSignal;
+  valid(): boolean;
+  reserve(row: Reservation, maxCalls: number): boolean;
+}
+
+const result = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('answer'), text: z.string().trim().min(1).max(8192) }),
+  z.strictObject({ type: z.literal('clarify'), text: z.string().trim().min(1).max(8192) }),
+  z.strictObject({ type: z.literal('escalate') }),
+  z.strictObject({ type: z.literal('propose'), goal: z.string(), steps: z.array(z.string()),
+    checks: z.tuple([z.literal('review'), z.literal('tests')]) }),
+]);
+
+// Hints affect effort only. Only an explicit task command can start work.
+function initial({ goal, steps }: Request): Tier {
+  if (steps.length > 1 || /深度|架构|跨项目|多环境|兼容旧|重规划|\b(architecture|deep analysis|cross-project|replan)\b/i.test(goal)) return 'deep';
+  if (/^(解释|改写|什么是|explain\b|rewrite\b|what is\b)/i.test(goal)) return 'fast';
+  return 'standard';
+}
+
+const rank = { fast: 0, standard: 1, deep: 2 };
+
+export async function decide(d: Decision): Promise<Block | null> {
+  const policy = d.policy();
+  if (!policy) return 'model_unavailable';
+  const { maxCalls, maxInput, preset = 'balanced', defaultModel } = policy;
+  const models = policy.models.map(m => ({ ...m, limits: { ...m.limits } }));
+  let tier = initial(d.request);
+  let escalation: 'requested' | 'invalid_plan' | undefined;
+  decision: for (;;) {
+    d.signal.throwIfAborted();
+    const live = d.policy();
+    if (!live || !d.valid()) return 'model_unavailable';
+    const calls = Math.min(maxCalls, live.maxCalls);
+    const input = Math.min(maxInput, live.maxInput);
+    if (![calls, input].every(n => Number.isSafeInteger(n) && n > 0)) return 'budget_exhausted';
+    const candidates = models.filter(m => d.pin ? m.id === d.pin : m.tier === tier);
+    if (!candidates.length) return 'model_unavailable';
+    if (d.pin && rank[candidates[0]!.tier] < rank[tier]) return 'needs_clarification';
+    candidates.sort((a, b) => Number(b.id === defaultModel) - Number(a.id === defaultModel));
+    let failure: Block = 'model_unavailable';
+    for (const model of candidates) {
+      const current = live.models.find(m => m.id === model.id);
+      if (!current || current.tier !== model.tier || current.run !== model.run) continue;
+      const available = Math.min(input, capacity(model.limits), capacity(current.limits));
+      const packet = assemble({ ...d.request, escalation }, d.recent, model.tier, preset, available);
+      if (!packet) {
+        failure = 'budget_exhausted';
+        continue;
+      }
+      const { body, used, budget } = packet;
+      if (!d.reserve({ model: model.id, tier: model.tier, used, budget,
+        reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls)) return 'budget_exhausted';
+      const response = result.safeParse(await model.run({ body, signal: d.signal }));
+      d.signal.throwIfAborted();
+      const after = d.policy();
+      if (!after?.models.some(m => m.id === model.id && m.tier === model.tier && m.run === model.run &&
+          capacity(m.limits) >= used) || !(after.maxInput >= used) || !d.valid()) return 'model_unavailable';
+      const value = response.data;
+      if (value?.type === 'answer' || value?.type === 'clarify') return 'needs_clarification';
+      // The only admissible plan is the machine's prebound sequence. No
+      // model-provided arguments, tools or permission changes reach workers.
+      if (model.tier !== 'fast' && value?.type === 'propose' && value.goal === d.request.goal &&
+          JSON.stringify(value.steps) === JSON.stringify(d.request.steps)) return null;
+      if (d.pin || model.tier === 'deep' || escalation) return 'needs_clarification';
+      escalation = value?.type === 'escalate' ? 'requested' : 'invalid_plan';
+      tier = 'deep';
+      continue decision;
+    }
+    return failure;
+  }
+}

@@ -1,3 +1,5 @@
+import { ContextJournal, contextSchema } from './context.ts';
+import { decide, type Policy, type Reservation } from './controller.ts';
 import { develop, validOutput, type Artifacts, type Step, type Team } from './development.ts';
 import { verify, type Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
@@ -74,7 +76,10 @@ export class SuperStore {
 
   readonly #checks: ReadonlyMap<string, Checks>;
 
-  constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map()) {
+  readonly context: ContextJournal;
+
+  constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
+    private readonly policies: ReadonlyMap<string, Policy> = new Map()) {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
@@ -82,6 +87,7 @@ export class SuperStore {
     const dir = join(home, 'super-agent');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const db = this.#db = new Database(join(dir, 'state.sqlite'), { create: true, strict: true });
+    this.context = new ContextJournal(db);
     try {
       db.exec('PRAGMA foreign_keys=ON');
       db.transaction(() => {
@@ -90,7 +96,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 4 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 5 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -122,6 +128,21 @@ export class SuperStore {
             status TEXT NOT NULL, PRIMARY KEY(attemptId, step)
           );
           PRAGMA user_version=4;
+        `);
+        if (version < 5) db.exec(`
+          ${contextSchema}
+          CREATE TABLE message_context (
+            cursor INTEGER PRIMARY KEY REFERENCES messages, projectId TEXT NOT NULL, environmentRevision INTEGER NOT NULL
+          );
+          CREATE TABLE controllers (
+            taskId TEXT PRIMARY KEY REFERENCES tasks, topic TEXT NOT NULL REFERENCES conversations, pin TEXT
+          );
+          CREATE TABLE controller_calls (
+            taskId TEXT NOT NULL REFERENCES controllers, attemptId TEXT NOT NULL,
+            model TEXT NOT NULL, tier TEXT NOT NULL, used INTEGER NOT NULL, budget INTEGER NOT NULL, reason TEXT NOT NULL
+          );
+          CREATE INDEX calls_by_task ON controller_calls(taskId);
+          PRAGMA user_version=5;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#suspend('interrupted');
@@ -212,6 +233,7 @@ export class SuperStore {
       const settings = this.settings();
       if (!settings.enabled && action.type !== 'configure') return { ok: false, reason: 'disabled' };
       let id: string = randomUUID();
+      let context: Environment | undefined;
       switch (action.type) {
         case 'configure':
           if (action.expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
@@ -292,6 +314,13 @@ export class SuperStore {
             return { ok: false, reason: 'unavailable' };
           }
           if (action.type === 'message.append') {
+            if (action.context) {
+              const { projectId, environmentRevision, expectedRevision } = action.context;
+              if (expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
+              context = resolve?.(projectId);
+              if (!context?.fingerprint || context.projectId !== projectId || context.revision !== environmentRevision ||
+                  !this.policies.has(context.fingerprint)) return { ok: false, reason: 'unavailable' };
+            }
             id = action.conversationId;
             break;
           }
@@ -302,6 +331,9 @@ export class SuperStore {
             if (!env?.fingerprint || env.projectId !== action.projectId || env.revision !== action.environmentRevision) {
               return { ok: false, reason: 'unavailable' };
             }
+            const models = this.models(env.fingerprint);
+            if (action.requireController && !models) return { ok: false, reason: 'unavailable' };
+            if (action.model && !models?.some(m => m.id === action.model)) return { ok: false, reason: 'unavailable' };
             const plan = env.preparation;
             if (plan && (!plan.implementation || !plan.samples ||
                 new Set([plan.implementation, plan.samples, env.fingerprint]).size !== 3)) {
@@ -310,6 +342,7 @@ export class SuperStore {
             dispatch = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
+            if (models) db.run('INSERT INTO controllers VALUES (?,?,?)', [id, action.conversationId, action.model ?? null]);
             if (plan) db.run('INSERT INTO teams VALUES (?,?,?)', [id, plan.implementation, plan.samples]);
           } else {
             id = action.taskId;
@@ -321,6 +354,11 @@ export class SuperStore {
       const cursor = this.#record(action.type, id);
       if (action.type === 'message.append') {
         db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);
+        if (context) {
+          const { projectId, revision, fingerprint } = context;
+          db.run('INSERT INTO message_context VALUES (?,?,?)', [cursor, projectId, revision]);
+          this.context.put({ topic: id, project: projectId, fingerprint, revision }, 'message-' + cursor, 'turn', action.text);
+        }
       }
       db.run('INSERT INTO commands VALUES (?,?,?,?)', [device, commandId, digest, cursor]);
       return { ok: true, id, cursor };
@@ -344,6 +382,32 @@ export class SuperStore {
   task(id: string) {
     return this.#db.query<Task, [string]>(`SELECT tasks.*, implementation, samples, (SELECT MAX(cursor) FROM events WHERE objectId=tasks.id) AS taskRevision
       FROM tasks LEFT JOIN teams ON teams.taskId=tasks.id WHERE tasks.id=?`).get(id);
+  }
+
+  models(fingerprint: string) {
+    const policy = this.policies.get(fingerprint);
+    if (!policy) return;
+    const models = policy.models.map(({ id, tier }) => ({ id, tier }));
+    if (new Set(models.map(m => m.id)).size !== models.length) throw Error('Ambiguous controller');
+    return models;
+  }
+
+  #binding(id: string) {
+    return this.#db.query<{ topic: string; pin: string | null }, [string]>(
+      'SELECT topic,pin FROM controllers WHERE taskId=?').get(id);
+  }
+
+  #calls(id: string) {
+    return this.#db.query<{ n: number }, [string]>(
+      'SELECT count(*) AS n FROM controller_calls WHERE taskId=?').get(id)!.n;
+  }
+
+  #summary(id: string) {
+    const binding = this.#binding(id);
+    if (!binding) return {};
+    const last = this.#db.query<Reservation, [string]>(
+      'SELECT model,tier,used,budget,reason FROM controller_calls WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(id);
+    return { controller: { ...(binding.pin ? { pin: binding.pin } : {}), calls: this.#calls(id), ...(last ? { last } : {}) } };
   }
 
   #report(id: string) {
@@ -374,6 +438,7 @@ export class SuperStore {
       return {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
         taskRevision: task.taskRevision,
+        ...this.#summary(id),
         checksAvailable: this.#checks.has(task.fingerprint),
         ...(task.implementation ? { steps: db.query<{
           step: Step; status: 'running' | 'succeeded' | 'failed' | 'interrupted';
@@ -397,11 +462,12 @@ export class SuperStore {
       ).all(id, query.afterId ?? '', limit);
       return { type: 'conversation', id, title: topic.title, taskIds: rows.map(row => row.taskId) };
     }
-    const messages = db.query<{ cursor: number; at: number; text: string }, [string, number, number]>(
-      `SELECT cursor, at, text FROM messages JOIN events USING(cursor)
+    const messages = db.query<{ cursor: number; at: number; text: string; projectId: string | null; environmentRevision: number | null }, [string, number, number]>(
+      `SELECT cursor, at, text, projectId, environmentRevision FROM messages JOIN events USING(cursor) LEFT JOIN message_context USING(cursor)
        WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
     ).all(id, query.after, limit);
-    return { type: 'messages', id, messages };
+    return { type: 'messages', id, messages: messages.map(({ projectId, environmentRevision, ...row }) =>
+      projectId ? { ...row, context: { projectId, environmentRevision: environmentRevision! } } : row) };
   }
 
   async #verify(id: string, checks: Checks, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
@@ -442,6 +508,29 @@ export class SuperStore {
     let output: string | undefined;
     try {
       try {
+        const binding = this.#binding(id);
+        if (binding) {
+          const policy = () => this.policies.get(task.fingerprint);
+          const scope = { topic: binding.topic, project: task.projectId, revision: task.environmentRevision,
+            fingerprint: task.fingerprint };
+          const memory = policy()?.memory === true;
+          const { constraints, recent, version } = this.context.read(scope, memory);
+          const valid = () => !controller.signal.aborted && !validate() && this.context.version(scope) === version &&
+            (!memory || policy()?.memory === true);
+          const blocked = await decide({
+            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent,
+            request: { goal: claim.goal, constraints,
+              steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
+            reserve: (row, max) => this.#db.transaction(() => {
+              if (this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
+              this.#db.run('INSERT INTO controller_calls VALUES (?,?,?,?,?,?,?)',
+                [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason]);
+              return true;
+            }).immediate(),
+          });
+          if (controller.signal.aborted) return false;
+          if (blocked || !valid()) return this.#finish(id, claim.attemptId, validate() ?? blocked ?? 'needs_clarification');
+        }
         if (team) {
           const record = (step: Step, success?: boolean) => this.#db.transaction(() => {
             const current = this.task(id);

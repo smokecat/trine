@@ -21,8 +21,10 @@ export class SuperApi {
   // 仅允许机器提供的展示名。绝不直接序列化环境记录。
   #catalog() {
     const environments = this.projects();
-    const summaries = SuperProjectsSchema.parse(environments.map(({ projectId, label, revision }) =>
-      ({ projectId, label, revision })));
+    const summaries = SuperProjectsSchema.parse(environments.map(({ projectId, label, revision, fingerprint }) => {
+      const models = this.store.models(fingerprint);
+      return { projectId, label, revision, ...(models ? { models } : {}) };
+    }));
     return { environments, summaries };
   }
 
