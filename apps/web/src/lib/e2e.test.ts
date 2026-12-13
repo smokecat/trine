@@ -1468,7 +1468,7 @@ describe('Super Agent · Web', () => {
     const root = realpathSync(home);
     const observation = (role: 'integration' | 'implementation' | 'samples') => ({
       projectId, role, allowedRoot: root, directory: root, engine: 'echo', version: 'v1',
-      account: 'synthetic-user', configuration: 'private-config', policy: 'no-tools',
+      account: mode === 'export' ? 'synthetic-' + role : 'synthetic-user', configuration: 'private-config', policy: 'no-tools',
     });
     const env = { projectId, revision: 1, fingerprint: fingerprint(observation('integration'))!,
       preparation: { implementation: fingerprint(observation('implementation'))!, samples: fingerprint(observation('samples'))! } };
@@ -1553,10 +1553,19 @@ describe('Super Agent · Web', () => {
     const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1, expectedRevision: enabled.revision } as const;
     env.revision++;
     const expiresAt = Date.now() + 60000;
+    const transfers: string[] = [];
+    const { createHash: hash } = await import('node:crypto');
     for (const role of ['integration', 'implementation', 'samples'] as const) {
       const worker = executors.get(fingerprint(observation(role))!)!;
       store.admissions.admit(worker, () => ({ ...observation(role), revision: env.revision, expiresAt,
-        identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true }));
+        identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true }),
+        files && role !== 'integration' ? request => {
+          transfers.push(request.role);
+          const expected = role === 'samples' ? 'private samples' : 'private patch';
+          return request.role === role && request.source === env.preparation[role] &&
+            request.destination === env.fingerprint && request.environmentRevision === env.revision &&
+            request.sha256 === hash('sha256').update(expected).digest('hex');
+        } : undefined);
     }
     await expect(a.command(create)).rejects.toThrow('操作未生效');
     const updated = await a.refresh(first);
@@ -1593,6 +1602,7 @@ describe('Super Agent · Web', () => {
       { step: 'integration', status: 'running' },
     ]);
     expect(JSON.stringify(view)).not.toContain('private');
+    expect(transfers).toEqual(files ? ['implementation', 'samples'] : []);
     expect(goals).toEqual(['Shared']);
     candidate.resolve('private candidate');
     const verified = await a.refresh(first);

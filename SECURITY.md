@@ -148,6 +148,20 @@ project, environment revision, fingerprint, run function and expiry before
 dispatch and before accepting results. Revocation takes effect at the next
 check. It cannot undo work already started. Only synthetic probes exist.
 
+If a preparation worker and the integrator differ in engine ID or account
+ID, the source admission must include a trusted local handoff policy. Without
+it, the team cannot start. A policy receives the task and attempt identities,
+role, project revision, source and destination fingerprints, goal and artifact
+digests, and artifact byte count. It must explicitly allow the exact transfer.
+Both preparation records must still match when integration starts and returns.
+Denial prevents integration. Completed preparation can still incur charges.
+
+This test-only check governs transfer of intermediate text. It does not
+authorize sending the original goal to a provider, inspect artifact content,
+or enforce network isolation. Machine probes must distinguish different
+providers and accounts. A shared engine and account ID retain the existing
+local behavior unless the source admission adds a policy.
+
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,
 engine version, configuration and policy. The probes supply synthetic identity

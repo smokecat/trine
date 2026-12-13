@@ -441,10 +441,12 @@ for (const boundary of ['disable', 'restart', 'drift']) {
   });
 }
 
-function development() {
+function development(overrides: Partial<Record<Step, Partial<ReturnType<typeof evidence>>>> = {},
+  integrated = Promise.resolve('integrated')) {
+  const proofFor = (role: Step) => ({ ...evidence(role), ...overrides[role] });
   accepted(enable());
   const conversationId = accepted(topic());
-  const project = { ...env, preparation: { implementation: fingerprint(evidence('implementation'))!, samples: fingerprint(evidence('samples'))! } };
+  const project = { ...env, preparation: { implementation: fingerprint(proofFor('implementation'))!, samples: fingerprint(proofFor('samples'))! } };
   const created = store.apply(device, command({
     type: 'task.create', expectedRevision: 1, conversationId, projectId: env.projectId, environmentRevision: 1, goal: 'Build',
   }), () => project);
@@ -456,14 +458,16 @@ function development() {
   const registry = new Map<string, IsolatedExecutor>();
   const proofs = new Map<Step, ReturnType<typeof evidence>>();
   for (const [role, result] of [
-    ['integration', Promise.resolve('integrated')], ['implementation', implementation.promise], ['samples', samples.promise],
+    ['integration', integrated], ['implementation', implementation.promise], ['samples', samples.promise],
   ] as const) {
     const fingerprint = role === 'integration' ? project.fingerprint : project.preparation[role];
     registry.set(fingerprint, {
       ...fake(input => { calls.push(input); return result; }),
       inspect: () => ({ ...env, fingerprint }),
     });
-    proofs.set(role, admit(registry.get(fingerprint)!, role));
+    const proof = proofFor(role);
+    if (!store.admissions.admit(registry.get(fingerprint)!, () => proof)) throw Error('Synthetic admission failed');
+    proofs.set(role, proof);
   }
   return { id, calls, registry, implementation, samples, project, proofs,
     start: () => store.execute(id, registry, () => project),
@@ -2895,3 +2899,106 @@ linuxExportTest('paired file checks require a matching revision and expose only 
   expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'Next' })).ok).toBe(true);
   expect(second()).not.toHaveProperty('view.fileReport');
 });
+
+for (const change of [{ engine: 'other-engine' }, { account: 'other-account' }]) {
+  test('cross-boundary preparation requires a machine handoff policy before launch: ' + Object.keys(change)[0], async () => {
+    const w = development({ samples: change });
+    w.implementation.resolve('patch');
+    w.samples.resolve('samples');
+    await w.start();
+    expect(w.calls).toHaveLength(0);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable' });
+  });
+}
+
+for (const mode of ['allow', 'deny', 'throw', 'revoke', 'wrong digest', 'invalid Unicode']) {
+  test('cross-engine handoff binds both outputs before reserving integration: ' + mode, async () => {
+    priced(100, undefined, true);
+    const w = development({ implementation: { engine: 'other' }, samples: { account: 'other' } });
+    const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+    const received: import('./admission.ts').Handoff[] = [];
+    for (const role of ['implementation', 'samples'] as const) {
+      const worker = w.registry.get(w.project.preparation[role])!;
+      expect(store.admissions.admit(worker, () => w.proofs.get(role), request => {
+        received.push(request);
+        if (role === 'samples') {
+          if (mode === 'deny') return false;
+          if (mode === 'throw') throw Error('private policy');
+          if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
+        }
+        return request.sha256 === digest(role === 'samples' ? '示例' : 'private patch');
+      })).toBe(true);
+    }
+    for (const worker of w.registry.values()) worker.maxMicros = 10;
+    const pending = w.start();
+    await Bun.sleep(0);
+    for (const call of w.calls) call.budget!.reportMicros(5);
+    w.implementation.resolve('private patch');
+    w.samples.resolve(mode === 'wrong digest' ? 'other' : mode === 'invalid Unicode' ? '\ud800' : '示例');
+    await pending;
+    expect(w.calls.map(c => c.step)).toEqual(mode === 'allow'
+      ? ['implementation', 'samples', 'integration'] : ['implementation', 'samples']);
+    expect(charges(w.id)).toHaveLength(mode === 'allow' ? 3 : 2);
+    if (mode === 'allow') {
+      expect(received).toEqual((['implementation', 'samples'] as const).map((role, i) => ({
+        taskId: w.id, attemptId: store.task(w.id)!.attemptId!, workerId: w.calls[i]!.attemptId,
+        role, projectId: env.projectId, environmentRevision: env.revision,
+        source: w.project.preparation[role], destination: env.fingerprint,
+        goalSha256: digest('Build'), sha256: digest(i ? '示例' : 'private patch'), bytes: i ? 6 : 13,
+      })));
+      expect(received.every(Object.isFrozen)).toBe(true);
+      expect(w.calls[2]!.artifacts).toEqual({ implementation: 'private patch', samples: '示例' });
+      expect(w.view()).toMatchObject({ status: 'verifying' });
+    } else expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    expect(JSON.stringify(w.view())).not.toContain('private');
+  });
+}
+
+for (const sql of [
+  "UPDATE steps SET workerId='other' WHERE step='implementation'",
+  "UPDATE steps SET status='failed' WHERE step='implementation'",
+  "DELETE FROM steps WHERE step='implementation'",
+  "UPDATE tasks SET goal='changed'",
+  "UPDATE teams SET samples='changed'",
+]) {
+  test('handoff rejects stale preparation records: ' + sql, async () => {
+    const w = development();
+    const pending = w.start();
+    w.implementation.resolve('private patch');
+    await Bun.sleep(0);
+    changeEvidence(sql);
+    w.samples.resolve('samples');
+    await pending;
+    expect(w.calls).toHaveLength(2);
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+  });
+}
+
+test('a returned integration cannot certify a preparation record replaced after handoff', async () => {
+  const integrated = Promise.withResolvers<string>();
+  const w = development({}, integrated.promise);
+  const pending = w.start();
+  w.implementation.resolve('patch');
+  w.samples.resolve('samples');
+  await Bun.sleep(0);
+  expect(w.calls).toHaveLength(3);
+  changeEvidence("UPDATE steps SET workerId='other' WHERE step='samples'");
+  integrated.resolve('stale');
+  await pending;
+  expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+  expect(store.task(w.id)?.output).toBeNull();
+});
+
+for (const event of ['INSERT', 'UPDATE']) {
+  test('skipped step ' + event + ' blocks handoff and leaves no running worker', async () => {
+    const w = development();
+    changeEvidence(`CREATE TRIGGER ignore_step BEFORE ${event} ON steps
+      WHEN NEW.step='implementation' AND NEW.status!='interrupted' BEGIN SELECT RAISE(IGNORE); END`);
+    w.implementation.resolve('patch');
+    w.samples.resolve('samples');
+    await w.start();
+    expect(w.calls).toHaveLength(event === 'INSERT' ? 0 : 2);
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    expect(JSON.stringify(w.view())).not.toContain('running');
+  });
+}

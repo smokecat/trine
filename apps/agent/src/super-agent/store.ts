@@ -1012,8 +1012,8 @@ export class SuperStore {
     if (task?.status !== 'queued') return false;
     const binding = this.#binding(id);
     const replyOnly = !!binding && this.policies.get(task.fingerprint)?.replyOnly === true;
-    const { executor, team, validate } = replyOnly
-      ? { executor: undefined, team: undefined, validate: () => checkEnvironment(task, resolve) }
+    const { executor, team, validate, handoff } = replyOnly
+      ? { executor: undefined, team: undefined, handoff: undefined, validate: () => checkEnvironment(task, resolve) }
       : bindWorkers(task, executors, resolve, this.admissions);
     const reason = validate() ?? this.#guard(task, { slots: 1 });
     const claim = this.#claim(id, reason);
@@ -1129,23 +1129,50 @@ export class SuperStore {
             integration: new CallCharge('integration', team.integration.maxMicros),
           };
           this.#db.transaction(() => guardWorker([charges.implementation, charges.samples])).immediate();
-          const begin = (step: Step) => this.#db.transaction(() => {
+          const workers = new Map<Step, string>();
+          const completed = this.#db.query<{ workerId: string }, [string, Step]>(
+            "SELECT workerId FROM steps WHERE attemptId=? AND step=? AND status='succeeded'");
+          const checkPreparation = () => {
+            const current = this.task(id);
+            if (current?.attemptId !== claim.attemptId || current.goal !== claim.goal || current.projectId !== task.projectId ||
+                current.environmentRevision !== task.environmentRevision || current.fingerprint !== task.fingerprint ||
+                current.implementation !== task.implementation || current.samples !== task.samples)
+              throw Error('Changed handoff scope');
+            for (const role of ['implementation', 'samples'] as const) {
+              const worker = workers.get(role);
+              if (!worker || completed.get(claim.attemptId, role)?.workerId !== worker)
+                throw Error('Missing preparation result');
+            }
+          };
+          const begin = (step: Step, artifacts?: Artifacts) => this.#db.transaction(() => {
             const call = charges[step];
+            if (step === 'integration') {
+              guardWorker([]);
+              checkPreparation();
+              if (!artifacts || !handoff?.(claim.attemptId, workers, artifacts)) {
+                blockedWorker = 'executor_unavailable';
+                throw Error('Handoff denied');
+              }
+              // Recheck all grants after the local decision, before reserving integration.
+              guardWorker([call]);
+            } else guardWorker([], 2);
             if (binding && call.maximum !== team[step].maxMicros) {
               blockedWorker = 'budget_exhausted';
               throw Error('Worker ceiling changed');
             }
-            if (step === 'integration') guardWorker([call]);
-            else guardWorker([], 2);
             const workerId = randomUUID();
-            this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]);
+            if (this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]).changes !== 1)
+              throw Error('Step not recorded');
+            workers.set(step, workerId);
             this.#record('task.step', id);
             return { attemptId: workerId, ...(binding && call.budget ? { budget: call.budget } : {}) };
           }).immediate();
           const finish = (step: Step, success: boolean) => this.#db.transaction(() => {
+            if (success && step === 'integration') checkPreparation();
             if (success) settle(charges[step], team[step]);
-            const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND status='running'",
-              [success ? 'succeeded' : 'failed', claim.attemptId, step]);
+            const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND workerId=? AND status='running'",
+              [success ? 'succeeded' : 'failed', claim.attemptId, step, workers.get(step)!]);
+            if (success && changed.changes !== 1) throw Error('Step not completed');
             if (changed.changes) this.#record('task.step', id);
           }).immediate();
           output = await develop(team, claim.goal, controller.signal, begin, finish);
@@ -1203,6 +1230,7 @@ export class SuperStore {
         const reason = failure ?? (!evidence ? 'execution_failed' : null);
         // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
         const status = reason ? 'waiting' : 'verifying';
+        if (reason) this.#db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [attemptId]);
         if (evidence && this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
           [attemptId, id, evidence.digest]).changes !== 1) throw Error('Candidate not saved');
         if (this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?',
@@ -1234,10 +1262,12 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
   const samples = task.samples && registry.get(task.samples);
   const team: Team | undefined = implementation && samples && executor
     ? { implementation, samples, integration: executor } : undefined;
-  const bind = (role: Step, fingerprint: string, worker?: IsolatedExecutor) =>
+  const bind = <S extends Step>(role: S, fingerprint: string, worker?: IsolatedExecutor) =>
     ({ role, fingerprint, worker, grant: admissions.bind(worker) });
-  const roles = [bind('integration', task.fingerprint, executor)];
-  if (team) roles.push(bind('implementation', task.implementation!, team.implementation), bind('samples', task.samples!, team.samples));
+  const integration = bind('integration', task.fingerprint, executor);
+  const preparation = team ? [bind('implementation', task.implementation!, team.implementation),
+    bind('samples', task.samples!, team.samples)] : [];
+  const roles = [integration, ...preparation];
   const generation = roles.map(role => role.grant?.id).join('/');
   const validUntil = Math.min(...roles.map(role => role.grant?.expiresAt ?? 0));
 
@@ -1257,12 +1287,39 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
       if (!grant?.valid(task.projectId, task.environmentRevision, role, fingerprint) ||
           registry.get(fingerprint) !== worker) available = false;
     }
+    for (const { grant } of preparation) {
+      if (grant?.boundary !== integration.grant?.boundary && !grant?.allowHandoff) available = false;
+    }
     return available ? null : 'executor_unavailable';
   }
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
   const validate = () => failure ??= inspect();
-  return { executor, team, validate, generation, validUntil };
+  function handoff(attemptId: string, workers: ReadonlyMap<Step, string>, artifacts: Artifacts) {
+    const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+    for (const { role, fingerprint, grant } of preparation) {
+      if (!grant || !integration.grant) return false;
+      const value = artifacts[role];
+      if (!grant.allowHandoff) {
+        if (grant.boundary !== integration.grant.boundary) return false;
+        continue;
+      }
+      // Reject lone surrogates instead of hashing their UTF-8 replacement.
+      if (/[\ud800-\udfff]/u.test(value) || /[\ud800-\udfff]/u.test(task.goal)) return false;
+      try {
+        if (grant.allowHandoff(Object.freeze({
+          taskId: task.id, attemptId, workerId: workers.get(role)!, role,
+          projectId: task.projectId, environmentRevision: task.environmentRevision,
+          source: fingerprint, destination: task.fingerprint, goalSha256: digest(task.goal),
+          sha256: digest(value), bytes: Buffer.byteLength(value),
+        })) !== true) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  return { executor, team, validate, generation, validUntil, handoff };
 }
 
 function matches(task: Task, env: Environment) {
