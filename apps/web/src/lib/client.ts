@@ -725,6 +725,7 @@ export class TrineClient {
         return;
       case 'relay.reject':
         this.#outbox.onReject(frame);
+        this.#emitQueue();
         return;
       case 'sync.done': {
         const scope = frame.sessionId ?? MACHINE_SCOPE;

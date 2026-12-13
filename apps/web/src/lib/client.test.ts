@@ -488,14 +488,38 @@ describe('client · B3 放弃自愈 / scope fatal 时本地条目不卡在 sendi
   const status = (h: Awaited<ReturnType<typeof connected>>, id: string) =>
     (h.client.timeline('mbp', 's1').entries.find((e) => e.kind === 'user' && e.id === id) as UserEntry).status;
 
+  test('同批两条耗尽重试，第三条继续发送且仍能收到独立拒收', async () => {
+    const h = await connected();
+    const send = () => h.client.sendInput('mbp', 's1', 'text');
+    const latest = () => (h.sockets.last.sentFrames.at(-1) as { seq: number }).seq;
+    const first = send();
+    const second = send();
+    for (let i = 0; i < 3; i++) {
+      const seq = latest() - 1;
+      h.sockets.last.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1',
+        reason: 'seq_not_monotonic', seq, expectedAfter: seq + 1 });
+    }
+    const third = send();
+    const last = latest();
+    h.sockets.last.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1',
+      reason: 'seq_not_monotonic', seq: last - 2, expectedAfter: last });
+    expect([first, second, third].map(id => status(h, id))).toEqual(['failed', 'failed', 'sending']);
+    expect(latest()).toBe(last + 1);
+    h.sockets.last.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1',
+      reason: 'parked_quota_exceeded', seq: last + 1 });
+    expect(status(h, third)).toBe('failed');
+  });
+
   test('缺 expectedAfter 的 reject → 条目 failed（可用同 clientMsgId 重发）+ notice', async () => {
     const h = await connected();
     const notices: string[] = [];
     h.client.on('notice', (n) => void notices.push(n.kind));
     const id = h.client.sendInput('mbp', 's1', 'hi');
     const seq = (h.sockets.last.sentFrames.at(-1) as { seq: number }).seq;
+    const next = h.client.sendInput('mbp', 's1', 'still pending');
     h.sockets.last.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1', seq, reason: 'seq_not_monotonic' });
     expect(status(h, id)).toBe('failed');
+    expect(status(h, next)).toBe('sending');
     expect(notices).toContain('outbox_gave_up');
     expect(h.client.retryInput('mbp', 's1', id)).toBe(true);
     expect(status(h, id)).toBe('sending');

@@ -132,6 +132,38 @@ describe('outbox · seq_not_monotonic 自愈（服务端真实形状：expectedA
     expect(h.seqs.get('mbp/s1')).toBe(1);
   });
 
+  test('首帧耗尽次数时，同批新帧继续重发，区间外的帧仍可关联', () => {
+    const h = harness({ maxAttempts: 1 });
+    const send = (clientMsgId: string) => h.outbox.send('mbp', {
+      type: 'input.send', sessionId: 's1', clientMsgId, text: 'test',
+    });
+    const fail = (seq: number, expectedAfter: number) => h.outbox.onReject(
+      reject({ sessionId: 's1', seq, expectedAfter, reason: 'seq_not_monotonic' }));
+    send('first');
+    fail(1, 10);
+    send('second');
+    send('third');
+    expect(fail(11, 12).kind).toBe('gave_up');
+    expect(h.outbox.clientMsgIdForSeq('mbp', 's1', 11)).toBeUndefined();
+    expect(h.outbox.clientMsgIdForSeq('mbp', 's1', 14)).toBe('second');
+    expect(h.outbox.clientMsgIdForSeq('mbp', 's1', 13)).toBe('third');
+    expect(fail(11, 12).kind).toBe('duplicate');
+    expect(h.gaveUp).toHaveLength(1);
+  });
+
+  test('离线排队的同批帧只保留一次，重连不发送已放弃的帧', () => {
+    const h = harness({ maxAttempts: 1 });
+    h.outbox.send('mbp', { type: 'run.stop', sessionId: 's1' });
+    h.outbox.onReject(reject({ sessionId: 's1', seq: 1, reason: 'seq_not_monotonic', expectedAfter: 10 }));
+    h.online.value = false;
+    h.outbox.send('mbp', { type: 'input.send', sessionId: 's1', text: 'test', clientMsgId: 'keep' });
+    h.outbox.onReject(reject({ sessionId: 's1', seq: 11, reason: 'seq_not_monotonic', expectedAfter: 12 }));
+    h.online.value = true;
+    h.outbox.flush();
+    expect(h.frames.map(f => f.seq)).toEqual([1, 11, 13]);
+    expect(h.decrypt(h.frames.at(-1)!)).toMatchObject({ clientMsgId: 'keep' });
+  });
+
   test('同一帧重发 3 次仍被拒 → 放弃并回调，不无限重发', () => {
     const h = harness();
     h.outbox.send('mbp', { type: 'run.stop', sessionId: 's1' });
@@ -242,7 +274,7 @@ describe('outbox · 不自愈的拒绝', () => {
 });
 
 describe('outbox · B3 放弃/fatal 时受影响的 input.send 回传，fatal scope 拒绝发送', () => {
-  test('缺 expectedAfter 放弃：回调带缓冲里全部 input.send 的 clientMsgId', () => {
+  test('缺 expectedAfter 只放弃被拒帧，保留后续控制帧和输入', () => {
     const ids: string[][] = [];
     const h = harness();
     const outbox = new Outbox({
@@ -257,7 +289,11 @@ describe('outbox · B3 放弃/fatal 时受影响的 input.send 回传，fatal sc
     outbox.send('mbp', { type: 'run.stop', sessionId: 's1' });
     outbox.send('mbp', { type: 'input.send', sessionId: 's1', clientMsgId: 'c2', text: 'b' });
     expect(outbox.onReject(reject({ sessionId: 's1', seq: 1, reason: 'seq_not_monotonic' })).kind).toBe('gave_up');
-    expect(ids).toEqual([['c1', 'c2']]);
+    expect(ids).toEqual([['c1']]);
+    expect(outbox.size('mbp', 's1')).toBe(2);
+    expect(outbox.clientMsgIdForSeq('mbp', 's1', 3)).toBe('c2');
+    expect(outbox.onReject(reject({ sessionId: 's1', seq: 2, reason: 'seq_not_monotonic', expectedAfter: 3 })))
+      .toEqual({ kind: 'resent', count: 2, seqs: [4, 5] });
   });
 
   test('seq_too_far_ahead：回调带 clientMsgId、清缓冲；之后 send() 抛 OutboxScopeFatalError 不发帧；resetScope 后恢复', () => {

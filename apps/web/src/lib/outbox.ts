@@ -8,7 +8,7 @@
  * 本地 outSeq 落后于服务端高水位（落盘丢了几笔）时——服务端的 c2a 按发送方
  * 分子流，别的设备不会推高本设备的高水位（issue #3）——服务端回 `relay.reject{seq_not_monotonic, expectedAfter}`：把计数器跳到
  * `expectedAfter + 1`，缓冲里 seq ∈ [被拒, expectedAfter] 的帧按序重新取 seq
- * 重发。同一帧重发 ≤3 次仍被拒 → 放弃并回调（UI 报错）。
+ * 重发。单帧重发 3 次仍被拒只放弃该帧，同批其他帧继续自愈。
  *
  * `seq_too_far_ahead` 是本地**领先**服务端过多（> 1e6），跳号往前无解、
  * 重发必再拒——不自愈，标记该 scope fatal，UI 给「重置该会话计数器」
@@ -50,13 +50,9 @@ export interface OutboxOptions {
   /** 往连接上写帧；连接不在返回 false → 入队 */
   transmit: (frame: TransportFrame) => boolean;
   now: () => number;
-  /**
-   * 自愈放弃（≤3 次仍被拒 / 缺 expectedAfter）。`clientMsgIds` = 被放弃的缓冲里
-   * 全部 input.send 的 clientMsgId——调用方据此把仍为 sending 的本地条目转 failed，
-   * 否则它们永远转圈、用户无法重发（评审阶段 1 B3）
-   */
+  /** 达到重试上限或缺 expectedAfter 时，只回传本次放弃的 input.send ID。 */
   onGaveUp?: (machineId: string, scope: string, detail: string, clientMsgIds: string[]) => void;
-  /** seq_too_far_ahead：该 scope 需人工重置计数器；clientMsgIds 语义同上 */
+  /** seq_too_far_ahead：该 scope 需人工重置计数器；回传该 scope 全部缓冲的 input.send ID */
   onScopeFatal?: (machineId: string, scope: string, detail: string, clientMsgIds: string[]) => void;
   /** 某条 input.send 被服务端拒收（parked_quota_exceeded） */
   onInputRejected?: (machineId: string, sessionId: string, clientMsgId: string, reason: string) => void;
@@ -279,9 +275,14 @@ export class Outbox {
       this.#seen.delete(oldest.value);
     }
 
+    const buffer = this.#buffers.get(k) ?? [];
     const expectedAfter = frame.expectedAfter;
     if (expectedAfter === undefined) {
+      const entry = buffer.find(e => e.event.seq === frame.seq);
+      if (!entry) return { kind: 'lost' };
+      this.#removeQueued([entry]);
       return this.#giveUp(
+        [entry],
         frame.machineId,
         scope,
         `帧被拒（${frame.reason}）且服务端未给 expectedAfter，无法自愈 ${label}#${frame.seq}`,
@@ -293,7 +294,6 @@ export class Outbox {
       this.options.seq.set(frame.machineId, scope, expectedAfter);
     }
     // 2. 找出服务端没收下的帧：seq ∈ [被拒, 高水位]
-    const buffer = this.#buffers.get(k) ?? [];
     const pending = buffer.filter((e) => e.event.seq >= frame.seq && e.event.seq <= expectedAfter);
     if (pending.length === 0) {
       // 比的是**首发** seq：同批 reject 的后到者对应的帧已被更小 seq 那条重发过、
@@ -305,21 +305,24 @@ export class Outbox {
       }
       return { kind: 'ignored', reason: 'already_resent' };
     }
-    // 3. 按序重新取 seq、重发
+    // 高水位也可能覆盖断线后入队的帧。先撤掉旧副本，再按新序号排队。
+    this.#removeQueued(pending);
     const seqs: number[] = [];
+    const exhausted: Entry[] = [];
     for (const entry of pending) {
-      entry.attempts++;
-      if (entry.attempts > this.#maxAttempts) {
-        return this.#giveUp(
-          frame.machineId,
-          scope,
-          `同一帧重发 ${this.#maxAttempts} 次仍被拒，放弃 ${label} type=${entry.event.type}`,
-        );
+      if (entry.attempts >= this.#maxAttempts) {
+        exhausted.push(entry);
+        continue;
       }
+      entry.attempts++;
       const seq = this.#takeSeq(frame.machineId, scope);
       entry.event = { ...entry.event, seq } as ClientToAgentEvent;
       this.#transmitOrQueue(frame.machineId, entry.event);
       seqs.push(seq);
+    }
+    if (exhausted.length) {
+      return this.#giveUp(exhausted, frame.machineId, scope,
+        `${exhausted.length} 帧重发 ${this.#maxAttempts} 次仍被拒，放弃 ${label}，其余重发 ${seqs.length} 帧`);
     }
     this.#log(
       `[outbox] seq 失配自愈 ${label}：被拒 #${frame.seq}，高水位 ${expectedAfter}，重发 ${seqs.length} 帧 → ${seqs[0]}..${seqs[seqs.length - 1]}`,
@@ -356,11 +359,22 @@ export class Outbox {
     }
   }
 
-  #giveUp(machineId: string, scope: string, detail: string): RejectOutcome {
+  #removeQueued(entries: Entry[]): void {
+    if (!this.#queue.length) return;
+    const events = new Set(entries.map(entry => entry.event));
+    for (let i = this.#queue.length - 1; i >= 0; i--) {
+      if (events.has(this.#queue[i]!.event)) this.#queue.splice(i, 1);
+    }
+  }
+
+  #giveUp(entries: Entry[], machineId: string, scope: string, detail: string): RejectOutcome {
     this.#log(`[outbox] 放弃自愈：${detail}`);
     const k = key(machineId, scope);
-    const ids = this.#inputIdsOf(k);
-    this.#buffers.delete(k);
+    const dropped = new Set(entries);
+    const kept = this.#buffers.get(k)?.filter(entry => !dropped.has(entry));
+    if (kept?.length) this.#buffers.set(k, kept);
+    else this.#buffers.delete(k);
+    const ids = entries.flatMap(({ event }) => event.type === 'input.send' ? [event.clientMsgId] : []);
     this.options.onGaveUp?.(machineId, scope, detail, ids);
     return { kind: 'gave_up', reason: detail };
   }
