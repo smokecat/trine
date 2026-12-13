@@ -1,3 +1,4 @@
+import { verifyCommits, type CommitPair } from './git-proof.ts';
 import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, lstatSync, openSync, opendirSync, readSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
@@ -5,6 +6,7 @@ import { join, resolve } from 'node:path';
 // Supplied by trusted machine setup for one attempt. Both trees are private
 // exports, without Git metadata. A worker cannot nominate a path or method.
 export interface DeliverySource {
+  commits?: CommitPair;
   base: string;
   candidate: string;
   baseCommit: string;
@@ -104,5 +106,10 @@ export function snapshot(source: DeliverySource) {
   const delivery: Delivery = Object.freeze({
     baseCommit, candidateCommit, reviewVersion, testsVersion, before: before.files, after: after.files,
   });
-  return { delivery, identities: [before.identity, after.identity] };
+  const identities = [before.identity, after.identity];
+  if (source.commits !== undefined) {
+    verifyCommits(delivery, source.commits);
+    identities.push('git-commit-pair-v1');
+  }
+  return { delivery, identities };
 }
