@@ -313,12 +313,8 @@ export class ClaudeSession implements EngineSession {
   #bgRunningAnnounced = 0;
 
   #state: SessionState = 'idle';
-  /** 会话累计成本 = 基线 + 当前 query 累计（见 #closeRound 的说明） */
   #costUsd = 0;
-  /** 已结束的历次 query 的成本之和 */
-  #costBaselineUsd = 0;
-  /** 当前 query 报上来的累计成本（该 query 内单调递增） */
-  #currentQueryCostUsd = 0;
+  #costWarningLogged = false;
   #lastActivityAt: number;
   #closed = false;
   #resumeRequested: boolean;
@@ -999,6 +995,34 @@ export class ClaudeSession implements EngineSession {
     }
   }
 
+  /** 在推入首条消息前区分从零开始与带历史累计的 SDK。 */
+  async #readCostBaseline(q: Query): Promise<void> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const usage = await Promise.race([
+        q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('timeout')), 1500);
+        }),
+      ]);
+      if (this.#query !== q || this.#closed) return;
+      const cost = usage.session.total_cost_usd;
+      if (!Number.isFinite(cost) || cost < 0) throw new Error('invalid cost');
+      this.#translate.lastCostUsd = cost;
+      this.#translate.costUncalibrated = false;
+      this.#costUsd = Math.max(this.#costUsd, cost);
+    } catch {
+      if (this.#query !== q || this.#closed) return;
+      this.#translate.costUncalibrated = true;
+      if (!this.#costWarningLogged) {
+        this.#costWarningLogged = true;
+        this.#log('无法读取 Claude 恢复前的成本，本轮费用未知');
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   /**
    * 起（或复用）query，推入一条用户消息，等**归属于它那一轮**的 result。
    *
@@ -1009,7 +1033,13 @@ export class ClaudeSession implements EngineSession {
    */
   async #pumpOnce(content: UserContent, clientMsgId: string | undefined): Promise<void> {
     if (this.#query === undefined) {
+      const resume = this.#resumeRequested;
       this.#startQuery();
+      const q = this.#query;
+      if (resume && q !== undefined) {
+        await this.#readCostBaseline(q);
+        if (this.#closed || this.#stopped || this.#query !== q) return;
+      }
     }
     const push = this.#pushInput;
     if (push === undefined) throw new Error('输入流未就绪');
@@ -1213,6 +1243,11 @@ export class ClaudeSession implements EngineSession {
       this.#log(`[session ${this.sessionId}] 翻译 SDK 消息失败，已跳过该帧（type=${message.type}）：${errorText(err)}`);
     }
     for (const body of bodies) {
+      if (body.type === 'run.done') {
+        this.#costUsd = body.costUnknown
+          ? Math.max(this.#costUsd, this.#translate.lastCostUsd)
+          : this.#costUsd + body.costUsd;
+      }
       this.#applyHeartbeatSideEffects(body);
       this.#emit(body);
     }
@@ -1427,15 +1462,6 @@ export class ClaudeSession implements EngineSession {
     this.#round = undefined;
     if (round !== undefined) this.#reconcileRoundByResult(round, message);
 
-    // 成本是「跨 query 基线 + 当前 query 累计」两段式：SDK 的 total_cost_usd
-    // 是 **per-query() 累计**，且文档明说 resumed session 从头算
-    // （"resumed sessions start fresh"）。直接赋值会让 resume 后会话成本
-    // 从 $1.20 缩水成本轮的 $0.05。
-    const raw = message.total_cost_usd;
-    if (typeof raw === 'number' && Number.isFinite(raw)) {
-      this.#currentQueryCostUsd = raw;
-    }
-    this.#costUsd = this.#costBaselineUsd + this.#currentQueryCostUsd;
     this.#onMeta?.(this.meta());
 
     const detail = message.subtype === 'success' ? undefined : message.errors.join('; ');
@@ -1575,11 +1601,6 @@ export class ClaudeSession implements EngineSession {
 
   /** 拆掉当前 query（stop / 续跑前 / 流意外结束）；同步完成，读取循环见 #query 已换即退出 */
   #teardownQuery(): void {
-    // 当前 query 的成本折进基线：新 query 的 total_cost_usd 会从 0 重新累计，
-    // 不折进去的话续跑轮的花费会被 translate 的 delta 计算 clamp 成 0
-    this.#costBaselineUsd += this.#currentQueryCostUsd;
-    this.#currentQueryCostUsd = 0;
-    this.#translate.lastCostUsd = 0;
     this.#round = undefined;
     // 子进程一拆，在跑的后台任务随之死亡
     this.#syncBgTasks(this.#bgTasks.markAllStopped());

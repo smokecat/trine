@@ -114,6 +114,8 @@ export interface TranslateState {
   runStartedAt: number;
   /** 上一次 result 的累计成本——SDK 的 total_cost_usd 是累计值，见下 */
   lastCostUsd: number;
+  /** 恢复时未取到基线，下一次有效累计只用来校准。 */
+  costUncalibrated?: boolean;
   /** 正在累积 assistant.done 全文的 messageId（多块消息共享同一 id） */
   doneTextFor: string | undefined;
   /** 该 messageId 已累积的全文 */
@@ -470,9 +472,15 @@ function translateResult(
   // schema，client 会把整条 run.done 丢掉，UI 就永远停在「运行中」。
   // 恰恰是崩溃场景最需要这张完成卡，所以这里必须兜住。
   const raw = message.total_cost_usd;
-  const cumulative = typeof raw === 'number' && Number.isFinite(raw) ? raw : ctx.state.lastCostUsd;
-  const delta = Math.max(0, cumulative - ctx.state.lastCostUsd);
-  ctx.state.lastCostUsd = cumulative;
+  const valid = Number.isFinite(raw) && raw >= 0 && (raw !== 0 || message.subtype === 'success');
+  const unknown = !valid || (ctx.state.costUncalibrated && raw >= ctx.state.lastCostUsd);
+  const previous = ctx.state.lastCostUsd;
+  // /clear 后的首次非零累计可能已经包含新一轮的全部费用。
+  const delta = unknown ? 0 : raw < previous ? raw : raw - previous;
+  if (valid) {
+    ctx.state.lastCostUsd = raw;
+    ctx.state.costUncalibrated = false;
+  }
 
   const done: EventBody = {
     type: 'run.done',
@@ -480,6 +488,7 @@ function translateResult(
     // 不取整会让整帧被 schema 拒（实测 1234.56 即失败）。
     durationMs: safeDuration(message.duration_ms),
     costUsd: delta,
+    ...(unknown ? { costUnknown: true } : {}),
     toolCount: ctx.state.toolCount,
     permissionCount: ctx.state.permissionCount,
     turns: safeCount(message.num_turns),

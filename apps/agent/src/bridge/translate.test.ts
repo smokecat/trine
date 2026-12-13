@@ -332,11 +332,18 @@ describe('translateMessage · result', () => {
     expect((second[0] as { costUsd: number }).costUsd).toBeCloseTo(0.75, 10);
   });
 
-  test('累计值回退（会话 /clear 重置）不产生负成本', () => {
+  test("错误零值不清除累计基线", () => {
+    const state = createTranslateState(0);
+    translateMessage(result({ total_cost_usd: 2 }), ctx(state));
+    translateMessage(result({ subtype: "error_during_execution", total_cost_usd: 0 }), ctx(state));
+    expect(translateMessage(result({ total_cost_usd: 2.25 }), ctx(state))[0]).toMatchObject({ costUsd: 0.25 });
+  });
+
+  test('累计值回退（会话 /clear 重置）从零计算本轮', () => {
     const state = createTranslateState(0);
     translateMessage(result({ total_cost_usd: 2 }), ctx(state));
     const out = translateMessage(result({ total_cost_usd: 0.1 }), ctx(state));
-    expect((out[0] as { costUsd: number }).costUsd).toBe(0);
+    expect((out[0] as { costUsd: number }).costUsd).toBe(0.1);
   });
 });
 

@@ -2433,3 +2433,41 @@ describe('ClaudeSession · 手动刷新 context', () => {
     await session.close();
   });
 });
+
+describe('ClaudeSession · 恢复成本', () => {
+  test('先读历史累计，重置后只加本轮', async () => {
+    const { session, events, calls } = makeSession(
+      [[resultMessage({ total_cost_usd: 20.25 })], [resultMessage({ total_cost_usd: 0.5 })]],
+      { resume: true },
+      { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => {
+        expect(calls[0]?.userMessages).toHaveLength(0);
+        return { session: { total_cost_usd: 20 } };
+      } },
+    );
+    session.send('m1', 'x');
+    await waitFor(() => events.some(e => e.type === 'run.done'));
+    session.send('m2', 'y');
+    await waitFor(() => events.filter(e => e.type === 'run.done').length === 2);
+    expect(events.filter(e => e.type === 'run.done').map(e => e.costUsd)).toEqual([0.25, 0.5]);
+    expect(session.costUsd).toBe(20.75);
+    await session.close();
+  });
+
+  test('读取超时首轮未知，后续按差值计算', async () => {
+    const logs: string[] = [];
+    const { session, events } = makeSession(
+      [[resultMessage({ total_cost_usd: 12 })], [resultMessage({ total_cost_usd: 12.25 })]],
+      { resume: true, log: line => logs.push(line) },
+      { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: () => new Promise(() => {}) },
+    );
+    session.send('m1', 'x');
+    await waitFor(() => events.some(e => e.type === 'run.done'), 3000);
+    session.send('m2', 'y');
+    await waitFor(() => events.filter(e => e.type === 'run.done').length === 2);
+    const done = events.filter(e => e.type === 'run.done');
+    expect(done[0]?.costUnknown).toBe(true);
+    expect(done[1]?.costUsd).toBe(0.25);
+    expect(logs.filter(x => x.includes('成本'))).toHaveLength(1);
+    await session.close();
+  });
+});
