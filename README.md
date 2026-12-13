@@ -254,6 +254,21 @@ the agent first shuts down the child process of the least recently active idle s
 transcript stays and it resumes on the next message); archiving a session also releases its idle child
 process. The web list marks such sessions as 驻留 and shows `子进程 n/max` for the machine.
 
+**Agent startup and recovery.** A new identity creates a private `state.json`
+before connecting. Existing installations keep their valid v1 files, including
+session permissions, model settings, rewind points and replay cursors. With an
+existing identity, a missing, unreadable, invalid, unsupported or mismatched
+file stops startup before the relay can deliver queued inputs. This also applies
+if the initial setup stopped after creating the identity but before saving state.
+
+Keep the agent stopped and preserve the original files. Check the selected
+`--home`, file permissions, free space and agent version. Retry after fixing
+access to the current matching state. Do not delete the file, restore an old
+snapshot or downgrade to bypass the check. Old cursors can replay commands.
+There is no automatic backup recovery or way to detect every stale v1 file.
+If the current state cannot be verified, review outstanding inputs before
+choosing a [reset](SECURITY.md#lost-devices-and-recovery).
+
 Attachments: the default limit is 10 files and 64 MB per message, adjustable in
 Settings → Attachments up to the relay's per-file cap (`TRINE_BLOB_MAX_BYTES`, default
 256 MB). Images are sent as-is unless you set a compression threshold there. The relay

@@ -76,6 +76,17 @@ TRINE_DEFAULT_MODEL=sonnet bun run dev:agent --   --server http://localhost:5173
 
 不要把它作为多人共享的中转服务。Web 私钥保存在 localStorage，缓存聊天在 IndexedDB；端到端加密不能防止恶意前端脚本或受控终端读取它们。完整边界见 [SECURITY.md](SECURITY.md)。
 
+## Agent 启动与恢复
+
+新身份在连接前创建仅自己可读写的 `state.json`。升级沿用合法 v1 的权限、模型偏好、
+回退点和防重放游标。已有身份时，文件缺失、不可读、损坏、版本不支持或身份不符都会
+阻止 agent 连接，避免直接接走待发输入。首次安装在身份创建后、状态落盘前中断也会触发保护。
+
+请保持 agent 停止并保留原件，核对 `--home`、文件权限、剩余空间及 agent 版本。
+恢复对当前匹配文件的访问后再启动。不要删除文件、回拷旧快照或降级绕过检查，旧游标
+可能导致命令重放。当前不会自动恢复备份，也无法识别所有格式合法但过时的状态。
+无法核实当前状态时，先核对未决输入，再考虑[重置](SECURITY.md#lost-devices-and-recovery)。
+
 ## 配置、开发与文档
 
 - agent：`--server` / `TRINE_SERVER` 必填；`--home` / `TRINE_HOME` 指定状态目录，默认 `~/.trine`；`--claude-bin` 选择 CLI；`TRINE_DEFAULT_MODEL` 指定兜底模型（默认 `opus[1m]`）；`TRINE_SUPERVISED=1` 声明由 systemd 以外的服务管理器托管（允许从 trine 重启）。`TRINE_MAX_SESSIONS`（默认 10）与 `TRINE_IDLE_TIMEOUT_MS`（默认 15 分钟）控制活跃会话（有 Claude Code 子进程的会话）：名额满时先回收最久未活动的空闲会话的子进程（转录保留，下次发消息自动恢复），全都在忙才拒绝；归档会话也会顺带回收它的空闲子进程。Web 列表把这类会话标为「驻留」，并显示机器的「子进程 n/上限」。

@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from '../bridge/emitter.ts';
@@ -20,6 +20,9 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
+const initialize = () =>
+  AgentState.initialize({ path, machineId: 'mbp', log: (l) => logs.push(l), debounceMs: 20 });
+
 const load = (machineId = 'mbp', debounceMs = 20) =>
   AgentState.load({ path, machineId, log: (l) => logs.push(l), debounceMs });
 
@@ -29,22 +32,23 @@ async function readJson(): Promise<Record<string, unknown>> {
 
 describe('AgentState · 落盘', () => {
   test('debounce 合并：窗口内多次改动只落一次，内容是最后的值', async () => {
-    const state = await load();
+    const state = await initialize();
     state.noteOutSeq('s1', 1);
     state.noteOutSeq('s1', 2);
     state.noteOutSeq(null, 7);
     expect(state.dirty).toBe(true);
-    // 窗口未到，文件还不存在
-    await expect(stat(path)).rejects.toThrow();
+    // 窗口未到，仍为初始快照
+    expect((await readJson()).outSeq).toEqual({});
     await Bun.sleep(60);
     expect(state.dirty).toBe(false);
     expect((await readJson())['outSeq']).toEqual({ s1: 2, '': 7 });
   });
 
   test('flush 立即写；无改动时不写', async () => {
-    const state = await load();
+    const state = await initialize();
+    const before = await stat(path);
     await state.flush();
-    await expect(stat(path)).rejects.toThrow();
+    expect((await stat(path)).ino).toBe(before.ino);
     state.rememberSession('s1', { cwd: '/p', model: 'm', permissionMode: 'default' });
     await state.flush();
     expect(state.dirty).toBe(false);
@@ -54,7 +58,7 @@ describe('AgentState · 落盘', () => {
   });
 
   test('文件权限 0600', async () => {
-    const state = await load();
+    const state = await initialize();
     state.noteOutSeq('s1', 1);
     await state.flush();
     const mode = (await stat(path)).mode & 0o777;
@@ -62,7 +66,7 @@ describe('AgentState · 落盘', () => {
   });
 
   test('outSeq 只进不退', async () => {
-    const state = await load();
+    const state = await initialize();
     state.noteOutSeq('s1', 5);
     state.noteOutSeq('s1', 3);
     await state.flush();
@@ -72,7 +76,7 @@ describe('AgentState · 落盘', () => {
 
 describe('AgentState · 恢复', () => {
   test('往返：outSeq 恢复到 last+1+GAP 并能喂给 emitter；inCursors 原样', async () => {
-    const first = await load();
+    const first = await initialize();
     first.noteOutSeq('s1', 40);
     first.noteOutSeq(null, 3);
     const cursors = new SeqCursors();
@@ -94,36 +98,73 @@ describe('AgentState · 恢复', () => {
     expect(restored.lastSeen('phone', 's1')).toBe(9);
   });
 
-  test('machineId 不匹配 → 当作空 + warn', async () => {
-    const first = await load('mbp');
-    first.noteOutSeq('s1', 40);
-    await first.flush();
-    const other = await load('another');
-    expect(other.outSeqForRestore()).toEqual({});
-    expect(logs.some((l) => l.includes('另一台机器'))).toBe(true);
+  const valid = { v: 1, machineId: 'mbp', outSeq: {}, inCursors: {}, sessions: {} };
+  for (const [index, [raw, reason]] of ([
+    ['{"v":1,', '损坏'],
+    [JSON.stringify({ ...valid, outSeq: { s1: -1 } }), '损坏'],
+    [JSON.stringify({ ...valid, inCursors: { broken: 1 } }), '游标损坏'],
+    [JSON.stringify({ ...valid, machineId: 'other' }), '身份不符'],
+    [JSON.stringify({ v: 2 }), '版本不支持'],
+  ] as const).entries()) {
+    test(`用例 ${index} 拒绝${reason}，再次启动仍保留原件和旧副本`, async () => {
+      await writeFile(path, raw);
+      const backup = JSON.stringify(valid);
+      await writeFile(path + '.bak', backup);
+      for (let i = 0; i < 2; i++) {
+        await expect(load()).rejects.toThrow(reason);
+        expect(await readFile(path, 'utf8')).toBe(raw);
+        expect(await readFile(path + '.bak', 'utf8')).toBe(backup);
+      }
+      await expect(initialize()).rejects.toThrow('初始化');
+      expect(await readFile(path, 'utf8')).toBe(raw);
+      expect((await readdir(dir)).sort()).toEqual(['state.json', 'state.json.bak']);
+    });
+  }
+
+  test('已有身份缺失和读取失败分别诊断，均不初始化', async () => {
+    await expect(load()).rejects.toThrow('缺失');
+    await mkdir(path);
+    await expect(load()).rejects.toThrow('读取失败');
+    expect((await stat(path)).isDirectory()).toBe(true);
   });
 
-  test('文件损坏 → 当作空 + warn，且不阻止后续落盘', async () => {
-    await writeFile(path, '{ not json');
-    const state = await load();
-    expect(state.outSeqForRestore()).toEqual({});
-    expect(logs.some((l) => l.includes('损坏'))).toBe(true);
+  test('替换失败不留临时文件，随后 flush 写最新值', async () => {
+    const state = await initialize();
+    expect((await stat(path)).mode & 0o777).toBe(0o600);
+    await rename(path, path + '.original');
+    await mkdir(path);
     state.noteOutSeq('s1', 1);
     await state.flush();
-    expect((await readJson())['v']).toBe(1);
+    expect(state.dirty).toBe(true);
+    expect(logs.some(l => l.includes('落盘失败'))).toBe(true);
+    expect((await readdir(dir)).sort()).toEqual(['state.json', 'state.json.original']);
+    await rm(path, { recursive: true });
+    await rename(path + '.original', path);
+    expect((await readJson()).outSeq).toEqual({});
+    state.noteOutSeq('s1', 2);
+    await state.flush();
+    expect(state.dirty).toBe(false);
+    expect((await load()).outSeqForRestore()).toEqual({ s1: 3 + RESTART_GAP });
   });
 
-  test('schema 不符（负数 seq）→ 当作空', async () => {
-    await writeFile(
-      path,
-      JSON.stringify({ v: 1, machineId: 'mbp', outSeq: { s1: -1 }, inCursors: {}, sessions: {} }),
-    );
+  test('合法 v1 的权限、偏好、回退点与双发送方游标在纯序号写后保持', async () => {
+    const file = {
+      ...valid,
+      sessions: { s1: { cwd: '/project', model: 'test', engine: 'codex', engineMode: 'read-only',
+        effort: 'high', started: false, permissionMode: 'plan' as const } },
+      rewinds: { s1: { resumeAt: 'a', dropFrom: 'b' } },
+      inCursors: { 'phone\0s1': 4, 'tablet\0s1': 2 },
+    };
+    await writeFile(path, JSON.stringify(file));
     const state = await load();
-    expect(state.outSeqForRestore()).toEqual({});
+    state.noteOutSeq('s1', 10);
+    await state.flush();
+    expect(await readJson()).toEqual({ ...file, outSeq: { s1: 10 } });
+    expect((await load()).sessionParams('s1')).toEqual(file.sessions.s1);
   });
 
   test('sessions：remember 去重、updateSession 只改给定字段', async () => {
-    const state = await load();
+    const state = await initialize();
     state.rememberSession('s1', { cwd: '/a', model: 'm1', permissionMode: 'default' });
     await state.flush();
     state.rememberSession('s1', { cwd: '/a', model: 'm1', permissionMode: 'default' });
@@ -138,7 +179,7 @@ describe('AgentState · 恢复', () => {
 
 describe('AgentState · forgetSession', () => {
   test('删除会话参数并落盘；outSeq 保留；不存在的 sid 不置脏', async () => {
-    const state = await load();
+    const state = await initialize();
     state.rememberSession('s1', { cwd: '/r', model: 'm', permissionMode: 'default', started: false });
     state.noteOutSeq('s1', 9);
     await state.flush();
@@ -155,7 +196,7 @@ describe('AgentState · forgetSession', () => {
 
 describe('AgentState · 待生效的对话截断点', () => {
   test('记下 / 覆盖 / 清掉都落盘；重启后读得回；forgetSession 一并清掉', async () => {
-    const state = await load();
+    const state = await initialize();
     expect(state.pendingRewind('s1')).toBeUndefined();
     state.setPendingRewind('s1', { resumeAt: 'a0', dropFrom: 'u1' });
     state.setPendingRewind('s2', { resumeAt: 'a5', dropFrom: 'u6' });
@@ -189,7 +230,7 @@ describe('AgentState · 引擎字段', () => {
     const dir = await mkdtemp(join(tmpdir(), 'trine-state-engine-'));
     try {
       const path = join(dir, 'state.json');
-      const state = await AgentState.load({ path, machineId: 'm' });
+      const state = await AgentState.initialize({ path, machineId: 'm' });
       state.rememberSession('t', { cwd: '/p', model: 'x', permissionMode: 'default', engine: 'codex', engineMode: 'workspace' });
       state.updateSession('t', { permissionMode: 'plan' });
       state.updateSession('t', { permissionMode: 'plan', engineMode: 'read-only' });

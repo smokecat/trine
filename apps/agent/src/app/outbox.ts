@@ -3,8 +3,8 @@
  *
  * ## 解决什么
  *
- * 出站 seq 由 EventEmitter 单点分配，但它是内存态：agent 重启后从 1 重来
- * （state.json 只是快路径，可能丢、可能坏），服务端对既有流按持久高水位
+ * 出站 seq 由 EventEmitter 单点分配，重启恢复的序号可能落后
+ * （如崩溃前尚未落盘），服务端对既有流按持久高水位
  * 校验单调 → 整条流的后续帧全被 `seq_not_monotonic` 拒收。没有自愈的话，
  * 一次重启就让会话永远发不出东西。
  *
@@ -32,8 +32,7 @@
  * 该原因只在 `seq - 高水位 > MAX_SEQ_LOOKAHEAD`（1e6）时出现，即本地计数器
  * **领先**服务端过多——跳号是往前跳，对「领先」无解；重发同样会被拒。正常运行
  * 达不到这个差距，出现即是 bug 或人为误操作（如两台机器共用了一份 state.json）。
- * 处理：放弃 + 机器级 error.fatal + 明确日志。删除 state.json 重启即恢复：
- * 计数器回到 1，撞 not_monotonic 后按高水位跳号。
+ * 处理：放弃 + 机器级 error.fatal + 明确日志。保留 state.json 的入站防重放游标。
  *
  * ## 放弃条件
  *
@@ -163,7 +162,7 @@ export class Outbox {
         `本地出站 seq 领先服务端过多（seq_too_far_ahead）stream=${streamLabel} ` +
           `seq=${frame.seq} 服务端高水位=${frame.expectedAfter ?? '?'} ` +
           `recipient=${frame.recipientDeviceId ?? '?'}；该流后续事件将持续被拒。` +
-          `恢复方法：停止 agent，删除 state.json 后重启（计数器归零，按服务端高水位自动对齐）`,
+          `请停止 agent，保留 state.json，核对机器身份和服务端序号，勿清空入站游标`,
       );
     }
     if (frame.reason !== 'seq_not_monotonic') {
