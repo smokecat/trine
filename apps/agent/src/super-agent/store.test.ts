@@ -1740,3 +1740,75 @@ test('a changed policy invalidates a pending verification before either check st
   expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'unavailable' });
   expect(calls).toBe(0);
 });
+
+function linkedRepository() {
+  const root = evidence().allowedRoot;
+  const main = join(root, 'main');
+  const worktree = join(root, 'repo');
+  const admin = join(main, '.git', 'worktrees', 'linked');
+  mkdirSync(admin, { recursive: true });
+  writeFileSync(join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n');
+  writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/topic\n');
+  writeFileSync(join(admin, 'commondir'), '../..\n');
+  writeFileSync(join(admin, 'gitdir'), join(worktree, '.git') + '\n');
+  writeFileSync(join(worktree, '.git'), 'gitdir: ../main/.git/worktrees/linked\n');
+  const repository = { main, worktree, remote: 'origin-a', author: 'author-a', signingKey: 'key-a', revision: 'rev-a' };
+  const proof = { ...evidence(), repository };
+  return { main, worktree, admin, repository, proof };
+}
+
+test('repository observations pin a main checkout or a linked tree without exposing raw identity', () => {
+  const { main, worktree, proof, repository } = linkedRepository();
+  const mainId = fingerprint({ ...proof, directory: main, repository: { ...repository, worktree: main } });
+  const linked = fingerprint(proof);
+  expect(mainId).toMatch(/^[a-f0-9]{64}$/);
+  expect(linked).toMatch(/^[a-f0-9]{64}$/);
+  expect(linked).not.toBe(mainId);
+  expect(linked).not.toBe(env.fingerprint);
+  const child = join(worktree, 'src');
+  mkdirSync(child);
+  expect(fingerprint({ ...proof, directory: child })).toBeDefined();
+  mkdirSync(join(child, '.git'));
+  expect(fingerprint({ ...proof, directory: child })).toBeUndefined();
+  expect(fingerprint({ ...proof, repository: { ...repository, main: home } })).toBeUndefined();
+  expect(fingerprint({ ...proof, repository: { ...repository, remote: '' } })).toBeUndefined();
+});
+
+for (const change of ['remote', 'author', 'signingKey', 'revision', 'HEAD', 'commondir', 'gitdir',
+  'pointer', 'symlink', 'oversized', 'main-replaced', 'admin-replaced'] as const) {
+  for (const phase of ['launch', 'return']) {
+    test(`repository drift at ${phase} revokes admission: ${change}`, async () => {
+      const { main, worktree, admin, repository, proof } = linkedRepository();
+      env.fingerprint = fingerprint(proof)!;
+      const { id } = setup();
+      const gate = Promise.withResolvers<string>();
+      let calls = 0;
+      const worker = fake(() => { calls++; return gate.promise; });
+      expect(store.admissions.admit(worker, () => proof)).toBe(true);
+      const run = () => store.execute(id, new Map([[env.fingerprint, worker]]), () => env);
+      const active = phase === 'return' ? run() : undefined;
+      const dot = join(worktree, '.git');
+      switch (change) {
+        case 'HEAD': writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/other'); break;
+        case 'commondir': case 'gitdir': writeFileSync(join(admin, change), worktree); break;
+        case 'pointer': writeFileSync(dot, 'gitdir: ' + admin + '\nextra\n'); break;
+        case 'oversized': writeFileSync(dot, 'gitdir: ' + 'x'.repeat(4096)); break;
+        case 'symlink': renameSync(dot, dot + '.saved'); symlinkSync(dot + '.saved', dot); break;
+        case 'main-replaced': case 'admin-replaced': {
+          const dir = change === 'main-replaced' ? main : admin;
+          renameSync(dir, dir + '.old');
+          mkdirSync(dir);
+          const entries = dir === main ? ['.git'] : ['HEAD', 'commondir', 'gitdir'];
+          for (const name of entries) renameSync(join(dir + '.old', name), join(dir, name));
+          break;
+        }
+        default: repository[change] += '-changed';
+      }
+      gate.resolve('private result');
+      await (active ?? run());
+      expect(calls).toBe(active ? 1 : 0);
+      expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', output: null });
+      expect(store.admissions.bind(worker)).toBeUndefined();
+    });
+  }
+}
