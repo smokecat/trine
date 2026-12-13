@@ -1415,7 +1415,8 @@ describe('Super Agent · Web', () => {
     expect(requests).not.toContain('relay');
   });
 
-  test('paired browsers sync paged topics, task links and messages, then disable across devices', async () => {
+  test.each(process.platform === 'linux' ? ['text', 'export'] : ['text'])(
+    'paired browsers sync paged topics, task links and messages, then disable across devices · %s', async mode => {
     const { SuperWorkspace } = await import('./super-agent.ts');
     const { SuperApi } = await import('@trine/agent/src/super-agent/api.ts');
     const { SuperStore } = await import('@trine/agent/src/super-agent/store.ts');
@@ -1431,9 +1432,29 @@ describe('Super Agent · Web', () => {
     });
     const env = { projectId, revision: 1, fingerprint: fingerprint(observation('integration'))!,
       preparation: { implementation: fingerprint(observation('implementation'))!, samples: fingerprint(observation('samples'))! } };
+    const base = join(root, 'baseline');
+    const output = join(root, 'candidate');
+    const files = mode === 'export';
+    if (files) {
+      mkdirSync(base);
+      mkdirSync(output);
+      writeFileSync(join(base, 'original'), 'old');
+    }
+    let head: string | null = null;
+    const witness = files ? {
+      current: () => head,
+      compareAndSwap: (prior: string | null, next: string) => {
+        if (prior !== head) return false;
+        head = next;
+        return true;
+      },
+    } : undefined;
     const store = new SuperStore(home, Date.now, new Map([[env.fingerprint, {
-      review: async candidate => candidate.goal === 'Shared',
-      tests: async candidate => candidate.output === 'private candidate',
+      delivery: files ? () => ({ base, candidate: output, baseCommit: 'a'.repeat(40), candidateCommit: 'b'.repeat(40),
+        reviewVersion: 'review-1', testsVersion: 'tests-1' }) : undefined,
+      review: async candidate => candidate.goal === 'Shared' && (!files || candidate.delivery?.before[0]?.path === 'original'),
+      tests: async candidate => candidate.output === 'private candidate' && (!files ||
+        candidate.delivery?.after[0]?.base64 === Buffer.from('private patch').toString('base64')),
     }]]), new Map([[env.fingerprint, {
       maxCalls: 1, maxTotalCalls: 6, maxInput: 1000, timeoutMs: 60000, maxConcurrent: 2,
       models: [{ id: 'alpha', version: 'v1', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
@@ -1445,7 +1466,7 @@ describe('Super Agent · Web', () => {
           if (JSON.parse(body).goal === 'Question') return { type: 'clarify', text: 'Which input?' };
           return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
         } }],
-    }]]));
+    }]]), undefined, witness);
     const goals: string[] = [];
     const candidate = Promise.withResolvers<string>();
     const executors = new Map<string, import('@trine/agent/src/super-agent/store.ts').IsolatedExecutor>([
@@ -1455,6 +1476,7 @@ describe('Super Agent · Web', () => {
         run: ({ goal, artifacts, budget }) => {
           budget!.reportMicros(5);
           if (artifacts?.implementation !== 'private patch' || artifacts.samples !== 'private samples') throw Error('Missing input');
+          if (files) writeFileSync(join(output, 'private-result'), artifacts.implementation);
           goals.push(goal);
           return candidate.promise;
         },
@@ -1566,6 +1588,11 @@ describe('Super Agent · Web', () => {
       expect(delivered).toMatchObject({ status: 'delivered', controller: { totalCalls: 6 }, evidence: { independent: true, review: true, tests: true } });
       expect(delivered.controller?.totalUsage).toMatchObject({ settledMicros: 25, pendingCalls: 0, unmeteredCalls: 2 });
       expect(JSON.stringify(delivered)).not.toContain('private candidate');
+      if (files) {
+        expect(head).toBeTruthy();
+        expect(JSON.stringify(delivered)).not.toContain('private-result');
+        expect(JSON.stringify(delivered)).not.toContain(Buffer.from('private patch').toString('base64'));
+      }
       const source = { conversationId: first, source: view.messages[0]!.cursor, sourceRevision: 1, expectedRevision: shared.revision };
       await b.command({ type: 'message.correct', ...source, text: 'replacement' });
       const corrected = await a.refresh(first);
