@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -141,4 +142,92 @@ test('failed identity lookup blocks launch and command retries do not re-read th
   const executor = fake(async () => 'unexpected');
   expect(await store.execute(id, { ...executor, inspect: unavailable })).toBe(false);
   expect(store.task(id)).toMatchObject({ attemptId: null, status: 'waiting', reason: 'environment_changed' });
+});
+
+test('two devices reconnect and recover one shared task without copying topic messages', async () => {
+  const { SuperApi } = await import('./api.ts');
+  let generation = 1;
+  const api = new SuperApi(store, () => generation, () => env);
+  function connect(deviceId: string) {
+    const sender = { deviceId, boxPubKey: deviceId, signPubKey: deviceId, pairedAt: now };
+    const base = { dir: 'c2a', ts: now, seq: 1, reqId: randomUUID() } as const;
+    const open = api.handle({ ...base, type: 'super.open.request', version: 1 }, sender);
+    if (open?.type !== 'super.open.response') throw Error('open');
+    const { token, epoch } = open;
+    return {
+      write(input: SuperCommand) {
+        const reply = api.handle({ ...base, token, type: 'super.command.request', command: input }, sender);
+        if (reply?.type !== 'super.command.response' || !reply.result.ok) throw Error('write');
+        return reply.result.id;
+      },
+      read(query: import('@trine/core').SuperQuery) {
+        return api.handle({ ...base, token, epoch, type: 'super.read.request', query }, sender);
+      },
+    };
+  }
+  const a = connect(device);
+  a.write(enable());
+  const first = a.write(topic());
+  const secondTab = connect(device);
+  const note = command({ type: 'message.append', conversationId: first, text: 'first only' });
+  a.write(note);
+  secondTab.write(note);
+  const create = command({ type: 'task.create', conversationId: first, projectId: env.projectId,
+    environmentRevision: 1, goal: 'shared' });
+  const id = a.write(create);
+  const b = connect('tablet');
+  const second = b.write(topic());
+  b.write(command({ type: 'message.append', conversationId: second, text: 'second only' }));
+  const link = command({ type: 'task.link', conversationId: second, taskId: id });
+  b.write(link);
+  generation++;
+  const query = { type: 'task', id, limit: 10 } as const;
+  expect(b.read(query)).toMatchObject({ reason: 'reopen' });
+  const reconnected = connect('tablet');
+  expect(reconnected.write(link)).toBe(id);
+  expect(connect(device).write(create)).toBe(id);
+  await store.execute(id, fake(async () => 'internal candidate'));
+  const result = reconnected.read(query);
+  expect(result).toMatchObject({ view: { id, status: 'verifying', evidence: { candidate: true, independent: false },
+    conversationIds: [first, second].sort() } });
+  for (const value of ['only', 'internal candidate', env.fingerprint, store.task(id)!.attemptId!]) {
+    expect(JSON.stringify(result)).not.toContain(value);
+  }
+  for (const [conversation, text] of [[first, 'first only'], [second, 'second only']] as const) {
+    expect(reconnected.read({ type: 'conversation', id: conversation, limit: 10 }))
+      .toMatchObject({ view: { taskIds: [id] } });
+    expect(reconnected.read({ type: 'messages', id: conversation, after: 0, limit: 10 }))
+      .toMatchObject({ view: { messages: [{ text }] } });
+  }
+  reconnected.write(command({ type: 'configure', enabled: false, expectedRevision: 1 }));
+  expect(reconnected.read(query)).toMatchObject({ reason: 'disabled' });
+});
+
+test('v1 migration preserves epoch, links and receipts, pages messages across restarts', () => {
+  const { conversationId, create, id } = setup();
+  const other = accepted(topic());
+  accepted(command({ type: 'task.link', conversationId: other, taskId: id }));
+  const head = store.watermark();
+  store.close();
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+  db.exec('DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.close();
+  store = new SuperStore(home, () => now);
+  expect(store.watermark()).toEqual(head);
+  expect(accepted(create)).toBe(id);
+  const [first, second] = [other, conversationId].sort();
+  expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({ conversationIds: [first] });
+  expect(store.read({ type: 'task', id, limit: 1, afterId: first! })).toMatchObject({ conversationIds: [second] });
+  const append = command({ type: 'message.append', conversationId, text: 'one' });
+  accepted(append);
+  const cursor = store.watermark().cursor;
+  accepted(command({ type: 'message.append', conversationId, text: 'two' }));
+  store.close();
+  store = new SuperStore(home, () => now);
+  accepted(append);
+  const query = { type: 'messages', id: conversationId, after: 0, limit: 1 } as const;
+  expect(store.read(query)).toEqual({ type: 'messages', id: conversationId, messages: [{ cursor, at: now, text: 'one' }] });
+  expect(store.read({ ...query, after: cursor, limit: 10 })).toEqual({
+    type: 'messages', id: conversationId, messages: [{ cursor: cursor + 1, at: now, text: 'two' }],
+  });
 });

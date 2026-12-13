@@ -33,7 +33,7 @@
  * 前三步由 `assertEnvelopeBinding()` 封装，三端复用；seq 单调性需要接收方
  * 自己持有的游标，由调用方在 assert 通过后自行推进。
  */
-import { SuperChangeSchema, SuperCommandSchema, SuperResultSchema } from './super-agent.ts';
+import { SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
 import { SeqSchema } from './transport.ts';
 import {
@@ -109,6 +109,7 @@ const superRequest = { ...c2aBase, ...superBase };
 const superResponse = { ...a2cBase, ...superBase };
 const superCursor = z.int().nonnegative();
 const superRequests = [
+  z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
   z.strictObject({ ...superRequest, type: z.literal('super.open.request'), version: z.literal(1) }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
@@ -117,6 +118,7 @@ const superRequests = [
   }),
 ] as const;
 const superResponses = [
+  z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
     ...superResponse, type: z.literal('super.open.response'), version: z.literal(1),
     token: z.uuid(), enabled: z.boolean(), revision: superCursor, epoch: z.uuid(), cursor: superCursor,

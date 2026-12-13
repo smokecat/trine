@@ -86,6 +86,7 @@ async function createApp(
     spawnCodexAppServer?: AgentAppDeps['spawnCodexAppServer'];
     spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
     probeGeminiQuota?: AgentAppDeps['probeGeminiQuota'];
+    createSuperAgent?: AgentAppDeps['createSuperAgent'];
   } = {},
 ): Promise<AgentApp> {
   const { app: created } = await startEchoAgent({
@@ -1083,4 +1084,67 @@ describe('AgentApp · Gemini 引擎（假 agy acp）', () => {
     );
     client.close();
   });
+});
+
+test('Super Agent encrypted relay round trip, reconnect, revocation and shutdown', async () => {
+  const { SuperStore } = await import('../super-agent/store.ts');
+  const { SuperApi } = await import('../super-agent/api.ts');
+  await app.stop();
+  const store = new SuperStore(home);
+  let generation!: Parameters<NonNullable<AgentAppDeps['createSuperAgent']>>[0];
+  app = await createApp({ createSuperAgent: connection => {
+    generation = connection;
+    return new SuperApi(store, connection, () => undefined);
+  } });
+  const client = await pairAndConnect();
+  try {
+    send(client, { type: 'super.open.request', version: 1, reqId: 'open' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'super.open.response'), 'open');
+    const opened = eventsOf(client).find(e => e.type === 'super.open.response')!;
+    expect(opened.enabled).toBe(false);
+    const { token, epoch } = opened;
+    function write(action: import('@trine/core').SuperCommand['action']) {
+      send(client, { type: 'super.command.request', token, reqId: action.type,
+        command: { action, commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000 } });
+    }
+    write({ type: 'configure', expectedRevision: 0, enabled: true });
+    write({ type: 'conversation.create', title: 'Synthetic' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'super.command.response' && e.reqId === 'conversation.create'), 'create');
+    const receipt = eventsOf(client).find(e => e.type === 'super.command.response' && e.reqId === 'conversation.create');
+    if (receipt?.type !== 'super.command.response' || !receipt.result.ok) throw Error('missing receipt');
+    const query = { type: 'conversation', id: receipt.result.id, limit: 1 } as const;
+    send(client, { type: 'super.read.request', token, epoch, query, reqId: 'read' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'super.read.response'), 'read');
+    expect(eventsOf(client).find(e => e.type === 'super.read.response')).toMatchObject({ view: { title: 'Synthetic' } });
+    app.node.disconnect();
+    await settle();
+    await app.node.connect();
+    await waitFor(() => app.node.online, 'online');
+    send(client, { type: 'super.read.request', token, epoch, query, reqId: 'old' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'super.error' && e.reason === 'reopen'), 'reopen');
+    const sender = app.node.recipients.get('phone')!;
+    expect(generation(sender)).toBeDefined();
+    expect(generation({ ...sender, pairedAt: sender.pairedAt + 1 })).toBeUndefined();
+    expect(await app.revokeDevice('phone')).toBe(true);
+    expect(generation(sender)).toBeUndefined();
+    await app.stop();
+    expect(() => store.settings()).toThrow();
+  } finally {
+    client.close();
+  }
+});
+
+test('Super Agent startup failure leaves ordinary echo usable', async () => {
+  await app.stop();
+  app = await createApp({ createSuperAgent: () => { throw Error('synthetic detail'); } });
+  const client = await pairAndConnect();
+  try {
+    send(client, { type: 'super.open.request', version: 1, reqId: 'open' });
+    const id = await createSession(client);
+    expect((await chat(client, id, 'hello')).sessionId).toBe(id);
+    expect(eventsOf(client).some(e => e.type.startsWith('super.'))).toBe(false);
+    expect(logs.join(' ')).not.toContain('synthetic detail');
+  } finally {
+    client.close();
+  }
 });

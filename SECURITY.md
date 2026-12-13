@@ -116,7 +116,10 @@ is not a substitute for those controls, backups or TLS.
 
 The internal task prototype has no production registration or enabled engines.
 It adds no network calls or model charges on upgrade. Its separate SQLite
-database contains plaintext goals and candidate outputs when used in tests.
+database contains plaintext topic titles, messages, goals and candidate outputs
+when used in tests. Paired devices can read any topic while the feature is
+enabled. Topic boundaries keep messages separate but grant no access controls.
+Raw candidate outputs stay on the agent.
 Keep it inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,
 history isolation, tool restrictions and child process policy for that exact

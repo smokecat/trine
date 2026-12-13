@@ -17,6 +17,15 @@ export class SuperApi {
     private readonly environment: (projectId: string) => Environment | undefined,
   ) {}
 
+  forgetDevice(deviceId: string) {
+    this.#opened.delete(deviceId);
+  }
+
+  close() {
+    this.#opened.clear();
+    this.store.close();
+  }
+
   handle(event: Request, sender: Recipient): Response | undefined {
     const { reqId } = event;
     const { deviceId, boxPubKey } = sender;
@@ -24,7 +33,8 @@ export class SuperApi {
       const generation = this.connection(sender);
       if (generation === undefined) return;
       if (event.type === 'super.open.request') {
-        const token = randomUUID();
+        const prior = this.#opened.get(deviceId);
+        const token = prior?.generation === generation && prior.key === boxPubKey ? prior.token : randomUUID();
         const response = {
           type: 'super.open.response', reqId, version: 1, token, ...this.store.settings(), ...this.store.watermark(),
         } as const;
@@ -34,6 +44,14 @@ export class SuperApi {
       const opened = this.#opened.get(deviceId);
       if (!opened || opened.generation !== generation || opened.token !== event.token || opened.key !== boxPubKey) {
         return { type: 'super.error', reqId, reason: 'reopen' };
+      }
+      if (event.type === 'super.read.request') {
+        if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };
+        const head = this.store.watermark();
+        if (event.epoch !== head.epoch) return { type: 'super.error', reqId, reason: 'reopen' };
+        const view = this.store.read(event.query);
+        if (!view) return { type: 'super.error', reqId, reason: 'unavailable' };
+        return { type: 'super.read.response', reqId, ...head, view };
       }
       if (event.type === 'super.sync.request') {
         if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };

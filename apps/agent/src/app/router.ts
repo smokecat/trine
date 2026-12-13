@@ -188,6 +188,7 @@ const MACHINE_CHAIN = '';
 const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
   'super.open.request',
   'super.command.request',
+  'super.read.request',
   'super.sync.request',
   'session.list.request',
   'session.create',
@@ -1628,6 +1629,7 @@ export class Router {
     switch (event.type) {
       case 'super.open.request':
       case 'super.command.request':
+      case 'super.read.request':
       case 'super.sync.request': {
         const response = this.#deps.superAgent?.handle(event, sender);
         if (response) this.#deps.emitter.emit(response, null, { to: sender.deviceId });

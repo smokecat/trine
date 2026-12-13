@@ -11,6 +11,7 @@ export const SuperCommandSchema = z.strictObject({
   action: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('configure'), enabled: z.boolean(), expectedRevision: revision }),
     z.strictObject({ type: z.literal('conversation.create'), title: text.max(120) }),
+    z.strictObject({ type: z.literal('message.append'), conversationId: id, text }),
     z.strictObject({
       type: z.literal('task.create'),
       conversationId: id,
@@ -31,8 +32,34 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
-  kind: z.enum(['configure', 'conversation.create', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying']),
+  kind: z.enum(['configure', 'conversation.create', 'message.append', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying']),
   objectId: z.union([id, z.literal('settings')]),
   at: revision,
 });
 export type SuperChange = z.infer<typeof SuperChangeSchema>;
+
+const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
+export const SuperQuerySchema = z.discriminatedUnion('type', [
+  z.strictObject({ type: z.literal('conversation'), ...links }),
+  z.strictObject({ type: z.literal('task'), ...links }),
+  z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
+]);
+export type SuperQuery = z.infer<typeof SuperQuerySchema>;
+
+export const SuperViewSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('conversation'), id, title: text.max(120), taskIds: z.array(id).max(100),
+  }),
+  z.strictObject({
+    type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
+    status: z.enum(['queued', 'running', 'waiting', 'verifying']),
+    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed']).nullable(),
+    evidence: z.strictObject({ candidate: z.boolean(), independent: z.literal(false) }),
+    conversationIds: z.array(id).max(100),
+  }),
+  z.strictObject({
+    type: z.literal('messages'), id,
+    messages: z.array(z.strictObject({ cursor: revision, at: revision, text })).max(10),
+  }),
+]);
+export type SuperView = z.infer<typeof SuperViewSchema>;

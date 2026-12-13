@@ -3239,8 +3239,22 @@ describe('Router · Super Agent', () => {
       expect(h.events.at(-1)!.event).toMatchObject({ cursor: 3, changes: [{ objectId: id }] });
       await h.router.handle({ ...sync, epoch: crypto.randomUUID(), seq: 7 }, phone);
       expect(h.events.at(-1)!.event).toMatchObject({ reset: true, cursor: 0, changes: [] });
+      const read = {
+        ...base, type: 'super.read.request', reqId: 'read', seq: 8, epoch: opened.epoch,
+        query: { type: 'task', id, limit: 1 },
+      };
+      const encrypted = sealJson(read, agent.publicKey, browser.secretKey);
+      const request = ClientToAgentEventSchema.parse(openJson(encrypted, browser.publicKey, agent.secretKey));
+      await h.router.handle(request, phone);
+      const reply = h.events.at(-1)!.event;
+      expect(reply).toMatchObject({ type: 'super.read.response', view: { id, status: 'queued' } });
+      if (reply.type !== 'super.read.response') throw Error('missing view');
+      expect(AgentToClientEventSchema.safeParse({ ...reply, view: { ...reply.view, fingerprint: 'hidden' } }).success).toBe(false);
+      expect(ClientToAgentEventSchema.safeParse({ ...read, query: { ...read.query, limit: 101 } }).success).toBe(false);
+      await h.router.handle(ClientToAgentEventSchema.parse({ ...read, seq: 9, epoch: crypto.randomUUID() }), phone);
+      expect(h.events.at(-1)!.event).toMatchObject({ reason: 'reopen' });
       generation = 2;
-      await h.router.handle({ ...sync, seq: 8 }, phone);
+      await h.router.handle({ ...sync, seq: 10 }, phone);
       expect(h.events.at(-1)!.event).toMatchObject({ reason: 'reopen' });
       generation = undefined;
       const count = h.events.length;

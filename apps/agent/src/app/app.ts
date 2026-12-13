@@ -49,6 +49,7 @@ import { AGENT_EXT_FEATURES, ExtensionService } from '../ext/service.ts';
 import { writeIdentity } from '../net/identity.ts';
 import { AgentNode } from '../net/node.ts';
 import type { PairingSession, PeerIdentity } from '../net/pairing.ts';
+import type { SuperApi } from '../super-agent/api.ts';
 import type { Recipient } from '../net/recipients.ts';
 import type { BackoffOptions, SocketLike } from '../net/ws-client.ts';
 import { agentPaths, type AgentConfig } from './config.ts';
@@ -107,6 +108,8 @@ function headlessProbeOption(deps: AgentAppDeps): { headlessProbe?: HeadlessProb
 }
 
 export interface AgentAppDeps {
+  /** 仅测试注入。普通启动不打开独立库。 */
+  createSuperAgent?: (connection: (sender: Recipient) => number | undefined) => SuperApi;
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
   spawnCodexAppServer?: SpawnAppServer;
   /**
@@ -185,6 +188,8 @@ export class AgentApp {
 
   #firstOpen = true;
   #stopped = false;
+  #superAgent: SuperApi | undefined;
+  #connectionGeneration = 0;
   #flagsSweepTimer: ReturnType<typeof setInterval> | undefined = undefined;
   /** 由 create 在构造后接上（它的 onVersion 回调要写回本实例） */
   #updater!: ClaudeUpdater;
@@ -456,7 +461,22 @@ export class AgentApp {
       log,
     });
 
+    let superAgent: SuperApi | undefined;
+    if (deps.createSuperAgent) {
+      try {
+        superAgent = deps.createSuperAgent(sender => {
+          if (!app || app.#stopped || !node.online) return;
+          const current = node.recipients.get(sender.deviceId);
+          if (current?.boxPubKey !== sender.boxPubKey || current.signPubKey !== sender.signPubKey ||
+              current.pairedAt !== sender.pairedAt) return;
+          return app.#connectionGeneration;
+        });
+      } catch {
+        log('[super-agent] 初始化失败，已停用');
+      }
+    }
     router = new Router({
+      ...(superAgent ? { superAgent } : {}),
       manager,
       emitter,
       state,
@@ -550,6 +570,7 @@ export class AgentApp {
       app.#emitMachine({ type: 'ext.record', targetSessionId, record });
     });
     app.#extensions = extensions;
+    app.#superAgent = superAgent;
     // 目录变了：作废该扩展的 token / plan / 缓存，广播 machine.info（client 按 rev 重拉目录）
     extRegistry.onChange = (ext) => {
       extensions.invalidate(ext);
@@ -774,6 +795,11 @@ export class AgentApp {
   async stop(reason = 'agent 正在退出'): Promise<void> {
     if (this.#stopped) return;
     this.#stopped = true;
+    try {
+      this.#superAgent?.close();
+    } catch {
+      this.log('[super-agent] 关闭失败');
+    }
     await this.manager.closeAll(reason, SHUTDOWN_DRAIN_TIMEOUT_MS);
     this.router.dispose();
     this.#updater.dispose();
@@ -841,6 +867,7 @@ export class AgentApp {
     const removed = await this.node.recipients.remove(deviceId);
     if (removed) {
       this.#extensions.forgetDevice(deviceId);
+      this.#superAgent?.forgetDevice(deviceId);
       this.log(`[app] 已移除配对设备 ${deviceId}`);
     }
     return removed;
@@ -1043,6 +1070,7 @@ export class AgentApp {
    * 会挂着，这一条让它知道会话已不在等权限。
    */
   #onOpen(): void {
+    this.#connectionGeneration++;
     this.#emitMachine({ type: 'machine.info', info: this.machineInfo() });
 
     for (const sessionId of this.manager.activeSessionIds) {

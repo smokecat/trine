@@ -860,6 +860,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'machine.usage.response':
     case 'super.open.response':
     case 'super.command.response':
+    case 'super.read.response':
     case 'super.sync.response':
     case 'super.error':
     case 'machine.agent.restart.response':

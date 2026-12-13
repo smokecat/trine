@@ -2,7 +2,7 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { mkdirSync } from 'node:fs';
-import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperResult as Result } from '@trine/core/protocol';
+import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperQuery, type SuperView, type SuperResult as Result } from '@trine/core/protocol';
 
 export interface Environment {
   projectId: string;
@@ -34,7 +34,7 @@ interface Task {
   fingerprint: string;
   status: 'queued' | 'running' | 'waiting' | 'verifying';
   attemptId: string | null;
-  reason: string | null;
+  reason: Extract<SuperView, { type: 'task' }>['reason'];
   output: string | null;
 }
 
@@ -75,7 +75,16 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        else if (version !== 1) throw Error('Unsupported Super Agent database');
+        if (version > 2 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version < 2) db.exec(`
+          CREATE TABLE messages (
+            cursor INTEGER PRIMARY KEY REFERENCES events,
+            conversationId TEXT NOT NULL REFERENCES conversations, text TEXT NOT NULL
+          );
+          CREATE INDEX topic_messages ON messages(conversationId, cursor);
+          CREATE INDEX task_links ON links(taskId, conversationId);
+          PRAGMA user_version=2;
+        `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#suspend('interrupted');
       }).immediate();
@@ -162,10 +171,15 @@ export class SuperStore {
         case 'conversation.create':
           db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
           break;
+        case 'message.append':
         case 'task.create':
         case 'task.link':
           if (!db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId)) {
             return { ok: false, reason: 'unavailable' };
+          }
+          if (action.type === 'message.append') {
+            id = action.conversationId;
+            break;
           }
           if (action.type === 'task.create') {
             const env = resolve?.(action.projectId);
@@ -182,6 +196,9 @@ export class SuperStore {
           break;
       }
       const cursor = this.#record(action.type, id);
+      if (action.type === 'message.append') {
+        db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);
+      }
       db.run('INSERT INTO commands VALUES (?,?,?,?)', [device, commandId, digest, cursor]);
       return { ok: true, id, cursor };
     }).immediate();
@@ -195,6 +212,38 @@ export class SuperStore {
 
   linked(conversationId: string) {
     return this.#db.query<{ taskId: string }, [string]>('SELECT taskId FROM links WHERE conversationId=?').all(conversationId);
+  }
+
+  // 关联按 UUID 翻页。收到创建或关联事件后从第一页刷新，避免漏掉排序靠前的新关联。
+  read(query: SuperQuery): SuperView | undefined {
+    const { id, limit } = query;
+    const db = this.#db;
+    if (query.type === 'task') {
+      const task = this.task(id);
+      if (!task) return;
+      const { goal, projectId, environmentRevision, status, reason } = task;
+      const rows = db.query<{ conversationId: string }, [string, string, number]>(
+        'SELECT conversationId FROM links WHERE taskId=? AND conversationId>? ORDER BY conversationId LIMIT ?',
+      ).all(id, query.afterId ?? '', limit);
+      return {
+        type: 'task', id, goal, projectId, environmentRevision, status, reason,
+        evidence: { candidate: task.output !== null, independent: false },
+        conversationIds: rows.map(row => row.conversationId),
+      };
+    }
+    const topic = db.query<{ title: string }, [string]>('SELECT title FROM conversations WHERE id=?').get(id);
+    if (!topic) return;
+    if (query.type === 'conversation') {
+      const rows = db.query<{ taskId: string }, [string, string, number]>(
+        'SELECT taskId FROM links WHERE conversationId=? AND taskId>? ORDER BY taskId LIMIT ?',
+      ).all(id, query.afterId ?? '', limit);
+      return { type: 'conversation', id, title: topic.title, taskIds: rows.map(row => row.taskId) };
+    }
+    const messages = db.query<{ cursor: number; at: number; text: string }, [string, number, number]>(
+      `SELECT cursor, at, text FROM messages JOIN events USING(cursor)
+       WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
+    ).all(id, query.after, limit);
+    return { type: 'messages', id, messages };
   }
 
   async execute(id: string, executor?: IsolatedExecutor): Promise<boolean> {
