@@ -213,7 +213,9 @@ the approval ticket and the registered callback pair. Digests and bindings stay
 on the agent. These checks cover the returned text only. They cannot establish
 the contents of a working tree or protect against a writer replacing the entire
 database. Upgrading to schema 15 retires pending and delivered candidates
-without original digests. Prior verdicts remain historical. Retrying requires
+without original digests. If a delivered candidate or its report becomes
+inconsistent while the agent is running, task reads return unavailable.
+Reopening the store moves the task to waiting. Prior verdicts remain historical. Retrying requires
 an explicit command.
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,

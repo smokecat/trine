@@ -2026,3 +2026,23 @@ for (const [change, sql] of Object.entries({
     expect(w.view().evidence.review).toBeUndefined();
   });
 }
+
+for (const sql of [
+  "UPDATE tasks SET output='replacement'",
+  'DELETE FROM reports',
+  "UPDATE reports SET binding='wrong'",
+  'UPDATE reports SET tests=0',
+  'UPDATE reports SET expiresAt=123',
+]) {
+  test('live reads withhold inconsistent deliveries after ' + sql, async () => {
+    const w = workflow();
+    await w.start();
+    expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+    await Bun.sleep(0);
+    expect(w.view().status).toBe('delivered');
+    changeEvidence(sql);
+    expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+    w.reopen();
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+  });
+}
