@@ -29,7 +29,7 @@ import type { ServerConfig } from '../config.ts';
 import type { PushDispatcher } from '../push/index.ts';
 import { SocketWriter } from './writer.ts';
 import { NO_SENDER, ParkedQueue } from '../store/parked.ts';
-import { NO_RECIPIENT, type FrameDir, type ParkedRow, type Store } from '../store/index.ts';
+import { NO_RECIPIENT, type FrameDir, type ParkedRow, type StoredRelayFrame, type Store } from '../store/index.ts';
 import type {
   Conn,
   ConnectionRegistry,
@@ -487,13 +487,30 @@ export class RelayHub<T extends Sendable = Sendable> {
     let sent = 0;
     let cursor = frame.sinceSeq;
     let lastSent = cursor;
+    const writer = this.writer(conn.ws);
+    const { machineId, sessionId } = frame;
+    const deviceId = conn.deviceId;
+    const store = this.deps.store;
     for (;;) {
+      if (dir === 'a2c' && writer.paused) {
+        const seqs = store.clientReplaySeqs(machineId, sessionId, deviceId, cursor);
+        if (!seqs.length) return { sent, cursor: lastSent, connectionLost: false };
+        const queued = writer.deferReplay(seqs, (seq) => {
+          const stored = store.getFrame(machineId, sessionId, 'a2c', seq, deviceId);
+          if (!stored) throw new Error('补发期间帧已被裁剪');
+          return encodeReplay(stored);
+        });
+        if (!queued) return { sent, cursor: lastSent, connectionLost: true };
+        sent += seqs.length;
+        lastSent = cursor = seqs[seqs.length - 1]!;
+        continue;
+      }
       const batch = this.deps.store.framesSince(
         frame.machineId,
         frame.sessionId,
         dir,
         cursor,
-        undefined,
+        dir === 'a2c' ? 32 : undefined,
         // undefined = 历史的 '' 子流（按发送方分子流之前落下的 c2a 行）；
         // framesSince 的 undefined 表示「不过滤」，这里要的是精确的那一条
         peer ?? NO_RECIPIENT,
@@ -509,30 +526,12 @@ export class RelayHub<T extends Sendable = Sendable> {
             continue;
           }
         }
-        const ok = this.send(
-          conn,
-          encodeTransportFrame({
-            type: 'relay',
-            machineId: stored.machineId,
-            ...(stored.sessionId !== undefined
-              ? { sessionId: stored.sessionId }
-              : {}),
-            ...(stored.recipientDeviceId !== undefined
-              ? { recipientDeviceId: stored.recipientDeviceId }
-              : {}),
-            seq: stored.seq,
-            nonce: stored.nonce,
-            ciphertext: stored.ciphertext,
-            // 补发不重复触发推送，但字段照原样带回（client 侧不依赖它）
-            ...(stored.pushHint
-              ? { pushHint: stored.pushHint as 'run_done' }
-              : {}),
-          }),
-        );
+        const ok = this.send(conn, encodeReplay(stored));
         // 连接断了，后面的发出去也是白发
         if (!ok) return { sent, cursor: lastSent, connectionLost: true };
         sent++;
         lastSent = cursor = stored.seq;
+        if (dir === 'a2c' && writer.paused) break;
       }
     }
   }
@@ -1099,4 +1098,18 @@ export class RelayHub<T extends Sendable = Sendable> {
   onClose(ws: T): void {
     this.writer(ws).stop();
   }
+}
+
+function encodeReplay(stored: StoredRelayFrame): string {
+  return encodeTransportFrame({
+    type: 'relay',
+    machineId: stored.machineId,
+    ...(stored.sessionId !== undefined ? { sessionId: stored.sessionId } : {}),
+    ...(stored.recipientDeviceId !== undefined ? { recipientDeviceId: stored.recipientDeviceId } : {}),
+    seq: stored.seq,
+    nonce: stored.nonce,
+    ciphertext: stored.ciphertext,
+    // 补发不重复触发推送，但字段照原样带回（client 侧不依赖它）
+    ...(stored.pushHint ? { pushHint: stored.pushHint as 'run_done' } : {}),
+  });
 }

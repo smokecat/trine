@@ -2144,3 +2144,50 @@ test('背压积压超过字节上限时关闭并丢弃本地队列', () => {
   hub.onDrain(client.ws);
   expect(client.ws.ofType('relay')).toHaveLength(1);
 });
+
+test('大批 a2c 补发遇背压只排序号，跨 drain 不越过 done，不重复发送后来的 live', () => {
+  const agent = connectAgent();
+  const ciphertext = 'x'.repeat(512 * 1024);
+  for (let seq = 1; seq <= 48; seq++) hub.handleRaw(agent, a2cRelay({ seq, ciphertext }));
+  const client = connectClient();
+  const ws = client.ws;
+  ws.fault = { type: 'relay', result: -1 };
+  hub.handleRaw(client, sync());
+  expect(ws.closed).toBeNull();
+  hub.handleRaw(agent, a2cRelay({ seq: 49 }));
+  ws.fault = { type: 'relay', result: -1 };
+  hub.onDrain(ws);
+  expect(ws.ofType('relay').map(f => f.seq)).toEqual([1, 2]);
+  expect(ws.ofType('sync.done')).toHaveLength(0);
+  hub.onDrain(ws);
+  expect(ws.sent.flatMap(f => f.type === 'relay' ? [f.seq] : f.type === 'sync.done' ? [-f.upTo] : []))
+    .toEqual([...Array.from({ length: 48 }, (_, i) => i + 1), -48, 49]);
+});
+
+test('等待 drain 时补发帧已被裁剪，关闭且不发 done', () => {
+  const agent = connectAgent();
+  for (const seq of [1, 4, 7]) hub.handleRaw(agent, a2cRelay({ seq }));
+  const client = connectClient();
+  client.ws.fault = { type: 'relay', result: -1 };
+  hub.handleRaw(client, sync());
+  store.trimStream('mbp', 's1', 'a2c', 1, 'phone');
+  hub.onDrain(client.ws);
+  expect(client.ws.closed).toBeTruthy();
+  expect(client.ws.ofType('sync.done')).toHaveLength(0);
+});
+
+test('机器级补发跨多个序号批次，按已认证收件人隔离，保留跳号', () => {
+  const count = 2100;
+  for (let seq = 1; seq <= count; seq++) {
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: undefined, dir: 'a2c', createdAt: clock,
+      recipientDeviceId: seq % 2 ? 'phone' : 'tablet', seq, nonce: 'n', ciphertext: 'c', pushHint: null,
+    });
+  }
+  const client = connectClient();
+  client.ws.fault = { type: 'relay', result: -1 };
+  hub.handleFrame(client, { type: 'sync.request', machineId: 'mbp', sinceSeq: 0 });
+  hub.onDrain(client.ws);
+  expect(client.ws.ofType('relay').map(f => f.seq)).toEqual(Array.from({ length: count / 2 }, (_, i) => 2 * i + 1));
+  expect(client.ws.ofType('sync.done')).toEqual([{ type: 'sync.done', machineId: 'mbp', upTo: count - 1 }]);
+});

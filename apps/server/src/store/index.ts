@@ -560,6 +560,16 @@ export class Store {
     })();
   }
 
+  /** 背压期间只读取目标设备的补发序号，避免把整批密文搬进内存。 */
+  clientReplaySeqs(machineId: string, sessionId: string | undefined, deviceId: string, sinceSeq: number): Float64Array {
+    const rows = this.db.query<{ seq: number }, [string, string, string, number]>(
+      `SELECT seq FROM relay_frames
+       WHERE machine_id = ? AND session_id = ? AND dir = 'a2c' AND recipient_id = ? AND seq > ?
+       ORDER BY seq LIMIT 1024`,
+    ).all(machineId, streamKey(sessionId), deviceId, sinceSeq);
+    return Float64Array.from(rows, row => row.seq);
+  }
+
   /**
    * 断线补发：取 sinceSeq 之后的全部帧，按 seq 升序。
    *

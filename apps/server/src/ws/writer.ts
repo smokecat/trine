@@ -7,12 +7,22 @@ interface Write {
   accepted?: () => void;
 }
 
+interface Replay {
+  seqs: Float64Array;
+  offset: number;
+  read: (seq: number) => string;
+}
+
+function cost(item: Write | Replay): number {
+  return 'seqs' in item ? item.seqs.byteLength : Buffer.byteLength(item.payload);
+}
+
 const MAX_PENDING = 4096;
 const MAX_BYTES = 8 * 1024 * 1024;
 
 /** 每条 socket 独立。send 返回 true 也可能只是进入本地队列。 */
 export class SocketWriter {
-  private queue: Write[] = [];
+  private queue: (Write | Replay)[] = [];
   private bytes = 0;
   private timer?: ReturnType<typeof setTimeout>;
   closed = false;
@@ -26,7 +36,17 @@ export class SocketWriter {
   send(item: Write): boolean {
     if (this.closed) return false;
     if (!this.paused) return this.write(item);
-    this.bytes += Buffer.byteLength(item.payload);
+    return this.enqueue(item);
+  }
+
+  /** 仅在背压期间使用。按请求时已留存的序号回读，后续 live 仍在 done 后。 */
+  deferReplay(seqs: Float64Array, read: Replay['read']): boolean {
+    if (this.closed || !this.paused || !seqs.length) return false;
+    return this.enqueue({ seqs, offset: 0, read });
+  }
+
+  private enqueue(item: Write | Replay): boolean {
+    this.bytes += cost(item);
     if (this.bytes > MAX_BYTES || this.queue.length >= MAX_PENDING) return this.fail();
     this.queue.push(item);
     return true;
@@ -37,9 +57,18 @@ export class SocketWriter {
     clearTimeout(this.timer);
     this.timer = undefined;
     while (this.queue.length && !this.paused && !this.closed) {
-      const item = this.queue.shift()!;
-      this.bytes -= Buffer.byteLength(item.payload);
-      this.write(item);
+      const item = this.queue[0]!;
+      if ('seqs' in item) {
+        try {
+          if (!this.write({ payload: item.read(item.seqs[item.offset++]!) })) return;
+        } catch {
+          this.fail();
+          return;
+        }
+        if (item.offset < item.seqs.length) continue;
+      } else if (!this.write(item)) return;
+      this.bytes -= cost(item);
+      this.queue.shift();
     }
   }
 
