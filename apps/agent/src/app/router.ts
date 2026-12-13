@@ -741,6 +741,18 @@ export class Router {
         const key = `${sessionId}\n${event.clientMsgId}`;
         const prepared = this.#prepared.get(key);
         this.#prepared.delete(key);
+        // Codex 将客户端 ID 原样写进历史。重启后内存去重表已空，不能允许复用 CLI ID。
+        if (this.#deps.cliOrigins && this.#deps.manager.metaOf(sessionId)?.engine === CODEX_ENGINE_ID) {
+          try {
+            if (this.#deps.cliOrigins.has(CODEX_ENGINE_ID, sessionId, event.clientMsgId)) {
+              this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: '消息 ID 已被本机命令使用' });
+              return;
+            }
+          } catch {
+            this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: '消息来源索引不可读' });
+            return;
+          }
+        }
         // duplicate 由 session 内部回执处理，这里不区分
         const sent = session.send(event.clientMsgId, event.text, prepared);
         if (prepared !== undefined && sent.uuid !== undefined) {

@@ -2913,6 +2913,28 @@ describe('Router · Codex 引擎', () => {
     startThread,
   };
 
+  test('CLI 默认只开 workspace，回看按 clientId 标注，网页不可复用 CLI ID', async () => {
+    let id = '';
+    const h = await makeHarness({ sessionControl: true, codexEngine: {
+      ...codexEngine,
+      startThread: async args => {
+        expect(args.engineMode).toBe('workspace');
+        return { threadId: 'codex-new', model: 'gpt-x', engineMode: 'workspace', permissionMode: 'default' };
+      },
+      history: async () => [{ kind: 'user', id, text: 'hello', ts: 1 }],
+    } });
+    const receipt = await h.router.cliSession({ op: 'session.new', cwd: dir, engine: 'codex',
+      text: 'hello', permissionMode: 'default', allowBypass: false });
+    id = receipt.clientMsgId;
+    await h.router.handle({ type: 'session.history.request', ...c2a('codex-new'), reqId: 'h' }, phone);
+    expect(h.byType('session.history.response')[0]).toMatchObject({ items: [{ id, origin: 'cli' }] });
+    await h.router.handle({ type: 'input.send', ...c2a('codex-new'), clientMsgId: id, text: 'spoof' }, phone);
+    expect(h.created[0]?.sent).toHaveLength(1);
+    expect(h.byType('input.rejected')[0]).toMatchObject({ clientMsgId: id });
+    await h.router.handle({ type: 'input.send', ...c2a('codex-new'), clientMsgId: 'other', text: 'hello' }, phone);
+    expect(h.created[0]?.sent).toHaveLength(2);
+  });
+
   test('斜杠清单来自引擎：不起 Claude 探测', async () => {
     const h = await makeHarness({
       codexEngine: { ...codexEngine, slashCommands: async () => [{ name: 'compact', source: 'user' as const }] },

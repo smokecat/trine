@@ -16,6 +16,14 @@ export class CliOrigins {
     } finally { db.close(); }
   }
 
+  has(engine: string, session: string, id: string): boolean {
+    if (!existsSync(this.path)) return false;
+    const db = new Database(this.path, { readonly: true });
+    try {
+      return !!db.query('SELECT 1 FROM origins WHERE engine=? AND session=? AND id=?').get(engine, session, id);
+    } finally { db.close(); }
+  }
+
   mark(engine: string, session: string, items: HistoryItem[]) {
     if (!existsSync(this.path)) return items;
     const db = new Database(this.path, { readonly: true });
