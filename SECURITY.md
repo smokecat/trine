@@ -155,7 +155,15 @@ Uncommitted edits can leave this fingerprint unchanged.
 Remote, author and signing identities are injected test values. No Git process
 runs and no user Git configuration is read.
 
-This mechanism assumes trusted in-process code and provides no OS sandbox.
+Admission relies on trusted in-process code. A separate Linux test runner
+can run a fixture with a fake provider inside a fresh bubblewrap namespace
+and transient systemd user service. It checks memory and task limits before
+sending input and waits for the cgroup to disappear after dispatch. Abort
+requests stop the unit. A manager deadline limits runtime after launcher loss.
+The runner cannot settle charges, authorize tools or prove account isolation.
+Its read-only mounts and command must come from trusted test setup. Run the
+optional integration tests with TRINE_TEST_CGROUP=1 on a compatible host.
+No production executor uses this runner.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
 and reserved call counts. An optional synthetic adapter can enforce an

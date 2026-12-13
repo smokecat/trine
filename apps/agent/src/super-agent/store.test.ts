@@ -2217,3 +2217,22 @@ test('an unavailable or oversized export never falls back to text', async () => 
   await w.start();
   expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
 });
+
+test.skipIf(process.env.TRINE_TEST_CGROUP !== '1')('closing a store during an isolated turn retains the reservation', async () => {
+  const { isolatedTurn } = await import('./linux-turn.ts');
+  const { open } = priced(41);
+  const { id } = setup();
+  const started = Promise.withResolvers<void>();
+  const pending = execute(id, { ...fake(async ({ goal, signal }) => {
+    const result = isolatedTurn({ mounts: [], command: ['/bin/sleep', '30'] }, goal, signal);
+    started.resolve();
+    return result;
+  }), maxMicros: 10 });
+  await started.promise;
+  await Bun.sleep(500);
+  store.close();
+  await pending;
+  store = open();
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'interrupted', output: null });
+  expect(totalUsage(id)).toMatchObject({ settledMicros: 12, pendingCalls: 1, pendingMicros: 10 });
+}, 8000);
