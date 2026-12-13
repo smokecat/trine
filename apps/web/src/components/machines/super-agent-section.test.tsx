@@ -22,7 +22,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, plannerUsage: name.startsWith('meter') || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
         case 'super.open.request':
@@ -42,12 +42,19 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           const { query } = body as { type: string; query: { type: string } };
           if (machine === 'second') expect(query).not.toHaveProperty('plannerUsage');
           if (query.type === 'task' && machine.startsWith('meter')) expect(query).toHaveProperty('plannerUsage', true);
+          if (query.type === 'task' && machine === 'total') {
+            expect(query).toHaveProperty('totalUsage', true);
+            expect(query).not.toHaveProperty('plannerUsage');
+          } else expect(query).not.toHaveProperty('totalUsage');
           const pending = machine === 'meter-pending';
           if (query.type === 'task') return { type: 'super.read.response', epoch, view: {
             type: 'task', id: taskId, goal: 'Example', projectId, environmentRevision: 7,
             status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false, independent: false },
             conversationIds: [id],
             controller: { calls: 1, last: { tier: 'deep', model: 'alpha', reason: 'initial', used: 23, budget: 1000 },
+              totalCalls: 3,
+              totalUsage: machine === 'total' ? { synthetic: true, pendingCalls: 1, pendingMicros: 7,
+                settledMicros: null, unmeteredCalls: 1, initialLimitMicros: 30 } : undefined,
               usage: machine.startsWith('meter') ? {
                 synthetic: true, pendingCalls: pending ? 1 : 0, pendingMicros: pending ? 8 : 0,
                 settledMicros: 0, unmeteredCalls: 0, initialLimitMicros: 8,
@@ -112,7 +119,15 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.textContent).toContain('已结算 0 微美元');
     expect(host.textContent).toContain('输出 0 token');
     expect(host.textContent).not.toContain('仍预留');
+    expect(host.textContent).not.toContain('模拟任务总费用');
+    await render('total');
+    expect(host.textContent).toContain('模拟任务总费用（已含主控、执行和验收）');
+    expect(host.textContent).toContain('已结算 未知');
+    expect(host.textContent).toContain('仍预留 7 微美元');
+    expect(host.textContent).toContain('另有 1 次费用未知');
+    expect(host.textContent).toContain('创建时上限 30 微美元');
     await render('second');
+    expect(host.textContent).not.toContain('模拟任务总费用');
     enabled = false;
     await render('second');
     expect(host.textContent).not.toContain('second message');

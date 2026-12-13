@@ -661,42 +661,57 @@ export class SuperStore {
       [cost, task.id, task.attemptId, call.role, cost]).changes === 1;
   }
 
-  #usage(id: string, initialLimitMicros: number | null) {
-    const rows = this.#db.query<{
+  #usage(id: string, binding: { plannerLimit: number | null; totalLimit: number | null; extraCalls: number }, planner: boolean, total: boolean) {
+    type Cost = { reservedMicros: number | null; settledMicros: number | null };
+    const rows = this.#db.query<Cost & {
       inputTokens: number | null; outputTokens: number | null;
-      reservedMicros: number | null; settledMicros: number | null;
     }, [string]>(`SELECT inputTokens,outputTokens,reservedMicros,settledMicros
       FROM controller_calls WHERE taskId=? ORDER BY rowid`).all(id);
     let settled = 0, pending = 0, pendingCalls = 0, unmeteredCalls = 0;
-    for (const row of rows) {
+    const add = (row: Cost) => {
       if (row.reservedMicros === null) unmeteredCalls++;
       else if (row.settledMicros === null) {
         pending += row.reservedMicros;
         pendingCalls++;
       } else settled += row.settledMicros;
-    }
-    const last = rows.at(-1);
-    return {
+    };
+    const totals = (initialLimitMicros: number | null) => ({
       synthetic: true as const, initialLimitMicros, pendingCalls, unmeteredCalls,
-      // An uncapped task can exceed the safe integer range across calls.
       settledMicros: amount(settled) ? settled : null,
       pendingMicros: amount(pending) ? pending : null,
+    });
+    rows.forEach(add);
+    const last = rows.at(-1);
+    const usage = planner ? {
+      ...totals(binding.plannerLimit),
       last: last && last.inputTokens !== null && last.reservedMicros !== null ? {
         inputTokens: last.inputTokens, reservedMicros: last.reservedMicros,
         settlement: last.outputTokens !== null && last.settledMicros !== null
           ? { outputTokens: last.outputTokens, micros: last.settledMicros } : null,
       } : null,
+    } : undefined;
+    if (total) {
+      const workers = this.#db.query<Cost, [string]>(
+        'SELECT reservedMicros,settledMicros FROM worker_calls WHERE taskId=?').all(id);
+      workers.forEach(add);
+      // v12 counted workers without recording their costs.
+      unmeteredCalls += Math.max(0, binding.extraCalls - workers.length);
+    }
+    return {
+      ...(usage && { usage }),
+      ...(total && { totalUsage: totals(binding.totalLimit) }),
     };
   }
 
-  #summary(id: string, includeUsage = false) {
+  #summary(id: string, planner = false, total = false) {
     const binding = this.#binding(id);
     if (!binding) return {};
     const last = this.#db.query<Reservation, [string]>(
       'SELECT model,tier,used,budget,reason,version FROM controller_calls WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(id);
     const calls = this.#calls(id);
+    total = total && binding.catalog !== null;
     return { controller: { ...(binding.pin ? { pin: binding.pin } : {}), calls,
-      ...(includeUsage ? { usage: this.#usage(id, binding.plannerLimit) } : {}),
+      ...(planner || total ? this.#usage(id, binding, planner, total) : {}),
       ...(binding.deadline !== null ? { deadline: binding.deadline } : {}),
       ...(binding.maxConcurrent !== null ? { maxConcurrent: binding.maxConcurrent } : {}),
       ...(binding.catalog ? { totalCalls: calls + binding.extraCalls } : {}),
@@ -731,7 +746,7 @@ export class SuperStore {
       return {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
         taskRevision: task.taskRevision,
-        ...this.#summary(id, query.plannerUsage),
+        ...this.#summary(id, query.plannerUsage, query.totalUsage),
         checksAvailable: this.#checks.has(task.fingerprint),
         ...(task.implementation ? { steps: db.query<{
           step: Step; status: 'running' | 'succeeded' | 'failed' | 'interrupted';
@@ -794,6 +809,7 @@ export class SuperStore {
             blocked = failure ?? 'budget_exhausted';
             return false;
           }
+          if (charges[role].maximum !== undefined) this.#record('task.step', id);
           return true;
         }).immediate();
       });
@@ -958,7 +974,10 @@ export class SuperStore {
           output = await develop(team, claim.goal, controller.signal, begin, finish);
         } else {
           const call = new CallCharge('execution', executor.maxMicros);
-          this.#db.transaction(() => guardWorker([call])).immediate();
+          this.#db.transaction(() => {
+            guardWorker([call]);
+            if (binding) this.#record('task.step', id);
+          }).immediate();
           const result = await executor.run({ ...claim, signal: controller.signal,
             ...(binding && call.budget ? { budget: call.budget } : {}) });
           if (!controller.signal.aborted && validOutput(result)) {

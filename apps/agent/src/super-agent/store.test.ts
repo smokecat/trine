@@ -5,7 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
+import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
 import type { Policy } from './controller.ts';
 import { SuperStore, type IsolatedExecutor } from './store.ts';
 
@@ -1178,9 +1178,18 @@ function usage(id: string) {
   const legacy = store.read(query);
   if (legacy?.type !== 'task') throw Error('Missing task');
   expect(legacy.controller).not.toHaveProperty('usage');
+  expect(legacy.controller).not.toHaveProperty('totalUsage');
   const view = SuperViewSchema.parse(store.read({ ...query, plannerUsage: true }));
   if (view.type !== 'task') throw Error('Missing task');
+  expect(view.controller).not.toHaveProperty('totalUsage');
   return view.controller!.usage!;
+}
+
+function totalUsage(id: string) {
+  const view = SuperViewSchema.parse(store.read({ type: 'task', id, limit: 1, totalUsage: true }));
+  if (view.type !== 'task') throw Error('Missing task');
+  expect(view.controller).not.toHaveProperty('usage');
+  return view.controller!.totalUsage!;
 }
 
 const tokenMeter = { countInput: () => 10, maxInputTokens: 20, maxOutputTokens: 5, inputMicros: 1, outputMicros: 2 };
@@ -1309,6 +1318,7 @@ test('uncapped retries preserve unknown calls and never round an unsafe total', 
   for (const total of [price, null]) {
     accepted(command({ type: 'task.retry', ...target() }));
     await execute(id, worker);
+    expect(totalUsage(id)).toMatchObject({ unmeteredCalls: 1, settledMicros: total });
     expect(usage(id)).toMatchObject({ unmeteredCalls: 1, settledMicros: total,
       last: { settlement: { outputTokens: 1, micros: price } } });
   }
@@ -1332,6 +1342,26 @@ function priced(total: number | undefined, checks?: Checks, team = false) {
   return { policy, open };
 }
 
+test('strict planner-only clients can alternate reads with clients requesting task totals', async () => {
+  priced(100);
+  const { id } = setup();
+  await execute(id, { ...fake(async ({ budget }) => { budget!.reportMicros(4); return 'candidate'; }), maxMicros: 5 });
+  const query = { type: 'task', id, limit: 1, plannerUsage: true } as const;
+  const oldQuery = SuperQuerySchema.options[1].omit({ totalUsage: true });
+  const oldController = SuperViewSchema.options[1].shape.controller.unwrap().omit({ totalUsage: true });
+  const both = { ...query, totalUsage: true } as const;
+  expect(oldQuery.safeParse(both).success).toBe(false);
+  expect(SuperQuerySchema.safeParse({ ...query, totalUsage: false }).success).toBe(false);
+  const current = SuperViewSchema.parse(store.read(both));
+  if (current.type !== 'task') throw Error('Missing task');
+  expect(current.controller?.totalUsage?.settledMicros).toBe(16);
+  expect(oldController.safeParse(current.controller).success).toBe(false);
+  const legacy = store.read(oldQuery.parse(query));
+  if (legacy?.type !== 'task') throw Error('Missing task');
+  expect(oldController.parse(legacy.controller).usage?.settledMicros).toBe(12);
+  expect(totalUsage(id)).toEqual(current.controller!.totalUsage!);
+});
+
 function charges(id: string) {
   const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
   try {
@@ -1348,8 +1378,15 @@ for (const total of [31, 32]) {
     const pending = w.start();
     await Bun.sleep(0);
     expect(charges(w.id)).toHaveLength(total === 31 ? 0 : 2);
+    expect(totalUsage(w.id)).toEqual({ synthetic: true, initialLimitMicros: total, settledMicros: 12,
+      pendingMicros: total === 31 ? 0 : 20, pendingCalls: total === 31 ? 0 : 2, unmeteredCalls: 0 });
     for (const call of w.calls) call.budget!.reportMicros(5);
     w.implementation.resolve('patch');
+    await Bun.sleep(0);
+    if (total === 32) {
+      expect(totalUsage(w.id)).toMatchObject({ settledMicros: 17, pendingMicros: 10, pendingCalls: 1 });
+      expect(usage(w.id)).toMatchObject({ settledMicros: 12, pendingCalls: 0 });
+    }
     w.samples.resolve('data');
     await pending;
     if (total === 31) {
@@ -1399,6 +1436,7 @@ for (const mode of ['short', 'unknown', 'exact', 'duplicate', 'restart']) {
     await execute(id, worker);
     policy.maxTotalMicros = mode === 'short' ? 23 : 24;
     approve(id, worker);
+    const approved = store.task(id)!.taskRevision;
     await Bun.sleep(0);
     if (mode === 'short' || mode === 'unknown') {
       expect(calls).toBe(0);
@@ -1407,12 +1445,16 @@ for (const mode of ['short', 'unknown', 'exact', 'duplicate', 'restart']) {
       return;
     }
     if (mode === 'restart') {
+      expect(store.task(id)!.taskRevision).toBeGreaterThan(approved);
+      expect(totalUsage(id)).toMatchObject({ settledMicros: 14, pendingCalls: 1, pendingMicros: 4 });
       store.close();
       store = open();
       gate.resolve(true);
       await Bun.sleep(0);
     }
     expect(calls).toBe(2);
+    expect(totalUsage(id)).toMatchObject({ initialLimitMicros: 100, settledMicros: mode === 'restart' ? 14 : 17,
+      pendingMicros: mode === 'restart' ? 4 : mode === 'duplicate' ? 6 : 0 });
     expect(charges(id)).toEqual([
       { role: 'execution', reservedMicros: 10, settledMicros: 2 },
       { role: 'review', reservedMicros: 6, settledMicros: mode === 'duplicate' ? null : 0 },
@@ -1435,7 +1477,10 @@ for (const mode of ['disable', 'restart', 'overrun', 'repriced', 'missing', 'v12
       return result;
     }), maxMicros: mode === 'missing' ? undefined : 10 };
     const pending = execute(id, worker);
-    if (mode !== 'missing') await started.promise;
+    if (mode !== 'missing') {
+      await started.promise;
+      expect(totalUsage(id)).toMatchObject({ settledMicros: 12, pendingCalls: 1, pendingMicros: 10 });
+    }
     if (mode === 'disable') {
       accepted(command({ type: 'configure', expectedRevision: 1, enabled: false }));
       accepted(command({ type: 'configure', expectedRevision: 2, enabled: true }));
@@ -1461,6 +1506,7 @@ for (const mode of ['disable', 'restart', 'overrun', 'repriced', 'missing', 'v12
       db.close();
       policy.maxTotalMicros = 100;
       store = open();
+      expect(totalUsage(id)).toMatchObject({ settledMicros: 12, pendingCalls: 0, unmeteredCalls: 1 });
     }
     accepted(command({ type: 'task.retry', taskId: id, taskRevision: store.task(id)!.taskRevision,
       expectedRevision: store.settings().revision }));

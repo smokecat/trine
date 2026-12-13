@@ -91,8 +91,10 @@ export class SuperWorkspace {
 
   async #read(open: Open, query: SuperQuery) {
     const { token, epoch } = open;
-    if (query.type === 'task' && this.client.machine(this.machineId)?.info?.superAgent?.plannerUsage) {
-      query = { ...query, plannerUsage: true };
+    if (query.type === 'task') {
+      const caps = this.client.machine(this.machineId)?.info?.superAgent;
+      if (caps?.plannerUsage) query = { ...query, plannerUsage: true };
+      if (caps?.totalUsage) query = { ...query, totalUsage: true };
     }
     const reply = await this.#send({ type: 'super.read.request', token, epoch, query });
     if (reply.type !== 'super.read.response' || reply.epoch !== epoch ||

@@ -1441,7 +1441,9 @@ describe('Super Agent · Web', () => {
         verifiedFingerprint: env.fingerprint,
         verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
         inspect: () => env,
-        run: ({ goal, artifacts }) => {
+        maxMicros: 8,
+        run: ({ goal, artifacts, budget }) => {
+          budget!.reportMicros(5);
           if (artifacts?.implementation !== 'private patch' || artifacts.samples !== 'private samples') throw Error('Missing input');
           goals.push(goal);
           return candidate.promise;
@@ -1452,7 +1454,10 @@ describe('Super Agent · Web', () => {
       executors.set(fingerprint, {
         ...executors.get(env.fingerprint)!, verifiedFingerprint: fingerprint,
         inspect: () => ({ ...env, fingerprint }),
-        run: async ({ step }) => step === 'samples' ? 'private samples' : 'private patch',
+        run: async ({ step, budget }) => {
+          budget!.reportMicros(3);
+          return step === 'samples' ? 'private samples' : 'private patch';
+        },
       });
     }
     agent = await startEchoAgent({
@@ -1502,6 +1507,9 @@ describe('Super Agent · Web', () => {
       settledMicros: 14, unmeteredCalls: 0, last: { inputTokens: 10, reservedMicros: 20,
         settlement: { outputTokens: 2, micros: 14 } } };
     expect(view.tasks[0]?.controller?.usage).toEqual(usage);
+    expect(view.tasks[0]?.controller?.totalUsage).toEqual({
+      synthetic: true, initialLimitMicros: null, settledMicros: 20, pendingCalls: 1, pendingMicros: 8, unmeteredCalls: 0,
+    });
     expect(view.tasks[0]?.steps).toEqual([
       { step: 'implementation', status: 'succeeded' }, { step: 'samples', status: 'succeeded' },
       { step: 'integration', status: 'running' },
@@ -1540,6 +1548,7 @@ describe('Super Agent · Web', () => {
       await expect(b.command({ ...decide, allow: false })).rejects.toThrow('其他设备');
       const delivered = (await b.refresh(second)).tasks[0]!;
       expect(delivered).toMatchObject({ status: 'delivered', controller: { totalCalls: 6 }, evidence: { independent: true, review: true, tests: true } });
+      expect(delivered.controller?.totalUsage).toMatchObject({ settledMicros: 25, pendingCalls: 0, unmeteredCalls: 2 });
       expect(JSON.stringify(delivered)).not.toContain('private candidate');
       const source = { conversationId: first, source: view.messages[0]!.cursor, sourceRevision: 1, expectedRevision: shared.revision };
       await b.command({ type: 'message.correct', ...source, text: 'replacement' });
