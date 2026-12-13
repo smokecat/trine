@@ -129,11 +129,15 @@ synthetic workers to prepare implementation and sample data concurrently.
 Only the integration worker receives both intermediate results in memory.
 The registry defaults to empty.
 Tests can inject synthetic planning callbacks per environment. Paired devices
-see local model aliases, tiers and input byte counts. Explicitly marking a
+see local model aliases, synthetic version labels, tiers, input byte counts
+and reserved call counts. Use non-sensitive labels. Explicitly marking a
 message as project reference material stores an additional plaintext copy in
 the local context index. Only planning for tasks originating in that topic
 and matching the project and environment can include this reference. Ordinary
-messages are excluded. The planner can block dispatch or request escalation.
+messages are excluded. Any paired device can correct or withdraw project
+references. Changes invalidate dependent plans, candidates and approvals.
+This does not erase earlier backups, offline copies or already sent inputs.
+The planner can block dispatch or request escalation.
 It cannot change worker bindings, tool permissions, goals or acceptance checks.
 No production provider or paid account is connected.
 Any paired device may revise or cancel tasks and decide pending synthetic

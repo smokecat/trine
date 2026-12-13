@@ -52,9 +52,9 @@ test('expand for mandatory material only and never truncate it', () => {
 test('one escalation before execution, fixed selection and hard limits cannot silently fall back', async () => {
   const calls: Tier[] = [];
   const policy: Policy = {
-    maxCalls: 2, maxInput: 32000,
+    maxCalls: 2, maxTotalCalls: 6, maxInput: 32000,
     models: (['fast', 'standard', 'deep'] as const).map(tier => ({
-      id: tier, tier, limits, run: async ({ body }) => {
+      id: tier, version: 'v1', tier, limits, run: async ({ body }) => {
         calls.push(tier);
         return { type: 'propose', goal: JSON.parse(body).goal, steps: request.steps, checks: ['review', 'tests'] };
       },

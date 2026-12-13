@@ -96,7 +96,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 6 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 7 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -166,6 +166,17 @@ export class SuperStore {
             WHERE t.attemptId IS NOT NULL AND r.projectId=t.projectId AND r.environmentRevision=t.environmentRevision
               AND r.fingerprint=t.fingerprint;
           PRAGMA user_version=6;
+        `);
+        if (version < 7) db.exec(`
+          CREATE TABLE model_aliases (
+            fingerprint TEXT NOT NULL, id TEXT NOT NULL, tier TEXT NOT NULL, version TEXT NOT NULL,
+            PRIMARY KEY(fingerprint,id)
+          );
+          ALTER TABLE controllers ADD COLUMN catalog TEXT;
+          ALTER TABLE controllers ADD COLUMN callLimit INTEGER;
+          ALTER TABLE controllers ADD COLUMN extraCalls INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE controller_calls ADD COLUMN version TEXT;
+          PRAGMA user_version=7;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#suspend('interrupted');
@@ -320,6 +331,12 @@ export class SuperStore {
               db.run('UPDATE tasks SET reason=NULL WHERE id=?', [id]);
             } else {
               if (this.#running.has(id)) return conflict;
+              const failure = this.#guard(task, 2);
+              if (failure) {
+                db.run('DELETE FROM reports WHERE taskId=?', [id]);
+                db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
+                break;
+              }
               check = checks;
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
@@ -402,7 +419,11 @@ export class SuperStore {
             dispatch = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
-            if (models) db.run('INSERT INTO controllers VALUES (?,?,?)', [id, action.conversationId, action.model ?? null]);
+            if (models) {
+              const policy = this.policies.get(env.fingerprint)!;
+              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit) VALUES (?,?,?,?,?)',
+                [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls]);
+            }
             if (plan) db.run('INSERT INTO teams VALUES (?,?,?)', [id, plan.implementation, plan.samples]);
           } else {
             id = action.taskId;
@@ -448,14 +469,25 @@ export class SuperStore {
   models(fingerprint: string) {
     const policy = this.policies.get(fingerprint);
     if (!policy) return;
+    if (!Number.isSafeInteger(policy.maxTotalCalls) || policy.maxTotalCalls < 0 ||
+        policy.models.some(m => typeof m.version !== 'string' || !/^[a-zA-Z0-9._-]{1,48}$/.test(m.version))) throw Error('Invalid model policy');
     const models = policy.models.map(({ id, tier }) => ({ id, tier }));
     if (new Set(models.map(m => m.id)).size !== models.length) throw Error('Ambiguous controller');
-    return models;
+    // Persist the advertised identity before a paired device can pin it.
+    return this.#db.transaction(() => {
+      for (const { id, tier, version } of policy.models) {
+        const prior = this.#db.query<{ tier: string; version: string }, [string, string]>(
+          'SELECT tier,version FROM model_aliases WHERE fingerprint=? AND id=?').get(fingerprint, id);
+        if (prior && (tier !== prior.tier || version !== prior.version)) throw Error('Model alias changed');
+        if (!prior) this.#db.run('INSERT INTO model_aliases VALUES (?,?,?,?)', [fingerprint, id, tier, version]);
+      }
+      return models;
+    }).immediate();
   }
 
   #binding(id: string) {
-    return this.#db.query<{ topic: string; pin: string | null }, [string]>(
-      'SELECT topic,pin FROM controllers WHERE taskId=?').get(id);
+    return this.#db.query<{ topic: string; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number }, [string]>(
+      'SELECT topic,pin,catalog,callLimit,extraCalls FROM controllers WHERE taskId=?').get(id);
   }
 
   #calls(id: string) {
@@ -463,12 +495,30 @@ export class SuperStore {
       'SELECT count(*) AS n FROM controller_calls WHERE taskId=?').get(id)!.n;
   }
 
+  // A controller reservation is charged by its call row. Workers and checks
+  // share a durable counter. Pre-v7 bindings have no trusted version or total.
+  #guard(task: Task, reserve = 0, planning = false): Task['reason'] {
+    const binding = this.#binding(task.id);
+    if (!binding) return null;
+    const policy = this.policies.get(task.fingerprint);
+    if (!policy || binding.catalog !== catalog(policy) || binding.callLimit === null) return 'model_unavailable';
+    const calls = this.#calls(task.id);
+    if (![policy.maxCalls, policy.maxTotalCalls].every(n => Number.isSafeInteger(n) && n >= 0) ||
+        calls + Number(planning) > policy.maxCalls ||
+        calls + binding.extraCalls + reserve > Math.min(binding.callLimit, policy.maxTotalCalls)) return 'budget_exhausted';
+    if (reserve && !planning) this.#db.run('UPDATE controllers SET extraCalls=extraCalls+? WHERE taskId=?', [reserve, task.id]);
+    return null;
+  }
+
   #summary(id: string) {
     const binding = this.#binding(id);
     if (!binding) return {};
     const last = this.#db.query<Reservation, [string]>(
-      'SELECT model,tier,used,budget,reason FROM controller_calls WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(id);
-    return { controller: { ...(binding.pin ? { pin: binding.pin } : {}), calls: this.#calls(id), ...(last ? { last } : {}) } };
+      'SELECT model,tier,used,budget,reason,version FROM controller_calls WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(id);
+    const calls = this.#calls(id);
+    return { controller: { ...(binding.pin ? { pin: binding.pin } : {}), calls,
+      ...(binding.catalog ? { totalCalls: calls + binding.extraCalls } : {}),
+      ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
 
   #report(id: string) {
@@ -541,7 +591,7 @@ export class SuperStore {
         goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
       });
       if (controller.signal.aborted) return;
-      const failure = validate();
+      const failure = validate() ?? this.#guard(task);
       this.#db.transaction(() => {
         const current = this.task(id);
         if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return;
@@ -561,12 +611,17 @@ export class SuperStore {
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
     const { executor, team, validate } = bindWorkers(task, executors, resolve);
-    const reason = validate();
+    const reason = validate() ?? this.#guard(task);
     const claim = this.#claim(id, reason);
     if (!claim || !executor) return false;
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
+    let blockedWorker: Task['reason'] = null;
+    const guardWorker = (reserve: number) => {
+      blockedWorker ??= this.#guard(task, reserve);
+      if (blockedWorker) throw Error('Dispatch blocked');
+    };
     try {
       try {
         const binding = this.#binding(id);
@@ -583,7 +638,7 @@ export class SuperStore {
             request: { goal: claim.goal, constraints,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
             reserve: (row, max, history) => this.#db.transaction(() => {
-              if (this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
+              if (this.#guard(task, 1, true) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
               for (const entry of history) {
                 if (!/^message-[1-9]\d*$/.test(entry.id)) continue;
                 this.#db.run(`INSERT OR IGNORE INTO plan_sources
@@ -591,8 +646,8 @@ export class SuperStore {
                   WHERE cursor=? AND conversationId=? AND projectId=? AND environmentRevision=? AND fingerprint=? AND withdrawn=0`,
                   [claim.attemptId, Number(entry.id.slice(8)), scope.topic, scope.project, scope.revision, scope.fingerprint]);
               }
-              this.#db.run('INSERT INTO controller_calls VALUES (?,?,?,?,?,?,?)',
-                [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason]);
+              this.#db.run('INSERT INTO controller_calls VALUES (?,?,?,?,?,?,?,?)',
+                [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason, row.version]);
               return true;
             }).immediate(),
           });
@@ -603,6 +658,7 @@ export class SuperStore {
           const record = (step: Step, success?: boolean) => this.#db.transaction(() => {
             const current = this.task(id);
             if (current?.status !== 'running' || current.attemptId !== claim.attemptId) throw Error('Stale attempt');
+            if (success !== false) guardWorker(success === undefined ? 1 : 0);
             if (success !== false && validate()) throw Error('Team unavailable');
             const workerId = randomUUID();
             if (success === undefined) {
@@ -616,13 +672,14 @@ export class SuperStore {
           }).immediate();
           output = await develop(team, claim.goal, controller.signal, record, record);
         } else {
+          guardWorker(1);
           output = await executor.run({ ...claim, signal: controller.signal });
         }
       } catch {
         // 原生错误可能包含敏感信息，只保留失败类别。
       }
       if (controller.signal.aborted) return false;
-      const failure = validate();
+      const failure = validate() ?? blockedWorker ?? this.#guard(task);
       return this.#finish(id, claim.attemptId, failure, output);
     } finally {
       this.#running.delete(id);
@@ -657,6 +714,10 @@ export class SuperStore {
       return true;
     }).immediate();
   }
+}
+
+function catalog(policy: Policy) {
+  return JSON.stringify(policy.models.map(({ id, tier, version }) => [id, tier, version]));
 }
 
 // Snapshot all role bindings before any asynchronous work. Never fall back

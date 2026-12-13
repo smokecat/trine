@@ -1419,8 +1419,8 @@ describe('Super Agent · Web', () => {
       review: async candidate => candidate.goal === 'Shared',
       tests: async candidate => candidate.output === 'private candidate',
     }]]), new Map([['synthetic', {
-      maxCalls: 1, maxInput: 1000,
-      models: [{ id: 'alpha', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
+      maxCalls: 1, maxTotalCalls: 6, maxInput: 1000,
+      models: [{ id: 'alpha', version: 'v1', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
         run: async ({ body }) => {
           packets.push(body);
           return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
@@ -1511,7 +1511,7 @@ describe('Super Agent · Web', () => {
       expect((await a.refresh(first)).tasks[0]?.conversationIds).toEqual([first, second].sort());
       const shared = await b.refresh(second);
       expect(shared.tasks[0]).toMatchObject({
-        controller: { pin: 'alpha', calls: 1, last: { tier: 'deep', model: 'alpha', budget: 1000 } },
+        controller: { pin: 'alpha', calls: 1, totalCalls: 4, last: { version: 'v1', tier: 'deep', model: 'alpha', budget: 1000 } },
         id: taskId, goal: 'Shared', status: 'verifying', evidence: { candidate: true, independent: false },
       });
       expect(JSON.stringify(shared)).not.toContain('private candidate');
@@ -1525,7 +1525,7 @@ describe('Super Agent · Web', () => {
       await a.command({ ...decide, allow: true });
       await expect(b.command({ ...decide, allow: false })).rejects.toThrow('其他设备');
       const delivered = (await b.refresh(second)).tasks[0]!;
-      expect(delivered).toMatchObject({ status: 'delivered', evidence: { independent: true, review: true, tests: true } });
+      expect(delivered).toMatchObject({ status: 'delivered', controller: { totalCalls: 6 }, evidence: { independent: true, review: true, tests: true } });
       expect(JSON.stringify(delivered)).not.toContain('private candidate');
       const source = { conversationId: first, source: view.messages[0]!.cursor, sourceRevision: 1, expectedRevision: shared.revision };
       await b.command({ type: 'message.correct', ...source, text: 'replacement' });

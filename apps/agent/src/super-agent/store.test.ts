@@ -220,7 +220,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -489,8 +489,8 @@ for (const mode of ['missing', 'drift', 'removed', 'failure', 'restart', 'pause'
 function planned(run: (input: { body: string; signal: AbortSignal }) => Promise<unknown>, pin?: string) {
   store.close();
   const policies = new Map([[env.fingerprint, {
-    maxCalls: 1, maxInput: 4000,
-    models: [{ id: 'alpha', tier: 'standard' as const, limits: { input: 8000, overhead: 100, output: 500 }, run }],
+    maxCalls: 1, maxTotalCalls: 6, maxInput: 4000,
+    models: [{ id: 'alpha', version: 'v1', tier: 'standard' as const, limits: { input: 8000, overhead: 100, output: 500 }, run }],
   }]]);
   const open = () => new SuperStore(home, () => now, new Map(), policies);
   store = open();
@@ -622,7 +622,11 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
   await execute(id, fake(async () => 'candidate'));
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec(`DROP TABLE plan_sources;
+  db.exec(`DROP TABLE model_aliases; DROP TABLE plan_sources;
+    ALTER TABLE controllers DROP COLUMN catalog;
+    ALTER TABLE controllers DROP COLUMN callLimit;
+    ALTER TABLE controllers DROP COLUMN extraCalls;
+    ALTER TABLE controller_calls DROP COLUMN version;
     DROP TRIGGER invalidate_segment_update;
     DROP TRIGGER invalidate_segment_delete;
     DROP TABLE context_segments;
@@ -638,4 +642,114 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
   accepted(command({ type: 'message.withdraw', ...ref }));
   expect(store.task(id)?.reason).toBe('reference_changed');
   expect(store.context.read(scope, false).recent).toEqual([]);
+});
+
+for (const stage of ['planning', 'execution', 'restart']) {
+  test('same alias and callback cannot hide model version drift during ' + stage, async () => {
+    const { id, policies, open } = planned(async () => {
+      if (stage === 'planning') drift();
+      return proposal;
+    }, 'alpha');
+    function drift() { policies.get(env.fingerprint)!.models[0]!.version = 'v2'; }
+    if (stage === 'restart') {
+      store.close();
+      drift();
+      store = open();
+      accepted(command({ type: 'task.retry', taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision }));
+    }
+    let runs = 0;
+    await execute(id, fake(async () => { runs++; drift(); return 'old'; }));
+    expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'model_unavailable', output: null });
+    expect(runs).toBe(stage === 'execution' ? 1 : 0);
+  });
+}
+
+test('hard total tightened while planning blocks worker and survives retry accounting', async () => {
+  const { id, policies, open, target } = planned(async () => {
+    policies.get(env.fingerprint)!.maxTotalCalls = 1;
+    return proposal;
+  });
+  let runs = 0;
+  const worker = fake(async () => { runs++; return 'unexpected'; });
+  await execute(id, worker);
+  expect(store.task(id)?.reason).toBe('budget_exhausted');
+  store.close();
+  store = open();
+  policies.get(env.fingerprint)!.maxCalls = 3;
+  accepted(command({ type: 'task.retry', ...target() }));
+  await execute(id, worker);
+  expect(runs).toBe(0);
+  expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({ controller: {
+    totalCalls: 1, last: { version: 'v1' },
+  } });
+});
+
+
+test('parallel preparation consumes the shared allowance before integration', async () => {
+  store.close();
+  store = new SuperStore(home, () => now, new Map(), new Map([[env.fingerprint, {
+    maxCalls: 1, maxTotalCalls: 3, maxInput: 4000,
+    models: [{ id: 'beta', version: 'v1', tier: 'deep', limits: { input: 4000, output: 100, overhead: 100 },
+      run: async () => ({ ...proposal, goal: 'Build', steps: ['implementation', 'samples', 'integration'] }) }],
+  }]]));
+  const w = development();
+  w.implementation.resolve('patch');
+  w.samples.resolve('samples');
+  await w.start();
+  expect(w.calls.map(c => c.step)).toEqual(['implementation', 'samples']);
+  expect(w.view()).toMatchObject({ reason: 'budget_exhausted', controller: { calls: 1, totalCalls: 3 } });
+});
+
+test('advertised aliases cannot be reassigned across restarts', () => {
+  const { policies, open } = planned(async () => proposal);
+  store.close();
+  policies.get(env.fingerprint)!.models[0]!.version = 'v2';
+  store = open();
+  expect(() => store.models(env.fingerprint)).toThrow('Model alias changed');
+});
+
+test('one remaining call cannot start half of a verification pair', async () => {
+  let checks = 0;
+  store.close();
+  store = new SuperStore(home, () => now, new Map([[env.fingerprint, {
+    review: async () => { checks++; return true; },
+    tests: async () => { checks++; return true; },
+  }]]), new Map([[env.fingerprint, {
+    maxCalls: 1, maxTotalCalls: 3, maxInput: 4000,
+    models: [{ id: 'alpha', version: 'v1', tier: 'standard', limits: { input: 4000, output: 100, overhead: 100 },
+      run: async () => ({ ...proposal, goal: 'Synthetic check' }) }],
+  }]]));
+  const { id } = setup();
+  const worker = fake(async () => 'candidate');
+  await execute(id, worker);
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+  const send = (input: SuperCommand) => store.apply(device, input, () => env, new Map([[env.fingerprint, worker]]));
+  expect(send(command({ type: 'task.request', ...target() })).ok).toBe(true);
+  const view = store.read({ type: 'task', id, limit: 1 });
+  if (view?.type !== 'task' || !view.approval) throw Error('Expected ticket');
+  expect(send(command({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true })).ok).toBe(true);
+  expect(checks).toBe(0);
+  expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({
+    status: 'waiting', reason: 'budget_exhausted', controller: { totalCalls: 2 },
+  });
+});
+
+test('only references in the actual packet can interrupt a running worker', async () => {
+  const { scope, id } = planned(async () => proposal);
+  const excluded = reference(scope.topic, 'x'.repeat(5000));
+  const included = reference(scope.topic, 'current');
+  const started = Promise.withResolvers<AbortSignal>();
+  const output = Promise.withResolvers<string>();
+  const pending = execute(id, fake(({ signal }) => {
+    started.resolve(signal);
+    return output.promise;
+  }));
+  const signal = await started.promise;
+  accepted(command({ type: 'message.withdraw', ...excluded }));
+  expect(signal.aborted).toBe(false);
+  accepted(command({ type: 'message.correct', ...included, text: 'new' }));
+  expect(signal.aborted).toBe(true);
+  output.resolve('late candidate');
+  await pending;
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
 });

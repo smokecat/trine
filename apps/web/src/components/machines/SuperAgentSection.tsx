@@ -20,7 +20,7 @@ const tiers = { fast: '快速', standard: '标准', deep: '深度' };
 const routes = { initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
 const reasonLabel = {
   reference_changed: '主控参考已变更，请复核后重新执行',
-  budget_exhausted: '主控调用或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
+  budget_exhausted: '调用次数或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
   needs_clarification: '计划未确认，请检查任务要求和主控档位',
   denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',
   disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化', execution_failed: '执行失败',
@@ -193,7 +193,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               <h3 className="font-medium break-words">{task.goal}</h3>
               {task.controller && <p className="text-text-2 break-words">
                 主控{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · 已调用 {task.controller.calls} 次
-                {task.controller.last && <> · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}
+                {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
+                {task.controller.last && <> · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}（{task.controller.last.version ?? '版本未知'}）
                   （{routes[task.controller.last.reason]}）· 输入 {task.controller.last.used}/{task.controller.last.budget} 字节</>}
               </p>}
               <p>{statusLabel[task.status]}{task.reason && ' · ' + reasonLabel[task.reason]}</p>

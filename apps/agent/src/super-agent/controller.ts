@@ -4,6 +4,7 @@ import { assemble, capacity, type Limits, type Preset, type Request } from './co
 export type Tier = 'fast' | 'standard' | 'deep';
 interface Model {
   id: string; // immutable local alias for one verified version and tier
+  version: string;
   tier: Tier;
   limits: Limits;
   run(input: { body: string; signal: AbortSignal }): Promise<unknown>;
@@ -14,12 +15,13 @@ export interface Policy {
   preset?: Preset;
   memory?: boolean;
   maxCalls: number;
+  maxTotalCalls: number;
   maxInput: number;
   defaultModel?: string;
 }
 
 export type Block = 'model_unavailable' | 'budget_exhausted' | 'needs_clarification' | 'execution_failed';
-export type Reservation = { model: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' };
+export type Reservation = { model: string; version: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' };
 
 interface Decision {
   policy(): Policy | undefined;
@@ -69,7 +71,7 @@ export async function decide(d: Decision): Promise<Block | null> {
     let failure: Block = 'model_unavailable';
     for (const model of candidates) {
       const current = live.models.find(m => m.id === model.id);
-      if (!current || current.tier !== model.tier || current.run !== model.run) continue;
+      if (!current || current.version !== model.version || current.tier !== model.tier || current.run !== model.run) continue;
       const available = Math.min(input, capacity(model.limits), capacity(current.limits));
       const packet = assemble({ ...d.request, escalation }, d.recent, model.tier, preset, available);
       if (!packet) {
@@ -77,12 +79,12 @@ export async function decide(d: Decision): Promise<Block | null> {
         continue;
       }
       const { body, used, budget } = packet;
-      if (!d.reserve({ model: model.id, tier: model.tier, used, budget,
+      if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
         reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, packet.history)) return 'budget_exhausted';
       const response = result.safeParse(await model.run({ body, signal: d.signal }));
       d.signal.throwIfAborted();
       const after = d.policy();
-      if (!after?.models.some(m => m.id === model.id && m.tier === model.tier && m.run === model.run &&
+      if (!after?.models.some(m => m.id === model.id && m.version === model.version && m.tier === model.tier && m.run === model.run &&
           capacity(m.limits) >= used) || !(after.maxInput >= used) || !d.valid()) return 'model_unavailable';
       const value = response.data;
       if (value?.type === 'answer' || value?.type === 'clarify') return 'needs_clarification';

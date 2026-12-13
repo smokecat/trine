@@ -77,8 +77,8 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
     controller: z.strictObject({
-      pin: model.optional(), calls: revision,
-      last: z.strictObject({ model, tier, used: revision, budget: revision,
+      pin: model.optional(), calls: revision, totalCalls: revision.optional(),
+      last: z.strictObject({ model, version: model.optional(), tier, used: revision, budget: revision,
         reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan']) }).optional(),
     }).optional(),
     checksAvailable: z.boolean(),
