@@ -217,8 +217,13 @@ verification. Absolute paths and identity metadata stay out of check inputs.
 Older experimental file exports without this binding require an explicit retry.
 These observations cannot guarantee an atomic snapshot of a changing tree.
 Unavailable or invalid exports block verification. Commit IDs
-are supplied by the machine. This does not establish that the exports match
-Git objects or protect against a writer replacing the entire database. Upgrading to schema 15 retires pending and delivered candidates
+are supplied by the machine. Tests may also supply raw Git commit bodies.
+In this mode the agent reconstructs both Git trees from file bytes, names
+and executable bits, checks the object IDs and requires a single direct
+parent. It accepts a limited unsigned commit format and modes 0644 and
+0755. Empty directories have no representation in Git. Commit bodies stay
+out of check inputs. This cannot establish repository ownership, authenticate
+the author or protect against replacement of the entire database. Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.
 Reopening the store moves the task to waiting. Prior verdicts remain historical. Retrying requires
