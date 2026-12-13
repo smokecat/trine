@@ -80,3 +80,7 @@ export function coverageMessage(cut: Cut, agentKey: string, sender: string, boxK
   const sorted = [...frames].sort((a,b) => a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[3] - b[3]);
   return JSON.stringify(['trine-c2a-coverage-v1', CutSchema.parse(cut), agentKey, sender, boxKey, sorted]);
 }
+
+export function registrationMessage(cut: Cut, senderSignature: string) {
+  return JSON.stringify(['trine-registration-v1', CutSchema.parse(cut), senderSignature]);
+}

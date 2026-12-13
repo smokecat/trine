@@ -922,3 +922,61 @@ describe('protected relay reception', () => {
     });
   }
 });
+
+test('sender history releases a prefix only after witnessed registration and a machine signature', async () => {
+  const { generateKeyPair, sealJson } = await import('@trine/core/crypto');
+  const { Database } = await import('bun:sqlite');
+  const { provision } = await import('./store/recovery.ts');
+  const { initializeReceiver, receive, recoveryTransport, registrationProof } =
+    await import('../../agent/src/super-agent/receiver.ts');
+  const { SenderJournal } = await import('../../web/src/lib/sender-journal.ts');
+  const { MemoryKv } = await import('../../web/src/lib/adapters.ts');
+  const agent = await authenticate('mbp','agent',agentKeys);
+  const token = await authenticate('phone','client',clientKeys);
+  provision(server.store.db,'mbp','pair');
+  const client = await TestPeer.connect(server.port,'client','phone',token);
+  const machine = generateKeyPair(), phone = generateKeyPair();
+  const id = { machine: 'mbp', pairing: 'pair', agentKey: machine.publicKey, agentSigner: agentKeys.publicKey,
+    device: 'phone', boxKey: phone.publicKey, signer: clientKeys };
+  const kv = new MemoryKv();
+  const journal = new SenderJournal(kv,id,true);
+  const local = new Database(':memory:');
+  let head: string | null = null;
+  const witness = { current: () => head, compareAndSwap: (before: string | null, after: string) => {
+    if (before !== head) return false;
+    head = after;
+    return true;
+  }};
+  try {
+    initializeReceiver(local,witness,'mbp','pair');
+    const post = (seq: number) => {
+      const box = sealJson({type:'input.send',sessionId:'s',seq,dir:'c2a',ts:1,clientMsgId:'c'+seq,
+        text:'synthetic'},machine.publicKey,phone.secretKey);
+      const frame = {type:'relay' as const,machineId:'mbp',sessionId:'s',seq,...box};
+      journal.send(frame, saved => client.send(saved));
+    };
+    post(1);
+    await client.wait('input.parked');
+    const request = recoveryTransport('http://127.0.0.1:'+server.port,agent,new AbortController().signal);
+    for (const seq of [1,2]) {
+      let selected!: import('@trine/core/protocol').Cut;
+      await receive(local,witness,request,{
+        machine:'mbp',pairing:'pair',agent:machine,
+        devices:[{deviceId:'phone',boxPubKey:phone.publicKey,signPubKey:clientKeys.publicKey,pairedAt:1}],
+        signatures:async cut => {
+          selected = cut;
+          const proof = journal.sign(cut);
+          expect(() => registrationProof(local,witness,cut,'phone',agentKeys.secretKey)).toThrow();
+          if (seq === 1) {
+            post(2);
+            await client.wait('input.parked', f => f.seq === 2);
+          }
+          return new Map([['phone',proof]]);
+        },
+      });
+      const signature = registrationProof(local,witness,selected,'phone',agentKeys.secretKey);
+      new SenderJournal(kv,id).confirm(selected,signature);
+      expect(local.query('SELECT seq FROM cursors').values()).toEqual([[seq]]);
+    }
+  } finally { client.close(); local.close(); }
+});

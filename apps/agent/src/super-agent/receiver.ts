@@ -1,8 +1,9 @@
+import { signDetached } from '@trine/core/crypto';
 import { verifyCoverage, type Coverage } from './coverage.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import {
-  cutPage, cutLimit, pageLimit, CutSchema, RecoveryLease, RecoveryHeader,
+  cutPage, cutLimit, registrationMessage, pageLimit, CutSchema, RecoveryLease, RecoveryHeader,
   RecoveryPage, RecoveryReceipt, RecoveryDecisions, type Cut,
 } from '@trine/core/protocol';
 import { stage } from './stage.ts';
@@ -25,6 +26,7 @@ export function initializeReceiver(db: Database, witness: Witness, machine: stri
     db.exec(`CREATE TABLE receiver(machine TEXT,pairing TEXT,epoch TEXT,generation INTEGER);
       CREATE TABLE batches(id TEXT PRIMARY KEY,identity TEXT,seal TEXT,verdict TEXT,receipt TEXT);
       CREATE UNIQUE INDEX unresolved ON batches((1)) WHERE receipt IS NULL;
+      CREATE TABLE attestations(batch TEXT,sender TEXT,signature TEXT,PRIMARY KEY(batch,sender));
       CREATE TABLE inbox(session TEXT,sender TEXT,seq INTEGER,batch TEXT,decision TEXT,
         PRIMARY KEY(session,sender,seq));
       CREATE TABLE cursors(session TEXT,sender TEXT,seq INTEGER,PRIMARY KEY(session,sender));
@@ -37,7 +39,7 @@ export function initializeReceiver(db: Database, witness: Witness, machine: stri
 
 function checkpoint(db: Database) {
   const digest = createHash('sha256').update('receiver-v1');
-  for (const table of ['receiver','batches','inbox','cursors','staged_cuts','staged_pages']) {
+  for (const table of ['receiver','batches','attestations','inbox','cursors','staged_cuts','staged_pages']) {
     digest.update(table);
     const query = db.query('SELECT * FROM ' + table + ' ORDER BY rowid');
     try {
@@ -54,6 +56,7 @@ export async function receive(db: Database, witness: Witness, request: Transport
   const local = db.query<Local, []>('SELECT * FROM receiver').get();
   hold(local);
   const { machine, pairing } = local;
+  hold(coverage.machine === machine && coverage.pairing === pairing);
   let previous = checkpoint(db);
   const write = (change: () => void) => db.transaction(() => {
     hold(checkpoint(db) === previous && witness.current() === previous);
@@ -94,7 +97,8 @@ export async function receive(db: Database, witness: Witness, request: Transport
     stage(db, cut, seal, pages);
     if (!pending) db.run('INSERT INTO batches VALUES(?,?,?,NULL,NULL)', [cut[4], identity, seal]);
   });
-  hold(await verifyCoverage(coverage, cut, pages.flatMap(cutPage)));
+  const signatures = new Map(await coverage.signatures([...cut]));
+  hold(await verifyCoverage({ ...coverage, signatures: async () => signatures }, cut, pages.flatMap(cutPage)));
   const rows = pages.flatMap(cutPage);
   const frames = rows.filter(r => r[0] === 'frame');
   const upper = new Map(rows.filter(r => r[0] === 'high').map(r => [JSON.stringify([r[1],r[2]]), r[3]]));
@@ -121,6 +125,9 @@ export async function receive(db: Database, witness: Witness, request: Transport
   hold(decisions.length === frames.length);
   const verdict = JSON.stringify(decisions);
   write(() => {
+    for (const [sender,signature] of signatures) {
+      db.run('INSERT INTO attestations VALUES(?,?,?)', [cut[4],sender,signature]);
+    }
     frames.forEach(([, session, sender, seq], i) => {
       db.run('INSERT INTO inbox VALUES(?,?,?,?,?)', [session,sender,seq,cut[4],decisions[i]!]);
       db.run(`INSERT INTO cursors VALUES(?,?,?) ON CONFLICT(session,sender)
@@ -151,4 +158,17 @@ export function recoveryTransport(origin: string, token: string, signal: AbortSi
     }
     return JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(data.subarray(0, used)));
   };
+}
+
+// A relay confirmation alone cannot clear a sender's retained history.
+// An authenticated sender may requery its own registration after reply loss.
+export function registrationProof(db: Database, witness: Witness, cut: Cut, sender: string, signingKey: string) {
+  return db.transaction(() => {
+    hold(witness.current() === checkpoint(db));
+    const proof = db.query<{signature:string},[string,string]>(`SELECT signature FROM attestations
+      JOIN batches ON id=batch WHERE identity=? AND sender=? AND verdict IS NOT NULL AND receipt IS NOT NULL`)
+      .get(JSON.stringify(cut), sender);
+    hold(proof);
+    return signDetached(registrationMessage(cut, proof.signature), signingKey);
+  }).immediate();
 }

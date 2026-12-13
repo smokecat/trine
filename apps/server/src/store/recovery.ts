@@ -35,6 +35,8 @@ WHEN OLD.dir='c2a' AND EXISTS(SELECT 1 FROM recovery_machines WHERE machine=OLD.
 BEGIN SELECT RAISE(IGNORE); END;
 PRAGMA user_version=7;`;
 
+const ticketHash = (ticket: string) => createHash('sha256').update(ticket).digest('hex');
+
 function requireState(value: unknown): asserts value {
   if (!value) throw Error('Recovery held');
 }
@@ -82,7 +84,7 @@ export class Recovery {
       const row = this.db.query<{ generation: number }, [string,string,string]>(`UPDATE recovery_machines
         SET ticket=?,generation=generation+1 WHERE machine=? AND pairing=? AND EXISTS (
           SELECT 1 FROM devices WHERE device_id=machine AND role='agent' AND sign_pub_key=signing AND revoked_at IS NULL
-        ) RETURNING generation`).get(ticket, machine, pairing);
+        ) RETURNING generation`).get(ticketHash(ticket), machine, pairing);
       requireState(row && Number.isSafeInteger(row.generation));
       return Object.freeze({ machine, pairing, ticket, generation: row.generation });
     }).immediate();
@@ -91,7 +93,7 @@ export class Recovery {
   private check({ machine, pairing, generation, ticket }: Lease) {
     requireState(this.db.query(`SELECT 1 FROM recovery_machines JOIN devices ON device_id=machine
       WHERE machine=? AND pairing=? AND generation=? AND ticket=? AND signing=sign_pub_key AND revoked_at IS NULL AND role='agent'`)
-      .get(machine, pairing, generation, ticket));
+      .get(machine, pairing, generation, ticketHash(ticket)));
   }
 
   next(lease: Lease) {

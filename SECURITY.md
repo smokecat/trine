@@ -324,7 +324,7 @@ Stage before requesting decisions,
 commit decisions with cursors, then confirm. Unknown coverage, a shared
 legacy sender, uncertain witness state or storage errors block progress.
 A matching manifest cannot establish history before pruning. The receiver
-has no dispatch authority. No production witness or sender history service
+has no dispatch authority. An optional single-writer sender journal retains signed ciphertext in an injected key-value store until a machine-signed registration arrives. It does not enable automatic retransmission. No production witness or sender history service
 is provided.
 
 Keep the database inside the private agent home. A separate history directory does not
