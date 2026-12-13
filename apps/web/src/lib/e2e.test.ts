@@ -552,6 +552,12 @@ describe('web lib · 机器快照落盘', () => {
       // 排序：b 后活跃，应排在 a 前
       const byActivity = Object.values(sessions).sort((x, y) => y.lastActivityAt - x.lastActivityAt);
       expect(byActivity[0]?.sessionId).toBe(b);
+      fresh.start();
+      await waitFor(() => fresh.machine('mbp')?.online === false && Object.keys(fresh.syncing).length === 0, '离线机器同步结束');
+      fresh.wake();
+      expect(fresh.syncing['mbp']).toBe('normal');
+      await waitFor(() => fresh.syncing['mbp'] === undefined, 'agent 离线时 relay 仍回应前台探测');
+      expect(fresh.connection.status).toBe('open');
       // 离线机器仍可进会话看历史
       expect(fresh.timeline('mbp', a).entries.length).toBeGreaterThan(0);
     } finally {

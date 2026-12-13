@@ -27,8 +27,9 @@ import {
 import type { AuthService } from '../auth/index.ts';
 import type { ServerConfig } from '../config.ts';
 import type { PushDispatcher } from '../push/index.ts';
+import { SocketWriter } from './writer.ts';
 import { NO_SENDER, ParkedQueue } from '../store/parked.ts';
-import { NO_RECIPIENT, type FrameDir, type ParkedRow, type Store } from '../store/index.ts';
+import { NO_RECIPIENT, type FrameDir, type ParkedRow, type StoredRelayFrame, type Store } from '../store/index.ts';
 import type {
   Conn,
   ConnectionRegistry,
@@ -87,6 +88,7 @@ export interface HubDeps<T extends Sendable = Sendable> {
   auth?: AuthService;
   push?: PushDispatcher;
   now?: () => number;
+  drainTimeoutMs?: number;
   log?: (line: string) => void;
 }
 
@@ -146,6 +148,7 @@ export class RelayHub<T extends Sendable = Sendable> {
   }
 
   handleFrame(conn: Conn<T>, frame: TransportFrame): HandleOutcome {
+    if (this.writers.get(conn.ws)?.closed) return { kind: 'ignored', reason: 'closed' };
     switch (frame.type) {
       case 'hello':
         // 握手在连接建立时已完成，重复的 hello 无意义但也无害
@@ -211,7 +214,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     // 互相撞号，交替发送时每次切换都被拒一次（issue #3）
     const senderDeviceId = dir === 'c2a' ? conn.deviceId : undefined;
 
-    const appended = store.appendRelayFrame({
+    const stored: StoredRelayFrame = {
       machineId: frame.machineId,
       sessionId: frame.sessionId,
       recipientDeviceId: frame.recipientDeviceId,
@@ -222,7 +225,22 @@ export class RelayHub<T extends Sendable = Sendable> {
       ciphertext: frame.ciphertext,
       pushHint: frame.pushHint ?? null,
       createdAt: now,
-    });
+    };
+
+    // 离线或背压时已知需要排队，密文、高水位与排队决定一并提交。
+    // 在线直发仍先持久化再写 socket，写失败才转排队。
+    const agent = dir === 'c2a' ? this.deps.registry.agent(frame.machineId) : null;
+    const sessionId = frame.sessionId;
+    const { appended, parked } =
+      dir === 'c2a' && sessionId !== undefined && (!agent || this.writer(agent.ws).paused)
+        ? store.db.transaction(() => {
+            const appended = store.appendRelayFrame(stored);
+            const parked = appended.ok && !appended.duplicate
+              ? this.parked.parkStored(frame.machineId, sessionId, frame.seq, now, conn.deviceId)
+              : undefined;
+            return { appended, parked };
+          })()
+        : { appended: store.appendRelayFrame(stored), parked: undefined };
 
     if (!appended.ok) {
       this.log(
@@ -261,7 +279,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     }
 
     if (dir === 'a2c') return this.routeToRecipient(frame, now);
-    return this.forwardToAgent(conn, frame, now);
+    return this.forwardToAgent(conn, frame, now, agent, parked);
   }
 
   /**
@@ -312,9 +330,11 @@ export class RelayHub<T extends Sendable = Sendable> {
     conn: Conn<T>,
     frame: Extract<TransportFrame, { type: 'relay' }>,
     now: number,
+    agent: Conn<T> | null,
+    parked: ParkedRow | null | undefined,
   ): HandleOutcome {
-    const agent = this.deps.registry.agent(frame.machineId);
-    if (agent && this.send(agent, encodeTransportFrame(frame))) {
+    // undefined 表示尚未尝试排队，null 表示配额拒收。
+    if (agent && parked === undefined && this.send(agent, encodeTransportFrame(frame))) {
       return { kind: 'relayed', dir: 'c2a', targets: 1 };
     }
 
@@ -325,15 +345,10 @@ export class RelayHub<T extends Sendable = Sendable> {
       return { kind: 'ignored', reason: 'agent_offline_machine_frame' };
     }
 
-    // 坐标含发送方：c2a 按发送方分子流后，两台 client 的排队帧可以同 seq
-    const result = this.parked.park(
-      frame.machineId,
-      frame.sessionId,
-      frame.seq,
-      now,
-      conn.deviceId,
-    );
-    if (!result.row) {
+    const row = parked === undefined
+      ? this.parked.parkStored(frame.machineId, frame.sessionId, frame.seq, now, conn.deviceId)
+      : parked;
+    if (!row) {
       this.log(
         `[park] 队列超限拒绝 machine=${frame.machineId} seq=${frame.seq}`,
       );
@@ -350,10 +365,11 @@ export class RelayHub<T extends Sendable = Sendable> {
         machineId: frame.machineId,
         sessionId: frame.sessionId,
         seq: frame.seq,
-        expiresAt: result.row.expiresAt,
+        expiresAt: row.expiresAt,
       }),
     );
     this.broadcastParkedCount(frame.machineId, now);
+    if (agent && parked) this.sendParked(agent, row, encodeTransportFrame(frame));
     return { kind: 'parked', seq: frame.seq };
   }
 
@@ -433,6 +449,7 @@ export class RelayHub<T extends Sendable = Sendable> {
       this.now(),
     );
 
+    if (connectionLost) return { kind: 'resent', count: sent };
     // 补发结束标记：必须在补发帧**之后**、任何后续帧之前发出。
     //
     // 连接是同一条，补发进行期间 agent 新产生的 live 帧也在往这里发，且
@@ -479,44 +496,52 @@ export class RelayHub<T extends Sendable = Sendable> {
   ): { sent: number; cursor: number; connectionLost: boolean } {
     let sent = 0;
     let cursor = frame.sinceSeq;
+    let lastSent = cursor;
+    const writer = this.writer(conn.ws);
+    const { machineId, sessionId } = frame;
+    const deviceId = conn.deviceId;
+    const store = this.deps.store;
     for (;;) {
+      if (dir === 'a2c' && writer.paused) {
+        const seqs = store.clientReplaySeqs(machineId, sessionId, deviceId, cursor);
+        if (!seqs.length) return { sent, cursor: lastSent, connectionLost: false };
+        const queued = writer.deferReplay(seqs, (seq) => {
+          const stored = store.getFrame(machineId, sessionId, 'a2c', seq, deviceId);
+          if (!stored) throw new Error('补发期间帧已被裁剪');
+          return encodeReplay(stored);
+        });
+        if (!queued) return { sent, cursor: lastSent, connectionLost: true };
+        sent += seqs.length;
+        lastSent = cursor = seqs[seqs.length - 1]!;
+        continue;
+      }
       const batch = this.deps.store.framesSince(
         frame.machineId,
         frame.sessionId,
         dir,
         cursor,
-        undefined,
+        dir === 'a2c' ? 32 : undefined,
         // undefined = 历史的 '' 子流（按发送方分子流之前落下的 c2a 行）；
         // framesSince 的 undefined 表示「不过滤」，这里要的是精确的那一条
         peer ?? NO_RECIPIENT,
       );
-      if (batch.length === 0) return { sent, cursor, connectionLost: false };
+      if (batch.length === 0) return { sent, cursor: lastSent, connectionLost: false };
 
       for (const stored of batch) {
-        const ok = this.send(
-          conn,
-          encodeTransportFrame({
-            type: 'relay',
-            machineId: stored.machineId,
-            ...(stored.sessionId !== undefined
-              ? { sessionId: stored.sessionId }
-              : {}),
-            ...(stored.recipientDeviceId !== undefined
-              ? { recipientDeviceId: stored.recipientDeviceId }
-              : {}),
-            seq: stored.seq,
-            nonce: stored.nonce,
-            ciphertext: stored.ciphertext,
-            // 补发不重复触发推送，但字段照原样带回（client 侧不依赖它）
-            ...(stored.pushHint
-              ? { pushHint: stored.pushHint as 'run_done' }
-              : {}),
-          }),
-        );
+        // pending 由 sendParked 负责，不能让同步副本绕过 drain 前的撤回或过期。
+        if (dir === 'c2a' && stored.sessionId !== undefined) {
+          const row = this.parked.get(stored.machineId, stored.sessionId, stored.seq, peer);
+          if (row && row.state !== 'delivered') {
+            cursor = stored.seq;
+            continue;
+          }
+        }
+        const ok = this.send(conn, encodeReplay(stored));
         // 连接断了，后面的发出去也是白发
-        if (!ok) return { sent, cursor, connectionLost: true };
+        if (!ok) return { sent, cursor: lastSent, connectionLost: true };
         sent++;
-        cursor = stored.seq;
+        lastSent = cursor = stored.seq;
+        if (dir === 'a2c' && writer.paused) break;
       }
     }
   }
@@ -848,8 +873,9 @@ export class RelayHub<T extends Sendable = Sendable> {
         }
         continue;
       }
-      const ok = this.send(
+      const ok = this.sendParked(
         conn,
+        row,
         encodeTransportFrame({
           type: 'relay',
           machineId: stored.machineId,
@@ -860,14 +886,12 @@ export class RelayHub<T extends Sendable = Sendable> {
           nonce: stored.nonce,
           ciphertext: stored.ciphertext,
         }),
+        () => delivered++,
       );
       // 发送失败即停，**有意为之**：连接刚断，后面的帧发出去也是白发。
       // 剩下的保持 pending，等 agent 下次上线再整批投递——排队帧的价值
       // 就在于「等得起」，这里不该为了跑完循环而把它们标成已投递。
       if (!ok) break;
-      // 终态防覆盖：只有仍是 pending 才会真的转 delivered
-      if (this.parked.markDelivered(row.machineId, row.sessionId, row.seq, now, row.senderId))
-        delivered++;
     }
     if (delivered > 0) this.broadcastParkedCount(machineId, now);
     return { delivered };
@@ -967,7 +991,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     const relayPurged = this.deps.store.sweepRelayFrames(
       now - this.deps.config.relayRetentionMs,
     );
-    // 结算记录多留一个 TTL 周期，够 client 重连后问明白「我那条怎么了」
+    // 结算后至少再留一个 TTL。撤回和过期记录还要等关联密文清掉。
     const settledPurged = this.parked.purgeSettled(
       now - this.deps.config.parkedTtlMs,
     );
@@ -1043,11 +1067,59 @@ export class RelayHub<T extends Sendable = Sendable> {
 
   /** 同上，但只要一个 socket——pair.* 要发给不在注册表里的 pairing 连接 */
   private sendTo(ws: T, payload: string): boolean {
-    try {
-      ws.send(payload);
-      return true;
-    } catch {
-      return false;
-    }
+    return this.writer(ws).send({ payload });
   }
+
+  private sendParked(conn: Conn<T>, row: ParkedRow, payload: string, immediate?: () => void): boolean {
+    const deferred = this.writer(conn.ws).paused;
+    const { machineId, sessionId, seq, senderId, expiresAt } = row;
+    return this.writer(conn.ws).send({
+      payload,
+      eligible: () => expiresAt > this.now() &&
+        this.parked.get(machineId, sessionId, seq, senderId)?.state === 'pending',
+      accepted: () => {
+        const now = this.now();
+        if (!this.parked.markDelivered(machineId, sessionId, seq, now, senderId)) return;
+        if (deferred) this.broadcastParkedCount(machineId, now);
+        else immediate?.();
+      },
+    });
+  }
+
+  private readonly writers = new WeakMap<T, SocketWriter>();
+
+  private writer(ws: T): SocketWriter {
+    let writer = this.writers.get(ws);
+    if (!writer) {
+      writer = new SocketWriter(ws, this.deps.drainTimeoutMs);
+      this.writers.set(ws, writer);
+    }
+    return writer;
+  }
+
+  onDrain(ws: T): void {
+    if (!this.deps.registry.get(ws) && !this.pairingConns().some((peer) => peer.ws === ws)) {
+      this.onClose(ws);
+      return;
+    }
+    this.writers.get(ws)?.drain();
+  }
+
+  onClose(ws: T): void {
+    this.writer(ws).stop();
+  }
+}
+
+function encodeReplay(stored: StoredRelayFrame): string {
+  return encodeTransportFrame({
+    type: 'relay',
+    machineId: stored.machineId,
+    ...(stored.sessionId !== undefined ? { sessionId: stored.sessionId } : {}),
+    ...(stored.recipientDeviceId !== undefined ? { recipientDeviceId: stored.recipientDeviceId } : {}),
+    seq: stored.seq,
+    nonce: stored.nonce,
+    ciphertext: stored.ciphertext,
+    // 补发不重复触发推送，但字段照原样带回（client 侧不依赖它）
+    ...(stored.pushHint ? { pushHint: stored.pushHint as 'run_done' } : {}),
+  });
 }

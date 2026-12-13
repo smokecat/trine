@@ -5,7 +5,7 @@ import { createInvitation } from '../../../server/src/auth/invitations.ts';
  *
  *   a. input.send → 假会话吐 assistant.done → client 解密收到
  *   b. 重启 agent（同 home）→ 再发帧不被拒，且对 **sid=X** 的 sync.request 带 sinceSeq>0
- *   c. 删掉 state.json 再重启 → 首帧被拒 → 自愈重发 → client 收到且 seq 单调
+ *   c. 仅出站计数落后再重启 → 首帧被拒 → 自愈重发 → client 收到且 seq 单调
  *   d. 断线重连 → client 收到 run.state 重放 + pending permission.request 重发
  *   e. 服务端 sweep 清空留存后继续发 → 不出现 seq_too_far_ahead
  *   f. 归档 → 永久删除 → list 不再出现、input.send 不复活（含重启后）（session-list-v2 ③）
@@ -17,7 +17,7 @@ import { createInvitation } from '../../../server/src/auth/invitations.ts';
  */
 import { afterEach, beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readFile, rm, stat } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sodiumReady } from '@trine/core/crypto';
@@ -29,7 +29,8 @@ import { FakeTranscripts } from '../testing/fake-transcripts.ts';
 import { MockClient } from '../testing/mock-client.ts';
 import type { AgentApp, AgentAppDeps } from './app.ts';
 import type { SpawnedProcess, SpawnFn } from './claude-cli.ts';
-import { agentPaths } from './config.ts';
+import { runSubcommand } from '../control/commands.ts';
+import { agentPaths, parseSubcommand } from './config.ts';
 import { AGENT_VERSION } from './machine-info.ts';
 import { FakeAppServer, fakeThread, rpcError } from '../engine/codex/fake-app-server.ts';
 import { FakeAcp, fakeSessionResponse } from '../engine/gemini/fake-acp.ts';
@@ -298,7 +299,60 @@ describe('agent 接线 · 端到端', () => {
     client.close();
   });
 
-  test('c. 删掉 state.json 再重启 → 首帧被拒 → 自愈重发 → client 收到且 seq 单调', async () => {
+  test('仅游标损坏时可离线核对偏好，过滤墓碑，保留原件和待发输入', async () => {
+    const client = await pairAndConnect();
+    const sessionId = await createSession(client);
+    await app.stop();
+    await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
+    send(client, { type: 'input.send', sessionId, clientMsgId: 'pending', text: 'queued' });
+    await waitFor(() => server.hub.parked.pendingCount('mbp') === 1, '输入排队');
+    const paths = agentPaths(home);
+    const broken = JSON.stringify({ ...await Bun.file(paths.state).json(), inCursors: null });
+    await writeFile(paths.state, broken);
+    const sub = parseSubcommand(['review-preferences', '--home', home], {})!;
+    const lines: string[] = [];
+    const review = () => runSubcommand(sub.command, sub.home, {
+      print: l => lines.push(l), ask: async () => null, interactive: false,
+    });
+    expect(await review()).toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toEqual([{ sessionId, engine: 'claude', model: 'test-model' }]);
+    await writeFile(paths.sessions, JSON.stringify({
+      v: 1, archived: {}, deleted: { [sessionId]: 1 }, pendingTitle: {},
+    }));
+    expect(await review()).toBe(0);
+    expect(JSON.parse(lines.at(-1)!)).toEqual([]);
+    await writeFile(paths.sessions, '{');
+    expect(await review()).toBe(1);
+    expect(await readFile(paths.sessions, 'utf8')).toBe('{');
+    await expect(createApp()).rejects.toThrow('损坏');
+    expect(await readFile(paths.state, 'utf8')).toBe(broken);
+    expect(server.hub.parked.pendingCount('mbp')).toBe(1);
+    client.close();
+  });
+
+  for (const reason of ['缺失', '损坏']) {
+    test(`已有身份 state.json ${reason}，两次重启均不接走待发输入`, async () => {
+      const client = await pairAndConnect();
+      const sessionId = await createSession(client);
+      await app.stop();
+      await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
+      send(client, { type: 'input.send', sessionId, clientMsgId: 'pending', text: 'queued' });
+      await waitFor(() => server.hub.parked.pendingCount('mbp') === 1, '输入排队');
+      const path = agentPaths(home).state;
+      if (reason === '缺失') await rm(path);
+      else await writeFile(path, '{"v":');
+      for (let i = 0; i < 2; i++) {
+        await expect(createApp()).rejects.toThrow(reason);
+        expect(server.registry.isAgentOnline('mbp')).toBe(false);
+        expect(server.hub.parked.pendingCount('mbp')).toBe(1);
+        if (reason === '缺失') expect(existsSync(path)).toBe(false);
+        else expect(await readFile(path, 'utf8')).toBe('{"v":');
+      }
+      client.close();
+    });
+  }
+
+  test('c. 仅出站计数落后再重启 → 首帧被拒 → 自愈重发 → client 收到且 seq 单调', async () => {
     const client = await pairAndConnect();
     const sid = await createSession(client);
     await chat(client, sid, 'first');
@@ -306,19 +360,17 @@ describe('agent 接线 · 端到端', () => {
     const machineBefore = Math.max(...seqsOf(client, undefined));
 
     await app.stop();
-    await rm(agentPaths(home).state, { force: true });
+    const path = agentPaths(home).state;
+    const snapshot = JSON.parse(await readFile(path, 'utf8'));
+    await writeFile(path, JSON.stringify({ ...snapshot, outSeq: {} }));
     app = await createApp();
     await app.start();
     await waitFor(() => app.node.online, '重启后接入');
 
-    // 会话参数也随 state.json 丢了：真实场景下 resolveSession 会走 listSessions
-    // 兜底查到它；本测试的假 listSessions 是空的，直接把参数塞回 state 等价
-    app.state.rememberSession(sid, { cwd: '/tmp', model: 'test-model', permissionMode: 'default' });
-
     // 机器级流：onOpen 的 machine.info 从 seq 1 发出 → 被拒 → 自愈重发
     await waitFor(() => Math.max(...seqsOf(client, undefined)) > machineBefore, 'machine.info 自愈送达');
 
-    // 会话级五帧从 1 重来，全部撞上留存里的老 seq（字节不同）→ reject → 自愈。
+    // 重启时会话先补一条 idle，之后是聊天五帧，序号从 1 重来，全部撞上留存里的老 seq（字节不同）→ reject → 自愈。
     // 这是比「留存被清空后撞单调校验」更常见的重启场景：留存 7 天，几乎总在
     const done = await chat(client, sid, 'healed');
     expect(done.seq).toBeGreaterThan(before);
@@ -335,6 +387,7 @@ describe('agent 接线 · 端到端', () => {
     // 会话级五帧都到齐（user.message / running / done / run.done / idle）
     const afterHeal = eventsOf(client).filter((e) => e.sessionId === sid && e.seq > before);
     expect(afterHeal.map((e) => e.type)).toEqual([
+      'run.state',
       'user.message',
       'run.state',
       'assistant.done',

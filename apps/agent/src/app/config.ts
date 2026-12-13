@@ -98,7 +98,7 @@ export function agentPaths(home: string): {
 }
 
 export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [--home DIR] [--name NAME] [--claude-bin PATH]
-      trine-agent <pair | devices [list] | devices revoke DEVICE | status> [--home DIR]
+      trine-agent <pair | devices [list] | devices revoke DEVICE | status | review-preferences> [--home DIR]
       trine-agent ext <list | add DIR | remove ID | reload [ID] | validate DIR | test ID OP [...]> [--home DIR]
       trine-agent restart [--now] [--note TEXT] [--continue PROMPT] [--session ID] [--home DIR]
       trine-agent restart cancel [--home DIR]
@@ -132,6 +132,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --continue PROMPT  重启后把这段话作为一条消息发进发起会话（让 Claude 接着核实）
     --session ID    发起会话（默认取会话里的 env TRINE_SESSION_ID）
   restart cancel  取消还没执行的重启
+  review-preferences  停机后只读核对配置备份，不恢复状态或连接服务端
   selfcheck       加载全部代码后退出（重启预检用）
 
 env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS
@@ -199,6 +200,7 @@ export function parseSubcommand(
   let command: Subcommand | undefined;
   if (name === 'pair' && rest.length === 0) command = { name: 'pair' };
   else if (name === 'status' && rest.length === 0) command = { name: 'status' };
+  else if (name === 'review-preferences' && rest.length === 0) command = { name: 'review-preferences' };
   else if (name === 'selfcheck' && rest.length === 0) command = { name: 'selfcheck' };
   else if (name === 'restart' && rest.length === 1 && rest[0] === 'cancel') {
     if (restartNow || Object.keys(restartFlags).length > 0) throw new ConfigError('restart cancel 不带其他开关');

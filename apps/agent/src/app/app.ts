@@ -421,7 +421,11 @@ export class AgentApp {
       ...(deps.fetchImpl === undefined ? {} : { fetchImpl: deps.fetchImpl }),
     });
 
-    state = await AgentState.load({ path: paths.state, machineId: node.machineId, log });
+    // 建连时 relay 会主动推送 pending，必须在 connect 之前核验状态。
+    const stateOptions = { path: paths.state, machineId: node.machineId, log };
+    state = node.identityCreated
+      ? await AgentState.initialize(stateOptions)
+      : await AgentState.load(stateOptions);
     // 快路径恢复：出站序列起点（+余量）、入站游标（原样）。都在任何帧收发之前
     emitter.restore(state.outSeqForRestore());
     node.cursors.restore(state.inCursorsForRestore());

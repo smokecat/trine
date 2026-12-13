@@ -87,6 +87,7 @@ export class AgentNode {
 
   private constructor(
     readonly identity: AgentIdentity,
+    readonly identityCreated: boolean,
     readonly recipients: RecipientBookStore,
     readonly pairing: PairingManager,
     readonly auth: AuthClient,
@@ -102,7 +103,7 @@ export class AgentNode {
    */
   static async create(options: AgentNodeOptions): Promise<AgentNode> {
     await sodiumReady();
-    const { identity } = await loadOrCreateIdentity({
+    const { identity, created } = await loadOrCreateIdentity({
       ...(options.identityPath !== undefined ? { path: options.identityPath } : {}),
       ...(options.name !== undefined ? { name: options.name } : {}),
       ...(options.machineId !== undefined ? { machineId: options.machineId } : {}),
@@ -130,7 +131,7 @@ export class AgentNode {
       ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
     });
 
-    return new AgentNode(identity, recipients, pairing, auth, options, log);
+    return new AgentNode(identity, created, recipients, pairing, auth, options, log);
   }
 
   get machineId(): string {

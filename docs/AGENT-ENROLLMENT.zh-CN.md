@@ -84,6 +84,11 @@ bun run dev:agent -- restart cancel --home ~/.trine
 带 `--continue` 的内容会作为一条新消息发进去，让 Claude 接着核实。会话子进程的环境里有 `TRINE_HOME` 与
 `TRINE_SESSION_ID`，命令据此找到 agent 和发起的会话。
 
+有续跑提示时，新版写 v2 标记，并在系统临时目录创建一次性空文件，文件名绑定随机值、标记内容和绝对路径。
+两次进程需使用同一用户和临时目录。凭据已消费或缺失、标记时间在未来或超过一小时均跳过续跑。
+旧版忽略 v2，新版也跳过旧版的续跑请求，首次跨版本重启请勿带 `--continue`。中断可能丢失续跑或留下空文件。
+不要从备份恢复重启标记和临时凭据，两者一起回滚仍可能重复执行。
+
 只有退出后会被拉起时才能重启：systemd 会设 `INVOCATION_ID`；其他服务管理器请设 `TRINE_SUPERVISED=1`。
 systemd 用户服务的示例见[部署指南](../apps/server/deploy/README.md#run-the-agent-as-a-service-and-restart-it-safely)，
 要点是 `Restart=on-failure`（退出码 75 会被拉起）与 `KillMode=control-group`。
@@ -152,7 +157,15 @@ sudo -u trine /usr/local/bin/bun run agent:invite revoke INVITATION_ID --db /var
 
 ## 升级与回退
 
-先备份，再升级 relay。schema v4 只增加邀请表，保留设备公钥、认证 token、密文与配对记录。
+升级前用 SQLite 的备份机制取得一致副本并独立记录切点。仅复制主库或 WAL 损坏时，即使完整性检查通过，
+也可能把已撤回输入读成待发。本版启动时自动升级至 schema v6，保留 v5 数据并增加保护撤回和过期记录的触发器。
+先停旧写入者，不要降低版本号，也不要让旧版离线清理原库。优先向前修复。
+
+恢复、克隆或来源不明时，先停所有相关服务与自动拉起，在备份之外给两端服务和管理终端设置
+`TRINE_RECOVERY_HOLD=1`。变量只要存在（含 `0`）就阻止 relay 启动、邀请操作和 agent CLI，
+仅保留 selfcheck 和 review-preferences。旧版和运行中的进程不受此开关保护。
+保留原件及伴随文件，独立核对发送记录、游标、撤回、续跑、原生轮次与实际操作结果。
+双边回滚无法仅靠文件自证，未决时保持隔离，禁止自动重试。确认状态连续或完成主动重置后才移除变量。
 旧 agent 若已经注册，可继续用原身份连接；尚未注册的旧 agent 必须升级才能输入邀请。
 `TRINE_OPEN_REGISTRATION` 保留配置兼容但已失效，设为 `1` 也不能开放注册；启动时会提示废弃。
 

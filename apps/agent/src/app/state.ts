@@ -9,15 +9,9 @@
  * - `sessions` ——每个会话的 {cwd, model, permissionMode}（重启后远端再发消息时
  *   能 resume，不必先 listSessions 慢查）。
  *
- * ## 这是快路径，不是正确性依赖
- *
- * 文件丢了 / 坏了 / machineId 对不上 → 一律当作空状态 + warn，**不阻止启动**：
- * - outSeq 起点错了会被服务端 relay.reject{expectedAfter} 纠正（outbox.ts 自愈）；
- * - inCursors 空了只是多补发一轮、重放防护回到进程起点（回退方向只多丢重放帧）；
- * - sessions 空了退化为 metaOf / listSessions 兜底。
- * 因此恢复时 outSeq 还会额外 +RESTART_GAP：只为省掉大概率会发生的那一次
- * reject 往返（进程崩溃时 debounce 里那 ≤300ms 的几帧没落盘），起点偏高在协议上
- * 只是子流跳号，无害。
+ * 仅新建身份时排他初始化。已有身份缺少可信状态时在建连前停止，原件留在原位。
+ * 出站 seq 可通过 reject 纠正，入站游标丢失则可能重放旧命令。
+ * 出站恢复增加 RESTART_GAP，减少崩溃时 debounce 未落盘导致的 reject。
  *
  * ## 写策略
  *
@@ -26,13 +20,14 @@
  * 里面有 cwd 绝对路径，泄露面在 0600 下可接受（方案明写）。
  */
 import { randomBytes } from 'node:crypto';
-import { chmod, mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
+import { currentSnapshot, readJsonFile, readMatchingPreferences, snapshot } from './preferences.ts';
 import { z } from 'zod';
 import { PermissionModeSchema } from '@trine/core';
 import type { SeqScope } from '../bridge/types.ts';
 
-/** 恢复出站 seq 时额外跳过的余量（见文件头「快路径」） */
+/** 恢复出站 seq 时额外跳过的余量 */
 export const RESTART_GAP = 100;
 /** 合并写的窗口 */
 export const STATE_WRITE_DEBOUNCE_MS = 300;
@@ -87,6 +82,18 @@ export const AgentStateFileSchema = z.object({
 });
 export type AgentStateFile = z.infer<typeof AgentStateFileSchema>;
 
+const ConfigSchema = AgentStateFileSchema.pick({ machineId: true, sessions: true, rewinds: true });
+
+/** 离线核对不能调用 load，它会重建备份。可读的配置优先于残留的旧摘要。 */
+export async function reviewPreferences(path: string, machineId: string) {
+  const raw = await readJsonFile(path);
+  const config = ConfigSchema.safeParse(raw);
+  if (config.success && !currentSnapshot(config.data, raw)) {
+    throw new Error('配置与备份摘要不匹配');
+  }
+  return readMatchingPreferences(path, machineId, raw);
+}
+
 /** 机器级 scope 在 outSeq 里的键（与 emitter.ts 的 MACHINE_SCOPE_KEY 一致） */
 const MACHINE_SCOPE_KEY = '';
 
@@ -103,56 +110,87 @@ export class AgentState {
   readonly #debounceMs: number;
   #data: AgentStateFile;
   #dirty = false;
+  #configDirty = false;
+  #queuedWrites = 0;
+  #snapshot: ReturnType<typeof snapshot>;
+  // 只在主文件发布后排入备份。新的已提交配置替代旧重试。
+  #published: ReturnType<typeof snapshot> | undefined;
+  #pendingBackup: string | undefined;
   #timer: ReturnType<typeof setTimeout> | undefined = undefined;
   /** 串行化写盘：上一次还没写完就不开始下一次，避免 tmp 文件互相覆盖 */
   #writing: Promise<void> = Promise.resolve();
 
-  private constructor(options: AgentStateOptions, data: AgentStateFile) {
+  private constructor(options: AgentStateOptions, data: AgentStateFile, backup = snapshot(data)) {
     this.#path = options.path;
     this.#log = options.log ?? (() => {});
     this.#debounceMs = options.debounceMs ?? STATE_WRITE_DEBOUNCE_MS;
     this.#data = data;
+    this.#snapshot = backup;
   }
 
-  /**
-   * 读盘装载。不存在 / 损坏 / machineId 不符 → 空状态 + warn（见文件头）。
-   * 损坏的文件不删：下一次 flush 会用好的内容覆盖它，中间留着供人查看。
-   */
+  /** 只供刚生成的新身份调用。先落盘再允许连接，不能覆盖残留状态。 */
+  static async initialize(options: AgentStateOptions): Promise<AgentState> {
+    const data = emptyState(options.machineId);
+    const state = new AgentState(options, data);
+    try {
+      await writeAtomic(options.path, JSON.stringify({ ...data, recovery: state.#snapshot.stamp }, null, 2), true);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      throw new Error(`[state] 新身份初始化 state.json 失败（${code}），请核对身份和目录，勿覆盖原件`);
+    }
+    state.#published = state.#snapshot;
+    state.#pendingBackup = state.#snapshot.payload;
+    await state.#writeBackup();
+    return state;
+  }
+
   static async load(options: AgentStateOptions): Promise<AgentState> {
-    const log = options.log ?? (() => {});
-    const empty = emptyState(options.machineId);
-    let raw: string;
+    function blocked(reason: string): never {
+      throw new Error(`[state] state.json ${reason}，已停止启动。请核对身份、文件和待发输入，勿删除或回拷旧快照`);
+    }
+
+    let raw: Buffer;
     try {
-      raw = await readFile(options.path, 'utf8');
+      raw = await readFile(options.path);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
-        log(`[state] 读取失败，按空状态启动：${(err as Error).message}`);
-      }
-      return new AgentState(options, empty);
+      const code = (err as NodeJS.ErrnoException).code;
+      return blocked(code === 'ENOENT' ? '缺失（已有身份）' : `读取失败（${code}）`);
     }
-    let parsed: AgentStateFile;
+    let value: unknown;
     try {
-      parsed = AgentStateFileSchema.parse(JSON.parse(raw));
-    } catch (err) {
-      log(
-        `[state] 状态文件损坏，按空状态启动（出站 seq 将由服务端 reject 纠正）：${
-          (err as Error).message
-        }`,
-      );
-      return new AgentState(options, empty);
+      value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
+    } catch {
+      return blocked('损坏');
     }
-    if (parsed.machineId !== options.machineId) {
-      log(
-        `[state] 状态文件属于另一台机器（${parsed.machineId} ≠ ${options.machineId}），忽略`,
-      );
-      return new AgentState(options, empty);
+    if (value && typeof value === 'object' && 'v' in value && value.v !== 1) {
+      return blocked('版本不支持');
     }
-    return new AgentState(options, parsed);
+    const parsed = AgentStateFileSchema.safeParse(value);
+    if (!parsed.success) return blocked('损坏');
+    if (parsed.data.machineId !== options.machineId) return blocked('身份不符');
+    // SeqCursors.restore 会静默跳过缺分隔符的键，留下不完整的重放防护。
+    if (Object.keys(parsed.data.inCursors).some(key => key.indexOf('\0') < 1)) {
+      return blocked('入站游标损坏');
+    }
+    const current = currentSnapshot(parsed.data, value);
+    const state = new AgentState(options, parsed.data, current);
+    if (current) {
+      state.#published = current;
+      const saved = await readFile(options.path + '.preferences').catch(() => undefined);
+      if (saved?.equals(Buffer.from(current.payload))) return state;
+      state.#pendingBackup = current.payload;
+      await state.#writeBackup();
+    } else {
+      // 旧版写回会丢失代次。以合法主文件重新建代，保留未知加法字段。
+      state.#enqueueWrite(value as object);
+      await state.#writing;
+    }
+    return state;
   }
 
   /** 是否有尚未落盘的改动（测试用） */
   get dirty(): boolean {
-    return this.#dirty;
+    return this.#dirty || this.#pendingBackup !== undefined;
   }
 
   // -------------------------------------------------------------------------
@@ -222,7 +260,7 @@ export class AgentState {
       return;
     }
     this.#data.sessions[sessionId] = { ...params };
-    this.#markDirty();
+    this.#markDirty(true);
   }
 
   /** 部分更新（setModel / setPermissionMode / setCwd 之后） */
@@ -241,7 +279,7 @@ export class AgentState {
     this.setPendingRewind(sessionId, undefined);
     if (!Object.hasOwn(this.#data.sessions, sessionId)) return;
     delete this.#data.sessions[sessionId];
-    this.#markDirty();
+    this.#markDirty(true);
   }
 
   // -------------------------------------------------------------------------
@@ -265,7 +303,7 @@ export class AgentState {
       if (current?.resumeAt === point.resumeAt && current.dropFrom === point.dropFrom) return;
       this.#data.rewinds = { ...this.#data.rewinds, [sessionId]: { ...point } };
     }
-    this.#markDirty();
+    this.#markDirty(true);
   }
 
   // -------------------------------------------------------------------------
@@ -279,10 +317,14 @@ export class AgentState {
       this.#timer = undefined;
     }
     if (this.#dirty) this.#enqueueWrite();
+    else if (this.#pendingBackup !== undefined) {
+      this.#writing = this.#writing.then(() => this.#writeBackup());
+    }
     await this.#writing;
   }
 
-  #markDirty(): void {
+  #markDirty(config = false): void {
+    this.#configDirty ||= config;
     this.#dirty = true;
     if (this.#timer !== undefined) return;
     this.#timer = setTimeout(() => {
@@ -293,17 +335,37 @@ export class AgentState {
     (this.#timer as { unref?: () => void }).unref?.();
   }
 
-  #enqueueWrite(): void {
-    // 先复位 dirty 再序列化：写盘期间新来的改动会重新置脏、触发下一轮
+  #enqueueWrite(source: object = this.#data): void {
     this.#dirty = false;
-    const payload = JSON.stringify(this.#data, null, 2);
-    this.#writing = this.#writing
-      .then(() => writeAtomic(this.#path, payload))
-      .catch((err: unknown) => {
-        // 写失败不致命（快路径），但要留痕；标回 dirty 让下一次改动再试
+    if (this.#configDirty) this.#snapshot = snapshot(this.#data);
+    this.#configDirty = false;
+    const backup = this.#snapshot;
+    const payload = JSON.stringify({ ...source, recovery: backup.stamp }, null, 2);
+    const ticket = ++this.#queuedWrites;
+    this.#writing = this.#writing.then(async () => {
+      try {
+        await writeAtomic(this.#path, payload);
+      } catch (err) {
         this.#log(`[state] 落盘失败：${(err as Error).message}`);
-        this.#dirty = true;
-      });
+        if (this.#queuedWrites === ticket) this.#dirty = true;
+        return;
+      }
+      if (this.#published !== backup) {
+        this.#published = backup;
+        this.#pendingBackup = backup.payload;
+      }
+      await this.#writeBackup();
+    });
+  }
+
+  async #writeBackup(): Promise<void> {
+    if (this.#pendingBackup === undefined) return;
+    try {
+      await writeAtomic(this.#path + '.preferences', this.#pendingBackup);
+      this.#pendingBackup = undefined;
+    } catch (err) {
+      this.#log(`[state] 配置备份失败（${(err as NodeJS.ErrnoException).code}），下次写入或 flush 重试`);
+    }
   }
 }
 
@@ -312,10 +374,21 @@ function emptyState(machineId: string): AgentStateFile {
 }
 
 /** tmp + rename + 0600，与 identity.ts 同一套手法 */
-async function writeAtomic(path: string, payload: string): Promise<void> {
+async function writeAtomic(path: string, payload: string, exclusive = false): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
   const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
-  await writeFile(tmp, payload, { mode: FILE_MODE });
-  await chmod(tmp, FILE_MODE);
-  await rename(tmp, path);
+  const file = await open(tmp, 'wx', FILE_MODE);
+  try {
+    try {
+      await file.writeFile(payload);
+      await file.chmod(FILE_MODE);
+    } finally {
+      await file.close();
+    }
+    // link 与 rename 都发布完整文件，前者在目标已存在时排他失败。
+    if (exclusive) await link(tmp, path);
+    else await rename(tmp, path);
+  } finally {
+    await unlink(tmp).catch(() => {});
+  }
 }

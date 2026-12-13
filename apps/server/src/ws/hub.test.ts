@@ -1,9 +1,11 @@
+import { Inbound } from '../../../web/src/lib/envelope.ts';
+import { sealA2c } from '../../../web/src/lib/test-utils.ts';
 import { beforeAll, beforeEach, describe, expect, test } from 'bun:test';
 import {
   encodeTransportFrame,
   type TransportFrame,
 } from '@trine/core/protocol';
-import { generateSignKeyPair, sodiumReady } from '@trine/core/crypto';
+import { generateKeyPair, generateSignKeyPair, sodiumReady } from '@trine/core/crypto';
 import { AuthService } from '../auth/index.ts';
 import { loadConfig, type ServerConfig } from '../config.ts';
 import { PushDispatcher, type PushEvent } from '../push/index.ts';
@@ -27,7 +29,19 @@ class FakeSocket implements Sendable {
   closed: { code?: number; reason?: string } | null = null;
   broken = false;
 
-  send(data: string): void {
+  attempts: string[] = [];
+  fault?: { type: string; result: number | 'throw' };
+
+  send(data: string): number | void {
+    const type = JSON.parse(data).type;
+    this.attempts.push(type);
+    if (this.fault && this.fault.type === type) {
+      const { result } = this.fault;
+      this.fault = undefined;
+      if (result === 'throw') throw new Error('write failed');
+      if (result !== 0) this.sent.push(JSON.parse(data));
+      return result;
+    }
     if (this.broken) throw new Error('socket broken');
     this.sent.push(JSON.parse(data) as TransportFrame);
   }
@@ -124,8 +138,7 @@ function connectPairing(
   return conn;
 }
 
-function connectAgent(machineId = 'mbp'): Conn<FakeSocket> {
-  const ws = new FakeSocket();
+function connectAgent(machineId = 'mbp', ws = new FakeSocket()): Conn<FakeSocket> {
   const conn: Conn<FakeSocket> = {
     ws,
     deviceId: machineId,
@@ -1966,4 +1979,308 @@ describe('c2a 按发送方分子流（issue #3）', () => {
     expect(agent.ws.ofType('relay').map((f) => f.ciphertext)).toEqual(['LEGACY']);
     expect(hub.parked.get('mbp', 's1', 7)!.state).toBe('delivered');
   });
+});
+
+const sync = (sinceSeq = 0) => encodeTransportFrame({
+  type: 'sync.request', machineId: 'mbp', sessionId: 's1', sinceSeq,
+});
+
+test('补发首帧写 0 后不再尝试后续帧、done 或 live', () => {
+  const agent = connectAgent();
+  for (const seq of [1, 2]) hub.handleRaw(agent, a2cRelay({ seq }));
+  const client = connectClient();
+  client.ws.attempts.length = 0;
+  client.ws.fault = { type: 'relay', result: 0 };
+  hub.handleRaw(client, sync());
+  hub.handleRaw(agent, a2cRelay({ seq: 3 }));
+  expect(client.ws.attempts).toEqual(['relay']);
+  expect(client.ws.closed).toBeTruthy();
+});
+
+for (const result of [1, -1, 0, 'throw'] as const) {
+  const failed = result === 0 || result === 'throw';
+  for (const path of ['live', 'parked', 'sync'] as const) {
+    test(`c2a ${path} 首写 ${result}，同 seq 不同发送方`, () => {
+      const clients = [connectClient(), connectClient('tablet')];
+      const ws = new FakeSocket();
+      ws.fault = { type: 'relay', result };
+      const agent = path === 'live' ? connectAgent('mbp', ws) : undefined;
+      if (path === 'sync') connectAgent();
+      for (const client of clients) hub.handleRaw(client, relay({ nonce: client.deviceId }));
+      if (!agent) {
+        const next = connectAgent('mbp', ws);
+        if (path === 'sync') hub.handleRaw(next, sync());
+      }
+      expect(ws.ofType('relay')).toHaveLength(failed ? 0 : result === -1 ? 1 : 2);
+      if (path !== 'sync') {
+        expect(hub.parked.pendingCount('mbp', clock)).toBe(failed ? 2 : result === -1 ? 1 : 0);
+      }
+      if (failed || result === -1) expect(ws.attempts).toEqual(['relay']);
+      hub.onDrain(ws);
+      hub.onDrain(ws);
+      expect(!!ws.closed).toBe(failed);
+      expect(ws.ofType('relay').map(f => f.nonce).sort()).toEqual(failed ? [] : ['phone', 'tablet']);
+      expect(ws.ofType('sync.done')).toHaveLength(path === 'sync' && !failed ? 1 : 0);
+      if (path !== 'sync') expect(hub.parked.pendingCount('mbp', clock)).toBe(failed ? 2 : 0);
+    });
+  }
+
+  for (const path of ['live', 'sync', 'done'] as const) {
+    test(`a2c ${path} 首写 ${result}，Web 按实际游标重连`, () => {
+      const sender = generateKeyPair();
+      const receiver = generateKeyPair();
+      const applied: number[] = [];
+      let cursor = 0;
+      const inbound = new Inbound({
+        boxSecretKey: receiver.secretKey,
+        agentKeyFor: () => sender.publicKey,
+        cursor: { get: () => cursor, set: (_, __, seq) => { cursor = seq; } },
+        apply: (_, event) => { applied.push(event.seq); },
+      });
+      const read = (ws: FakeSocket) => {
+        for (const f of ws.sent) {
+          if (f.type === 'relay') inbound.onRelay(f);
+          if (f.type === 'sync.done') inbound.onSyncDone(f);
+        }
+      };
+      const agent = connectAgent();
+      const fast = connectClient();
+      const publish = (seq: number) => hub.handleFrame(agent, sealA2c(
+        { type: 'run.state', state: 'running', sessionId: 's1' }, seq,
+        { agentSecretKey: sender.secretKey, clientPublicKey: receiver.publicKey }, 'mbp', 'phone',
+      ));
+      if (path !== 'live') { publish(1); publish(2); }
+      const client = connectClient();
+      const ws = client.ws;
+      ws.fault = { type: path === 'done' ? 'sync.done' : 'relay', result };
+      if (path === 'live') { publish(1); publish(2); }
+      else {
+        inbound.beginSync('mbp', 's1', 'normal');
+        hub.handleRaw(client, sync());
+      }
+      publish(3);
+      expect(fast.ws.ofType('relay').map(f => f.seq)).toEqual([1, 2, 3]);
+      if (result === -1) expect(ws.ofType('relay')).toHaveLength(path === 'done' ? 2 : 1);
+      hub.onDrain(ws);
+      hub.onDrain(ws);
+      expect(!!ws.closed).toBe(failed);
+      if (!failed && path !== 'live') {
+        expect(ws.sent.filter(f => ['relay', 'sync.done'].includes(f.type)).map(f => f.type))
+          .toEqual(['relay', 'relay', 'sync.done', 'relay']);
+      }
+      read(ws);
+      expect(cursor).toBe(failed ? 0 : 3);
+      inbound.onConnectionReset();
+      const fresh = connectClient();
+      inbound.beginSync('mbp', 's1', 'normal');
+      hub.handleRaw(fresh, sync(cursor));
+      read(fresh.ws);
+      expect(applied).toEqual([1, 2, 3]);
+    });
+  }
+}
+
+test('背压期间撤回与过期不能被 drain 或补发绕过', () => {
+  const client = connectClient();
+  const agent = connectAgent();
+  agent.ws.fault = { type: 'relay', result: -1 };
+  for (const seq of [1, 2, 3]) hub.handleRaw(client, relay({ seq }));
+  hub.handleRaw(agent, sync(1));
+  hub.handleFrame(client, { type: 'park.recall', machineId: 'mbp', sessionId: 's1', seq: 2 });
+  clock += config.parkedTtlMs;
+  hub.onDrain(agent.ws);
+  hub.handleRaw(agent, sync(1));
+  expect(agent.ws.ofType('relay').map(f => f.seq)).toEqual([1]);
+});
+
+test('旧连接 drain 不能再投递，新连接接手 pending，机器帧不落队列', () => {
+  const client = connectClient();
+  const old = connectAgent();
+  old.ws.fault = { type: 'relay', result: -1 };
+  hub.handleRaw(client, relay());
+  hub.handleRaw(client, relay({ seq: 2 }));
+  hub.handleRaw(client, relay({ sessionId: undefined }));
+  const fresh = connectAgent();
+  hub.onDrain(old.ws);
+  expect(old.ws.ofType('relay')).toHaveLength(1);
+  expect(fresh.ws.ofType('relay').map(f => f.seq)).toEqual([2]);
+});
+
+test('超时关闭，迟到 drain 无效', async () => {
+  hub = new RelayHub({ registry, store, config, drainTimeoutMs: 5 });
+  const agent = connectAgent();
+  const client = connectClient();
+  client.ws.fault = { type: 'relay', result: -1 };
+  for (const seq of [1, 2]) hub.handleRaw(agent, a2cRelay({ seq }));
+  await Bun.sleep(30);
+  hub.onDrain(client.ws);
+  expect(client.ws.closed).toBeTruthy();
+  expect(client.ws.ofType('relay')).toHaveLength(1);
+});
+
+test('连续背压分次恢复，drain 写失败保留剩余 pending', () => {
+  const client = connectClient();
+  for (const seq of [1, 2, 3]) hub.handleRaw(client, relay({ seq }));
+  const ws = new FakeSocket();
+  ws.fault = { type: 'relay', result: -1 };
+  connectAgent('mbp', ws);
+  ws.fault = { type: 'relay', result: -1 };
+  hub.onDrain(ws);
+  expect(ws.ofType('relay').map(f => f.seq)).toEqual([1, 2]);
+  ws.fault = { type: 'relay', result: 0 };
+  hub.onDrain(ws);
+  expect(ws.closed).toBeTruthy();
+  expect(hub.parked.pending('mbp', clock).map(row => row.seq)).toEqual([3]);
+});
+
+test('背压积压超过字节上限时关闭并丢弃本地队列', () => {
+  const client = connectClient();
+  const agent = connectAgent();
+  client.ws.fault = { type: 'relay', result: -1 };
+  hub.handleRaw(agent, a2cRelay());
+  const ciphertext = 'x'.repeat(1024 * 1024);
+  for (let seq = 2; seq <= 9; seq++) hub.handleRaw(agent, a2cRelay({ seq, ciphertext }));
+  expect(client.ws.closed).toBeTruthy();
+  hub.onDrain(client.ws);
+  expect(client.ws.ofType('relay')).toHaveLength(1);
+});
+
+test('大批 a2c 补发遇背压只排序号，跨 drain 不越过 done，不重复发送后来的 live', () => {
+  const agent = connectAgent();
+  const ciphertext = 'x'.repeat(512 * 1024);
+  for (let seq = 1; seq <= 48; seq++) hub.handleRaw(agent, a2cRelay({ seq, ciphertext }));
+  const client = connectClient();
+  const ws = client.ws;
+  ws.fault = { type: 'relay', result: -1 };
+  hub.handleRaw(client, sync());
+  expect(ws.closed).toBeNull();
+  hub.handleRaw(agent, a2cRelay({ seq: 49 }));
+  ws.fault = { type: 'relay', result: -1 };
+  hub.onDrain(ws);
+  expect(ws.ofType('relay').map(f => f.seq)).toEqual([1, 2]);
+  expect(ws.ofType('sync.done')).toHaveLength(0);
+  hub.onDrain(ws);
+  expect(ws.sent.flatMap(f => f.type === 'relay' ? [f.seq] : f.type === 'sync.done' ? [-f.upTo] : []))
+    .toEqual([...Array.from({ length: 48 }, (_, i) => i + 1), -48, 49]);
+});
+
+test('等待 drain 时补发帧已被裁剪，关闭且不发 done', () => {
+  const agent = connectAgent();
+  for (const seq of [1, 4, 7]) hub.handleRaw(agent, a2cRelay({ seq }));
+  const client = connectClient();
+  client.ws.fault = { type: 'relay', result: -1 };
+  hub.handleRaw(client, sync());
+  store.trimStream('mbp', 's1', 'a2c', 1, 'phone');
+  hub.onDrain(client.ws);
+  expect(client.ws.closed).toBeTruthy();
+  expect(client.ws.ofType('sync.done')).toHaveLength(0);
+});
+
+test('机器级补发跨多个序号批次，按已认证收件人隔离，保留跳号', () => {
+  const count = 2100;
+  for (let seq = 1; seq <= count; seq++) {
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: undefined, dir: 'a2c', createdAt: clock,
+      recipientDeviceId: seq % 2 ? 'phone' : 'tablet', seq, nonce: 'n', ciphertext: 'c', pushHint: null,
+    });
+  }
+  const client = connectClient();
+  client.ws.fault = { type: 'relay', result: -1 };
+  hub.handleFrame(client, { type: 'sync.request', machineId: 'mbp', sinceSeq: 0 });
+  hub.onDrain(client.ws);
+  expect(client.ws.ofType('relay').map(f => f.seq)).toEqual(Array.from({ length: count / 2 }, (_, i) => 2 * i + 1));
+  expect(client.ws.ofType('sync.done')).toEqual([{ type: 'sync.done', machineId: 'mbp', upTo: count - 1 }]);
+});
+
+describe('重连补发的排队终态', () => {
+  const replay = (agent: Conn<FakeSocket>, senderDeviceId = 'phone') => {
+    agent.ws.clear();
+    hub.handleFrame(agent, {
+      type: 'sync.request', machineId: 'mbp', sessionId: 's1', sinceSeq: 1, senderDeviceId,
+    });
+    return agent.ws.ofType('relay').map(f => f.ciphertext);
+  };
+
+  for (const state of ['recalled', 'expired'] as const) {
+    test(`${state} 在结算清理后仍不能补发，其他发送方的同号帧照常补发`, () => {
+      const phone = connectClient();
+      const tablet = connectClient('tablet');
+      hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'blocked' }));
+      if (state === 'recalled') {
+        hub.handleFrame(phone, { type: 'park.recall', machineId: 'mbp', sessionId: 's1', seq: 2 });
+      } else {
+        clock += config.parkedTtlMs;
+        hub.sweep();
+      }
+      expect(hub.parked.get('mbp', 's1', 2, 'phone')?.state).toBe(state);
+      hub.handleRaw(tablet, relay({ seq: 2, ciphertext: 'allowed' }));
+      const first = connectAgent();
+      expect(first.ws.ofType('relay').map(f => f.ciphertext)).toEqual(['allowed']);
+      clock += config.parkedTtlMs + 1;
+      hub.sweep();
+      const fresh = connectAgent();
+      expect(replay(fresh)).toEqual([]);
+      expect(replay(fresh, 'tablet')).toEqual(['allowed']);
+      clock += config.relayRetentionMs;
+      hub.sweep();
+      expect(hub.parked.get('mbp', 's1', 2, 'phone')).toBeNull();
+    });
+  }
+
+  test('共享流的撤回记录跟随对应密文，反向帧不阻止清理', () => {
+    store.appendRelayFrame({
+      machineId: 'mbp', sessionId: 's1', recipientDeviceId: undefined, seq: 2,
+      dir: 'c2a', nonce: 'N', ciphertext: 'legacy', pushHint: null, createdAt: clock,
+    });
+    hub.parked.park('mbp', 's1', 2, clock);
+    hub.parked.recall('mbp', 's1', 2, clock);
+    const agent = connectAgent();
+    hub.handleRaw(agent, a2cRelay({ seq: 2 }));
+    hub.parked.park('mbp', 's1', 2, clock, 'phone');
+    hub.parked.expire('mbp', 's1', 2, clock, 'phone');
+    clock += config.parkedTtlMs + 1;
+    hub.sweep();
+    expect(hub.parked.get('mbp', 's1', 2, 'phone')).toBeNull();
+    expect(replay(agent)).toEqual([]);
+    expect(store.getFrame('mbp', 's1', 'a2c', 2, 'phone')).not.toBeNull();
+  });
+
+  test('离线排队写入中断时，密文和高水位一起回滚', () => {
+    const client = connectClient();
+    store.db.exec(`CREATE TRIGGER interrupt_park BEFORE INSERT ON parked_frames
+      BEGIN SELECT RAISE(ABORT, 'interrupted'); END`);
+    expect(() => hub.handleRaw(client, relay({ seq: 2 }))).toThrow('interrupted');
+    expect(store.getFrame('mbp', 's1', 'c2a', 2, 'phone')).toBeNull();
+    expect(store.maxSeq('mbp', 's1', 'c2a', 'phone')).toBe(0);
+    expect(client.ws.ofType('input.parked')).toHaveLength(0);
+    store.db.exec('DROP TRIGGER interrupt_park');
+    expect(hub.handleRaw(client, relay({ seq: 2 })).kind).toBe('parked');
+  });
+
+  for (const path of ['offline', 'paused', 'failed'] as const) {
+    test(`配额拒收后不能补发，保留高水位和其他设备的帧（${path}）`, () => {
+      const phone = connectClient();
+      const tablet = connectClient('tablet');
+      if (path !== 'offline') {
+        const agent = connectAgent();
+        agent.ws.fault = { type: 'relay', result: path === 'paused' ? -1 : 0 };
+        if (path === 'paused') hub.handleRaw(phone, relay({ seq: 1 }));
+      }
+      // 模拟已有其他设备占满配额，写失败时同样要走拒收路径。
+      for (let seq = 2; seq < config.parkedMaxPerMachine + 2; seq++) {
+        if (path === 'failed') hub.parked.park('mbp', 's2', seq, clock, 'tablet');
+        else hub.handleRaw(tablet, relay({ seq, ciphertext: 'other' }));
+      }
+      expect(hub.handleRaw(phone, relay({ seq: 2, ciphertext: 'rejected' }))).toEqual({
+        kind: 'rejected', reason: 'parked_quota_exceeded',
+      });
+      expect(phone.ws.ofType('relay.reject').at(-1)?.reason).toBe('parked_quota_exceeded');
+      const fresh = connectAgent();
+      expect(replay(fresh)).toEqual([]);
+      expect(store.maxSeq('mbp', 's1', 'c2a', 'phone')).toBe(2);
+      if (path !== 'failed') expect(replay(fresh, 'tablet')).toHaveLength(config.parkedMaxPerMachine);
+      expect(hub.handleRaw(phone, relay({ seq: 3, ciphertext: 'retry' })).kind).toBe('relayed');
+      expect(replay(fresh)).toEqual(['retry']);
+    });
+  }
 });

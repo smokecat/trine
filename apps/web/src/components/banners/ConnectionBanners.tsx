@@ -41,7 +41,7 @@ export function ReconnectBar(): React.JSX.Element | null {
   const paired = useTrine((s) => s.paired);
   const queued = useTrine((s) => s.queuedCount);
   const client = useClient();
-  const counting = connection.status === 'backoff';
+  const counting = connection.status === 'backoff' && connection.nextRetryAt !== null;
   const now = useTicker(counting);
 
   const banner = connectionBanner(connection, paired, now);
@@ -60,7 +60,7 @@ export function ReconnectBar(): React.JSX.Element | null {
           </Button>
         }
       >
-        {reconnectText(banner.attempt, banner.secondsLeft)}
+        {counting ? reconnectText(banner.attempt, banner.secondsLeft) : '同步连续失败，已暂停自动重连'}
         {queueSuffix}
       </Bar>
     );

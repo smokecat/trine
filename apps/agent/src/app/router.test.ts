@@ -214,6 +214,7 @@ let dir: string;
 
 beforeEach(async () => {
   dir = await mkdtemp(join(tmpdir(), 'trine-router-'));
+  await AgentState.initialize({ path: join(dir, 'state.json'), machineId: 'mbp' });
 });
 afterEach(async () => {
   await rm(dir, { recursive: true, force: true });

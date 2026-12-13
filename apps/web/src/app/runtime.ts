@@ -73,6 +73,7 @@ export async function boot(): Promise<void> {
         });
       },
       onClient: (client) => {
+        client.setHidden(document.hidden);
         runtimeState.setState({ client });
         return bindClient(store, client);
       },
@@ -94,7 +95,7 @@ export async function boot(): Promise<void> {
     elector.start();
 
     document.addEventListener('visibilitychange', () => {
-      if (document.visibilityState === 'visible') runtimeState.getState().client?.wake();
+      runtimeState.getState().client?.setHidden(document.hidden);
     });
     // beforeunload 在移动端后台被杀时不触发，pagehide 更可靠；两个都挂，flush 幂等
     const flush = (): void => runtimeState.getState().client?.flushSaves();

@@ -163,7 +163,7 @@ export class RequestTimeoutError extends Error {
   constructor(
     readonly requestType: string,
     readonly timeoutMs: number,
-    message = `请求 ${requestType} 超时（${timeoutMs}ms）`,
+    message = `请求 ${requestType} 超时（${timeoutMs}ms），请先核对结果再重试`,
   ) {
     super(message);
     this.name = 'RequestTimeoutError';
@@ -204,7 +204,7 @@ export type RewindResult = Extract<AgentToClientEvent, { type: 'session.rewind.r
 const REWIND_TIMEOUT_MS = 45_000;
 
 /** 会话元数据命令等不到应答时的说法：旧 agent 会静默丢弃未知帧（协议 §2 互操作） */
-export const MUTATE_TIMEOUT_HINT = '未收到 agent 应答：agent 版本过旧或离线';
+export const MUTATE_TIMEOUT_HINT = '未收到 agent 应答，可能是 agent 版本过旧或离线，请先核对结果再重试';
 
 /**
  * `claude update` 的客户端等待上限：agent 侧 5 分钟超时 kill，再加上前后两次
@@ -269,6 +269,10 @@ interface PendingRequest {
 }
 
 const MACHINE_SCOPE = '';
+const PROBE_INTERVAL_MS = 60_000;
+const SYNC_STALL_MS = 25_000;
+// 同流 live 与补发在旧协议里不可区分。即使持续有新帧，也不能无限等 done。
+const SYNC_HEAD_LIMIT_MS = 5 * 60_000;
 const DAY_MS = 24 * 60 * 60 * 1000;
 /**
  * 本地「已删会话」记忆的保留期，与 agent 墓碑 TTL 一致（8 天 = 服务端 park 24h +
@@ -321,6 +325,12 @@ export class TrineClient {
   #blobConfig: Promise<BlobConfig> | null = null;
   readonly #listeners = new Map<keyof ClientEvents, Set<Listener>>();
   readonly #machineWaiters: { resolve: (machineId: string) => void }[] = [];
+  // 断线时只丢暂存，保留请求参数。期间新增本地消息不应把回填变成增量。
+  readonly #unfinished = new Map<string, { machineId: string; scope: string; sinceSeq: number; mode: SyncMode }>();
+  readonly #restartSync = new Set<string>();
+  #hidden = false;
+  #syncTimer: unknown = null;
+  #headDeadline = 0;
   #connection: Connection | null = null;
   #syncing: Record<string, SyncMode> = {};
   #lastQueued = 0;
@@ -377,6 +387,7 @@ export class TrineClient {
         },
       },
       apply: (machineId, event) => this.#apply(machineId, event),
+      onSyncProgress: (progress) => this.#armSyncTimer(progress === 'frame'),
       onDropped: (info) => this.#emit('notice', { kind: 'dropped', info }),
       onCursorRegression: (machineId, scope) => this.#emit('notice', { kind: 'cursor_regression', machineId, scope }),
       log: this.#log,
@@ -510,6 +521,8 @@ export class TrineClient {
   #disconnect(): void {
     this.#connection?.stop();
     this.#connection = null;
+    this.#unfinished.clear();
+    this.#resetSyncing();
     for (const item of this.#outbox.dropQueue()) {
       if (item.event.type === 'input.send' && item.event.sessionId !== undefined) {
         this.#updateTimeline(item.machineId, item.event.sessionId, (tl) =>
@@ -527,9 +540,48 @@ export class TrineClient {
     this.#recallTimers.clear();
   }
 
-  /** 页面回前台 */
+  setHidden(hidden: boolean): void {
+    if (this.#hidden === hidden) return;
+    this.#hidden = hidden;
+    if (hidden) this.#clearSyncTimer();
+    else if (this.connection.status !== 'backoff' || this.connection.nextRetryAt !== null) this.wake();
+  }
+
   wake(): void {
     this.#connection?.wake();
+    this.#probe();
+  }
+
+  /** 用现有机器流的增量同步验证双向链路。离线 agent 也有 relay 的 done。 */
+  #probe(): void {
+    if (this.#hidden || !this.#connection?.isOpen) return;
+    if (this.#inbound.syncingCount > 0) {
+      if (this.#syncTimer === null) this.#armSyncTimer();
+      return;
+    }
+    const machineId = Object.keys(this.#peer?.machines ?? {})[0];
+    if (machineId === undefined) return;
+    this.#requestSync(machineId, MACHINE_SCOPE, this.#machinePeer(machineId)?.inCursors[MACHINE_SCOPE] ?? 0, 'normal');
+  }
+
+  #clearSyncTimer(): void {
+    if (this.#syncTimer !== null) this.deps.clock.clearTimeout(this.#syncTimer);
+    this.#syncTimer = null;
+  }
+
+  #armSyncTimer(continuing = false): void {
+    this.#clearSyncTimer();
+    const waiting = this.#inbound.syncingCount > 0;
+    if (!continuing) this.#connection?.setSyncPending(waiting);
+    if (this.#hidden || !this.#connection?.isOpen) return;
+    const now = this.deps.clock.now();
+    if (!continuing) this.#headDeadline = now + SYNC_HEAD_LIMIT_MS;
+    const remaining = Math.max(0, this.#headDeadline - now);
+    this.#syncTimer = this.deps.clock.setTimeout(() => {
+      this.#syncTimer = null;
+      if (waiting) this.#connection?.syncFailed();
+      else this.#probe();
+    }, waiting ? Math.min(remaining, SYNC_STALL_MS) : PROBE_INTERVAL_MS);
   }
 
   #connect(): void {
@@ -572,11 +624,17 @@ export class TrineClient {
   #onOpen(): void {
     this.#resetSyncing();
     for (const machineId of Object.keys(this.#peer?.machines ?? {})) this.#syncMachine(machineId);
+    // 未完成的流可能已不在活跃窗口内。
+    for (const { machineId, scope, sinceSeq, mode } of this.#unfinished.values()) {
+      if (!this.#inbound.isSyncing(machineId, scope)) this.#requestSync(machineId, scope, sinceSeq, mode);
+    }
     this.#outbox.flush();
     this.#emitQueue();
   }
 
   #resetSyncing(): void {
+    this.#clearSyncTimer();
+    this.#restartSync.clear();
     this.#inbound.onConnectionReset();
     if (Object.keys(this.#syncing).length > 0) {
       this.#syncing = {};
@@ -624,15 +682,22 @@ export class TrineClient {
 
   #requestSync(machineId: string, scope: string, sinceSeq: number, mode: SyncMode): void {
     if (!this.#connection?.isOpen) return;
+    const key = this.#syncKey(machineId, scope);
+    if (this.#inbound.isSyncing(machineId, scope)) return;
+    const previous = this.#unfinished.get(key);
+    if (previous) ({ sinceSeq, mode } = previous);
+    else this.#unfinished.set(key, { machineId, scope, sinceSeq, mode });
     this.#inbound.beginSync(machineId, scope, mode);
-    this.#syncing[this.#syncKey(machineId, scope)] = mode;
+    if (this.#inbound.syncingCount === 1) this.#armSyncTimer();
+    this.#syncing[key] = mode;
     this.#emitSync();
-    this.#connection.send({
+    const sent = this.#connection.send({
       type: 'sync.request',
       machineId,
       ...(scope === MACHINE_SCOPE ? {} : { sessionId: scope }),
       sinceSeq,
     });
+    if (!sent) this.#connection.syncFailed();
   }
 
   // -------------------------------------------------------------------------
@@ -648,8 +713,16 @@ export class TrineClient {
         this.#outbox.onReject(frame);
         return;
       case 'sync.done': {
+        const scope = frame.sessionId ?? MACHINE_SCOPE;
+        const key = this.#syncKey(frame.machineId, scope);
+        if (this.#restartSync.delete(key)) {
+          // 重置游标时上一轮仍在途。等旧 done 划清边界，旧暂存不能推进新游标。
+          this.#inbound.discardSync(frame.machineId, scope);
+          this.#requestSync(frame.machineId, scope, 0, 'normal');
+          return;
+        }
+        this.#unfinished.delete(key);
         this.#inbound.onSyncDone(frame);
-        const key = this.#syncKey(frame.machineId, frame.sessionId ?? MACHINE_SCOPE);
         if (key in this.#syncing) {
           delete this.#syncing[key];
           this.#emitSync();
@@ -1265,9 +1338,13 @@ export class TrineClient {
     const reqId = body.reqId ?? this.#uuid();
     if (this.#pending.has(reqId)) return Promise.reject(new Error('请求 ID 正在使用'));
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs;
+    const connection = this.#connection;
     return new Promise<AgentToClientEvent>((resolve, reject) => {
       const timer = this.deps.clock.setTimeout(() => {
         this.#pending.delete(reqId);
+        const queued = this.#outbox.cancelQueued(machineId, (e) => 'reqId' in e && e.reqId === reqId);
+        if (queued) this.#emitQueue();
+        else if (connection === this.#connection) this.#probe();
         reject(new RequestTimeoutError((body as { type: string }).type, timeoutMs));
       }, timeoutMs);
       this.#pending.set(reqId, { machineId, resolve, reject, timer });
@@ -1480,6 +1557,9 @@ export class TrineClient {
 
     if (this.#capabilities.delete(key)) changed = true;
     if (this.#openSessions.delete(key)) changed = true;
+    this.#unfinished.delete(key);
+    this.#restartSync.delete(key);
+    this.#inbound.discardSync(machineId, sessionId);
     if (key in this.#syncing) {
       delete this.#syncing[key];
       this.#emitSync();
@@ -1794,6 +1874,11 @@ export class TrineClient {
    * **全量 PeerState 落盘**与 `sync.request` 挪到循环外（评审 N6）。
    */
   #resetScopeInMemory(mp: MachinePeer, machineId: string, scope: string): void {
+    const keyToReset = this.#syncKey(machineId, scope);
+    if (this.#unfinished.has(keyToReset)) {
+      this.#unfinished.set(keyToReset, { machineId, scope, sinceSeq: 0, mode: 'normal' });
+      if (this.#inbound.isSyncing(machineId, scope)) this.#restartSync.add(keyToReset);
+    }
     mp.inCursors[scope] = 0;
     if (scope === MACHINE_SCOPE) return;
     const key = timelineKey(machineId, scope);
@@ -2113,6 +2198,14 @@ export class TrineClient {
   async forgetMachine(machineId: string): Promise<void> {
     if (!this.#peer) return;
     delete this.#peer.machines[machineId];
+    for (const [key, request] of this.#unfinished) {
+      if (request.machineId !== machineId) continue;
+      this.#unfinished.delete(key);
+      this.#restartSync.delete(key);
+      this.#inbound.discardSync(machineId, request.scope);
+      delete this.#syncing[key];
+    }
+    this.#emitSync();
     this.#machines.delete(machineId);
     this.#sessions.delete(machineId);
     // 先撤掉待落盘的写，否则去抖回调会把刚删的文档写回来

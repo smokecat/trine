@@ -254,6 +254,43 @@ the agent first shuts down the child process of the least recently active idle s
 transcript stays and it resumes on the next message); archiving a session also releases its idle child
 process. The web list marks such sessions as 驻留 and shows `子进程 n/max` for the machine.
 
+**Agent startup and recovery.** A new identity creates a private `state.json`
+before connecting. Existing installations keep their valid v1 files, including
+session permissions, model settings, rewind points and replay cursors. With an
+existing identity, a missing, unreadable, invalid, unsupported or mismatched
+file stops startup before the relay can deliver queued inputs. This also applies
+if the initial setup stopped after creating the identity but before saving state.
+
+On first load of a valid legacy v1 file, the agent adds a generation ID and
+SHA-256 digest and writes a private (0600) `state.json.preferences` alongside it.
+This local plaintext copy lists session IDs, engines, models and optional effort.
+Sessions with pending rewinds are omitted. Configuration changes replace the
+main file first, then the copy. Cursor updates skip an up-to-date copy.
+A failed backup is retried on the next write, flush or start. An older agent can
+drop the generation on write. The next upgrade rebuilds from the valid main file.
+
+With the agent stopped, run `trine-agent review-preferences --home <dir>` in a
+private terminal. If the v1 header still identifies the matching machine,
+generation and digest, this prints preferences for manual review, excluding
+known deletions. Check the native session, branch, deletion status and current
+model and effort support before reselecting settings. The command never starts
+engines, contacts the relay or applies settings. It cannot recover permissions,
+directories, rewind points, replay cursors or execution outcomes. The files
+are replaced separately without fsync. A crash can lose recent changes and a
+matching pair can still be stale. Keep both files private.
+
+For restored data or uncertain history, follow [recovery isolation](apps/server/deploy/README.md#recovery-isolation)
+before startup. Set `TRINE_RECOVERY_HOLD=1` for both services. Restarts with
+`--continue` now require a one-use temporary file. Legacy continuations are skipped.
+
+Keep the agent stopped and preserve the original files. Check the selected
+`--home`, file permissions, free space and agent version. Retry after fixing
+access to the current matching state. Do not delete the file, restore an old
+snapshot or downgrade to bypass the check. Old cursors can replay commands.
+There is no automatic backup recovery or way to detect every stale v1 file.
+If the current state cannot be verified, review outstanding inputs before
+choosing a [reset](SECURITY.md#lost-devices-and-recovery).
+
 Attachments: the default limit is 10 files and 64 MB per message, adjustable in
 Settings → Attachments up to the relay's per-file cap (`TRINE_BLOB_MAX_BYTES`, default
 256 MB). Images are sent as-is unless you set a compression threshold there. The relay
@@ -300,6 +337,15 @@ new line; tap the send button to send. With a physical keyboard, Settings → Se
 chooses between Enter to send (Shift+Enter for a new line, the default) and Cmd/Ctrl+Enter
 to send (Enter for a new line). Cmd/Ctrl+Enter sends in both modes.
 
+While the page is visible, the browser checks the relay when returning to the foreground,
+after a request times out and after a minute without a sync. It uses an incremental sync
+for one paired machine over the existing connection. The agent can be offline. No model
+calls or protocol upgrade are required. If the first outstanding sync stalls for 25 seconds
+or takes five minutes without a completion marker, the browser reconnects and resumes
+from the original cursor. After three consecutive sync failures, click **立即重连** to retry.
+Reconnecting does not resend session creation, messages or approvals already sent.
+A timed-out operation may have succeeded. Check the session before trying again.
+
 Messages sent while Claude is working wait in a queue above the message box and run in order
 when the current task ends. Each queued message can be recalled, or recalled and put back into
 the message box for editing; with an empty message box, the Up arrow edits the last one. A queued
@@ -309,6 +355,14 @@ by the relay while the machine is offline can only be recalled. Recall and these
 agent 0.15.0 or later; with older agents, queued messages appear in the conversation straight
 away and cannot be recalled. Update the web app before restarting agents on 0.15.0: older web
 apps ignore the new receipts, so messages dropped by a stop would stay marked as queued.
+
+The relay keeps successful recall and expiry records for at least as long as the
+matching encrypted frames. It removes a queue-full rejection from replay before
+notifying the sender. Schema v6 adds a database guard for these records.
+Older relays refuse the upgraded database. See [backup and rollback](apps/server/deploy/README.md#7-backups)
+before upgrading. Older relays may have already discarded the records needed to distinguish these inputs
+from ordinary undelivered messages. Upgrading cannot identify those cases. Check
+the session before resending an uncertain input.
 
 To rewind, hover over (or tap) one of your messages and choose **Rewind to here** (agent 0.9.0
 or later, session idle). The dialog previews the change and offers the same three options as

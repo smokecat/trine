@@ -191,6 +191,17 @@ the current reply ends. Afterwards the session gets a timeline note, and with `-
 the text is sent to it as a new message so Claude can check the result. Sessions get
 `TRINE_HOME` and `TRINE_SESSION_ID` in their environment for this.
 
+A restart with a continuation writes a v2 marker and a one-use empty file in the
+OS temporary directory. Its name binds a random nonce, marker bytes and absolute
+marker path. Keep the same user and temporary directory across the handoff.
+A missing or consumed file, changed marker, future date or age over one hour
+prevents automatic continuation. Older agents ignore v2. This agent skips v1
+continuations, including on the first upgrade from an older agent. Restart
+without `--continue` across that boundary and check the session manually.
+Interruptions can leave an unused temporary file or lose the handoff. Never
+restore temporary files or restart markers. A simultaneous rollback can defeat
+this check.
+
 The agent only offers restarts when a service manager will start it again: systemd sets
 `INVOCATION_ID`; for other managers set `TRINE_SUPERVISED=1`. An example systemd user unit
 (`~/.config/systemd/user/trine-agent.service`):
@@ -256,8 +267,8 @@ identities, tokens, encrypted state and pairings. Already registered older agent
 continue to work (their idempotent register requests are still accepted); new
 agents on older binaries must upgrade. The old public/empty-database enrollment
 behavior is intentionally removed, including when the old switch is set to `1`.
-Old relay binaries refuse schema v4; use a matching pre-upgrade backup for rollback,
-accepting loss of newer state. After restoring any backup, revoke all listed
+Older relays can reject a newer schema. Follow the [rollback checks](#8-upgrades-and-rollback)
+before changing versions. After restoring any backup, revoke all listed
 invitations before reopening public access, since a backup may resurrect a still
 valid invitation. [中文注册、部署与迁移说明](../../../docs/AGENT-ENROLLMENT.zh-CN.md).
 
@@ -292,7 +303,39 @@ separate handling. Do not put identity keys or database backups into this reposi
 The relay backup contains ciphertext and sensitive metadata, not the plaintext
 Claude history; it is still private data.
 
+A missing or damaged WAL can leave a database that passes `integrity_check`
+but still shows a recalled message as pending. Capture a fresh SQLite backup
+with its time and release recorded independently. Preserve the original database
+and sidecars together for investigation. An older valid backup can also predate
+a recall or an execution.
+
 ## 8. Upgrades and rollback
+
+This release upgrades the relay to schema v6 on startup. It preserves v5 rows
+and adds a trigger protecting recall and expiry records while replayable ciphertext
+exists. Relays supporting only v5 refuse to start against v6. Stop all old writers
+before upgrading. Never lower `user_version` or start older cleanup code on the
+original database, even offline.
+
+### Recovery isolation
+
+For a restore, clone or uncertain history, stop the services, automatic restarts
+and other writers first. Keep the original files private. Set `TRINE_RECOVERY_HOLD=1`
+outside restored data in both service environments and any administrative shell
+before staging a copy. Any defined value, including `0`, blocks relay startup,
+invitation commands and the agent CLI except `selfcheck` and `review-preferences`.
+The switch has no effect on existing processes or older binaries. Keep them
+stopped independently.
+
+Compare the backup cut with independent sender records, agent cursors, queued
+and recalled inputs, native runs and external effects. Check restart continuations
+separately. Matching files cannot establish that both sides are current. Keep
+unresolved operations isolated. Never automatically retry an uncertain command
+or approval. Only unset the variable for a verified current installation or a
+deliberate [reset](../../../SECURITY.md#lost-devices-and-recovery). Check invitations
+with the relay still offline before reopening access.
+
+### Release procedure
 
 1. Choose and review a commit. Back up the database and config before upgrading.
 2. Clone or extract **only tracked source** into a new directory under
@@ -314,9 +357,10 @@ Claude history; it is still private data.
 
 5. Verify public HTTPS, asset content types, agent reconnection, pairing/session
    operations and logs. A healthy `/healthz` alone is not end-to-end acceptance.
-6. If verification fails, stop the service and restore the previous symlink target.
-   Restore a database backup only if the release changed the schema incompatibly;
-   doing so discards newer relay state. Preserve failed-state evidence privately.
+6. If verification fails, stop the service and preserve evidence privately.
+   Prefer a forward fix. Switch back only after checking schema support and
+   replay behavior on a disposable copy. If restoring data, follow recovery
+   isolation above. A backup discards all newer relay state.
 
 This project has no automatic database downgrade guarantee. Do not delete the old
 release or backup before confirming the new deployment.

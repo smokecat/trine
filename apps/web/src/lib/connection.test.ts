@@ -467,3 +467,17 @@ describe('connection · 连接看门狗（N3）', () => {
     expect(h.conn.snapshot().status).toBe('stopped');
   });
 });
+
+test('close 即废止旧代次，退避期间迟到的消息和 open 无效', async () => {
+  const h = harness();
+  h.conn.start();
+  await flushMicrotasks();
+  const socket = h.sockets.last;
+  socket.emitOpen();
+  socket.emitClose();
+  socket.emitMessage({ type: 'sync.done', machineId: 'm', upTo: 0 });
+  socket.emitOpen();
+  expect(h.frames).toEqual([]);
+  expect(h.opens).toBe(1);
+  expect(h.conn.snapshot().status).toBe('backoff');
+});
