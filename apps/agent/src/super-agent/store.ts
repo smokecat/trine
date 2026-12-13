@@ -38,6 +38,12 @@ export interface IsolatedExecutor {
   run(request: { budget?: CallBudget; attemptId: string; goal: string; signal: AbortSignal; step?: Step; artifacts?: Artifacts }): Promise<string>;
 }
 
+// Only the final SHA-256 goes to checkers. The two ordered input hashes
+// live in the same SQLite value so they cannot be committed separately.
+type Preparation = Readonly<{ implementation: string; samples: string }>;
+type TeamProof = { hashes: Preparation; workers: ReadonlyMap<Step, string> };
+const teamDigest = /^team-v2:([a-f0-9]{64}):([a-f0-9]{64}):([a-f0-9]{64})$/;
+
 type CheckCharges = Record<'review' | 'tests', CallCharge>;
 type ResolveProject = (projectId: string) => Environment | undefined;
 
@@ -498,7 +504,10 @@ export class SuperStore {
                 db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
                 break;
               }
-              db.run('UPDATE candidates SET binding=? WHERE attemptId=?', [seal, task.attemptId]);
+              // Keep the approved digest independent of the input record. In
+              // particular a new delivery cannot be downgraded to a v1 digest.
+              const binding = task.implementation ? `${candidate.digest}:${seal}` : seal;
+              db.run('UPDATE candidates SET binding=? WHERE attemptId=?', [binding, task.attemptId]);
               check = { task, delivery: candidate.delivery, digest: candidate.digest, seal, pair: checks, charges, validate };
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
@@ -788,7 +797,28 @@ export class SuperStore {
       ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
 
-  #evidence(task: Task, output: string, onCreate?: (cleanup: () => void) => void) {
+  #evidence(task: Task, output: string, hashes?: Preparation, creating?: {
+    workers?: ReadonlyMap<Step, string>; cleanup(discard: () => void): void;
+  }) {
+    const onCreate = creating?.cleanup;
+    const team = task.implementation !== null || task.samples !== null;
+    const inputs: [Step, string, string | null][] = [];
+    if (hashes) {
+      if (!task.implementation || !task.samples) return;
+      const rows = this.#db.query<{ step: Step; workerId: string; status: string }, [string]>(
+        'SELECT step, workerId, status FROM steps WHERE attemptId=? LIMIT 4').all(task.attemptId!);
+      if (rows.length !== 3) return;
+      for (const role of ['implementation', 'samples', 'integration'] as const) {
+        const row = rows.find(item => item.step === role);
+        if (row?.status !== 'succeeded' || !row.workerId ||
+            (creating && creating.workers?.get(role) !== row.workerId)) return;
+        inputs.push([role, row.workerId, role === 'integration' ? null : hashes[role]]);
+      }
+    } else if (team && task.status !== 'delivered') {
+      // Legacy team deliveries retain their original verification scope.
+      // A pending candidate without its input hashes must be run again.
+      return;
+    }
     const checks = this.#checks.get(task.fingerprint);
     const observe = checks?.delivery;
     const methods = checks?.archive?.methods;
@@ -812,20 +842,36 @@ export class SuperStore {
       'SELECT source, sourceRevision FROM plan_sources WHERE attemptId=? ORDER BY source, sourceRevision',
     ).values(task.attemptId);
     const digest = createHash('sha256').update(JSON.stringify([
-      'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
+      hashes ? 'candidate-v2' : 'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
       task.fingerprint, task.implementation, task.samples, sources, output,
+      ...(hashes ? [inputs] : []),
       ...(captured ? [captured.delivery, captured.identities] : []),
       ...(methods ? [methods] : []),
     ])).digest('hex');
-    return { digest, delivery: captured?.delivery };
+    const stored = hashes ? `team-v2:${hashes.implementation}:${hashes.samples}:${digest}` : digest;
+    return { digest, stored, delivery: captured?.delivery };
   }
 
   #candidate(task: Task) {
     if (!task.attemptId || !validOutput(task.output)) return;
     const row = this.#db.query<{ digest: string; binding: string | null }, [string, string]>(
       'SELECT digest, binding FROM candidates WHERE taskId=? AND attemptId=?').get(task.id, task.attemptId);
-    const evidence = this.#evidence(task, task.output);
-    if (row && evidence && row.digest === evidence.digest) return { ...row, delivery: evidence.delivery };
+    if (!row || typeof row.digest !== 'string') return;
+    const parts = teamDigest.exec(row.digest);
+    const hashes = parts ? { implementation: parts[1]!, samples: parts[2]! } : undefined;
+    const evidence = this.#evidence(task, task.output, hashes);
+    if (!evidence || row.digest !== evidence.stored) return;
+    let binding = row.binding;
+    if (binding !== null) {
+      if (typeof binding !== 'string') return;
+      if (hashes) {
+        const prefix = evidence.digest + ':';
+        if (!binding.startsWith(prefix)) return;
+        binding = binding.slice(prefix.length);
+      }
+      if (!/^[a-f0-9]{64}$/.test(binding)) return;
+    }
+    return { digest: evidence.digest, binding, delivery: evidence.delivery };
   }
 
   #deliveryIntact(task: Task, report = this.#report(task.id)) {
@@ -1021,6 +1067,7 @@ export class SuperStore {
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
+    let proof: TeamProof | undefined;
     let pendingSegment: string | undefined;
     let blockedWorker: Task['reason'] = null;
     const active = { ...task, attemptId: claim.attemptId };
@@ -1149,10 +1196,12 @@ export class SuperStore {
             if (step === 'integration') {
               guardWorker([]);
               checkPreparation();
-              if (!artifacts || !handoff?.(claim.attemptId, workers, artifacts)) {
+              const hashes = artifacts && handoff?.(claim.attemptId, workers, artifacts);
+              if (!hashes) {
                 blockedWorker = 'executor_unavailable';
                 throw Error('Handoff denied');
               }
+              proof = { hashes, workers };
               // Recheck all grants after the local decision, before reserving integration.
               guardWorker([call]);
             } else guardWorker([], 2);
@@ -1194,7 +1243,7 @@ export class SuperStore {
       }
       if (controller.signal.aborted) return false;
       const failure = validate() ?? blockedWorker ?? this.#guard(task);
-      return this.#finish(id, claim.attemptId, failure, output);
+      return this.#finish(id, claim.attemptId, failure, output, proof);
     } finally {
       if (pendingSegment) this.#summarizing.delete(pendingSegment);
       this.#slots.release(id);
@@ -1219,20 +1268,22 @@ export class SuperStore {
     }).immediate();
   }
 
-  #finish(id: string, attemptId: string, failure: Task['reason'], output?: string) {
+  #finish(id: string, attemptId: string, failure: Task['reason'], output?: string, proof?: TeamProof) {
     let discard: (() => void) | undefined;
     try {
       const saved = this.#db.transaction(() => {
         const task = this.task(id);
         if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
         this.checkContinuity();
-        const evidence = !failure && validOutput(output) ? this.#evidence(task, output, cleanup => { discard = cleanup; }) : undefined;
+        const evidence = !failure && validOutput(output) ? this.#evidence(task, output, proof?.hashes, {
+          workers: proof?.workers, cleanup: fn => { discard = fn; },
+        }) : undefined;
         const reason = failure ?? (!evidence ? 'execution_failed' : null);
         // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
         const status = reason ? 'waiting' : 'verifying';
         if (reason) this.#db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [attemptId]);
         if (evidence && this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
-          [attemptId, id, evidence.digest]).changes !== 1) throw Error('Candidate not saved');
+          [attemptId, id, evidence.stored]).changes !== 1) throw Error('Candidate not saved');
         if (this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?',
           [status, reason, reason ? null : output!, id]).changes !== 1) throw Error('Task not saved');
         this.#record(reason ? 'task.waiting' : 'task.verifying', id);
@@ -1295,29 +1346,31 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
   const validate = () => failure ??= inspect();
-  function handoff(attemptId: string, workers: ReadonlyMap<Step, string>, artifacts: Artifacts) {
+  function handoff(attemptId: string, workers: ReadonlyMap<Step, string>, artifacts: Artifacts): Preparation | undefined {
     const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+    // Hash exactly the UTF-8 bytes approved for transfer, never replacement characters.
+    if (/[\ud800-\udfff]/u.test(artifacts.implementation) || /[\ud800-\udfff]/u.test(artifacts.samples)) return;
+    const hashes = { implementation: digest(artifacts.implementation), samples: digest(artifacts.samples) };
     for (const { role, fingerprint, grant } of preparation) {
-      if (!grant || !integration.grant) return false;
+      if (!grant || !integration.grant) return;
       const value = artifacts[role];
       if (!grant.allowHandoff) {
-        if (grant.boundary !== integration.grant.boundary) return false;
+        if (grant.boundary !== integration.grant.boundary) return;
         continue;
       }
-      // Reject lone surrogates instead of hashing their UTF-8 replacement.
-      if (/[\ud800-\udfff]/u.test(value) || /[\ud800-\udfff]/u.test(task.goal)) return false;
+      if (/[\ud800-\udfff]/u.test(task.goal)) return;
       try {
         if (grant.allowHandoff(Object.freeze({
           taskId: task.id, attemptId, workerId: workers.get(role)!, role,
           projectId: task.projectId, environmentRevision: task.environmentRevision,
           source: fingerprint, destination: task.fingerprint, goalSha256: digest(task.goal),
-          sha256: digest(value), bytes: Buffer.byteLength(value),
-        })) !== true) return false;
+          sha256: hashes[role], bytes: Buffer.byteLength(value),
+        })) !== true) return;
       } catch {
-        return false;
+        return;
       }
     }
-    return true;
+    return hashes;
   }
   return { executor, team, validate, generation, validUntil, handoff };
 }

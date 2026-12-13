@@ -242,7 +242,20 @@ and verdicts remain in the local database after revisions.
 The agent stores a SHA-256 digest of each synthetic candidate, its task,
 environment and reference versions. It binds both verdicts to that candidate,
 the approval ticket and the registered callback pair. Digests and bindings stay
-on the agent. By default, checks cover only the returned text. On Linux, trusted test
+on the agent.
+
+New team candidates also bind all three step attempt IDs and the ordered
+SHA-256 hashes of both preparation outputs. The store retains those hashes
+locally. Short or predictable inputs can be guessed from their hashes.
+The original intermediate text is not retained as a separate artifact.
+A matching digest cannot establish how the integrator used an input.
+The agent rechecks the successful step records against the candidate during
+approval, verification, delivered reads and recovery. Earlier team deliveries
+retain their original checks. Pending legacy team candidates require a retry.
+Older agents cannot validate the new team format. Keep a consistent backup
+before upgrading. The single-worker format is unchanged.
+
+By default, checks cover only the returned text. On Linux, trusted test
 setup can also supply two private export directories per attempt. Both checks
 receive the same immutable file contents, relative names, modes, commit IDs
 and check versions. Those contents remain local. The digest covers both

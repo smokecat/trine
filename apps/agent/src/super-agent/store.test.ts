@@ -17,6 +17,7 @@ import { SuperStore, type IsolatedExecutor } from './store.ts';
 
 let repository: Repository | undefined;
 let home: string;
+let fixtureRoot: string;
 let store: SuperStore;
 let now: number;
 const env = { projectId: randomUUID(), revision: 1, fingerprint: '' };
@@ -58,7 +59,8 @@ function execute(id: string, executor?: IsolatedExecutor) {
 beforeEach(() => {
   now = 100;
   repository = undefined;
-  home = realpathSync(mkdtempSync(join(tmpdir(), 'synthetic-')));
+  fixtureRoot = realpathSync(mkdtempSync(join(tmpdir(), 'synthetic-')));
+  home = fixtureRoot;
   mkdirSync(join(home, 'work', 'repo'), { recursive: true });
   symlinkSync('repo', evidence().directory, 'dir');
   env.fingerprint = fingerprint(evidence())!;
@@ -66,7 +68,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   store.close();
-  rmSync(home, { recursive: true, force: true });
+  rmSync(fixtureRoot, { recursive: true, force: true });
 });
 
 test('off by default, closed command shapes, stale settings and expired commands rejected', () => {
@@ -3002,3 +3004,176 @@ for (const event of ['INSERT', 'UPDATE']) {
     expect(JSON.stringify(w.view())).not.toContain('running');
   });
 }
+
+async function teamCandidate(gate = Promise.resolve(true), checks?: Checks, witness?: import('./continuity.ts').Witness) {
+  store.close();
+  const open = () => new SuperStore(home, () => now, new Map([[env.fingerprint, checks ?? {
+    review: async () => true, tests: async () => gate,
+  }]]), undefined, undefined, witness);
+  store = open();
+  const w = development();
+  w.implementation.resolve('private patch');
+  w.samples.resolve('private samples');
+  await w.start();
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const send = (action: SuperCommand['action']) => store.apply(device, command(action), () => w.project, w.registry);
+  const request = () => send({ type: 'task.request', ...target() });
+  const approve = () => {
+    const view = w.view();
+    if (view?.type !== 'task' || !view.approval) throw Error('Missing approval');
+    return send({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true });
+  };
+  const reopen = () => { store.close(); store = open(); };
+  return { ...w, request, approve, reopen, send, target };
+}
+
+function savedDigest() {
+  using db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+  return db.query<{ digest: string }, []>('SELECT digest FROM candidates').get()!.digest;
+}
+
+test('team candidate binds ordered preparation hashes and worker IDs without exposing them', async () => {
+  const w = await teamCandidate();
+  const digest = savedDigest();
+  const patch = hash('private patch');
+  const samples = hash('private samples');
+  expect(digest).toMatch(new RegExp('^team-v2:' + patch + ':' + samples + ':[a-f0-9]{64}$'));
+  for (const text of [patch, samples, 'private', ...w.calls.map(c => c.attemptId)])
+    expect(JSON.stringify(w.view())).not.toContain(text);
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'verifying' });
+  for (const role of ['implementation', 'samples', 'integration'] as const)
+    admit(w.registry.get(role === 'integration' ? env.fingerprint : w.project.preparation[role])!, role);
+  expect(w.request().ok).toBe(true);
+  expect(w.approve().ok).toBe(true);
+  await Bun.sleep(0);
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'delivered' });
+  expect(savedDigest()).toBe(digest);
+  changeEvidence("UPDATE steps SET workerId='replacement' WHERE step='integration'");
+  expect(w.view()).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+for (const [phase, sql] of Object.entries({
+  request: "UPDATE steps SET workerId='replacement' WHERE step='implementation'",
+  decision: "DELETE FROM steps WHERE step='samples'",
+  verification: "UPDATE steps SET status='failed' WHERE step='integration'",
+  swap: `UPDATE candidates SET digest=replace(digest,'${hash('private patch')}:${hash('private samples')}','${hash('private samples')}:${hash('private patch')}')`,
+  changed: `UPDATE candidates SET digest=replace(digest,'${hash('private patch')}','${hash('other patch')}')`,
+  extra: "INSERT INTO steps SELECT attemptId,'other','extra','succeeded' FROM tasks",
+  truncated: "UPDATE candidates SET digest=substr(digest,-64)",
+})) {
+  test('unchanged integration text cannot mask replaced team evidence: ' + phase, async () => {
+    const gate = Promise.withResolvers<boolean>();
+    const w = await teamCandidate(gate.promise);
+    if (phase === 'decision' || phase === 'verification') expect(w.request().ok).toBe(true);
+    if (phase === 'verification') expect(w.approve().ok).toBe(true);
+    changeEvidence(sql);
+    if (phase === 'verification') {
+      gate.resolve(true);
+      await Bun.sleep(0);
+    } else expect((phase === 'decision' ? w.approve() : w.request()).ok).toBe(false);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed', evidence: { candidate: false } });
+    w.reopen();
+    expect(w.view()).toMatchObject({ status: 'waiting' });
+  });
+}
+
+for (const phase of ['pending', 'delivered', 'downgrade']) {
+  test('legacy team digest compatibility: ' + phase, async () => {
+    const w = await teamCandidate();
+    if (phase !== 'pending') {
+      expect(w.request().ok).toBe(true);
+      expect(w.approve().ok).toBe(true);
+      await Bun.sleep(0);
+      expect(w.view()).toMatchObject({ status: 'delivered' });
+    }
+    const task = store.task(w.id)!;
+    const legacy = hash(JSON.stringify(['candidate-v1', task.id, task.attemptId, task.goal,
+      task.projectId, task.environmentRevision, task.fingerprint, task.implementation, task.samples, [], task.output]));
+    changeEvidence(`UPDATE candidates SET digest='${legacy}'` +
+      (phase === 'delivered' ? ', binding=(SELECT binding FROM reports)' : ''));
+    w.reopen();
+    if (phase === 'delivered') {
+      expect(w.view()).toMatchObject({ status: 'delivered', evidence: { independent: true } });
+      expect(savedDigest()).toBe(legacy);
+    } else {
+      expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed', evidence: { candidate: false } });
+    }
+  });
+}
+
+test('revision and retry cannot reuse a prior team record with the same integration result', async () => {
+  const w = await teamCandidate();
+  const prior = savedDigest();
+  expect(w.send({ type: 'task.revise', ...w.target(), goal: 'Revised' }).ok).toBe(true);
+  expect(w.send({ type: 'task.retry', ...w.target() }).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view()).toMatchObject({ status: 'verifying', goal: 'Revised' });
+  changeEvidence(`UPDATE candidates SET digest='${prior}' WHERE attemptId=(SELECT attemptId FROM tasks)`);
+  expect(w.request().ok).toBe(false);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+linuxExportTest('witnessed team input binding survives restart and protects paired signed reports', async () => {
+  store.close();
+  home = join(home, 'witnessed');
+  mkdirSync(join(home, 'work', 'repo'), { recursive: true });
+  symlinkSync('repo', evidence().directory, 'dir');
+  env.fingerprint = fingerprint(evidence())!;
+  using db = new Database(':memory:');
+  const { source, archive, run } = await signedFixture(db);
+  let head: string | null = null;
+  const witness = {
+    current: () => head,
+    compareAndSwap(previous: string | null, next: string) {
+      if (previous !== head) return false;
+      head = next;
+      return true;
+    },
+  };
+  const w = await teamCandidate(undefined, {
+    delivery: () => source, archive, review: run('review'), tests: run('tests'),
+  }, witness);
+  expect(w.request().ok).toBe(true);
+  expect(w.approve().ok).toBe(true);
+  await Bun.sleep(0);
+  const before = head;
+  w.reopen();
+  expect(head).not.toBe(before);
+  const query = { type: 'task', id: w.id, limit: 1, fileReport: store.task(w.id)!.taskRevision } as const;
+  expect(store.read(query)).toMatchObject({ status: 'delivered', fileReport: { review: { verdict: 'passed' } } });
+  expect(db.query('SELECT DISTINCT candidate FROM verdicts').values()).toEqual([[savedDigest().slice(-64)]]);
+  changeEvidence("UPDATE steps SET workerId='other' WHERE step='samples'");
+  expect(store.read(query)).toBeUndefined();
+  expect(store.deliveryReport(w.id)).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+test('an approved team digest cannot be replaced by a recomputed digest for different inputs', async () => {
+  const w = await teamCandidate();
+  expect(w.request().ok).toBe(true);
+  expect(w.approve().ok).toBe(true);
+  await Bun.sleep(0);
+  const task = store.task(w.id)!;
+  const record = (patch: string) => {
+    const implementation = hash(patch);
+    const samples = hash('private samples');
+    const digest = hash(JSON.stringify(['candidate-v2', task.id, task.attemptId, task.goal,
+      task.projectId, task.environmentRevision, task.fingerprint, task.implementation, task.samples, [], task.output, [
+        ['implementation', w.calls[0]!.attemptId, implementation],
+        ['samples', w.calls[1]!.attemptId, samples],
+        ['integration', w.calls[2]!.attemptId, null],
+      ]]));
+    return `team-v2:${implementation}:${samples}:${digest}`;
+  };
+  expect(task.status).toBe('delivered');
+  expect(savedDigest()).toBe(record('private patch'));
+  changeEvidence(`UPDATE candidates SET digest='${record('different patch')}'`);
+  expect(w.view()).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
