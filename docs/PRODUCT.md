@@ -1,0 +1,65 @@
+# Product direction
+
+[简体中文](PRODUCT.zh-CN.md) · [Current capabilities](../README.md) · [Contributing](../CONTRIBUTING.md)
+
+Trine helps one developer continue coding agent sessions across devices.
+The engines run on machines the developer controls. Paired browsers exchange
+end-to-end encrypted session content with the agent through a self-hosted relay.
+
+A useful test for a proposal is whether it helps someone check what an agent did,
+make an informed decision, or continue work from another device. This applies to
+changes proposed by maintainers as well as community contributions.
+
+## What belongs where?
+
+| Scope | What belongs here | Examples |
+| --- | --- | --- |
+| Core | Guarantees every session can rely on | Pairing, encryption, approvals, reconnect and replay, accurate session state |
+| Built-in features | Common tasks that benefit from integration on phones and desktops | Session search, attachments, notifications, model selection |
+| Extensions and external tools | Workflows tied to a project, vendor or personal setup | An issue tracker panel, prompt templates for one team, desktop launchers |
+| Outside current scope | Products with a different trust model or primary purpose | Shared multi-tenant hosting, a remote shell or full IDE, model gateways and billing, general workflow orchestration |
+
+Session access is the focus. Each session keeps its engine. Switching engines
+mid-session, coordinating multiple engines and executing third-party JavaScript
+in the paired browser are outside scope. See [security](../SECURITY.md),
+[extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).
+
+## Principles
+
+1. **Protect private data and authority.** Preserve pairing, encryption, explicit
+   permission checks and replay protection. Never infer elevated privileges from history.
+2. **Protect existing sessions.** Prefer recovery and compatibility over extra
+   features. A failing optional service must leave messaging and approvals usable.
+3. **Respect native engines.** Preserve CLI interoperability and engine settings.
+   Show unavailable data as unknown and identify estimates.
+4. **Keep defaults simple.** Keep frequent tasks easy on a phone. Every setting
+   adds choices, upgrade paths and tests, even when disabled by default.
+5. **Solve a recurring problem.** Explain who encounters it and when. A single
+   report can establish a serious accessibility, safety or data-loss problem.
+6. **Reuse existing capabilities.** Try current behavior, configuration and
+   extension points first. Add interfaces for demonstrated use cases.
+7. **Keep the owner in control.** Preserve explicit preferences across upgrades.
+   Disclose new data flows and costs before opt-in. Make automation easy to stop.
+8. **Budget for upkeep.** Consider dependencies, platform support, migrations,
+   documentation and regression tests over the lifetime of the feature.
+
+## How we evaluate a request
+
+First check product fit and the [trust model](../SECURITY.md). If a proposal
+weakens a guarantee, revise the design before implementation. Next look for the
+smallest solution that fits the workflow, including an existing setting, CLI
+command or [extension](EXTENSIONS.md).
+
+For a new built-in option, explain why users need different behavior, who owns
+the choice (device, machine, session or relay), what wins when settings conflict
+and what existing users see after upgrading. Weigh the benefit against ongoing
+support costs. A useful local customization can stay in a fork.
+
+For example, a request to preselect one gateway's model may already be covered
+by the custom model list. A request to see a project's issues fits an extension
+panel. A saved model silently changing after an upgrade is a core regression.
+These decisions depend on the problem, even when all three proposals involve
+a new control in the UI.
+
+See [how to propose a change](../CONTRIBUTING.md#before-you-start) before
+building a feature. Examples here illustrate scope and carry no delivery dates.

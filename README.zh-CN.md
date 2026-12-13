@@ -1,8 +1,8 @@
 # trine
 
-个人自托管的 Claude Code 远程操作工具。用手机或浏览器查看电脑上的会话、继续对话、检查工具与子代理活动，并远程处理权限请求。
+Trine 是面向个人开发者的自托管编程智能体客户端，会话内容端到端加密。你可以在手机或桌面浏览器中继续 Claude Code、Codex 或 Gemini 会话，查看工具活动并处理权限请求。引擎运行在你自己的机器上，每个 relay 供一位所有者使用。
 
-[English](README.md) · [部署指南](apps/server/deploy/README.md) · [安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
+[English](README.md) · [产品定位与边界](docs/PRODUCT.zh-CN.md) · [部署指南](apps/server/deploy/README.md) · [安全说明](SECURITY.md) · [贡献指南](CONTRIBUTING.md)
 
 ## 能力与定位
 

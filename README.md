@@ -3,11 +3,12 @@
 [![CI](https://github.com/smokecat/trine/actions/workflows/ci.yml/badge.svg)](https://github.com/smokecat/trine/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A self-hosted remote interface for Claude Code. Continue sessions from your phone
-or another browser, inspect tool activity, and respond to permission requests while
-the agent runs on your own computer.
+Trine is a self-hosted client for coding agents with end-to-end encrypted sessions.
+Continue Claude Code, Codex or Gemini sessions from your phone or desktop,
+inspect tool activity and respond to permission requests. Your engines run on
+your own machines, and each relay serves a single owner.
 
-[简体中文](README.zh-CN.md) · [Deployment](apps/server/deploy/README.md) ·
+[简体中文](README.zh-CN.md) · [Product scope](docs/PRODUCT.md) · [Deployment](apps/server/deploy/README.md) ·
 [Security](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
 ## What it does

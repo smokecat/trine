@@ -1,6 +1,7 @@
 name: Bug report
 description: Report reproducible unexpected behavior
 title: "[Bug]: "
+labels: [bug, needs-triage]
 body:
   - type: markdown
     attributes:
@@ -16,7 +17,7 @@ body:
     id: environment
     attributes:
       label: Environment
-      description: OS, browser, Bun, Claude Code and trine commit/version. Remove identifying paths.
+      description: OS, browser, Bun, affected engine and trine component versions. Remove identifying paths.
     validations:
       required: true
   - type: textarea

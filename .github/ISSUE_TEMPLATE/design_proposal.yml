@@ -1,0 +1,38 @@
+name: Design proposal
+description: Discuss a substantial change to behavior, architecture or compatibility
+title: "[Design]: "
+labels: [needs-triage, needs-design]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Review [product scope](https://github.com/smokecat/trine/blob/main/docs/PRODUCT.md) first.
+        Use synthetic examples. [Report vulnerabilities privately](https://github.com/smokecat/trine/security/advisories/new).
+  - type: textarea
+    id: scope
+    attributes:
+      label: What problem should we solve, and what stays out of scope?
+      description: Link related issues and describe the affected users.
+    validations:
+      required: true
+  - type: textarea
+    id: design
+    attributes:
+      label: Proposed behavior and alternatives
+      description: Discuss existing settings, extensions or CLI support. For new settings, explain ownership, precedence and defaults.
+    validations:
+      required: true
+  - type: textarea
+    id: impact
+    attributes:
+      label: Impact on existing installations
+      description: Consider permissions, data flows, costs, mixed versions, migration and rollback. Identify open questions.
+    validations:
+      required: true
+  - type: textarea
+    id: verification
+    attributes:
+      label: How can we verify the result?
+      description: Include acceptance criteria, regressions to guard against and possible implementation steps.
+    validations:
+      required: true

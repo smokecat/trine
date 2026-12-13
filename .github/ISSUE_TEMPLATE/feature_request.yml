@@ -1,16 +1,38 @@
 name: Feature request
-description: Propose a focused improvement
+description: Suggest one improvement or integration before writing code
 title: "[Feature]: "
+labels: [enhancement, needs-triage]
 body:
+  - type: markdown
+    attributes:
+      value: |
+        See [product scope](https://github.com/smokecat/trine/blob/main/docs/PRODUCT.md) and [contributing](https://github.com/smokecat/trine/blob/main/CONTRIBUTING.md).
+        Please wait for agreement on scope and ownership before starting a PR. Use synthetic examples only.
   - type: textarea
     id: problem
     attributes:
-      label: Problem to solve
+      label: Who encounters the problem, and when?
+      description: Describe one task and what makes it difficult today.
     validations:
       required: true
   - type: textarea
-    id: proposal
+    id: outcome
     attributes:
-      label: Proposed behavior and alternatives
+      label: What would a good outcome look like?
+      description: A concrete example is enough. No technical design is required.
     validations:
       required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What have you tried?
+      description: Mention workarounds, settings, CLI commands or extensions if applicable.
+  - type: textarea
+    id: impact
+    attributes:
+      label: How would this affect existing users?
+      description: Consider defaults, privacy, costs and upgrades if known.
+  - type: input
+    id: contribution
+    attributes:
+      label: Would you like to help with implementation or testing?

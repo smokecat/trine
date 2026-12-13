@@ -1,8 +1,12 @@
 # Contributor and coding-agent guide
 
-Read [README.md](README.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
+Read [README.md](README.md), [product scope](docs/PRODUCT.md), [CONTRIBUTING.md](CONTRIBUTING.md) and
 [SECURITY.md](SECURITY.md) before changing behavior.
 
+- For new features, check the agreed scope in the issue or maintainer request. Prefer existing
+  settings, CLI or extensions for specialized workflows. Keep unrelated changes separate.
+- Preserve saved preferences and defaults unless an explicit change is agreed. Document
+  configuration precedence, upgrade behavior, new data flows and costs where applicable.
 - Use Bun and the committed lockfile; do not introduce another package manager.
 - `packages/core` owns shared types, protocol validation and crypto. Keep it free of UI dependencies.
 - Preserve client-to-agent encryption, pairing confirmation, permission checks and replay protection.
