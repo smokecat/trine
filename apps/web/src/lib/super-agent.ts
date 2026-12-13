@@ -1,0 +1,163 @@
+import type { AgentToClientEvent, SuperCommand, SuperProject, SuperQuery, SuperView } from '@trine/core';
+import { RequestTimeoutError, type TrineClient } from './client.ts';
+import type { OutboundBody } from './outbox.ts';
+
+type Body = Extract<OutboundBody, { type: `super.${string}` }>;
+type WithoutRequestId<T> = T extends Body ? Omit<T, 'reqId'> : never;
+type Open = Extract<AgentToClientEvent, { type: 'super.open.response' }>;
+type Task = Extract<SuperView, { type: 'task' }>;
+type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
+
+export interface SuperSnapshot {
+  enabled: boolean;
+  revision: number;
+  projects: SuperProject[];
+  topics: { id: string; title: string }[];
+  selected?: string;
+  messages: Message[];
+  tasks: Task[];
+}
+
+// 每个展开的机器面板独占一个实例。详情、令牌和游标不写入普通会话的持久化快照。
+export class SuperWorkspace {
+  #closed = false;
+  #opened?: Open;
+  #cursor = 0;
+  #topics = new Map<string, string>();
+  #messages = new Map<string, Message[]>();
+  #latestMessage = new Map<string, number>();
+  #links = new Map<string, string[]>();
+  #tasks = new Map<string, Task>();
+
+  constructor(private readonly client: TrineClient, private readonly machineId: string) {}
+
+  #clear() {
+    this.#opened = undefined;
+    this.#cursor = 0;
+    this.#topics.clear();
+    this.#messages.clear();
+    this.#latestMessage.clear();
+    this.#links.clear();
+    this.#tasks.clear();
+  }
+
+  close() {
+    this.#closed = true;
+    this.#clear();
+  }
+
+  #check() {
+    const machine = this.client.machine(this.machineId);
+    if (this.#closed || this.client.connection.status !== 'open' || !machine?.online ||
+        machine.info?.superAgent?.version !== 1) {
+      this.#clear();
+      throw Error('当前机器无法使用 Super Agent');
+    }
+  }
+
+  async #send(body: WithoutRequestId<Body>) {
+    this.#check();
+    const reply = await this.client.request<Body>(this.machineId, body);
+    this.#check();
+    if (reply.type === 'super.error') {
+      this.#clear();
+      throw Error(reply.reason === 'disabled' ? '此机器已停用 Super Agent' : '请刷新以重新连接');
+    }
+    return reply;
+  }
+
+  async command(action: SuperCommand['action']) {
+    const opened = this.#opened;
+    if (!opened || (!opened.enabled && action.type !== 'configure')) throw Error('请先刷新机器状态');
+    const command = { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000, action };
+    const send = () => this.#send({ type: 'super.command.request', token: opened.token, command });
+    // 丢回执时只换传输请求 ID。不能跨代际向新库重新提交旧操作。
+    const reply = await send().catch(err => {
+      if (err instanceof RequestTimeoutError && this.#opened === opened) return send();
+      throw err;
+    });
+    if (reply.type !== 'super.command.response') throw Error('未收到命令回执');
+    if (!reply.result.ok) {
+      this.#clear();
+      throw Error(reply.result.reason === 'conflict' ? '其他设备已修改设置，请刷新' : '操作未生效，请刷新');
+    }
+    if (action.type === 'configure') this.#clear();
+    return reply.result.id;
+  }
+
+  async #read(open: Open, query: SuperQuery) {
+    const { token, epoch } = open;
+    const reply = await this.#send({ type: 'super.read.request', token, epoch, query });
+    if (reply.type !== 'super.read.response' || reply.epoch !== epoch ||
+        reply.view.type !== query.type || reply.view.id !== query.id) throw Error('详情与请求不符');
+    return reply.view;
+  }
+
+  async #relations(open: Open, type: 'task' | 'conversation', id: string) {
+    const ids: string[] = [];
+    for (;;) {
+      const view = await this.#read(open, { type, id, afterId: ids.at(-1), limit: 100 });
+      if (view.type === 'messages') throw Error('关联数据无效');
+      const page = view.type === 'task' ? view.conversationIds : view.taskIds;
+      for (const next of page) {
+        if (next <= (ids.at(-1) ?? '')) throw Error('关联分页无效');
+        ids.push(next);
+      }
+      if (page.length < 100) {
+        if (view.type === 'task') this.#tasks.set(id, { ...view, conversationIds: ids });
+        else this.#links.set(id, ids);
+        return;
+      }
+    }
+  }
+
+  async refresh(selected?: string): Promise<SuperSnapshot> {
+    const open = await this.#send({ type: 'super.open.request', version: 1 });
+    if (open.type !== 'super.open.response') throw Error('协商失败');
+    const { enabled, revision, epoch, token } = open;
+    if (!enabled || this.#opened?.epoch !== epoch || this.#cursor > open.cursor) this.#clear();
+    this.#opened = open;
+    const snapshot: SuperSnapshot = { enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    if (!enabled) return snapshot;
+
+    // 只按变更页推进游标。详情可能已看见下一轮的变更。
+    while (this.#cursor < open.cursor) {
+      const page = await this.#send({ type: 'super.sync.request', token, epoch, after: this.#cursor, limit: 100 });
+      if (page.type !== 'super.sync.response' || page.epoch !== epoch || page.reset ||
+          page.cursor <= this.#cursor || page.changes.at(-1)?.cursor !== page.cursor) {
+        this.#clear();
+        throw Error('同步进度已重置，请刷新');
+      }
+      for (const { kind, objectId, title, cursor } of page.changes) {
+        if (kind === 'message.append') this.#latestMessage.set(objectId, cursor);
+        if (kind === 'conversation.create') this.#topics.set(objectId, title ?? objectId);
+        if (kind === 'task.create' || kind === 'task.link') this.#links.clear();
+        if (kind.startsWith('task.')) this.#tasks.delete(objectId);
+      }
+      this.#cursor = page.cursor;
+    }
+    snapshot.topics = Array.from(this.#topics, ([id, title]) => ({ id, title })).reverse();
+    const id = selected && this.#topics.has(selected) ? selected : snapshot.topics[0]?.id;
+    if (!id) return snapshot;
+    snapshot.selected = id;
+    if (!this.#links.has(id)) await this.#relations(open, 'conversation', id);
+    for (const taskId of this.#links.get(id)!) {
+      if (!this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId);
+      snapshot.tasks.push(this.#tasks.get(taskId)!);
+    }
+    const messages = this.#messages.get(id) ?? [];
+    const latest = this.#latestMessage.get(id) ?? 0;
+    while ((messages.at(-1)?.cursor ?? 0) < latest) {
+      const view = await this.#read(open, { type: 'messages', id, after: messages.at(-1)?.cursor ?? 0, limit: 10 });
+      if (view.type !== 'messages') throw Error('消息页无效');
+      for (const message of view.messages) {
+        if (message.cursor <= (messages.at(-1)?.cursor ?? 0)) throw Error('消息分页无效');
+        messages.push(message);
+      }
+      if (!view.messages.length) throw Error('消息索引与详情不符');
+    }
+    this.#messages.set(id, messages);
+    snapshot.messages = messages.slice();
+    return snapshot;
+  }
+}

@@ -12,7 +12,7 @@
  *   与 hello 在同一同步栈里发出，live 帧没有机会抢在前面（评审 B1）。
  * - **游标与 outSeq 落盘取 max**（storage.persistPeer），加载时游标再与
  *   时间线的 lastAppliedSeq 取 max，二者自洽（评审 A1）。
- * - **request() 按 reqId 关联、不按 scope**：session.create.response 走机器级流。
+ * - **request() 按机器和 reqId 关联、不按 scope**：session.create.response 走机器级流。
  *   目标机器 `online === false` 时本地立即失败、不发帧——机器级帧离线被
  *   服务端静默 ignore，会话级会被 parked 占并发名额（评审 C4）。
  * - **同步范围**：机器级 '' 一律同步（新配对设备要靠它拿 machine.info）；
@@ -262,6 +262,7 @@ export interface PairingResult {
 }
 
 interface PendingRequest {
+  machineId: string;
   resolve: (event: AgentToClientEvent) => void;
   reject: (err: Error) => void;
   timer: unknown;
@@ -694,10 +695,10 @@ export class TrineClient {
 
   /** Inbound 校验通过、游标已推进后的落点 */
   #apply(machineId: string, event: AgentToClientEvent): void {
-    // request() 关联：按 reqId，不按 scope（machine.stats 的定时推送不带 reqId）
+    // request() 关联：按机器和 reqId，不按 scope（machine.stats 的定时推送不带 reqId）
     if ('reqId' in event && event.reqId !== undefined) {
       const pending = this.#pending.get(event.reqId);
-      if (pending !== undefined) {
+      if (pending?.machineId === machineId) {
         this.#pending.delete(event.reqId);
         this.deps.clock.clearTimeout(pending.timer);
         // 业务拒绝（含墓碑命中的 deleted）一律 reject：调用方不必各自认这帧
@@ -1250,7 +1251,7 @@ export class TrineClient {
   }
 
   /**
-   * 请求-应答：按 reqId 关联。目标机器已知离线 → 立即失败不发帧。
+   * 请求-应答：按机器和 reqId 关联。目标机器已知离线 → 立即失败不发帧。
    * body 里没给 reqId 会自动生成。
    */
   request<T extends Extract<OutboundBody, { reqId: string }>>(
@@ -1262,13 +1263,14 @@ export class TrineClient {
     if (machine === undefined) return Promise.reject(new Error(`机器 ${machineId} 未配对`));
     if (machine.online === false) return Promise.reject(new Error(`机器 ${machine.name} 离线，请求未发送`));
     const reqId = body.reqId ?? this.#uuid();
+    if (this.#pending.has(reqId)) return Promise.reject(new Error('请求 ID 正在使用'));
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs;
     return new Promise<AgentToClientEvent>((resolve, reject) => {
       const timer = this.deps.clock.setTimeout(() => {
         this.#pending.delete(reqId);
         reject(new RequestTimeoutError((body as { type: string }).type, timeoutMs));
       }, timeoutMs);
-      this.#pending.set(reqId, { resolve, reject, timer });
+      this.#pending.set(reqId, { machineId, resolve, reject, timer });
       try {
         this.#outbox.send(machineId, { ...body, reqId } as OutboundBody);
         this.#emitQueue();

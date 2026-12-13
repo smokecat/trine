@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import type { ClientToAgentEvent } from '@trine/core';
+import { SuperProjectsSchema, type ClientToAgentEvent } from '@trine/core';
 import type { EventBody } from '../bridge/types.ts';
 import type { Recipient } from '../net/recipients.ts';
 import type { Environment, SuperStore } from './store.ts';
@@ -14,8 +14,33 @@ export class SuperApi {
   constructor(
     private readonly store: SuperStore,
     private readonly connection: (sender: Recipient) => number | undefined,
-    private readonly environment: (projectId: string) => Environment | undefined,
+    private readonly projects: () => readonly (Environment & { label: string })[] = () => [],
   ) {}
+
+  // 仅允许机器提供的展示名。绝不直接序列化环境记录。
+  #catalog() {
+    const environments = this.projects();
+    const summaries = SuperProjectsSchema.parse(environments.map(({ projectId, label, revision }) =>
+      ({ projectId, label, revision })));
+    return { environments, summaries };
+  }
+
+  #summaries() {
+    try {
+      return this.#catalog().summaries;
+    } catch {
+      // 项目配置损坏也必须允许停用和读取已有工作。
+      return [];
+    }
+  }
+
+  capability() {
+    try {
+      return { version: 1, enabled: this.store.settings().enabled } as const;
+    } catch {
+      return undefined;
+    }
+  }
 
   forgetDevice(deviceId: string) {
     this.#opened.delete(deviceId);
@@ -35,8 +60,10 @@ export class SuperApi {
       if (event.type === 'super.open.request') {
         const prior = this.#opened.get(deviceId);
         const token = prior?.generation === generation && prior.key === boxPubKey ? prior.token : randomUUID();
+        const settings = this.store.settings();
         const response = {
-          type: 'super.open.response', reqId, version: 1, token, ...this.store.settings(), ...this.store.watermark(),
+          type: 'super.open.response', reqId, version: 1, token, ...settings, ...this.store.watermark(),
+          ...(settings.enabled ? { projects: this.#summaries() } : {}),
         } as const;
         this.#opened.set(deviceId, { generation, token, key: boxPubKey });
         return response;
@@ -57,7 +84,9 @@ export class SuperApi {
         if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };
         return { type: 'super.sync.response', reqId, ...this.store.changes(event.epoch, event.after, event.limit) };
       }
-      return { type: 'super.command.response', reqId, result: this.store.apply(deviceId, event.command, this.environment) };
+      const result = this.store.apply(deviceId, event.command, id =>
+        this.#catalog().environments.find(project => project.projectId === id));
+      return { type: 'super.command.response', reqId, result };
     } catch {
       return { type: 'super.error', reqId, reason: 'unavailable' };
     }

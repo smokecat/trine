@@ -33,7 +33,7 @@
  * 前三步由 `assertEnvelopeBinding()` 封装，三端复用；seq 单调性需要接收方
  * 自己持有的游标，由调用方在 assert 通过后自行推进。
  */
-import { SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
+import { SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
 import { SeqSchema } from './transport.ts';
 import {
@@ -121,6 +121,7 @@ const superResponses = [
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
     ...superResponse, type: z.literal('super.open.response'), version: z.literal(1),
+    projects: SuperProjectsSchema.optional(),
     token: z.uuid(), enabled: z.boolean(), revision: superCursor, epoch: z.uuid(), cursor: superCursor,
   }),
   z.strictObject({ ...superResponse, type: z.literal('super.command.response'), result: SuperResultSchema }),

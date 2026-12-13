@@ -1632,6 +1632,11 @@ export class Router {
       case 'super.read.request':
       case 'super.sync.request': {
         const response = this.#deps.superAgent?.handle(event, sender);
+        if (event.type === 'super.command.request' && event.command.action.type === 'configure' &&
+            response?.type === 'super.command.response' && response.result.ok) {
+          const info = this.#deps.machineInfo();
+          if (info.superAgent) this.#emitMachine({ type: 'machine.info', info });
+        }
         if (response) this.#deps.emitter.emit(response, null, { to: sender.deviceId });
         return;
       }

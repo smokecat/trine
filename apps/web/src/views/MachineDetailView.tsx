@@ -43,6 +43,7 @@ import { useListGroupBy, useListShowTemp } from '@/components/list/use-list-quer
 import { NewSessionSheetRoute, useNewSessionSheet } from '@/components/sheets/new-session-route.tsx';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { useClient, useTrine } from '@/app/runtime.ts';
+import { SuperAgentSection } from '@/components/machines/SuperAgentSection.tsx';
 import { MachineStatsSection } from '@/components/machines/MachineStats.tsx';
 import { TrustedDirsSection } from '@/components/files/TrustedDirsSection.tsx';
 import { DETAIL_STATS_INTERVAL_MS, supportsMachineStats } from '@/components/machines/stats-model.ts';
@@ -53,6 +54,7 @@ export function MachineDetailView(): React.JSX.Element {
   const client = useClient();
   const navigate = useNavigate();
   const machine = useTrine((s) => s.machines[machineId]);
+  const connected = useTrine(s => s.connection.status === 'open');
   const machines = useTrine((s) => s.machines);
   const sessions = useTrine((s) => s.sessions);
   const now = useNow();
@@ -167,6 +169,11 @@ export function MachineDetailView(): React.JSX.Element {
         </dl>
 
         <MachineStatsSection machine={machine} now={now} intervalMs={statsInterval} />
+        {client && machine.info?.superAgent?.version === 1 && <>
+          <Separator />
+          <SuperAgentSection key={machineId} machineId={machineId} client={client}
+            online={connected && machine.online === true} enabled={machine.info.superAgent.enabled} />
+        </>}
 
         {machine.lastError && (
           <div className="border-red bg-red-soft text-red rounded-[12px] border px-3 py-2 text-xs">

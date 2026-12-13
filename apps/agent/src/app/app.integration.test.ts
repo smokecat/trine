@@ -1094,7 +1094,7 @@ test('Super Agent encrypted relay round trip, reconnect, revocation and shutdown
   let generation!: Parameters<NonNullable<AgentAppDeps['createSuperAgent']>>[0];
   app = await createApp({ createSuperAgent: connection => {
     generation = connection;
-    return new SuperApi(store, connection, () => undefined);
+    return new SuperApi(store, connection);
   } });
   const client = await pairAndConnect();
   try {
@@ -1102,6 +1102,7 @@ test('Super Agent encrypted relay round trip, reconnect, revocation and shutdown
     await waitFor(() => eventsOf(client).some(e => e.type === 'super.open.response'), 'open');
     const opened = eventsOf(client).find(e => e.type === 'super.open.response')!;
     expect(opened.enabled).toBe(false);
+    expect(app.machineInfo().superAgent).toEqual({ version: 1, enabled: false });
     const { token, epoch } = opened;
     function write(action: import('@trine/core').SuperCommand['action']) {
       send(client, { type: 'super.command.request', token, reqId: action.type,
@@ -1110,6 +1111,7 @@ test('Super Agent encrypted relay round trip, reconnect, revocation and shutdown
     write({ type: 'configure', expectedRevision: 0, enabled: true });
     write({ type: 'conversation.create', title: 'Synthetic' });
     await waitFor(() => eventsOf(client).some(e => e.type === 'super.command.response' && e.reqId === 'conversation.create'), 'create');
+    expect(eventsOf(client).some(e => e.type === 'machine.info' && e.info.superAgent?.enabled)).toBe(true);
     const receipt = eventsOf(client).find(e => e.type === 'super.command.response' && e.reqId === 'conversation.create');
     if (receipt?.type !== 'super.command.response' || !receipt.result.ok) throw Error('missing receipt');
     const query = { type: 'conversation', id: receipt.result.id, limit: 1 } as const;
@@ -1143,6 +1145,7 @@ test('Super Agent startup failure leaves ordinary echo usable', async () => {
     const id = await createSession(client);
     expect((await chat(client, id, 'hello')).sessionId).toBe(id);
     expect(eventsOf(client).some(e => e.type.startsWith('super.'))).toBe(false);
+    expect(app.machineInfo().superAgent).toBeUndefined();
     expect(logs.join(' ')).not.toContain('synthetic detail');
   } finally {
     client.close();

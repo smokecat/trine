@@ -4,6 +4,11 @@ const id = z.uuid();
 const revision = z.int().nonnegative();
 const text = z.string().trim().min(1).max(8192);
 
+export const SuperProjectsSchema = z.array(z.strictObject({
+  projectId: id, label: text.max(120), revision,
+})).max(100).refine(items => new Set(items.map(item => item.projectId)).size === items.length);
+export type SuperProject = z.infer<typeof SuperProjectsSchema>[number];
+
 // 设备只引用 agent 已认可的项目版本。运行目录、账号、引擎配置由机器解析。
 export const SuperCommandSchema = z.strictObject({
   commandId: id,
@@ -34,6 +39,7 @@ export const SuperChangeSchema = z.strictObject({
   cursor: revision,
   kind: z.enum(['configure', 'conversation.create', 'message.append', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying']),
   objectId: z.union([id, z.literal('settings')]),
+  title: text.max(120).optional(),
   at: revision,
 });
 export type SuperChange = z.infer<typeof SuperChangeSchema>;

@@ -127,9 +127,11 @@ export class SuperStore {
     if (epoch !== head.epoch || after > head.cursor) {
       return { epoch: head.epoch, reset: true, cursor: 0, changes: [] };
     }
-    const changes = this.#db.query<SuperChange, [number, number]>(
-      'SELECT cursor, kind, objectId, at FROM events WHERE cursor>? ORDER BY cursor LIMIT ?',
-    ).all(after, limit);
+    const changes = this.#db.query<Omit<SuperChange, 'title'> & { title: string | null }, [number, number]>(
+      `SELECT cursor, kind, objectId, at, title FROM events
+       LEFT JOIN conversations ON kind='conversation.create' AND conversations.id=objectId
+       WHERE cursor>? ORDER BY cursor LIMIT ?`,
+    ).all(after, limit).map(({ title, ...change }) => title === null ? change : { ...change, title });
     return { epoch, reset: false, cursor: changes.at(-1)?.cursor ?? after, changes };
   }
 

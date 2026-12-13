@@ -3181,7 +3181,7 @@ describe('Router · Super Agent', () => {
     await old.router.handle(open, phone);
     expect(old.events).toHaveLength(0);
     const store = new SuperStore(dir);
-    const superAgent = new SuperApi(store, () => 1, () => undefined);
+    const superAgent = new SuperApi(store, () => 1);
     store.close();
     const h = await makeHarness({ superAgent });
     await h.router.handle(open, phone);
@@ -3194,9 +3194,9 @@ describe('Router · Super Agent', () => {
     const store = new SuperStore(dir);
     let generation: number | undefined = 1;
     const projectId = crypto.randomUUID();
-    const superAgent = new SuperApi(store, () => generation, () => ({
-      projectId, revision: 1, fingerprint: 'synthetic',
-    }));
+    const superAgent = new SuperApi(store, () => generation, () => [{
+      label: 'Demo', projectId, revision: 1, fingerprint: 'synthetic',
+    }]);
     try {
       const h = await makeHarness({ superAgent });
       await h.router.handle(open, phone);

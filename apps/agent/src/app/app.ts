@@ -875,6 +875,7 @@ export class AgentApp {
 
   machineInfo(): MachineInfo {
     return buildMachineInfo({
+      superAgent: this.#superAgent?.capability(),
       name: this.node.identity.name,
       claudeVersion: this.claudeVersion,
       activeSessionCount: this.manager.activeCount,

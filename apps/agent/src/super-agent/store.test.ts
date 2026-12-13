@@ -147,7 +147,7 @@ test('failed identity lookup blocks launch and command retries do not re-read th
 test('two devices reconnect and recover one shared task without copying topic messages', async () => {
   const { SuperApi } = await import('./api.ts');
   let generation = 1;
-  const api = new SuperApi(store, () => generation, () => env);
+  const api = new SuperApi(store, () => generation, () => [{ ...env, label: 'Synthetic' }]);
   function connect(deviceId: string) {
     const sender = { deviceId, boxPubKey: deviceId, signPubKey: deviceId, pairedAt: now };
     const base = { dir: 'c2a', ts: now, seq: 1, reqId: randomUUID() } as const;

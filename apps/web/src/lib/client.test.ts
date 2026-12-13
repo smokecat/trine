@@ -1005,3 +1005,97 @@ describe('client · 扩展代发的消息（adoptAgentSentInput）', () => {
     expect(localEntry(h, 's1', 'x2')).toBeUndefined();
   });
 });
+
+test('Super Agent retries a lost receipt with a new request ID and identical command', async () => {
+  const { SuperWorkspace } = await import('./super-agent.ts');
+  const h = await connected();
+  const socket = h.sockets.last;
+  socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 1 });
+  socket.emitMessage(h.a2c({ type: 'machine.info', info: {
+    name: 'Synthetic', platform: 'test', osVersion: '1', agentVersion: '1', claudeVersion: '1',
+    activeSessionCount: 0, superAgent: { version: 1, enabled: true },
+  } }, 1));
+  const workspace = new SuperWorkspace(h.client, 'mbp');
+  const ready = workspace.refresh();
+  socket.emitMessage(h.a2c({ type: 'super.open.response', version: 1, reqId: 'u1', token: crypto.randomUUID(),
+    epoch: crypto.randomUUID(), enabled: true, revision: 1, cursor: 0 }, 2));
+  await ready;
+  const result = workspace.command({ type: 'conversation.create', title: 'Synthetic' });
+  function sent() {
+    const frame = socket.sentFrames.filter(f => f.type === 'relay').at(-1)!;
+    const event = openJson({ nonce: frame.nonce, ciphertext: frame.ciphertext }, h.client.publicKeys.box, agent.secretKey) as ClientToAgentEvent;
+    if (event.type !== 'super.command.request') throw Error('missing command');
+    return event;
+  }
+  const first = sent();
+  await h.clock.advance(10000);
+  await flushMicrotasks(10);
+  const retry = sent();
+  expect(retry.reqId).not.toBe(first.reqId);
+  expect(retry.command).toEqual(first.command);
+  const id = crypto.randomUUID();
+  socket.emitMessage(h.a2c({ type: 'super.command.response', reqId: first.reqId, result: { ok: false, reason: 'conflict' } }, 3));
+  socket.emitMessage(h.a2c({ type: 'super.command.response', reqId: retry.reqId, result: { ok: true, id, cursor: 1 } }, 4));
+  expect(await result).toBe(id);
+  workspace.close();
+  h.client.stop();
+});
+
+test('only the requested machine can settle a pending request', async () => {
+  const kv = new MemoryKv();
+  const sockets = new FakeSocketFactory();
+  const other = generateKeyPair();
+  const paired = (agentBoxPubKey: string) => ({ agentBoxPubKey, pairedAt: 1, outSeq: {}, inCursors: {}, sessions: {} });
+  kv.set(KV_PEER, JSON.stringify(peerWith({ first: paired(agent.publicKey), second: paired(other.publicKey) })));
+  const client = await makeClient(kv, new MemoryDocStore(), new FakeClock(), sockets);
+  client.start();
+  await flushMicrotasks(10);
+  sockets.last.emitOpen();
+  for (const machineId of ['first', 'second']) {
+    sockets.last.emitMessage({ type: 'sync.done', machineId, upTo: 0 });
+  }
+  const reqId = 'shared';
+  type OpenRequest = Extract<import('./outbox.ts').OutboundBody, { type: 'super.open.request' }>;
+  const open = (machine: string) => client.request<OpenRequest>(machine, { type: 'super.open.request', version: 1, reqId });
+  const result = open('first');
+  await expect(open('second')).rejects.toThrow('正在使用');
+  const reply = (machineId: string, pair: BoxKeyPair, reason: 'reopen' | 'disabled') =>
+    sockets.last.emitMessage(sealA2c({ type: 'super.error', reqId, reason }, 1,
+      { agentSecretKey: pair.secretKey, clientPublicKey: client.publicKeys.box }, machineId, client.deviceId));
+  reply('second', other, 'disabled');
+  reply('first', agent, 'reopen');
+  expect(await result).toMatchObject({ reason: 'reopen' });
+  client.stop();
+});
+
+test('Super Agent detail watermark never advances the change index', async () => {
+  const { SuperWorkspace } = await import('./super-agent.ts');
+  const epoch = crypto.randomUUID();
+  const id = crypto.randomUUID();
+  const token = crypto.randomUUID();
+  let head = 1;
+  const cursors: number[] = [];
+  const client = {
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true } } }),
+    connection: { status: 'open' },
+    request: async (_machine: string, body: { type: string; after: number; query: { type: string } }) => {
+      if (body.type === 'super.open.request') {
+        return { type: 'super.open.response', cursor: head, epoch, token, revision: 1, enabled: true };
+      }
+      if (body.type === 'super.sync.request') {
+        cursors.push(body.after);
+        return { type: 'super.sync.response', epoch, cursor: head, changes: [
+          { cursor: head, kind: head === 1 ? 'conversation.create' : 'message.append', objectId: id },
+        ] };
+      }
+      head = 2;
+      const view = body.query.type === 'conversation' ? { type: 'conversation', id, taskIds: [] }
+        : { type: 'messages', id, messages: [{ cursor: 2, text: 'Later' }] };
+      return { type: 'super.read.response', epoch, cursor: head, view };
+    },
+  } as unknown as TrineClient;
+  const workspace = new SuperWorkspace(client, 'synthetic');
+  await workspace.refresh();
+  expect((await workspace.refresh()).messages.map(m => m.text)).toEqual(['Later']);
+  expect(cursors).toEqual([0, 1]);
+});

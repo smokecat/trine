@@ -1397,3 +1397,88 @@ describe('web lib · 扩展（ext.*）', () => {
     ]);
   });
 });
+
+describe('Super Agent · Web', () => {
+  test('no capability means no negotiation', async () => {
+    const { SuperWorkspace } = await import('./super-agent.ts');
+    await pair();
+    await waitFor(() => !!client.machine('mbp')?.info, 'machine.info');
+    const requests: string[] = [];
+    sockets.hold = frame => { requests.push(frame.type); return false; };
+    await expect(new SuperWorkspace(client, 'mbp').refresh()).rejects.toThrow('无法使用');
+    expect(requests).not.toContain('relay');
+  });
+
+  test('paired browsers sync paged topics, task links and messages, then disable across devices', async () => {
+    const { SuperWorkspace } = await import('./super-agent.ts');
+    const { SuperApi } = await import('@trine/agent/src/super-agent/api.ts');
+    const { SuperStore } = await import('@trine/agent/src/super-agent/store.ts');
+    await agent.stop();
+    const store = new SuperStore(home);
+    const projectId = crypto.randomUUID();
+    const env = { projectId, revision: 1, fingerprint: 'synthetic' };
+    agent = await startEchoAgent({
+      home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+      createSuperAgent: connection => new SuperApi(store, connection, () => [{
+        label: 'Demo', ...env,
+      }]),
+    });
+    await waitFor(() => agent.app.node.online, 'agent online');
+    await pair();
+    await waitFor(() => !!client.machine('mbp')?.info?.superAgent, 'capability');
+    const a = new SuperWorkspace(client, 'mbp');
+    const initial = await a.refresh();
+    expect(initial.enabled).toBe(false);
+    await a.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
+    expect(initial.projects).toEqual([]);
+    const enabled = await a.refresh();
+    expect(enabled.projects).toEqual([{ label: 'Demo', projectId, revision: 1 }]);
+    const first = await a.command({ type: 'conversation.create', title: 'Alpha' });
+    const second = await a.command({ type: 'conversation.create', title: 'Beta' });
+    const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1 } as const;
+    env.revision++;
+    await expect(a.command(create)).rejects.toThrow('操作未生效');
+    const updated = await a.refresh(first);
+    expect(updated.tasks).toEqual([]);
+    const taskId = await a.command({ ...create, environmentRevision: updated.projects[0]!.revision });
+    for (let i = 0; i < 101; i++) {
+      store.apply('synthetic', { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
+        action: { type: 'message.append', conversationId: first, text: String(i) } });
+    }
+    const view = await a.refresh(first);
+    expect(view.messages.map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
+    expect(view.tasks[0]?.conversationIds).toEqual([first]);
+    expect(await store.execute(taskId, {
+      verifiedFingerprint: env.fingerprint,
+      verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
+      inspect: () => env, run: async () => 'private candidate',
+    })).toBe(true);
+    const verified = await a.refresh(first);
+    expect(verified.tasks[0]).toMatchObject({ status: 'verifying', evidence: { candidate: true, independent: false } });
+    expect(JSON.stringify(verified)).not.toContain('private candidate');
+    const otherSockets = new ControlledSockets();
+    const other = await newClient({ kv: new MemoryKv(), docs: new MemoryDocStore(), sockets: otherSockets });
+    try {
+      await pair(other, otherSockets);
+      await waitFor(() => !!other.machine('mbp')?.info?.superAgent?.enabled, 'other capability');
+      const b = new SuperWorkspace(other, 'mbp');
+      const beta = await b.refresh(second);
+      expect(beta.topics.map(t => t.title)).toEqual(['Beta', 'Alpha']);
+      expect(beta.messages).toEqual([]);
+      await b.command({ type: 'task.link', taskId, conversationId: second });
+      expect((await a.refresh(first)).tasks[0]?.conversationIds).toEqual([first, second].sort());
+      expect((await a.refresh(second)).tasks[0]?.goal).toBe('Shared');
+      expect((await a.refresh(first)).messages).toHaveLength(101);
+      env.revision = -1;
+      expect((await b.refresh(second)).projects).toEqual([]);
+      await b.command({ type: 'configure', enabled: false, expectedRevision: beta.revision });
+      await waitFor(() => client.machine('mbp')?.info?.superAgent?.enabled === false, 'disabled');
+      expect(await a.refresh()).toEqual({ enabled: false, revision: 2, projects: [], topics: [], messages: [], tasks: [] });
+      expect(client.sessions('mbp')).toEqual({});
+      a.close();
+      await expect(a.refresh()).rejects.toThrow('无法使用');
+    } finally {
+      other.stop();
+    }
+  });
+});
