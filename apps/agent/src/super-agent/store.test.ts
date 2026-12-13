@@ -1,16 +1,18 @@
+import type { Repository } from './repository.ts';
 import { fingerprint } from './environment.ts';
 import type { Step } from './development.ts';
 import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
 import type { Policy } from './controller.ts';
 import { SuperStore, type IsolatedExecutor } from './store.ts';
 
+let repository: Repository | undefined;
 let home: string;
 let store: SuperStore;
 let now: number;
@@ -36,7 +38,7 @@ function fake(run: IsolatedExecutor['run']): IsolatedExecutor {
   return { inspect: () => env, run };
 }
 function evidence(role: Step = 'integration') {
-  return { projectId: env.projectId, revision: env.revision, role, allowedRoot: join(home, 'work'), directory: join(home, 'work', 'current'),
+  return { repository, projectId: env.projectId, revision: env.revision, role, allowedRoot: join(home, 'work'), directory: join(home, 'work', 'current'),
     account: 'synthetic-user', engine: 'fake', version: 'v1', configuration: 'private-config', policy: 'no-tools',
     identity: true, privateHistory: true, privateProcess: true,
     toolsDisabled: true, descendantsDisabled: true, expiresAt: now + 600000 };
@@ -52,6 +54,7 @@ function execute(id: string, executor?: IsolatedExecutor) {
 }
 beforeEach(() => {
   now = 100;
+  repository = undefined;
   home = realpathSync(mkdtempSync(join(tmpdir(), 'synthetic-')));
   mkdirSync(join(home, 'work', 'repo'), { recursive: true });
   symlinkSync('repo', evidence().directory, 'dir');
@@ -1741,77 +1744,155 @@ test('a changed policy invalidates a pending verification before either check st
   expect(calls).toBe(0);
 });
 
+// All metadata is synthetic. No Git invocation or user configuration.
 function linkedRepository() {
   const root = evidence().allowedRoot;
-  const main = join(root, 'main');
-  const worktree = join(root, 'repo');
-  const admin = join(main, '.git', 'worktrees', 'linked');
+  const target = join(root, 'repo');
+  const mainRoot = join(root, 'main');
+  const common = join(mainRoot, '.git');
+  const admin = join(common, 'worktrees', 'sample');
+  const dotGit = join(target, '.git');
+  const back = join(admin, 'gitdir');
+  const shared = join(admin, 'commondir');
+  const head = join(admin, 'HEAD');
   mkdirSync(admin, { recursive: true });
-  writeFileSync(join(main, '.git', 'HEAD'), 'ref: refs/heads/main\n');
-  writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/topic\n');
-  writeFileSync(join(admin, 'commondir'), '../..\n');
-  writeFileSync(join(admin, 'gitdir'), join(worktree, '.git') + '\n');
-  writeFileSync(join(worktree, '.git'), 'gitdir: ../main/.git/worktrees/linked\n');
-  const repository = { main, worktree, remote: 'origin-a', author: 'author-a', signingKey: 'key-a', revision: 'rev-a' };
-  const proof = { ...evidence(), repository };
-  return { main, worktree, admin, repository, proof };
+  writeFileSync(join(common, 'HEAD'), 'ref: refs/heads/main\n');
+  writeFileSync(dotGit, 'gitdir: ' + admin + '\n');
+  writeFileSync(back, dotGit + '\n');
+  writeFileSync(shared, '../..\n');
+  writeFileSync(head, 'ref: refs/heads/sample\n');
+  const repo = { mainRoot, worktreeId: 'sample', remote: 'demo-origin', author: 'demo-author', signer: 'demo-signer', commit: 'a'.repeat(40) };
+  repository = repo;
+  env.fingerprint = fingerprint(evidence())!;
+  expect(env.fingerprint).toHaveLength(64);
+  return { repo, mainRoot, common, admin, dotGit, back, shared, head };
 }
 
-test('repository observations pin a main checkout or a linked tree without exposing raw identity', () => {
-  const { main, worktree, proof, repository } = linkedRepository();
-  const mainId = fingerprint({ ...proof, directory: main, repository: { ...repository, worktree: main } });
-  const linked = fingerprint(proof);
-  expect(mainId).toMatch(/^[a-f0-9]{64}$/);
-  expect(linked).toMatch(/^[a-f0-9]{64}$/);
-  expect(linked).not.toBe(mainId);
-  expect(linked).not.toBe(env.fingerprint);
-  const child = join(worktree, 'src');
-  mkdirSync(child);
-  expect(fingerprint({ ...proof, directory: child })).toBeDefined();
-  mkdirSync(join(child, '.git'));
-  expect(fingerprint({ ...proof, directory: child })).toBeUndefined();
-  expect(fingerprint({ ...proof, repository: { ...repository, main: home } })).toBeUndefined();
-  expect(fingerprint({ ...proof, repository: { ...repository, remote: '' } })).toBeUndefined();
+test('main and linked Git roots bind separately, support relative pointers and keep observations private', async () => {
+  const { repo, mainRoot, dotGit, back, head } = linkedRepository();
+  const main = { ...evidence(), directory: mainRoot, repository: { ...repo, worktreeId: undefined } };
+  expect(fingerprint(main)).toHaveLength(64);
+  expect(fingerprint(main)).not.toBe(env.fingerprint);
+  expect(fingerprint({ ...main, directory: evidence().directory })).toBeUndefined();
+  writeFileSync(dotGit, 'gitdir: ../main/.git/worktrees/sample\n');
+  writeFileSync(back, '../../../../repo/.git\n');
+  writeFileSync(head, 'b'.repeat(40) + '\n');
+  expect(fingerprint(evidence())).toBeUndefined();
+  writeFileSync(head, 'a'.repeat(40) + '\n');
+  env.fingerprint = fingerprint(evidence())!;
+  expect(env.fingerprint).toHaveLength(64);
+  const w = development();
+  const pending = w.start();
+  w.samples.resolve('sample');
+  w.implementation.resolve('patch');
+  expect(await pending).toBe(true);
+  expect(w.calls).toHaveLength(3);
+  const serialized = JSON.stringify([w.view(), store.task(w.id)]);
+  const db = readFileSync(join(home, 'super-agent', 'state.sqlite'));
+  for (const value of [home, repo.remote, repo.author, repo.signer]) {
+    expect(serialized).not.toContain(value);
+    expect(db.includes(value)).toBe(false);
+  }
+  expect(JSON.stringify(w.view())).not.toContain(env.fingerprint);
 });
 
-for (const change of ['remote', 'author', 'signingKey', 'revision', 'HEAD', 'commondir', 'gitdir',
-  'pointer', 'symlink', 'oversized', 'main-replaced', 'admin-replaced'] as const) {
-  for (const phase of ['launch', 'return']) {
-    test(`repository drift at ${phase} revokes admission: ${change}`, async () => {
-      const { main, worktree, admin, repository, proof } = linkedRepository();
-      env.fingerprint = fingerprint(proof)!;
-      const { id } = setup();
-      const gate = Promise.withResolvers<string>();
-      let calls = 0;
-      const worker = fake(() => { calls++; return gate.promise; });
-      expect(store.admissions.admit(worker, () => proof)).toBe(true);
-      const run = () => store.execute(id, new Map([[env.fingerprint, worker]]), () => env);
-      const active = phase === 'return' ? run() : undefined;
-      const dot = join(worktree, '.git');
+test('Git metadata must be bounded, single-line, reciprocal and confined to the approved root', () => {
+  const { repo, dotGit, admin, shared, back, common } = linkedRepository();
+  for (const value of ['gitdir: ' + admin + '\nextra', 'gitdir: ' + admin + '\0', 'x'.repeat(8193), '', 'gitdir: ' + home]) {
+    writeFileSync(dotGit, value);
+    expect(fingerprint(evidence())).toBeUndefined();
+  }
+  writeFileSync(dotGit, 'gitdir: ' + admin);
+  for (const worktreeId of ['.', '..', '../sample', '', 'nested/name']) {
+    expect(fingerprint({ ...evidence(), repository: { ...repo, worktreeId } })).toBeUndefined();
+  }
+  expect(fingerprint({ ...evidence(), repository: { ...repo, signer: '' } })).toBeUndefined();
+  writeFileSync(shared, home);
+  expect(fingerprint(evidence())).toBeUndefined();
+  writeFileSync(shared, '../..');
+  writeFileSync(back, join(home, '.git'));
+  expect(fingerprint(evidence())).toBeUndefined();
+  writeFileSync(back, dotGit);
+  writeFileSync(join(common, 'commondir'), home);
+  expect(fingerprint(evidence())).toBeUndefined();
+  unlinkSync(join(common, 'commondir'));
+  expect(fingerprint(evidence())).toHaveLength(64);
+  renameSync(admin, join(home, 'external'));
+  symlinkSync(join(home, 'external'), admin, 'dir');
+  expect(fingerprint(evidence())).toBeUndefined();
+});
+
+for (const change of ['main', 'admin', 'forward', 'back', 'shared', 'head', 'remote', 'author', 'signer', 'commit', 'removed'] as const) {
+  for (const phase of ['launch', 'handoff']) {
+    test(`Git ${change} drift blocks ${phase} with a pinned catalog`, async () => {
+      const { repo, mainRoot, admin, dotGit, back, shared, head } = linkedRepository();
+      const w = development();
+      const pending = phase === 'handoff' ? w.start() : undefined;
       switch (change) {
-        case 'HEAD': writeFileSync(join(admin, 'HEAD'), 'ref: refs/heads/other'); break;
-        case 'commondir': case 'gitdir': writeFileSync(join(admin, change), worktree); break;
-        case 'pointer': writeFileSync(dot, 'gitdir: ' + admin + '\nextra\n'); break;
-        case 'oversized': writeFileSync(dot, 'gitdir: ' + 'x'.repeat(4096)); break;
-        case 'symlink': renameSync(dot, dot + '.saved'); symlinkSync(dot + '.saved', dot); break;
-        case 'main-replaced': case 'admin-replaced': {
-          const dir = change === 'main-replaced' ? main : admin;
-          renameSync(dir, dir + '.old');
-          mkdirSync(dir);
-          const entries = dir === main ? ['.git'] : ['HEAD', 'commondir', 'gitdir'];
-          for (const name of entries) renameSync(join(dir + '.old', name), join(dir, name));
+        case 'main':
+        case 'admin': {
+          const path = change === 'main' ? mainRoot : admin;
+          const old = path + '-old';
+          renameSync(path, old);
+          mkdirSync(path);
+          for (const file of change === 'main' ? ['.git'] : ['HEAD', 'commondir', 'gitdir'])
+            renameSync(join(old, file), join(path, file));
           break;
         }
-        default: repository[change] += '-changed';
+        case 'forward': writeFileSync(dotGit, 'gitdir: ' + admin + '-other'); break;
+        case 'back':
+          renameSync(back, back + '-other');
+          symlinkSync(back + '-other', back);
+          break;
+        case 'shared': writeFileSync(shared, '../../..'); break;
+        case 'head': writeFileSync(head, 'ref: refs/heads/other'); break;
+        case 'commit': repo.commit = 'b'.repeat(40); break;
+        case 'removed': w.proofs.get('implementation')!.repository = undefined; break;
+        default: repo[change] += '-changed';
       }
-      gate.resolve('private result');
-      await (active ?? run());
-      expect(calls).toBe(active ? 1 : 0);
-      expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', output: null });
-      expect(store.admissions.bind(worker)).toBeUndefined();
+      w.samples.resolve('samples');
+      w.implementation.resolve('patch');
+      await (pending ?? w.start());
+      expect(w.calls.map(c => c.step)).toEqual(pending ? ['implementation', 'samples'] : []);
+      expect(store.task(w.id)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', output: null });
     });
   }
 }
+
+test('even reciprocal pointers cannot grant access to an external main repository', () => {
+  const { repo, mainRoot, dotGit } = linkedRepository();
+  repo.mainRoot = join(home, 'work-other');
+  renameSync(mainRoot, repo.mainRoot);
+  writeFileSync(dotGit, 'gitdir: ' + join(repo.mainRoot, '.git', 'worktrees', repo.worktreeId));
+  expect(fingerprint(evidence())).toBeUndefined();
+  expect(fingerprint({ ...evidence(), allowedRoot: home })).toHaveLength(64);
+});
+
+test('invalid Git refs and symlinked HEAD cannot establish an initial grant', () => {
+  const { head } = linkedRepository();
+  for (const ref of ['../branch', '.hidden', 'a//b', 'branch.lock', 'a@{1}', 'a\\b', 'a b']) {
+    writeFileSync(head, 'ref: refs/heads/' + ref);
+    expect(store.admissions.admit(fake(async () => 'unused'), () => evidence())).toBe(false);
+  }
+  writeFileSync(head, 'ref: refs/heads/topic/test');
+  expect(fingerprint(evidence())).toHaveLength(64);
+  renameSync(head, head + '-original');
+  symlinkSync(head + '-original', head);
+  expect(fingerprint(evidence())).toBeUndefined();
+});
+
+test('switching branches after a verification request blocks the ticket even after switching back', async () => {
+  const { head } = linkedRepository();
+  let calls = 0;
+  const w = workflow(async () => { calls++; return true; }, async () => { calls++; return true; });
+  await w.start();
+  const ticket = w.request();
+  for (const name of ['other', 'sample']) {
+    writeFileSync(head, 'ref: refs/heads/' + name);
+    expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'unavailable' });
+  }
+  expect(calls).toBe(0);
+});
 
 for (const failure of ['directory', 'missing', 'empty', 'zero-version', 'marker', 'swapped', 'link', 'sidecar', 'orphan', 'settings']) {
   test('existing Super Agent state fails closed before recovery: ' + failure, () => {

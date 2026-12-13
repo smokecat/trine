@@ -117,7 +117,11 @@ is not a substitute for those controls, backups or TLS.
 The internal task prototype has no production registration or enabled engines.
 It adds no network calls or model charges on upgrade. Its separate SQLite
 database contains plaintext topic titles, messages, goals and candidate outputs
-when used in tests. Paired devices can read any topic while the feature is
+when used in tests. Back up a consistent SQLite snapshot and the separate
+`super-agent.epoch` file together. Schema 14 refuses a missing or mismatched
+marker before recovering tasks. An older copy from the same epoch can still
+pass this check. Keep restored copies offline until outstanding operations
+have been reconciled. Paired devices can read any topic while the feature is
 enabled. Topic boundaries keep messages separate but grant no access controls.
 While enabled, the agent also shares project display names, IDs and environment
 revisions with paired devices. Use non-sensitive display names. Raw candidate
@@ -142,6 +146,15 @@ and configuration data. The agent checks lexical and resolved containment in
 temporary directories. Raw observations stay in memory on the machine. The
 agent stops dispatch when stored fingerprints no longer match. These checks
 cannot detect every filesystem identity reuse or changes between observations.
+
+An optional synthetic Git binding pins the approved main repository and the
+working tree root. The agent checks directory identities and compares bounded
+Git pointers in both directions without using them to discover more roots.
+It binds the branch name or detached HEAD and a machine-supplied commit ID.
+Uncommitted edits can leave this fingerprint unchanged.
+Remote, author and signing identities are injected test values. No Git process
+runs and no user Git configuration is read.
+
 This mechanism assumes trusted in-process code and provides no OS sandbox.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
