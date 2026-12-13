@@ -307,6 +307,12 @@
 }
 
 /* Safari keeps the layout viewport tall while its keyboard reduces the visual viewport. */
+/* Full-page gates sit outside the shell. Keep their normal spacing on flat screens. */
+.safe-screen {
+  padding-top: max(1.5rem, env(safe-area-inset-top, 0px));
+  padding-bottom: max(1.5rem, env(safe-area-inset-bottom, 0px));
+}
+
 .mobile-shell {
   position: fixed;
   inset-inline: 0;
