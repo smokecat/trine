@@ -1,3 +1,4 @@
+import { SyntheticActions } from './synthetic-actions.ts';
 import { execFileSync } from 'node:child_process';
 import type { ExportQuota } from './export-inventory.ts';
 import { snapshot } from './delivery.ts';
@@ -3244,3 +3245,91 @@ test('an approved team digest cannot be replaced by a recomputed digest for diff
   w.reopen();
   expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
 });
+
+function syntheticCommit(w: ReturnType<typeof development>, workerId: string) {
+  return () => {
+    const step = store.activeStep(w.id, 'implementation', workerId);
+    return step && { ...step, account: hash(w.proofs.get('implementation')!.account),
+      action: 'synthetic.commit' as const, target: hash('target'), resourceVersion: hash('base'),
+      permissions: hash('fixture'), change: hash('change') };
+  };
+}
+
+for (const mode of ['live', 'pause', 'disabled', 'finished', 'revoke', 'account', 'step', 'goal', 'project']) {
+  test('synthetic approval follows the active team step: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const w = development();
+    const pending = w.start();
+    const worker = w.calls[0]!;
+    const calls: string[] = [];
+    const actions = new SyntheticActions(db, sender => sender === device ? 'paired' : undefined,
+      async scope => { calls.push(scope.workerId); return true; }, () => now);
+    const request = actions.request(syntheticCommit(w, worker.attemptId), worker.signal)!;
+    expect(request.scope).toMatchObject({ taskId: w.id, role: 'implementation', workerId: worker.attemptId,
+      environment: w.project.preparation.implementation });
+    expect(store.activeStep(w.id, 'samples', worker.attemptId)).toBeUndefined();
+    const target = { taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision };
+    expect(SuperCommandSchema.safeParse(command({ type: 'task.decide', ...target,
+      ticket: request.ticket, allow: true })).success).toBe(false);
+    expect(actions.decide(request.ticket, device, true)).toBe(true);
+    if (mode === 'pause') accepted(command({ type: 'task.pause', ...target }));
+    if (mode === 'disabled') accepted(command({ type: 'configure', expectedRevision: 1, enabled: false }));
+    if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
+    if (mode === 'account') w.proofs.get('implementation')!.account = 'different';
+    if (mode === 'project') w.project.revision++;
+    if (mode === 'step') changeEvidence("UPDATE steps SET workerId='other' WHERE step='implementation'");
+    if (mode === 'goal') changeEvidence("UPDATE tasks SET goal='changed'");
+    w.implementation.resolve('patch');
+    if (mode === 'finished') await Bun.sleep(0);
+    expect(await actions.run(request.ticket)).toBe(mode === 'live');
+    expect(calls).toEqual(mode === 'live' ? [worker.attemptId] : []);
+    w.samples.resolve('samples');
+    await pending;
+    expect(store.activeStep(w.id, 'implementation', worker.attemptId)).toBeUndefined();
+    expect(JSON.stringify(w.view())).not.toContain(request.ticket);
+  });
+}
+
+test('a candidate acceptance ticket cannot approve a synthetic action', async () => {
+  using db = new Database(':memory:');
+  const w = workflow();
+  await w.start();
+  const { ticket } = w.request();
+  const actions = new SyntheticActions(db, () => 'paired', async () => true);
+  expect(actions.decide(ticket, device, true)).toBe(false);
+  expect(await actions.run(ticket)).toBe(false);
+});
+
+for (const mode of ['approved', 'denied', 'unknown'] as const) {
+  test('synthetic implementation requires a completed action before handing off: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const w = development();
+    const worker = w.registry.get(w.project.preparation.implementation)!;
+    const decision = Promise.withResolvers<boolean>();
+    let calls = 0;
+    const actions = new SyntheticActions(db, () => 'paired', async () => {
+      calls++;
+      return mode !== 'unknown';
+    }, () => now);
+    let ticket = '';
+    worker.run = async input => {
+      const request = actions.request(syntheticCommit(w, input.attemptId), input.signal)!;
+      ticket = request.ticket;
+      if (!await decision.promise || !await actions.run(ticket)) throw Error('Action unavailable');
+      return 'patch';
+    };
+    expect(store.admissions.admit(worker, () => w.proofs.get('implementation'))).toBe(true);
+    const pending = w.start();
+    w.samples.resolve('samples');
+    await Bun.sleep(0);
+    expect(actions.status(ticket)).toBe('pending');
+    expect(calls).toBe(0);
+    expect(w.calls.map(c => c.step)).toEqual(['samples']);
+    decision.resolve(actions.decide(ticket, device, mode !== 'denied'));
+    await pending;
+    expect(actions.status(ticket)).toBe(mode === 'approved' ? 'completed' : mode);
+    expect(calls).toBe(mode === 'denied' ? 0 : 1);
+    expect(w.calls.map(c => c.step)).toEqual(mode === 'approved' ? ['samples', 'integration'] : ['samples']);
+    expect(w.view()).toMatchObject({ status: mode === 'approved' ? 'verifying' : 'waiting' });
+  });
+}

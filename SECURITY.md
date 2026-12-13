@@ -171,6 +171,24 @@ These test-only checks rely on machine probes to distinguish providers and
 accounts. They do not inspect content, authorize real provider access or
 enforce network isolation.
 
+A separate test fixture simulates one local commit action during a running
+team step. It accepts only a synthetic callback and machine-supplied probes.
+Its 60-second tickets bind the task, plan, step and attempt, project and
+environment, account, change, target, resource version and permission scope.
+The first authenticated decision wins. The fixture checks the approving
+device's connection generation and live step again before invocation.
+Candidate acceptance tickets cannot approve actions. Neither the paired
+protocol nor production executors expose this simulation.
+
+A dedicated single-writer test database records opaque identifiers, digests,
+timestamps and status. It commits an unknown outcome before invoking the
+callback. Only explicit success completes the record. Unknown outcomes
+block further simulated actions on that task, including after a retry.
+Completion blocks repeating the same target and change on the task.
+Reopening revokes pending and unused approvals. This fixture has no
+independent rollback witness, operator reconciliation or real tool isolation.
+It does not migrate task storage or change the text pilot.
+
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,
 engine version, configuration and policy. The probes supply synthetic identity

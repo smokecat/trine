@@ -266,6 +266,18 @@ export class SuperStore {
     }
   }
 
+  // Machine-only probe for the synthetic action fixture. It exposes no
+  // invocation capability to the worker or the paired client.
+  readonly #teamProbes = new Map<string, (role: Step, workerId: string) => {
+    taskId: string; attemptId: string; workerId: string; role: Step; projectId: string;
+    environmentRevision: number; environment: string; plan: string;
+  } | undefined>();
+
+  activeStep(id: string, role: Step, workerId: string) {
+    if (this.#closed) return;
+    return this.#teamProbes.get(id)?.(role, workerId);
+  }
+
   readonly #running = new Map<string, AbortController>();
   #closed = false;
   readonly #summarizing = new Set<string>();
@@ -1240,6 +1252,20 @@ export class SuperStore {
             if (success && changed.changes !== 1) throw Error('Step not completed');
             if (changed.changes) this.#record('task.step', id);
           }).immediate();
+          // One fixed development plan per parent attempt. A retry or revision
+          // creates a new attempt even when the goal text remains unchanged.
+          const plan = createHash('sha256').update(JSON.stringify(['development-v1', claim.attemptId,
+            claim.goal, task.implementation, task.samples, task.fingerprint])).digest('hex');
+          this.#teamProbes.set(id, (role, workerId) => {
+            if (controller.signal.aborted || workers.get(role) !== workerId) return;
+            if (role === 'integration') checkPreparation();
+            else checkScope();
+            guardWorker([]);
+            if (!this.#db.query(`SELECT 1 FROM steps WHERE attemptId=? AND step=? AND workerId=?
+              AND status='running'`).get(claim.attemptId, role, workerId)) return;
+            return { taskId: id, attemptId: claim.attemptId, workerId, role, projectId: task.projectId,
+              environmentRevision: task.environmentRevision, environment: role === 'integration' ? task.fingerprint : task[role]!, plan };
+          });
           output = await develop(team, claim.goal, controller.signal, begin, finish);
         } else {
           const call = new CallCharge('execution', executor.maxMicros);
@@ -1261,6 +1287,7 @@ export class SuperStore {
       const failure = validate() ?? blockedWorker ?? this.#guard(task);
       return this.#finish(id, claim.attemptId, failure, output, proof);
     } finally {
+      this.#teamProbes.delete(id);
       if (pendingSegment) this.#summarizing.delete(pendingSegment);
       this.#slots.release(id);
       this.#running.delete(id);
