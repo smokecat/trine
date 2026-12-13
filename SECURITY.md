@@ -149,18 +149,27 @@ dispatch and before accepting results. Revocation takes effect at the next
 check. It cannot undo work already started. Only synthetic probes exist.
 
 If a preparation worker and the integrator differ in engine ID or account
-ID, the source admission must include a trusted local handoff policy. Without
-it, the team cannot start. A policy receives the task and attempt identities,
-role, project revision, source and destination fingerprints, goal and artifact
-digests, and artifact byte count. It must explicitly allow the exact transfer.
-Both preparation records must still match when integration starts and returns.
-Denial prevents integration. Completed preparation can still incur charges.
+ID, the worker admission must include two independent trusted local policies.
+Existing cross-boundary registrations with only a handoff policy must be
+renewed. The team cannot start if either policy is missing. Workers sharing
+both IDs retain their local defaults and still honor any configured policy.
 
-This test-only check governs transfer of intermediate text. It does not
-authorize sending the original goal to a provider, inspect artifact content,
-or enforce network isolation. Machine probes must distinguish different
-providers and accounts. A shared engine and account ID retain the existing
-local behavior unless the source admission adds a policy.
+Before reserving either preparation call, the agent checks goal dispatch
+for the whole team. Each policy must explicitly approve its worker's task,
+attempt, worker ID, role, project, environment revision, source and destination
+fingerprints, and exact UTF-8 goal digest and byte count. The source is the
+task's integration identity. A denial stops both workers. Planning may already
+have incurred costs. Retries require a fresh decision.
+
+The separate handoff policy checks the reverse transfer before integration.
+It receives the same identifiers and goal digest, plus the intermediate text's
+digest and byte count. Both preparation records must still match when
+integration starts and returns. Denial prevents integration. Completed
+preparation can still incur charges.
+
+These test-only checks rely on machine probes to distinguish providers and
+accounts. They do not inspect content, authorize real provider access or
+enforce network isolation.
 
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,

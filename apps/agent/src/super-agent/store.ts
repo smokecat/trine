@@ -1058,8 +1058,8 @@ export class SuperStore {
     if (task?.status !== 'queued') return false;
     const binding = this.#binding(id);
     const replyOnly = !!binding && this.policies.get(task.fingerprint)?.replyOnly === true;
-    const { executor, team, validate, handoff } = replyOnly
-      ? { executor: undefined, team: undefined, handoff: undefined, validate: () => checkEnvironment(task, resolve) }
+    const { executor, team, validate, handoff, allowGoals } = replyOnly
+      ? { executor: undefined, team: undefined, handoff: undefined, allowGoals: undefined, validate: () => checkEnvironment(task, resolve) }
       : bindWorkers(task, executors, resolve, this.admissions);
     const reason = validate() ?? this.#guard(task, { slots: 1 });
     const claim = this.#claim(id, reason);
@@ -1175,16 +1175,29 @@ export class SuperStore {
             samples: new CallCharge('samples', team.samples.maxMicros),
             integration: new CallCharge('integration', team.integration.maxMicros),
           };
-          this.#db.transaction(() => guardWorker([charges.implementation, charges.samples])).immediate();
           const workers = new Map<Step, string>();
           const completed = this.#db.query<{ workerId: string }, [string, Step]>(
             "SELECT workerId FROM steps WHERE attemptId=? AND step=? AND status='succeeded'");
-          const checkPreparation = () => {
+          const checkScope = () => {
             const current = this.task(id);
-            if (current?.attemptId !== claim.attemptId || current.goal !== claim.goal || current.projectId !== task.projectId ||
+            if (current?.attemptId !== claim.attemptId || task.goal !== claim.goal || current.goal !== claim.goal || current.projectId !== task.projectId ||
                 current.environmentRevision !== task.environmentRevision || current.fingerprint !== task.fingerprint ||
                 current.implementation !== task.implementation || current.samples !== task.samples)
               throw Error('Changed handoff scope');
+          };
+          for (const role of ['implementation', 'samples'] as const) workers.set(role, randomUUID());
+          checkScope();
+          guardWorker([]);
+          if (!allowGoals?.(claim.attemptId, workers)) {
+            blockedWorker = 'executor_unavailable';
+            throw Error('Goal dispatch denied');
+          }
+          this.#db.transaction(() => {
+            checkScope();
+            guardWorker([charges.implementation, charges.samples]);
+          }).immediate();
+          const checkPreparation = () => {
+            checkScope();
             for (const role of ['implementation', 'samples'] as const) {
               const worker = workers.get(role);
               if (!worker || completed.get(claim.attemptId, role)?.workerId !== worker)
@@ -1204,12 +1217,15 @@ export class SuperStore {
               proof = { hashes, workers };
               // Recheck all grants after the local decision, before reserving integration.
               guardWorker([call]);
-            } else guardWorker([], 2);
+            } else {
+              checkScope();
+              guardWorker([], 2);
+            }
             if (binding && call.maximum !== team[step].maxMicros) {
               blockedWorker = 'budget_exhausted';
               throw Error('Worker ceiling changed');
             }
-            const workerId = randomUUID();
+            const workerId = workers.get(step) ?? randomUUID();
             if (this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]).changes !== 1)
               throw Error('Step not recorded');
             workers.set(step, workerId);
@@ -1339,13 +1355,34 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
           registry.get(fingerprint) !== worker) available = false;
     }
     for (const { grant } of preparation) {
-      if (grant?.boundary !== integration.grant?.boundary && !grant?.allowHandoff) available = false;
+      if (grant?.boundary !== integration.grant?.boundary && (!grant?.allowHandoff || !grant.allowGoal)) available = false;
     }
     return available ? null : 'executor_unavailable';
   }
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
   const validate = () => failure ??= inspect();
+  function allowGoals(attemptId: string, workers: ReadonlyMap<Step, string>): boolean {
+    if (!integration.grant || /[\ud800-\udfff]/u.test(task.goal)) return false;
+    const goalSha256 = createHash('sha256').update(task.goal).digest('hex');
+    for (const { role, fingerprint, grant } of preparation) {
+      if (!grant) return false;
+      if (!grant.allowGoal) {
+        if (grant.boundary !== integration.grant.boundary) return false;
+        continue;
+      }
+      try {
+        if (grant.allowGoal(Object.freeze({
+          taskId: task.id, attemptId, workerId: workers.get(role)!, role,
+          projectId: task.projectId, environmentRevision: task.environmentRevision,
+          source: task.fingerprint, destination: fingerprint, goalSha256, bytes: Buffer.byteLength(task.goal),
+        })) !== true) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
   function handoff(attemptId: string, workers: ReadonlyMap<Step, string>, artifacts: Artifacts): Preparation | undefined {
     const digest = (value: string) => createHash('sha256').update(value).digest('hex');
     // Hash exactly the UTF-8 bytes approved for transfer, never replacement characters.
@@ -1372,7 +1409,7 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
     }
     return hashes;
   }
-  return { executor, team, validate, generation, validUntil, handoff };
+  return { executor, team, validate, generation, validUntil, handoff, allowGoals };
 }
 
 function matches(task: Task, env: Environment) {

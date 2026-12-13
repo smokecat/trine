@@ -2913,6 +2913,73 @@ for (const change of [{ engine: 'other-engine' }, { account: 'other-account' }])
   });
 }
 
+for (const mode of ['goal only', 'handoff only', 'deny', 'throw', 'revoke', 'changed', 'truthy', 'local']) {
+  test('goal dispatch blocks both workers before reservation: ' + mode, async () => {
+    priced(100, undefined, true);
+    const w = development(mode === 'local' ? {} : { implementation: { engine: 'other' }, samples: { account: 'other' } });
+    for (const worker of w.registry.values()) worker.maxMicros = 10;
+    const seen: string[] = [];
+    for (const role of ['implementation', 'samples'] as const) {
+      const worker = w.registry.get(w.project.preparation[role])!;
+      expect(store.admissions.admit(worker, () => w.proofs.get(role),
+        mode === 'goal only' ? undefined : () => true,
+        mode === 'handoff only' ? undefined : request => {
+          seen.push(request.role);
+          if (role === 'implementation') return true;
+          if (mode === 'throw') throw Error('private policy');
+          if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
+          if (mode === 'changed') changeEvidence("UPDATE tasks SET goal='changed'");
+          if (mode === 'truthy') return 1 as unknown as boolean;
+          return mode === 'revoke' || mode === 'changed';
+        })).toBe(true);
+    }
+    w.implementation.resolve('patch');
+    w.samples.resolve('samples');
+    await w.start();
+    expect(seen).toEqual(mode.endsWith('only') ? [] : ['implementation', 'samples']);
+    expect(w.calls).toHaveLength(0);
+    expect(charges(w.id)).toEqual([]);
+    expect(totalUsage(w.id)).toMatchObject({
+      pendingCalls: 0, pendingMicros: 0, settledMicros: mode.endsWith('only') ? 0 : 12,
+    });
+    expect(w.view()).toMatchObject({ status: 'waiting', steps: [] });
+    expect(JSON.stringify(w.view())).not.toContain('private policy');
+  });
+}
+
+test('goal dispatch binds the exact worker and rechecks a revised goal on every retry', async () => {
+  const w = development({ samples: { account: 'other' } });
+  const seen: import('./admission.ts').GoalDispatch[] = [];
+  const worker = w.registry.get(w.project.preparation.samples)!;
+  let allowed = 'Build';
+  store.admissions.admit(worker, () => w.proofs.get('samples'), () => true, request => {
+    seen.push(request);
+    return request.goalSha256 === hash(allowed);
+  });
+  w.implementation.resolve('patch');
+  w.samples.resolve('samples');
+  await w.start();
+  expect(seen[0]).toEqual({
+    taskId: w.id, attemptId: store.task(w.id)!.attemptId!, workerId: w.calls[1]!.attemptId,
+    role: 'samples', projectId: env.projectId, environmentRevision: env.revision,
+    source: env.fingerprint, destination: w.project.preparation.samples, goalSha256: hash('Build'), bytes: 5,
+  });
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const retry = () => store.apply(device, command({ type: 'task.retry', ...target() }), () => w.project, w.registry);
+  expect(store.apply(device, command({ type: 'task.revise', ...target(), goal: '改动' }), () => w.project, w.registry).ok).toBe(true);
+  expect(retry().ok).toBe(true);
+  await w.start();
+  expect(w.calls).toHaveLength(3);
+  expect(seen[1]).toMatchObject({ goalSha256: hash('改动'), bytes: 6 });
+  allowed = '改动';
+  expect(retry().ok).toBe(true);
+  await w.start();
+  expect(w.calls[4]).toMatchObject({ attemptId: seen[2]!.workerId, goal: allowed });
+  expect(seen.every(Object.isFrozen)).toBe(true);
+  expect(new Set(seen.map(r => r.attemptId)).size).toBe(3);
+  expect(new Set(seen.map(r => r.workerId)).size).toBe(3);
+});
+
 for (const mode of ['allow', 'deny', 'throw', 'revoke', 'wrong digest', 'invalid Unicode']) {
   test('cross-engine handoff binds both outputs before reserving integration: ' + mode, async () => {
     priced(100, undefined, true);
@@ -2929,7 +2996,7 @@ for (const mode of ['allow', 'deny', 'throw', 'revoke', 'wrong digest', 'invalid
           if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
         }
         return request.sha256 === digest(role === 'samples' ? '示例' : 'private patch');
-      })).toBe(true);
+      }, request => request.goalSha256 === digest('Build'))).toBe(true);
     }
     for (const worker of w.registry.values()) worker.maxMicros = 10;
     const pending = w.start();

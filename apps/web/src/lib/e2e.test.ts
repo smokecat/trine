@@ -1565,7 +1565,11 @@ describe('Super Agent · Web', () => {
           return request.role === role && request.source === env.preparation[role] &&
             request.destination === env.fingerprint && request.environmentRevision === env.revision &&
             request.sha256 === hash('sha256').update(expected).digest('hex');
-        } : undefined);
+        } : undefined,
+        files && role !== 'integration' ? request =>
+          request.role === role && request.destination === env.preparation[role] &&
+          request.source === env.fingerprint && request.environmentRevision === env.revision &&
+          request.goalSha256 === hash('sha256').update(create.goal).digest('hex') : undefined);
     }
     await expect(a.command(create)).rejects.toThrow('操作未生效');
     const updated = await a.refresh(first);
