@@ -133,7 +133,7 @@ export class SuperWorkspace {
         throw Error('同步进度已重置，请刷新');
       }
       for (const { kind, objectId, title, cursor } of page.changes) {
-        if (kind === 'message.correct' || kind === 'message.withdraw') this.#messages.delete(objectId);
+        if (kind === 'message.correct' || kind === 'message.withdraw' || kind === 'message.invalidate') this.#messages.delete(objectId);
         if (kind === 'message.append') this.#latestMessage.set(objectId, cursor);
         if (kind === 'conversation.create') this.#topics.set(objectId, title ?? objectId);
         if (kind === 'task.create' || kind === 'task.link') this.#links.clear();

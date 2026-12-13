@@ -137,6 +137,10 @@ and matching the project and environment can include this reference. Ordinary
 messages are excluded. Any paired device can correct or withdraw project
 references. Changes invalidate dependent plans, candidates and approvals.
 This does not erase earlier backups, offline copies or already sent inputs.
+Planner answers and clarification questions may quote those inputs. They
+are stored as plaintext in the originating topic and shown to paired devices.
+Invalidated replies remain in local storage. The agent returns a placeholder
+on subsequent reads. Replies are never indexed as project references.
 The planner can block dispatch or request escalation.
 It cannot change worker bindings, tool permissions, goals or acceptance checks.
 No production provider or paid account is connected.

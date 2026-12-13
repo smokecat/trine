@@ -1,6 +1,6 @@
 import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
 import { ContextJournal, contextSchema, segmentSchema } from './context.ts';
-import { decide, type Policy, type Reservation } from './controller.ts';
+import { decide, type Policy, type Reply, type Reservation } from './controller.ts';
 import { develop, validOutput, type Artifacts, type Step, type Team } from './development.ts';
 import { verify, type Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
@@ -98,7 +98,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 8 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 9 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -185,6 +185,13 @@ export class SuperStore {
           ALTER TABLE controllers ADD COLUMN maxConcurrent INTEGER;
           CREATE INDEX controller_deadlines ON controllers(deadline) WHERE deadline IS NOT NULL;
           PRAGMA user_version=8;
+        `);
+        if (version < 9) db.exec(`
+          CREATE TABLE planner_replies (
+            cursor INTEGER PRIMARY KEY REFERENCES messages, taskId TEXT NOT NULL REFERENCES controllers,
+            attemptId TEXT UNIQUE NOT NULL, replyType TEXT NOT NULL, invalid INTEGER NOT NULL DEFAULT 0
+          );
+          PRAGMA user_version=9;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -306,6 +313,9 @@ export class SuperStore {
 
   #archive(task: Task) {
     const db = this.#db;
+    const reply = db.query<{ taskId: string }, [string | null]>(
+      'UPDATE planner_replies SET invalid=1 WHERE attemptId=? AND invalid=0 RETURNING taskId').get(task.attemptId);
+    if (reply) this.#record('message.invalidate', this.#binding(reply.taskId)!.topic);
     db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [task.attemptId]);
     db.run(`INSERT INTO task_history
       SELECT ?,?,?,?,?,r.review,r.tests FROM tasks t LEFT JOIN reports r ON r.taskId=t.id WHERE t.id=?`,
@@ -641,12 +651,22 @@ export class SuperStore {
       ).all(id, query.afterId ?? '', limit);
       return { type: 'conversation', id, title: topic.title, taskIds: rows.map(row => row.taskId) };
     }
-    const messages = db.query<{ cursor: number; at: number; text: string; projectId: string | null; environmentRevision: number | null; sourceRevision: number | null; withdrawn: number | null }, [string, number, number]>(
-      `SELECT cursor, at, text, projectId, environmentRevision, sourceRevision, withdrawn FROM messages JOIN events USING(cursor) LEFT JOIN message_context USING(cursor)
-       WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
+    const messages = db.query<{
+      cursor: number; at: number; text: string; projectId: string | null; environmentRevision: number | null;
+      sourceRevision: number | null; withdrawn: number | null;
+      taskId: string | null; replyType: Reply['type'] | null; invalid: number | null;
+    }, [string, number, number]>(
+      `SELECT cursor, at, text, projectId, environmentRevision, sourceRevision, withdrawn, taskId, replyType, invalid
+       FROM messages JOIN events USING(cursor) LEFT JOIN message_context USING(cursor)
+       LEFT JOIN planner_replies USING(cursor) WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
     ).all(id, query.after, limit);
-    return { type: 'messages', id, messages: messages.map(({ projectId, environmentRevision, sourceRevision, withdrawn, ...row }) =>
-      projectId ? { ...row, context: { projectId, environmentRevision: environmentRevision!, sourceRevision: sourceRevision!, withdrawn: !!withdrawn } } : row) };
+    return { type: 'messages', id, messages: messages.map(
+      ({ projectId, environmentRevision, sourceRevision, withdrawn, taskId, replyType, invalid, ...row }) => {
+        if (taskId && replyType) return { ...row, text: invalid ? '回复已失效' : row.text,
+          reply: { taskId, type: replyType, invalid: !!invalid } };
+        return projectId ? { ...row, context: { projectId, environmentRevision: environmentRevision!,
+          sourceRevision: sourceRevision!, withdrawn: !!withdrawn } } : row;
+      }) };
   }
 
   async #verify(id: string, checks: Checks, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
@@ -709,7 +729,7 @@ export class SuperStore {
           const { constraints, recent, version } = this.context.read(scope, memory);
           const valid = () => !controller.signal.aborted && !validate() && this.context.version(scope) === version &&
             (!memory || policy()?.memory === true);
-          const blocked = await decide({
+          const decision = await decide({
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent,
             request: { goal: claim.goal, constraints,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
@@ -729,7 +749,17 @@ export class SuperStore {
           });
           if (controller.signal.aborted) return false;
           const failure = this.#guard(task);
-          if (failure || blocked || !valid()) return this.#finish(id, claim.attemptId, validate() ?? failure ?? blocked ?? 'needs_clarification');
+          if (failure || !valid()) return this.#finish(id, claim.attemptId, validate() ?? failure ?? 'model_unavailable');
+          if (typeof decision === 'string') return this.#finish(id, claim.attemptId, decision);
+          if (decision) return this.#db.transaction(() => {
+            const reason = decision.type === 'answer' ? 'answered' : 'needs_clarification';
+            if (!this.#finish(id, claim.attemptId, reason)) return false;
+            const cursor = this.#record('message.append', binding.topic);
+            this.#db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, binding.topic, decision.text]);
+            this.#db.run('INSERT INTO planner_replies(cursor,taskId,attemptId,replyType) VALUES (?,?,?,?)',
+              [cursor, id, claim.attemptId, decision.type]);
+            return true;
+          }).immediate();
         }
         if (team) {
           // Reserve both preparation calls before either worker can run.

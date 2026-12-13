@@ -220,7 +220,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -623,7 +623,7 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
   await execute(id, fake(async () => 'candidate'));
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec(`DROP TABLE model_aliases; DROP TABLE plan_sources;
+  db.exec(`DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources;
     DROP INDEX controller_deadlines;
     ALTER TABLE controllers DROP COLUMN deadline;
     ALTER TABLE controllers DROP COLUMN maxConcurrent;
@@ -867,3 +867,39 @@ test('verification requires two slots, respects the original deadline and discar
     evidence: { candidate: false, independent: false },
   });
 });
+
+for (const type of ['answer', 'clarify'] as const) {
+  test(type + ' stays in its original topic, never dispatches and is invalidated with its source', async () => {
+    store.close();
+    const open = () => new SuperStore(home, () => now, new Map(), new Map([[env.fingerprint, {
+      maxCalls: 1, maxTotalCalls: 2, maxInput: 4000,
+      models: [{ id: 'quick', version: 'v1', tier: 'fast', limits: { input: 4000, output: 100, overhead: 100 },
+        run: async () => ({ type, text: 'Synthetic reply' }) }],
+    }]]));
+    store = open();
+    accepted(enable());
+    const conversationId = accepted(topic());
+    const ref = reference(conversationId);
+    const id = accepted(command({ type: 'task.create', goal: 'Explain example', projectId: env.projectId,
+      conversationId, environmentRevision: 1, expectedRevision: 1 }));
+    const other = accepted(topic());
+    accepted(command({ type: 'task.link', conversationId: other, taskId: id }));
+    let workers = 0;
+    await execute(id, fake(async () => { workers++; return 'unexpected'; }));
+    expect(workers).toBe(0);
+    expect(store.task(id)).toMatchObject({ status: 'waiting', reason: type === 'answer' ? 'answered' : 'needs_clarification' });
+    const messages = (topic: string) => store.read({ type: 'messages', id: topic, after: ref.source, limit: 10 });
+    expect(messages(conversationId)).toMatchObject({ messages: [{
+      text: 'Synthetic reply', reply: { type, taskId: id, invalid: false },
+    }] });
+    expect(messages(other)).toMatchObject({ messages: [] });
+    expect(JSON.stringify(store.read({ type: 'task', id, limit: 1 }))).not.toContain('Synthetic reply');
+    store.close();
+    store = open();
+    expect(JSON.stringify(messages(conversationId))).toContain('Synthetic reply');
+    accepted(command({ type: 'message.withdraw', ...ref }));
+    expect(JSON.stringify(messages(conversationId))).not.toContain('Synthetic reply');
+    expect(messages(conversationId)).toMatchObject({ messages: [{ reply: { invalid: true } }] });
+    expect(store.context.read({ topic: conversationId, project: env.projectId, fingerprint: env.fingerprint, revision: 1 }, false).recent).toEqual([]);
+  });
+}

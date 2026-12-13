@@ -53,7 +53,7 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
-  kind: z.enum(['configure', 'conversation.create', 'message.append', 'message.correct', 'message.withdraw', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
+  kind: z.enum(['configure', 'conversation.create', 'message.append', 'message.correct', 'message.withdraw', 'message.invalidate', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
     'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered', 'task.step']),
   objectId: z.union([id, z.literal('settings')]),
   title: text.max(120).optional(),
@@ -91,14 +91,17 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
     reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
-      'deadline_exceeded', 'concurrency_limit', 'budget_exhausted', 'model_unavailable', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
+      'deadline_exceeded', 'concurrency_limit', 'budget_exhausted', 'model_unavailable', 'answered', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),
     conversationIds: z.array(id).max(100),
   }),
   z.strictObject({
     type: z.literal('messages'), id,
-    messages: z.array(z.strictObject({ cursor: revision, at: revision, text, context: z.strictObject({ ...projectScope, sourceRevision: z.int().positive(), withdrawn: z.boolean() }).optional() })).max(10),
+    messages: z.array(z.strictObject({ cursor: revision, at: revision, text,
+      context: z.strictObject({ ...projectScope, sourceRevision: z.int().positive(), withdrawn: z.boolean() }).optional(),
+      reply: z.strictObject({ taskId: id, type: z.enum(['answer', 'clarify']), invalid: z.boolean() }).optional(),
+    })).max(10),
   }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;

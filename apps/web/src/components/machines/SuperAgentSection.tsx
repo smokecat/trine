@@ -23,7 +23,8 @@ const reasonLabel = {
   concurrency_limit: '并发名额不足，请稍后重试或检查环境上限',
   reference_changed: '主控参考已变更，请复核后重新执行',
   budget_exhausted: '调用次数或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
-  needs_clarification: '计划未确认，请检查任务要求和主控档位',
+  answered: '主控已在原话题回答，未执行任务',
+  needs_clarification: '计划未确认，请查看原话题并核对要求和主控档位',
   denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',
   disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化', execution_failed: '执行失败',
   executor_unavailable: '本机没有通过验证的执行器',
@@ -184,6 +185,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
             {state.messages.map(m => <div className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
               {m.context && <span className="text-text-2">[主控参考 · {state.projects.find(p => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v{m.context.environmentRevision}] </span>}
+              {m.reply && <span className="text-text-2">[主控{m.reply.type === 'answer' ? '回答' : '提问'} · {
+                state.tasks.find(t => t.id === m.reply?.taskId)?.goal.slice(0, 48) ?? '关联任务'}] </span>}
               {m.text}
               {m.context && !m.context.withdrawn && <ReferenceControls key={m.context.sourceRevision}
                 text={m.text} busy={busy} send={action => run.current(id, action)}

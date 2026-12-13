@@ -22,6 +22,7 @@ export interface Policy {
   defaultModel?: string;
 }
 
+export type Reply = { type: 'answer' | 'clarify'; text: string };
 export type Block = 'model_unavailable' | 'budget_exhausted' | 'needs_clarification' | 'execution_failed';
 export type Reservation = { model: string; version: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' };
 
@@ -52,7 +53,7 @@ function initial({ goal, steps }: Request): Tier {
 
 const rank = { fast: 0, standard: 1, deep: 2 };
 
-export async function decide(d: Decision): Promise<Block | null> {
+export async function decide(d: Decision): Promise<Block | Reply | null> {
   const policy = d.policy();
   if (!policy) return 'model_unavailable';
   const { maxCalls, maxInput, preset = 'balanced', defaultModel } = policy;
@@ -89,7 +90,7 @@ export async function decide(d: Decision): Promise<Block | null> {
       if (!after?.models.some(m => m.id === model.id && m.version === model.version && m.tier === model.tier && m.run === model.run &&
           capacity(m.limits) >= used) || !(after.maxInput >= used) || !d.valid()) return 'model_unavailable';
       const value = response.data;
-      if (value?.type === 'answer' || value?.type === 'clarify') return 'needs_clarification';
+      if (value?.type === 'answer' || value?.type === 'clarify') return value;
       // The only admissible plan is the machine's prebound sequence. No
       // model-provided arguments, tools or permission changes reach workers.
       if (model.tier !== 'fast' && value?.type === 'propose' && value.goal === d.request.goal &&

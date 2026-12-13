@@ -1419,10 +1419,11 @@ describe('Super Agent · Web', () => {
       review: async candidate => candidate.goal === 'Shared',
       tests: async candidate => candidate.output === 'private candidate',
     }]]), new Map([['synthetic', {
-      maxCalls: 1, maxTotalCalls: 6, maxInput: 1000,
+      maxCalls: 1, maxTotalCalls: 6, maxInput: 1000, timeoutMs: 60000, maxConcurrent: 2,
       models: [{ id: 'alpha', version: 'v1', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
         run: async ({ body }) => {
           packets.push(body);
+          if (JSON.parse(body).goal === 'Question') return { type: 'clarify', text: 'Which input?' };
           return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
         } }],
     }]]));
@@ -1540,14 +1541,24 @@ describe('Super Agent · Web', () => {
       expect(revised).toMatchObject({ goal: 'Updated', status: 'waiting', evidence: { candidate: false, independent: false } });
       await a.command({ type: 'task.cancel', ...target, taskRevision: revised.taskRevision });
       expect((await b.refresh(second)).tasks[0]?.status).toBe('cancelled');
+      const question = await b.command({ ...create, goal: 'Question', environmentRevision: env.revision });
+      const asked = await a.refresh(first);
+      expect(asked.messages.at(-1)).toMatchObject({ text: 'Which input?', reply: { type: 'clarify', taskId: question, invalid: false } });
+      const questionTask = asked.tasks.find(t => t.id === question)!;
+      expect(questionTask.controller?.maxConcurrent).toBe(2);
+      expect(questionTask.controller?.deadline).toBeGreaterThan(Date.now());
+      await b.command({ type: 'task.revise', ...target, taskId: question, taskRevision: questionTask.taskRevision, goal: 'New question' });
+      const stale = await a.refresh(first);
+      expect(stale.messages.at(-1)?.reply?.invalid).toBe(true);
+      expect(JSON.stringify(stale)).not.toContain('Which input?');
       executors.clear();
       const blocked = await b.command({ ...create, conversationId: second, environmentRevision: env.revision });
       expect((await a.refresh(second)).tasks.find(t => t.id === blocked)).toMatchObject({
         status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false },
       });
       expect(goals).toEqual(['Shared']);
-      expect((await a.refresh(first)).messages).toHaveLength(102);
-      expect(packets).toHaveLength(1);
+      expect((await a.refresh(first)).messages).toHaveLength(103);
+      expect(packets).toHaveLength(2);
       env.revision = -1;
       expect((await b.refresh(second)).projects).toEqual([]);
       await b.command({ type: 'configure', enabled: false, expectedRevision: beta.revision });
