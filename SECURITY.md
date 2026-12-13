@@ -146,8 +146,8 @@ cannot detect every filesystem identity reuse or changes between observations.
 An optional synthetic Git binding pins the approved main repository and the
 working tree root. The agent checks directory identities and compares bounded
 Git pointers in both directions without using them to discover more roots.
-It binds the current branch name or detached HEAD object ID. New commits on
-the same branch and working tree edits can leave this fingerprint unchanged.
+It binds the branch name or detached HEAD and a machine-supplied commit ID.
+Uncommitted edits can leave this fingerprint unchanged.
 Remote, author and signing identities are injected test values. No Git process
 runs and no user Git configuration is read.
 

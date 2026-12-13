@@ -1761,7 +1761,7 @@ function linkedRepository() {
   writeFileSync(back, dotGit + '\n');
   writeFileSync(shared, '../..\n');
   writeFileSync(head, 'ref: refs/heads/sample\n');
-  const repo = { mainRoot, worktreeId: 'sample', remote: 'demo-origin', author: 'demo-author', signer: 'demo-signer' };
+  const repo = { mainRoot, worktreeId: 'sample', remote: 'demo-origin', author: 'demo-author', signer: 'demo-signer', commit: 'a'.repeat(40) };
   repository = repo;
   env.fingerprint = fingerprint(evidence())!;
   expect(env.fingerprint).toHaveLength(64);
@@ -1776,6 +1776,8 @@ test('main and linked Git roots bind separately, support relative pointers and k
   expect(fingerprint({ ...main, directory: evidence().directory })).toBeUndefined();
   writeFileSync(dotGit, 'gitdir: ../main/.git/worktrees/sample\n');
   writeFileSync(back, '../../../../repo/.git\n');
+  writeFileSync(head, 'b'.repeat(40) + '\n');
+  expect(fingerprint(evidence())).toBeUndefined();
   writeFileSync(head, 'a'.repeat(40) + '\n');
   env.fingerprint = fingerprint(evidence())!;
   expect(env.fingerprint).toHaveLength(64);
@@ -1820,7 +1822,7 @@ test('Git metadata must be bounded, single-line, reciprocal and confined to the 
   expect(fingerprint(evidence())).toBeUndefined();
 });
 
-for (const change of ['main', 'admin', 'forward', 'back', 'shared', 'head', 'remote', 'author', 'signer', 'removed'] as const) {
+for (const change of ['main', 'admin', 'forward', 'back', 'shared', 'head', 'remote', 'author', 'signer', 'commit', 'removed'] as const) {
   for (const phase of ['launch', 'handoff']) {
     test(`Git ${change} drift blocks ${phase} with a pinned catalog`, async () => {
       const { repo, mainRoot, admin, dotGit, back, shared, head } = linkedRepository();
@@ -1844,6 +1846,7 @@ for (const change of ['main', 'admin', 'forward', 'back', 'shared', 'head', 'rem
           break;
         case 'shared': writeFileSync(shared, '../../..'); break;
         case 'head': writeFileSync(head, 'ref: refs/heads/other'); break;
+        case 'commit': repo.commit = 'b'.repeat(40); break;
         case 'removed': w.proofs.get('implementation')!.repository = undefined; break;
         default: repo[change] += '-changed';
       }
