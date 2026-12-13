@@ -75,3 +75,26 @@ test('one escalation before execution, fixed selection and hard limits cannot si
   expect(await run('解释此字段', undefined, 1)).toBe('budget_exhausted');
   expect(calls).toEqual(['fast']);
 });
+
+test('segment coverage recovers from interrupted writes and rebuilds from current source versions', () => {
+  const db = new Database(':memory:');
+  db.exec(contextSchema);
+  const journal = new ContextJournal(db);
+  for (let i = 0; i < 24; i++) journal.put(scope, String(i), 'turn', 'example');
+  const ranges = () => db.query('SELECT firstSeq,lastSeq FROM context_segments ORDER BY lastSeq').all();
+  db.exec("CREATE TRIGGER stop BEFORE INSERT ON context_segments WHEN NEW.lastSeq=24 BEGIN SELECT RAISE(ABORT,'interrupted'); END");
+  expect(() => journal.read(scope, false)).toThrow('interrupted');
+  expect(ranges()).toEqual([{ firstSeq: 1, lastSeq: 12 }]);
+  db.exec('DROP TRIGGER stop');
+  new ContextJournal(db).read(scope, false);
+  expect(ranges()).toHaveLength(2);
+  journal.put(scope, '13', 'turn', 'replacement');
+  expect(ranges()).toHaveLength(1);
+  journal.read(scope, false);
+  expect(ranges()).toHaveLength(2);
+  journal.remove(scope, '0');
+  expect(ranges()).toEqual([]);
+  journal.read(scope, false);
+  expect(ranges()).toEqual([{ firstSeq: 2, lastSeq: 13 }]);
+  db.close();
+});

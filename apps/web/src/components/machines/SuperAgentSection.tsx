@@ -19,6 +19,7 @@ const statusLabel = { checking: '验收中', delivered: '验收通过 · 未合�
 const tiers = { fast: '快速', standard: '标准', deep: '深度' };
 const routes = { initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
 const reasonLabel = {
+  reference_changed: '主控参考已变更，请复核后重新执行',
   budget_exhausted: '主控调用或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
   needs_clarification: '计划未确认，请检查任务要求和主控档位',
   denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',
@@ -179,9 +180,13 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
             className="bg-surface-2 max-h-72 shrink-0 overflow-auto rounded-xl p-3 text-sm">
             {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
-            {state.messages.map(m => <p className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
+            {state.messages.map(m => <div className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
               {m.context && <span className="text-text-2">[主控参考 · {state.projects.find(p => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v{m.context.environmentRevision}] </span>}
-              {m.text}</p>)}
+              {m.text}
+              {m.context && !m.context.withdrawn && <ReferenceControls key={m.context.sourceRevision}
+                text={m.text} busy={busy} send={action => run.current(id, action)}
+                source={{ conversationId: id, source: m.cursor, sourceRevision: m.context.sourceRevision, expectedRevision: state.revision }} />}
+            </div>)}
           </div>
           {state.tasks.map(task => (
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
@@ -238,4 +243,27 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       </>}
     </>
   );
+}
+
+function ReferenceControls({ text, busy, source, send }: {
+  text: string; busy: boolean; send(action: Action): void;
+  source: Omit<Extract<Action, { type: 'message.withdraw' }>, 'type'>;
+}) {
+  const [mode, setMode] = useState<'correct' | 'withdraw'>();
+  const [value, setValue] = useState(text);
+  if (!mode) return <span className="ml-2 inline-flex gap-2">
+    <Button size="sm" variant="outline" disabled={busy} onClick={() => setMode('correct')}>更正</Button>
+    <Button size="sm" variant="outline" disabled={busy} onClick={() => setMode('withdraw')}>撤回</Button>
+  </span>;
+  return <div className="mt-2 flex flex-col gap-2">
+    {mode === 'correct' && <textarea className="bg-surface rounded-lg p-2" aria-label="更正主控参考"
+      maxLength={8192} value={value} disabled={busy} onChange={e => setValue(e.target.value)} />}
+    <p>引用此版本的任务将暂停，候选和验收结果将失效。</p>
+    <div className="flex gap-2">
+      <Button size="sm" disabled={busy || (mode === 'correct' && (!value.trim() || value.trim() === text))}
+        onClick={() => send(mode === 'correct' ? { type: 'message.correct', ...source, text: value.trim() }
+          : { type: 'message.withdraw', ...source })}>{mode === 'correct' ? '确认更正' : '确认撤回'}</Button>
+      <Button size="sm" variant="outline" disabled={busy} onClick={() => { setMode(undefined); setValue(text); }}>取消</Button>
+    </div>
+  </div>;
 }

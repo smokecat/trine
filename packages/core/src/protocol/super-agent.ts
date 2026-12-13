@@ -14,6 +14,7 @@ export type SuperProject = z.infer<typeof SuperProjectsSchema>[number];
 
 // 设备只引用 agent 已认可的项目版本。运行目录、账号、引擎配置由机器解析。
 const projectScope = { projectId: id, environmentRevision: revision };
+const source = { conversationId: id, source: z.int().positive(), sourceRevision: z.int().positive(), expectedRevision: revision };
 const target = { taskId: id, taskRevision: revision, expectedRevision: revision };
 export const SuperCommandSchema = z.strictObject({
   commandId: id,
@@ -21,6 +22,8 @@ export const SuperCommandSchema = z.strictObject({
   action: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('configure'), enabled: z.boolean(), expectedRevision: revision }),
     z.strictObject({ type: z.literal('conversation.create'), title: text.max(120) }),
+    z.strictObject({ type: z.literal('message.correct'), ...source, text }),
+    z.strictObject({ type: z.literal('message.withdraw'), ...source }),
     z.strictObject({ type: z.literal('message.append'), conversationId: id, text,
       context: z.strictObject({ ...projectScope, expectedRevision: revision }).optional() }),
     z.strictObject({
@@ -50,7 +53,7 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
-  kind: z.enum(['configure', 'conversation.create', 'message.append', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
+  kind: z.enum(['configure', 'conversation.create', 'message.append', 'message.correct', 'message.withdraw', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
     'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered', 'task.step']),
   objectId: z.union([id, z.literal('settings')]),
   title: text.max(120).optional(),
@@ -87,14 +90,14 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
     reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
-      'budget_exhausted', 'model_unavailable', 'needs_clarification', 'paused', 'revised', 'denied', 'verification_failed']).nullable(),
+      'budget_exhausted', 'model_unavailable', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),
     conversationIds: z.array(id).max(100),
   }),
   z.strictObject({
     type: z.literal('messages'), id,
-    messages: z.array(z.strictObject({ cursor: revision, at: revision, text, context: z.strictObject(projectScope).optional() })).max(10),
+    messages: z.array(z.strictObject({ cursor: revision, at: revision, text, context: z.strictObject({ ...projectScope, sourceRevision: z.int().positive(), withdrawn: z.boolean() }).optional() })).max(10),
   }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;

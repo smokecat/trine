@@ -83,7 +83,7 @@ export class SuperWorkspace {
     if (reply.type !== 'super.command.response') throw Error('未收到命令回执');
     if (!reply.result.ok) {
       this.#clear();
-      throw Error(reply.result.reason === 'conflict' ? '其他设备已修改设置或任务，请刷新' : '操作未生效，请刷新');
+      throw Error(reply.result.reason === 'conflict' ? '其他设备已修改设置、参考或任务，请刷新' : '操作未生效，请刷新');
     }
     if (action.type === 'configure') this.#clear();
     return reply.result.id;
@@ -133,6 +133,7 @@ export class SuperWorkspace {
         throw Error('同步进度已重置，请刷新');
       }
       for (const { kind, objectId, title, cursor } of page.changes) {
+        if (kind === 'message.correct' || kind === 'message.withdraw') this.#messages.delete(objectId);
         if (kind === 'message.append') this.#latestMessage.set(objectId, cursor);
         if (kind === 'conversation.create') this.#topics.set(objectId, title ?? objectId);
         if (kind === 'task.create' || kind === 'task.link') this.#links.clear();

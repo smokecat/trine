@@ -1484,7 +1484,7 @@ describe('Super Agent · Web', () => {
     const view = await a.refresh(first);
     expect(packets).toHaveLength(1);
     expect(packets[0]).toContain('reference');
-    expect(view.messages[0]?.context).toEqual({ projectId, environmentRevision: 2 });
+    expect(view.messages[0]?.context).toEqual({ projectId, environmentRevision: 2, sourceRevision: 1, withdrawn: false });
     expect(view.messages.slice(1).map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
     expect(view.tasks[0]?.conversationIds).toEqual([first]);
     expect(view.tasks[0]?.status).toBe('running');
@@ -1527,7 +1527,15 @@ describe('Super Agent · Web', () => {
       const delivered = (await b.refresh(second)).tasks[0]!;
       expect(delivered).toMatchObject({ status: 'delivered', evidence: { independent: true, review: true, tests: true } });
       expect(JSON.stringify(delivered)).not.toContain('private candidate');
-      await b.command({ type: 'task.revise', ...target, taskRevision: delivered.taskRevision, goal: 'Updated' });
+      const source = { conversationId: first, source: view.messages[0]!.cursor, sourceRevision: 1, expectedRevision: shared.revision };
+      await b.command({ type: 'message.correct', ...source, text: 'replacement' });
+      const corrected = await a.refresh(first);
+      expect(corrected.messages[0]?.text).toBe('replacement');
+      expect(corrected.tasks[0]).toMatchObject({ reason: 'reference_changed', evidence: { independent: false, candidate: false } });
+      await expect(a.command({ type: 'message.withdraw', ...source })).rejects.toThrow('其他设备');
+      await b.command({ type: 'message.withdraw', ...source, sourceRevision: 2 });
+      expect((await a.refresh(first)).messages[0]?.context?.withdrawn).toBe(true);
+      await b.command({ type: 'task.revise', ...target, taskRevision: corrected.tasks[0]!.taskRevision, goal: 'Updated' });
       const revised = (await a.refresh(first)).tasks[0]!;
       expect(revised).toMatchObject({ goal: 'Updated', status: 'waiting', evidence: { candidate: false, independent: false } });
       await a.command({ type: 'task.cancel', ...target, taskRevision: revised.taskRevision });

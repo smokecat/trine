@@ -1,4 +1,4 @@
-import { ContextJournal, contextSchema } from './context.ts';
+import { ContextJournal, contextSchema, segmentSchema } from './context.ts';
 import { decide, type Policy, type Reservation } from './controller.ts';
 import { develop, validOutput, type Artifacts, type Step, type Team } from './development.ts';
 import { verify, type Checks } from './checks.ts';
@@ -96,7 +96,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 5 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 6 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -143,6 +143,29 @@ export class SuperStore {
           );
           CREATE INDEX calls_by_task ON controller_calls(taskId);
           PRAGMA user_version=5;
+        `);
+        if (version < 6) db.exec(`
+          ${version === 5 ? segmentSchema : ''}
+          ALTER TABLE message_context ADD COLUMN sourceRevision INTEGER NOT NULL DEFAULT 1;
+          ALTER TABLE message_context ADD COLUMN withdrawn INTEGER NOT NULL DEFAULT 0;
+          ALTER TABLE message_context ADD COLUMN fingerprint TEXT;
+          CREATE INDEX context_source ON context_entries(id,scope);
+          UPDATE message_context SET fingerprint=(
+            SELECT json_extract(scope,'$[2]') FROM context_entries JOIN messages m ON m.cursor=message_context.cursor
+            WHERE id='message-' || m.cursor AND json_extract(scope,'$[0]')=m.conversationId
+              AND json_extract(scope,'$[1]')=projectId AND json_extract(scope,'$[3]')=environmentRevision
+          );
+          CREATE TABLE plan_sources (
+            source INTEGER NOT NULL, sourceRevision INTEGER NOT NULL, attemptId TEXT NOT NULL,
+            PRIMARY KEY(source,sourceRevision,attemptId)
+          );
+          -- v5 did not track which references fit. Protect all possible inputs.
+          INSERT INTO plan_sources
+            SELECT m.cursor,1,t.attemptId FROM tasks t JOIN controllers c ON c.taskId=t.id
+            JOIN messages m ON m.conversationId=c.topic JOIN message_context r USING(cursor)
+            WHERE t.attemptId IS NOT NULL AND r.projectId=t.projectId AND r.environmentRevision=t.environmentRevision
+              AND r.fingerprint=t.fingerprint;
+          PRAGMA user_version=6;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#suspend('interrupted');
@@ -210,6 +233,29 @@ export class SuperStore {
     for (const row of rows) this.#record('task.waiting', row.id);
   }
 
+  #invalidate(source: number, revision: number) {
+    const db = this.#db;
+    const affected = db.query<{ id: string }, [number, number]>(
+      `SELECT id FROM tasks JOIN plan_sources USING(attemptId)
+       WHERE source=? AND sourceRevision=? AND status!='cancelled'`).all(source, revision);
+    for (const { id } of affected) {
+      const task = this.task(id)!;
+      this.#archive(task);
+      db.run("UPDATE tasks SET status='waiting', reason='reference_changed', output=NULL, attemptId=NULL WHERE id=?", [id]);
+      this.#record('task.waiting', id);
+    }
+    return affected;
+  }
+
+  #archive(task: Task) {
+    const db = this.#db;
+    db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [task.attemptId]);
+    db.run(`INSERT INTO task_history
+      SELECT ?,?,?,?,?,r.review,r.tests FROM tasks t LEFT JOIN reports r ON r.taskId=t.id WHERE t.id=?`,
+      [task.id, task.taskRevision, task.goal, task.attemptId, task.status, task.id]);
+    db.run('DELETE FROM reports WHERE taskId=?', [task.id]);
+  }
+
   // device 来自已验证的发送者。环境快照由本机读取，事务内不启动进程。
   apply(
     device: string, input: SuperCommand, resolve?: ResolveProject,
@@ -217,6 +263,7 @@ export class SuperStore {
   ): Result {
     let dispatch = false;
     let stop = false;
+    let affected: { id: string }[] = [];
     let check: Checks | undefined;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
@@ -295,13 +342,26 @@ export class SuperStore {
               db.run("UPDATE tasks SET status='waiting', reason='paused', output=NULL WHERE id=?", [id]);
             }
           }
-          db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [task.attemptId]);
-          // Preserve the prior requirement and verdicts for audit, never as
-          // evidence for the new attempt. Do not copy private output.
-          db.run(`INSERT INTO task_history
-            SELECT ?,?,?,?,?,r.review,r.tests FROM tasks t LEFT JOIN reports r ON r.taskId=t.id WHERE t.id=?`,
-            [id, task.taskRevision, task.goal, task.attemptId, task.status, id]);
-          db.run('DELETE FROM reports WHERE taskId=?', [id]);
+          this.#archive(task);
+          break;
+        }
+        case 'message.correct':
+        case 'message.withdraw': {
+          const { conversationId, source, sourceRevision, expectedRevision } = action;
+          const row = db.query<{ projectId: string; environmentRevision: number; fingerprint: string }, [number, string, number]>(
+            `SELECT projectId,environmentRevision,fingerprint FROM message_context JOIN messages USING(cursor)
+             WHERE cursor=? AND conversationId=? AND sourceRevision=? AND withdrawn=0`
+          ).get(source, conversationId, sourceRevision);
+          if (!row?.fingerprint || expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
+          id = conversationId;
+          const scope = { topic: id, project: row.projectId, revision: row.environmentRevision, fingerprint: row.fingerprint };
+          const withdrawn = action.type === 'message.withdraw';
+          if (withdrawn) this.context.remove(scope, 'message-' + source);
+          else this.context.put(scope, 'message-' + source, 'turn', action.text);
+          db.run('UPDATE messages SET text=? WHERE cursor=?', [withdrawn ? '已撤回' : action.text, source]);
+          db.run('UPDATE message_context SET sourceRevision=sourceRevision+1,withdrawn=? WHERE cursor=?',
+            [Number(withdrawn), source]);
+          affected = this.#invalidate(source, sourceRevision);
           break;
         }
         case 'conversation.create':
@@ -356,7 +416,7 @@ export class SuperStore {
         db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);
         if (context) {
           const { projectId, revision, fingerprint } = context;
-          db.run('INSERT INTO message_context VALUES (?,?,?)', [cursor, projectId, revision]);
+          db.run('INSERT INTO message_context(cursor,projectId,environmentRevision,fingerprint) VALUES (?,?,?,?)', [cursor, projectId, revision, fingerprint]);
           this.context.put({ topic: id, project: projectId, fingerprint, revision }, 'message-' + cursor, 'turn', action.text);
         }
       }
@@ -365,6 +425,7 @@ export class SuperStore {
     }).immediate();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
     // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
+    for (const { id } of affected) this.#running.get(id)?.abort();
     if (result.ok && stop) this.#running.get(result.id)?.abort();
     if (result.ok && check && executors && resolve) {
       void this.#verify(result.id, check, executors, resolve).catch(() => {
@@ -462,12 +523,12 @@ export class SuperStore {
       ).all(id, query.afterId ?? '', limit);
       return { type: 'conversation', id, title: topic.title, taskIds: rows.map(row => row.taskId) };
     }
-    const messages = db.query<{ cursor: number; at: number; text: string; projectId: string | null; environmentRevision: number | null }, [string, number, number]>(
-      `SELECT cursor, at, text, projectId, environmentRevision FROM messages JOIN events USING(cursor) LEFT JOIN message_context USING(cursor)
+    const messages = db.query<{ cursor: number; at: number; text: string; projectId: string | null; environmentRevision: number | null; sourceRevision: number | null; withdrawn: number | null }, [string, number, number]>(
+      `SELECT cursor, at, text, projectId, environmentRevision, sourceRevision, withdrawn FROM messages JOIN events USING(cursor) LEFT JOIN message_context USING(cursor)
        WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
     ).all(id, query.after, limit);
-    return { type: 'messages', id, messages: messages.map(({ projectId, environmentRevision, ...row }) =>
-      projectId ? { ...row, context: { projectId, environmentRevision: environmentRevision! } } : row) };
+    return { type: 'messages', id, messages: messages.map(({ projectId, environmentRevision, sourceRevision, withdrawn, ...row }) =>
+      projectId ? { ...row, context: { projectId, environmentRevision: environmentRevision!, sourceRevision: sourceRevision!, withdrawn: !!withdrawn } } : row) };
   }
 
   async #verify(id: string, checks: Checks, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
@@ -521,8 +582,15 @@ export class SuperStore {
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent,
             request: { goal: claim.goal, constraints,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
-            reserve: (row, max) => this.#db.transaction(() => {
+            reserve: (row, max, history) => this.#db.transaction(() => {
               if (this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
+              for (const entry of history) {
+                if (!/^message-[1-9]\d*$/.test(entry.id)) continue;
+                this.#db.run(`INSERT OR IGNORE INTO plan_sources
+                  SELECT cursor,sourceRevision,? FROM message_context JOIN messages USING(cursor)
+                  WHERE cursor=? AND conversationId=? AND projectId=? AND environmentRevision=? AND fingerprint=? AND withdrawn=0`,
+                  [claim.attemptId, Number(entry.id.slice(8)), scope.topic, scope.project, scope.revision, scope.fingerprint]);
+              }
               this.#db.run('INSERT INTO controller_calls VALUES (?,?,?,?,?,?,?)',
                 [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason]);
               return true;

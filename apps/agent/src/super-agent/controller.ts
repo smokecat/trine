@@ -28,7 +28,7 @@ interface Decision {
   recent: Request['constraints'];
   signal: AbortSignal;
   valid(): boolean;
-  reserve(row: Reservation, maxCalls: number): boolean;
+  reserve(row: Reservation, maxCalls: number, history: Request['constraints']): boolean;
 }
 
 const result = z.discriminatedUnion('type', [
@@ -78,7 +78,7 @@ export async function decide(d: Decision): Promise<Block | null> {
       }
       const { body, used, budget } = packet;
       if (!d.reserve({ model: model.id, tier: model.tier, used, budget,
-        reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls)) return 'budget_exhausted';
+        reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, packet.history)) return 'budget_exhausted';
       const response = result.safeParse(await model.run({ body, signal: d.signal }));
       d.signal.throwIfAborted();
       const after = d.policy();

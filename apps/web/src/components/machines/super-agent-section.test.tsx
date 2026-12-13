@@ -46,7 +46,8 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
             conversationIds: [id],
           } };
           return { type: 'super.read.response', epoch, view: {
-            type: query.type, id, taskIds: [taskId], messages: [{ cursor: 2, text: machine + ' message' }],
+            type: query.type, id, taskIds: [taskId], messages: [{ cursor: 2, text: machine + ' message',
+              context: { projectId, environmentRevision: 7, sourceRevision: 4, withdrawn: false } }],
           } };
         }
         default: throw Error('unexpected request');
@@ -64,6 +65,11 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     await render('second');
     expect(host.textContent).toContain('second message');
     expect(host.textContent).toContain('本机没有通过验证的执行器');
+    const button = (name: string) => Array.from(host.querySelectorAll('button')).find(b => b.textContent === name)!;
+    act(() => button('撤回').click());
+    expect(submitted).toBeUndefined();
+    await act(async () => button('确认撤回').click());
+    expect(submitted).toEqual({ type: 'message.withdraw', conversationId: id, source: 2, sourceRevision: 4, expectedRevision: 3 });
     const select = host.querySelector<HTMLSelectElement>('select[aria-label="任务项目"]')!;
     const input = host.querySelector('textarea')!;
     act(() => {

@@ -6,6 +6,20 @@ type Entry = { id: string; text: string };
 export type Request = { goal: string; steps: string[]; constraints: Entry[]; escalation?: string };
 export type Preset = 'balanced' | 'conservative' | 'aggressive';
 
+export const segmentSchema = `
+  ALTER TABLE context_entries ADD COLUMN sourceRevision INTEGER NOT NULL DEFAULT 1;
+  CREATE TABLE IF NOT EXISTS context_segments (
+    scope TEXT NOT NULL, firstSeq INTEGER NOT NULL, lastSeq INTEGER NOT NULL,
+    sources TEXT NOT NULL, PRIMARY KEY(scope,lastSeq)
+  );
+  CREATE TRIGGER IF NOT EXISTS invalidate_segment_update AFTER UPDATE ON context_entries BEGIN
+    DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
+  END;
+  CREATE TRIGGER IF NOT EXISTS invalidate_segment_delete AFTER DELETE ON context_entries BEGIN
+    DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
+  END;
+`;
+
 export const contextSchema = `
   CREATE TABLE context_versions (scope TEXT PRIMARY KEY, version INTEGER NOT NULL);
   CREATE TABLE context_entries (
@@ -13,6 +27,7 @@ export const contextSchema = `
     sequence INTEGER PRIMARY KEY AUTOINCREMENT, UNIQUE(scope,id)
   );
   CREATE INDEX context_order ON context_entries(scope,kind,sequence);
+  ${segmentSchema}
 `;
 
 function key(s: Scope) {
@@ -27,7 +42,8 @@ export class ContextJournal {
   put(scope: Scope, id: string, kind: 'constraint' | 'turn' | 'memory', text: string) {
     if (!id.trim() || id.length > 128 || !text.trim() || text.length > 8192) throw Error('Invalid record');
     this.change(scope, () => this.db.run(
-      'INSERT OR REPLACE INTO context_entries(scope,id,kind,text) VALUES (?,?,?,?)', [key(scope), id, kind, text]));
+      `INSERT INTO context_entries(scope,id,kind,text) VALUES (?,?,?,?)
+       ON CONFLICT(scope,id) DO UPDATE SET kind=excluded.kind,text=excluded.text,sourceRevision=sourceRevision+1`, [key(scope), id, kind, text]));
   }
 
   remove(scope: Scope, id: string) {
@@ -47,7 +63,24 @@ export class ContextJournal {
       .get(key(scope))?.version ?? 0;
   }
 
+  // Each manifest is its own checkpoint. Keep source order on edits and
+  // rebuild only the affected suffix. Never summarize a previous manifest.
+  private seal(scope: string) {
+    const next = this.db.transaction(() => {
+      const rows = this.db.query<{ sequence: number; id: string; sourceRevision: number }, [string, string]>(
+        `SELECT sequence,id,sourceRevision FROM context_entries WHERE scope=? AND kind='turn'
+         AND sequence>COALESCE((SELECT MAX(lastSeq) FROM context_segments WHERE scope=?),0)
+         ORDER BY sequence LIMIT 12`).all(scope, scope);
+      if (rows.length < 12) return false;
+      this.db.run('INSERT INTO context_segments VALUES (?,?,?,?)',
+        [scope, rows[0]!.sequence, rows.at(-1)!.sequence, JSON.stringify(rows)]);
+      return true;
+    });
+    while (next.immediate()) { /* resume from the committed high-water mark */ }
+  }
+
   read(scope: Scope, memory: boolean) {
+    this.seal(key(scope));
     return this.db.transaction(() => {
       const list = (kind: string, count: number) => this.db.query<Entry, [string, string, number]>(
         'SELECT id,text FROM context_entries WHERE scope=? AND kind=? ORDER BY sequence DESC LIMIT ?',
@@ -98,5 +131,5 @@ export function assemble(request: Request, recent: Entry[], tier: Tier, preset: 
     body = next;
     used = Buffer.byteLength(body);
   }
-  return { body, used, budget };
+  return { body, used, budget, history };
 }

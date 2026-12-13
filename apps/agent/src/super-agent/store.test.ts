@@ -220,7 +220,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -573,3 +573,69 @@ for (const change of ['pause', 'removed', 'limits', 'deleted', 'malformed', 'cla
     expect(workers).toBe(0);
   });
 }
+
+function reference(conversationId: string, text = 'original') {
+  accepted(command({ type: 'message.append', conversationId, text,
+    context: { projectId: env.projectId, environmentRevision: 1, expectedRevision: 1 } }));
+  return { conversationId, source: store.watermark().cursor, sourceRevision: 1, expectedRevision: 1 };
+}
+
+test('source edits compare revisions across devices and invalidate only consumed references', async () => {
+  const inputs: string[] = [];
+  const { scope, id, open } = planned(async ({ body }) => { inputs.push(body); return proposal; });
+  const ref = reference(scope.topic);
+  const edit = command({ type: 'message.correct', ...ref, text: 'replacement' });
+  accepted(edit);
+  expect(store.apply('second', command({ type: 'message.withdraw', ...ref }))).toEqual({ ok: false, reason: 'conflict' });
+  await execute(id, fake(async () => 'candidate'));
+  expect(inputs[0]).toContain('replacement');
+  expect(inputs[0]).not.toContain('original');
+  accepted(command({ type: 'message.withdraw', ...reference(scope.topic, 'later') }));
+  expect(store.task(id)?.status).toBe('verifying');
+  store.close();
+  store = open();
+  accepted(command({ type: 'message.withdraw', ...ref, sourceRevision: 2 }));
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
+  accepted(edit);
+  expect(store.context.read(scope, false).recent).toEqual([]);
+  expect(store.read({ type: 'messages', id: scope.topic, after: 0, limit: 1 })).toMatchObject({
+    messages: [{ cursor: ref.source, context: { sourceRevision: 3, withdrawn: true } }],
+  });
+});
+
+test('withdrawal aborts in-flight planning and fences late proposals', async () => {
+  let release!: () => void;
+  const { scope, id } = planned(({ signal }) => new Promise(resolve => {
+    release = () => { expect(signal.aborted).toBe(true); resolve(proposal); };
+  }));
+  const ref = reference(scope.topic);
+  const pending = execute(id, fake(async () => 'unexpected'));
+  accepted(command({ type: 'message.withdraw', ...ref }));
+  release();
+  await pending;
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
+});
+
+test('v5 upgrade recovers reference scope and conservatively invalidates old candidates', async () => {
+  const { scope, id, open } = planned(async () => proposal);
+  const ref = reference(scope.topic);
+  await execute(id, fake(async () => 'candidate'));
+  store.close();
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+  db.exec(`DROP TABLE plan_sources;
+    DROP TRIGGER invalidate_segment_update;
+    DROP TRIGGER invalidate_segment_delete;
+    DROP TABLE context_segments;
+    DROP INDEX context_source;
+    ALTER TABLE context_entries DROP COLUMN sourceRevision;
+    ALTER TABLE message_context DROP COLUMN sourceRevision;
+    ALTER TABLE message_context DROP COLUMN withdrawn;
+    ALTER TABLE message_context DROP COLUMN fingerprint;
+    PRAGMA user_version=5`);
+  db.close();
+  store = open();
+  expect(store.task(id)?.status).toBe('verifying');
+  accepted(command({ type: 'message.withdraw', ...ref }));
+  expect(store.task(id)?.reason).toBe('reference_changed');
+  expect(store.context.read(scope, false).recent).toEqual([]);
+});
