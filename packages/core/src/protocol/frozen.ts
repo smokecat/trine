@@ -1,0 +1,54 @@
+import { z } from 'zod';
+
+// Internal experiment only. No v1 frame can negotiate or release this data.
+const key = z.string().max(256);
+const seq = z.int().positive();
+export const CutSchema = z.tuple([
+  z.literal('c2a-cut-v1'), key.min(1), key.min(1), seq, z.uuid(),
+]); // machine, pairing-set revision, connection generation, batch
+export type Cut = z.infer<typeof CutSchema>;
+
+const row = z.union([
+  z.tuple([z.literal('high'), key, key, seq]),
+  z.tuple([z.literal('frame'), key, key, seq, z.string().min(1), z.string().min(1)]),
+  z.tuple([z.literal('queue'), key, key, seq,
+    z.enum(['pending', 'delivered', 'recalled', 'expired']), z.int().nonnegative()]),
+]);
+export type CutRow = z.infer<typeof row>;
+export const pageLimit = 256 * 1024;
+export const cutLimit = 4 * 1024 * 1024;
+export const pageCount = 64;
+export const rowLimit = 4096;
+
+export function cutPage(body: string): CutRow[] {
+  if (body.length > pageLimit || new TextEncoder().encode(body).length > pageLimit) throw Error('Large page');
+  const raw: unknown = JSON.parse(body);
+  if (!Array.isArray(raw) || raw.length > 128) throw Error('Invalid page');
+  const parsed = z.array(row).safeParse(raw);
+  if (!parsed.success) throw Error('Invalid row');
+  const rows = parsed.data;
+  if (JSON.stringify(rows) !== body) throw Error('Noncanonical page');
+  return rows;
+}
+
+// A trusted caller must supply the independently expected identity and seal.
+// The ordered, length-delimited JSON includes empty pages and all row fields.
+export function cutManifest(cut: Cut, pages: readonly string[]) {
+  if (!pages.length || pages.length > pageCount) throw Error('Invalid page count');
+  let bytes = 0, count = 0;
+  const seen = new Set<string>();
+  const parts = pages.map((body, index) => {
+    const rows = cutPage(body);
+    const size = new TextEncoder().encode(body).length;
+    bytes += size;
+    count += rows.length;
+    if (bytes > cutLimit || count > rowLimit || (!rows.length && pages.length !== 1)) throw Error('Invalid cut');
+    for (const [kind, session, sender, n] of rows) {
+      const coordinate = JSON.stringify([kind, session, sender, kind === 'high' ? null : n]);
+      if (seen.has(coordinate)) throw Error('Repeated coordinate');
+      seen.add(coordinate);
+    }
+    return [index, size, rows.length, body];
+  });
+  return JSON.stringify([CutSchema.parse(cut), parts]);
+}

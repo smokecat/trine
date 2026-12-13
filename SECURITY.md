@@ -251,6 +251,14 @@ Never reset the witness from a backup of the agent. This experiment cannot
 detect coordinated rollback, prove relay completeness or certify external
 effects. No production witness is configured.
 
+An offline experiment freezes retained client-to-agent ciphertext, high-water
+marks and queue states in one SQLite transaction. A separate test database
+stages the complete ordered batch after checking an expected SHA-256 digest.
+The caller supplies the machine, pairing revision, generation and batch ID.
+A matching digest cannot establish history before pruning or authenticate
+the relay. These helpers have no transport handler, update no cursors and
+cannot authorize execution. The ordinary v1 protocol remains unchanged.
+
 Keep the database inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,
 history isolation, tool restrictions and child process policy for that exact
