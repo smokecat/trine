@@ -7,8 +7,7 @@ import { develop, validOutput, type Artifacts, type Step, type Team } from './de
 import { verify, type Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { join } from 'node:path';
-import { mkdirSync } from 'node:fs';
+import { openStorage } from './storage.ts';
 import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperQuery, type SuperView, type SuperResult as Result } from '@trine/core/protocol';
 
 export interface Environment {
@@ -85,19 +84,19 @@ export class SuperStore {
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
       [key, Object.freeze({ review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
-    const dir = join(home, 'super-agent');
-    mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const db = this.#db = new Database(join(dir, 'state.sqlite'), { create: true, strict: true });
+    const storage = openStorage(home);
+    const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
     try {
-      db.exec('PRAGMA foreign_keys=ON');
+      db.exec('PRAGMA foreign_keys=ON; PRAGMA trusted_schema=OFF');
       db.transaction(() => {
         const version = db.query<{ user_version: number }, []>('PRAGMA user_version').get()!.user_version;
+        if ((version === 0) !== storage.fresh) throw Error('Invalid Super Agent initialization');
         if (version === 0) {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 13 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 14 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -213,6 +212,8 @@ export class SuperStore {
           );
           PRAGMA user_version=13;
         `);
+        storage.validate(version);
+        if (version < 14) db.exec('PRAGMA user_version=14');
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
         this.#suspend('interrupted');

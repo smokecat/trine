@@ -5,7 +5,7 @@ import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
@@ -1017,7 +1017,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   ]);
   expect(store.task(id)?.status).toBe('verifying');
   const check = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
-  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 13 });
+  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 14 });
   expect(check.query('SELECT sources FROM context_segments').all()).toHaveLength(1);
   check.close();
   accepted(command({ type: 'message.correct', ...ref, text: 'Revised.' }));
@@ -1892,4 +1892,53 @@ test('switching branches after a verification request blocks the ticket even aft
     expect(w.send(command({ ...ticket, allow: true }))).toEqual({ ok: false, reason: 'unavailable' });
   }
   expect(calls).toBe(0);
+});
+
+for (const failure of ['directory', 'missing', 'empty', 'zero-version', 'marker', 'swapped', 'link', 'sidecar', 'orphan', 'settings']) {
+  test('existing Super Agent state fails closed before recovery: ' + failure, () => {
+    const { id } = setup();
+    store.close();
+    const dir = join(home, 'super-agent');
+    const path = join(dir, 'state.sqlite');
+    const marker = join(home, 'super-agent.epoch');
+    const saved = join(home, 'prior');
+    if (failure === 'directory') renameSync(dir, saved);
+    if (failure === 'marker') unlinkSync(marker);
+    if (failure === 'swapped') writeFileSync(marker, randomUUID());
+    if (failure === 'sidecar') symlinkSync(marker, path + '-wal');
+    if (['missing', 'empty', 'link'].includes(failure)) {
+      renameSync(path, saved);
+      if (failure === 'link') symlinkSync(saved, path);
+      if (failure === 'empty') writeFileSync(path, '');
+    }
+    if (['zero-version', 'orphan', 'settings'].includes(failure)) {
+      const db = new Database(path);
+      db.exec('PRAGMA foreign_keys=OFF');
+      if (failure === 'orphan') db.exec("INSERT INTO commands VALUES ('a','b','c',99999)");
+      if (failure === 'settings') db.exec('DELETE FROM settings');
+      if (failure === 'zero-version') db.exec('PRAGMA user_version=0');
+      db.close();
+    }
+    expect(() => new SuperStore(home, () => now)).toThrow();
+    if (failure === 'directory' || failure === 'missing') expect(existsSync(path)).toBe(false);
+    if (failure === 'sidecar') unlinkSync(path + '-wal');
+    const original = failure === 'directory' ? join(saved, 'state.sqlite')
+      : ['missing', 'empty', 'link'].includes(failure) ? saved : path;
+    const check = new Database(original, { readonly: true });
+    expect(check.query('SELECT status FROM tasks WHERE id=?').get(id)).toEqual({ status: 'queued' });
+    check.close();
+  });
+}
+
+test('v13 upgrades without an existing marker and preserves the original receipt', () => {
+  const { id, create } = setup();
+  const epoch = store.watermark().epoch;
+  store.close();
+  unlinkSync(join(home, 'super-agent.epoch'));
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+  db.exec('PRAGMA user_version=13');
+  db.close();
+  store = new SuperStore(home, () => now);
+  expect(store.watermark().epoch).toBe(epoch);
+  expect(accepted(create)).toBe(id);
 });
