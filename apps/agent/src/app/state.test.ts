@@ -355,3 +355,21 @@ describe('配置快照', () => {
     }
   });
 });
+
+test('Claude 成本单独变化会落盘，换目录不丢失，永久删除时清除', async () => {
+  const state = await initialize();
+  const params = { cwd: '/repo', model: 'test', permissionMode: 'default' as const };
+  state.rememberSession('s', params);
+  await state.flush();
+  const backup = await readFile(path + '.preferences', 'utf8');
+  state.updateSession('s', { claudeCostUsd: 20.75 });
+  await state.flush();
+  expect(await readFile(path + '.preferences', 'utf8')).toBe(backup);
+  const resumed = await load();
+  expect(resumed.sessionParams('s')?.claudeCostUsd).toBe(20.75);
+  resumed.rememberSession('s', { ...params, cwd: '/other' });
+  expect(resumed.sessionParams('s')?.claudeCostUsd).toBe(20.75);
+  resumed.forgetSession('s');
+  await resumed.flush();
+  expect((await load()).sessionParams('s')).toBeUndefined();
+});

@@ -135,7 +135,8 @@ export interface SessionManagerOptions {
    * 内存缓存又随重启清空——不查这里，重启后列表里的会话全显示成「默认模型 /
    * default」，与下次 resume 实际用的参数对不上。
    */
-  rememberedParams?: (sessionId: string) => { model: string; permissionMode: PermissionMode; effort?: string } | undefined;
+  onClaudeCost?: (sessionId: string, total: number) => void;
+  rememberedParams?: (sessionId: string) => { claudeCostUsd?: number | undefined; model: string; permissionMode: PermissionMode; effort?: string } | undefined;
   /**
    * 一轮跑完（running / waiting_permission → 其他状态）时回调。router 在这里
    * 补写 pendingTitle：首条消息的 jsonl 要等子进程处理后才落盘，input.send
@@ -288,7 +289,11 @@ export class SessionManager {
     this.#onRateLimits = options.onRateLimits;
     this.#titleRetryMs = options.titleRetryMs ?? DEFAULT_TITLE_RETRY_MS;
     this.#external?.onTitle?.((sessionId, title) => this.#applyEngineTitle(sessionId, title));
-    const claude = options.createSession ?? ((args: CreateSessionArgs) => new ClaudeSession(args));
+    const claude = options.createSession ?? ((args: CreateSessionArgs) => new ClaudeSession({
+      ...args,
+      initialCostUsd: args.resume ? this.#rememberedParams?.(args.sessionId)?.claudeCostUsd ?? 0 : 0,
+      onCost: total => options.onClaudeCost?.(args.sessionId, total),
+    }));
     this.#createSession = args => {
       if (args.engine === undefined || args.engine === CLAUDE_ENGINE_ID) return claude(args);
       const session = this.#external?.createSession(args);
@@ -417,7 +422,7 @@ export class SessionManager {
       cwd: args.cwd,
       model: args.model,
       permissionMode: args.permissionMode,
-      costUsd: 0,
+      costUsd: session.costUsd,
       ...(args.engine === undefined ? {} : { engine: args.engine }),
       ...(args.engineMode === undefined ? {} : { engineMode: args.engineMode }),
       ...(args.effort === undefined ? {} : { effort: args.effort }),
@@ -825,7 +830,7 @@ export class SessionManager {
       model: cached?.model ?? remembered?.model ?? '',
       permissionMode: cached?.permissionMode ?? remembered?.permissionMode ?? 'default',
       ...((cached?.effort ?? remembered?.effort) === undefined ? {} : { effort: (cached?.effort ?? remembered?.effort)! }),
-      costUsd: live?.costUsd ?? cached?.costUsd ?? 0,
+      costUsd: live?.costUsd ?? cached?.costUsd ?? remembered?.claudeCostUsd ?? 0,
       // 缓存里的 waitingFor 由 #onMeta 随每次状态迁移 / 挂起项变化刷新，与 live 同步
       ...waitingForOf({ state, waitingFor: cached?.waitingFor }),
       ...bgRunningOf(live?.bgRunningCount ?? cached?.bgRunning),

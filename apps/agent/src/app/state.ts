@@ -36,6 +36,8 @@ const FILE_MODE = 0o600;
 const DIR_MODE = 0o700;
 
 export const SessionParamsSchema = z.object({
+  /** Claude 历次已确认的总费用，独立于可被 /clear 重置的 SDK 计数。 */
+  claudeCostUsd: z.number().finite().nonnegative().optional(),
   cwd: z.string().min(1),
   model: z.string().min(1),
   permissionMode: PermissionModeSchema,
@@ -247,20 +249,22 @@ export class AgentState {
 
   rememberSession(sessionId: string, params: SessionParams): void {
     const previous = this.#data.sessions[sessionId];
-    if (
-      previous !== undefined &&
+    if (previous?.claudeCostUsd !== undefined && previous.engine === params.engine &&
+        (params.claudeCostUsd === undefined || previous.claudeCostUsd > params.claudeCostUsd)) {
+      params = { ...params, claudeCostUsd: previous.claudeCostUsd };
+    }
+    const sameSettings = previous !== undefined &&
       previous.cwd === params.cwd &&
       previous.model === params.model &&
       previous.permissionMode === params.permissionMode &&
       previous.started === params.started &&
       previous.engine === params.engine &&
       previous.engineMode === params.engineMode &&
-      previous.effort === params.effort
-    ) {
-      return;
-    }
+      previous.effort === params.effort;
+    if (sameSettings && previous.claudeCostUsd === params.claudeCostUsd) return;
     this.#data.sessions[sessionId] = { ...params };
-    this.#markDirty(true);
+    // 费用不参与偏好备份，单独变化时无需换代或重写备份。
+    this.#markDirty(!sameSettings);
   }
 
   /** 部分更新（setModel / setPermissionMode / setCwd 之后） */

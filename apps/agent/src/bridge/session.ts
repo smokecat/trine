@@ -179,6 +179,8 @@ const CONTEXT_USAGE_TIMEOUT_MS = 15_000;
 const MAX_SUBAGENT_PARENTS = 500;
 
 export interface ClaudeSessionOptions {
+  initialCostUsd?: number;
+  onCost?: (total: number) => void;
   /** 会话 id：新建时由调用方生成 UUID，resume 时用历史 id */
   sessionId: string;
   cwd: string;
@@ -313,7 +315,8 @@ export class ClaudeSession implements EngineSession {
   #bgRunningAnnounced = 0;
 
   #state: SessionState = 'idle';
-  #costUsd = 0;
+  #costUsd: number;
+  readonly #onCost: ClaudeSessionOptions['onCost'];
   #costWarningLogged = false;
   #lastActivityAt: number;
   #closed = false;
@@ -381,6 +384,8 @@ export class ClaudeSession implements EngineSession {
 
   constructor(options: ClaudeSessionOptions) {
     this.sessionId = options.sessionId;
+    this.#costUsd = options.initialCostUsd ?? 0;
+    this.#onCost = options.onCost;
     this.#cwd = options.cwd;
     this.#model = options.model;
     this.#permissionMode = options.permissionMode;
@@ -1013,7 +1018,10 @@ export class ClaudeSession implements EngineSession {
       if (!Number.isFinite(cost) || cost < 0) throw new Error('invalid cost');
       this.#translate.lastCostUsd = cost;
       this.#translate.costUncalibrated = false;
-      this.#costUsd = Math.max(this.#costUsd, cost);
+      if (cost > this.#costUsd) {
+        this.#costUsd = cost;
+        this.#onCost?.(cost);
+      }
     } catch {
       if (this.#query !== q || this.#closed) return;
       this.#translate.costUncalibrated = true;
@@ -1243,9 +1251,13 @@ export class ClaudeSession implements EngineSession {
     }
     for (const body of bodies) {
       if (body.type === 'run.done') {
-        this.#costUsd = body.costUnknown
+        const total = body.costUnknown
           ? Math.max(this.#costUsd, this.#translate.lastCostUsd)
           : this.#costUsd + body.costUsd;
+        if (Number.isFinite(total) && total > this.#costUsd) {
+          this.#costUsd = total;
+          this.#onCost?.(total);
+        }
       }
       this.#applyHeartbeatSideEffects(body);
       this.#emit(body);

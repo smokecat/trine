@@ -2435,6 +2435,22 @@ describe('ClaudeSession · 手动刷新 context', () => {
 });
 
 describe('ClaudeSession · 恢复成本', () => {
+  test('重启后沿用清零前的总额，SDK 基线仅用于本轮作差', async () => {
+    const saved: number[] = [];
+    const { session, events } = makeSession(
+      [[resultMessage({ total_cost_usd: 0.75 })]],
+      { resume: true, initialCostUsd: 20.5, onCost: total => saved.push(total) },
+      { usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () =>
+        ({ session: { total_cost_usd: 0.5 } }) },
+    );
+    expect(session.costUsd).toBe(20.5);
+    session.send('m1', 'x');
+    await waitFor(() => events.some(e => e.type === 'run.done'));
+    expect(events.find(e => e.type === 'run.done')?.costUsd).toBe(0.25);
+    expect(saved).toEqual([20.75]);
+    await session.close();
+  });
+
   test('先读历史累计，重置后只加本轮', async () => {
     const { session, events, calls } = makeSession(
       [[resultMessage({ total_cost_usd: 20.25 })], [resultMessage({ total_cost_usd: 0.5 })]],
