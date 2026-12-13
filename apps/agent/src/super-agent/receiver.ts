@@ -58,10 +58,16 @@ export async function receive(db: Database, witness: Witness, request: Transport
   const { machine, pairing } = local;
   hold(coverage.machine === machine && coverage.pairing === pairing);
   let previous = checkpoint(db);
-  const write = (change: () => void) => db.transaction(() => {
+  const write = (change: () => void, verifyOnly = false) => db.transaction(() => {
     hold(checkpoint(db) === previous && witness.current() === previous);
     change();
     const next = checkpoint(db);
+    if (verifyOnly) {
+      // A resumed stage must match the witnessed pages exactly. The durable
+      // witness rejects a compare-and-swap that repeats the same head.
+      hold(next === previous && witness.current() === previous);
+      return;
+    }
     hold(witness.compareAndSwap(previous, next) === true);
     previous = next;
   }).immediate();
@@ -96,7 +102,7 @@ export async function receive(db: Database, witness: Witness, request: Transport
   write(() => {
     stage(db, cut, seal, pages);
     if (!pending) db.run('INSERT INTO batches VALUES(?,?,?,NULL,NULL)', [cut[4], identity, seal]);
-  });
+  }, !!pending);
   const signatures = new Map(await coverage.signatures([...cut]));
   hold(await verifyCoverage({ ...coverage, signatures: async () => signatures }, cut, pages.flatMap(cutPage)));
   const rows = pages.flatMap(cutPage);

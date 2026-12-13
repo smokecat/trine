@@ -329,8 +329,12 @@ per-sender cursors. It requires a dedicated witness and an injected trusted
 sender history channel. Every paired sender signs its retained writes for the
 cut, including an empty list. The receiver checks each signature, decrypts
 with the pinned sender key and checks schema and envelope bindings.
-Stage before requesting decisions,
-commit decisions with cursors, then confirm. Unknown coverage, a shared
+The receiver stages pages before requesting decisions, commits decisions with
+cursors, then confirms. On reconnect it revalidates an already staged batch
+against the saved pages and witness without advancing the witness for that
+check. A registration signature covers the sender’s attestation for the batch.
+It cannot establish the verdict, execution outcome or freshness after a
+coordinated rollback. Unknown coverage, a shared
 legacy sender, uncertain witness state or storage errors block progress.
 A matching manifest cannot establish history before pruning. The receiver
 has no dispatch authority. An optional single-writer sender journal retains signed ciphertext in an injected key-value store until a machine-signed registration arrives. It does not enable automatic retransmission. No production witness or sender history service

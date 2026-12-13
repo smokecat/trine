@@ -860,12 +860,11 @@ describe('protected relay reception', () => {
       expect((await v1.waitClose()).code).toBe(CLOSE.VERSION_MISMATCH);
       const client = await TestPeer.connect(server.port, 'client', 'phone', phone);
       const local = new Database(':memory:');
-      let head: string | null = null;
-      const witness = { current: () => head, compareAndSwap: (old: string | null, next: string) => {
-        if (head !== old) return false;
-        head = next;
-        return true;
-      } };
+      const { openWitness, provisionWitness } = await import('../../agent/src/super-agent/witness-store.ts');
+      const slots = new Database(':memory:');
+      const id = provisionWitness(slots);
+      const witness = openWitness(slots, id);
+      const restore = (head: string | null) => slots.run('UPDATE witnesses SET head=? WHERE id=?', [head, id]);
       try {
         initializeReceiver(local, witness, 'mbp', 'p1');
         const api = (token: string) => recoveryTransport('http://127.0.0.1:' + server.port, token, new AbortController().signal);
@@ -891,13 +890,13 @@ describe('protected relay reception', () => {
         client.send(relayFrame(messages[0]!));
         await settle();
         await client.wait('input.parked');
-        const initial = head;
+        const initial = witness.current();
         if (lose === 'disk') local.exec(`CREATE TRIGGER stop BEFORE INSERT ON cursors
           BEGIN SELECT RAISE(ABORT,'full'); END;`);
         let interrupted = false;
         await expect(receive(local, witness, async body => {
           const result = await request(body);
-          if (lose === 'witness' && (body as {op:string}).op === 'page') head = null;
+          if (lose === 'witness' && (body as {op:string}).op === 'page') restore(null);
           if ((body as {op:string}).op === lose) { interrupted = true; throw Error('lost reply'); }
           return result;
         }, lose === 'coverage' ? { ...coverage, signatures: async () => new Map() } : coverage)).rejects.toThrow();
@@ -905,10 +904,10 @@ describe('protected relay reception', () => {
         if (lose === 'witness') { expect(local.query('SELECT * FROM inbox').values()).toEqual([]); return; }
         if (lose !== 'confirm') expect(local.query('SELECT * FROM inbox').values()).toEqual([]);
         if (lose === 'disk') local.exec('DROP TRIGGER stop');
-        const saved = head;
-        head = initial;
+        const saved = witness.current();
+        restore(initial);
         await expect(receive(local,witness,request,coverage)).rejects.toThrow();
-        head = saved;
+        restore(saved);
         client.send(relayFrame({ seq: 2, ...messages[1]! }));
         await settle();
         await client.wait('input.parked', f => f.seq === 2);
