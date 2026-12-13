@@ -132,7 +132,10 @@ Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
 and reserved call counts. An optional synthetic adapter can enforce an
 additional planner budget using token counts and integer micro-US dollars.
-Counts and reservations stay in the local database. This requires a trusted
+Paired devices can request synthetic planner totals and the latest call’s
+token counts, reservation and settlement over the encrypted task channel.
+Per-token rates and detailed call history stay on the agent.
+Metering requires a trusted
 preflight counter, known rates and an enforceable output limit. The model
 cannot report usage through its response. Missing settlement leaves the
 full reservation in place, including after restart. These tests do not

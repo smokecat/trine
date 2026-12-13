@@ -8,6 +8,31 @@ import { Button } from '@/components/ui/button.tsx';
 import { Input } from '@/components/ui/input.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
 
+type Controller = NonNullable<SuperSnapshot['tasks'][number]['controller']>;
+
+function micros(value: number | null) {
+  return value === null ? '未知' : value + ' 微美元';
+}
+
+function PlannerUsage({ controller: { usage, calls } }: { controller: Controller }) {
+  if (!calls) return null;
+  if (!usage || usage.unmeteredCalls === calls) {
+    return <p className="text-text-2">主控 token 用量和费用未知</p>;
+  }
+  const { last, pendingCalls, unmeteredCalls, initialLimitMicros } = usage;
+  return <div className="text-text-2 break-words">
+    <p>模拟主控费用（含摘要和重试，不含执行和验收）</p>
+    <p>{calls > pendingCalls + unmeteredCalls ? <>已结算 {micros(usage.settledMicros)}</> : '尚无结算记录'}
+      {pendingCalls > 0 && <> · 仍预留 {micros(usage.pendingMicros)}（{pendingCalls} 次未结算）</>}
+      {unmeteredCalls > 0 && <> · 另有 {unmeteredCalls} 次费用未知</>}
+      {initialLimitMicros !== null && <> · 创建时上限 {micros(initialLimitMicros)}</>}
+    </p>
+    <p>{last ? <>上次输入 {last.inputTokens} token · {last.settlement
+      ? <>输出 {last.settlement.outputTokens} token · 预留 {micros(last.reservedMicros)}，实际结算 {micros(last.settlement.micros)}</>
+      : <>输出未知 · 预留 {micros(last.reservedMicros)}，未结算</>}</> : '上次 token 用量和费用未知'}</p>
+  </div>;
+}
+
 interface Props {
   machineId: string;
   client: TrineClient;
@@ -204,6 +229,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 {task.controller.last && <> · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}（{task.controller.last.version ?? '版本未知'}）
                   （{routes[task.controller.last.reason]}）· 输入 {task.controller.last.used}/{task.controller.last.budget} 字节</>}
               </p>}
+              {task.controller && <PlannerUsage controller={task.controller} />}
               <p>{statusLabel[task.status]}{task.reason && ' · ' + reasonLabel[task.reason]}</p>
               <p className="text-text-2">{task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}{!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}</p>
               <p className="text-text-2">关联 {task.conversationIds.length} 个话题 · {state.projects.find(p => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本 {task.environmentRevision}</p>

@@ -1415,13 +1415,17 @@ describe('Super Agent · Web', () => {
     const { SuperStore } = await import('@trine/agent/src/super-agent/store.ts');
     await agent.stop();
     const packets: string[] = [];
+    const planning = Promise.withResolvers<void>();
     const store = new SuperStore(home, Date.now, new Map([['synthetic', {
       review: async candidate => candidate.goal === 'Shared',
       tests: async candidate => candidate.output === 'private candidate',
     }]]), new Map([['synthetic', {
       maxCalls: 1, maxTotalCalls: 6, maxInput: 1000, timeoutMs: 60000, maxConcurrent: 2,
       models: [{ id: 'alpha', version: 'v1', tier: 'deep', limits: { input: 4000, overhead: 100, output: 500 },
-        run: async ({ body }) => {
+        meter: { countInput: () => 10, maxInputTokens: 100, maxOutputTokens: 5, inputMicros: 1, outputMicros: 2 },
+        run: async ({ body, reportOutputTokens }) => {
+          await planning.promise;
+          reportOutputTokens!(2);
           packets.push(body);
           if (JSON.parse(body).goal === 'Question') return { type: 'clarify', text: 'Which input?' };
           return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
@@ -1478,6 +1482,11 @@ describe('Super Agent · Web', () => {
     await a.command({ type: 'message.append', conversationId: first, text: 'reference', context });
     expect(packets).toHaveLength(0);
     const taskId = await a.command({ ...create, environmentRevision: context.environmentRevision, model: 'alpha' });
+    expect((await a.refresh(first)).tasks[0]?.controller?.usage).toMatchObject({
+      pendingCalls: 1, pendingMicros: 20, last: { inputTokens: 10, settlement: null },
+    });
+    planning.resolve();
+    await waitFor(() => goals.length === 1, 'planner settled and integration started');
     for (let i = 0; i < 101; i++) {
       store.apply('synthetic', { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
         action: { type: 'message.append', conversationId: first, text: String(i) } });
@@ -1489,6 +1498,10 @@ describe('Super Agent · Web', () => {
     expect(view.messages.slice(1).map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
     expect(view.tasks[0]?.conversationIds).toEqual([first]);
     expect(view.tasks[0]?.status).toBe('running');
+    const usage = { synthetic: true as const, initialLimitMicros: null, pendingCalls: 0, pendingMicros: 0,
+      settledMicros: 14, unmeteredCalls: 0, last: { inputTokens: 10, reservedMicros: 20,
+        settlement: { outputTokens: 2, micros: 14 } } };
+    expect(view.tasks[0]?.controller?.usage).toEqual(usage);
     expect(view.tasks[0]?.steps).toEqual([
       { step: 'implementation', status: 'succeeded' }, { step: 'samples', status: 'succeeded' },
       { step: 'integration', status: 'running' },
@@ -1512,7 +1525,7 @@ describe('Super Agent · Web', () => {
       expect((await a.refresh(first)).tasks[0]?.conversationIds).toEqual([first, second].sort());
       const shared = await b.refresh(second);
       expect(shared.tasks[0]).toMatchObject({
-        controller: { pin: 'alpha', calls: 1, totalCalls: 4, last: { version: 'v1', tier: 'deep', model: 'alpha', budget: 1000 } },
+        controller: { usage, pin: 'alpha', calls: 1, totalCalls: 4, last: { version: 'v1', tier: 'deep', model: 'alpha', budget: 1000 } },
         id: taskId, goal: 'Shared', status: 'verifying', evidence: { candidate: true, independent: false },
       });
       expect(JSON.stringify(shared)).not.toContain('private candidate');

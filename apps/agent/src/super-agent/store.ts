@@ -618,13 +618,42 @@ export class SuperStore {
     return null;
   }
 
-  #summary(id: string) {
+  #usage(id: string, initialLimitMicros: number | null) {
+    const rows = this.#db.query<{
+      inputTokens: number | null; outputTokens: number | null;
+      reservedMicros: number | null; settledMicros: number | null;
+    }, [string]>(`SELECT inputTokens,outputTokens,reservedMicros,settledMicros
+      FROM controller_calls WHERE taskId=? ORDER BY rowid`).all(id);
+    let settled = 0, pending = 0, pendingCalls = 0, unmeteredCalls = 0;
+    for (const row of rows) {
+      if (row.reservedMicros === null) unmeteredCalls++;
+      else if (row.settledMicros === null) {
+        pending += row.reservedMicros;
+        pendingCalls++;
+      } else settled += row.settledMicros;
+    }
+    const last = rows.at(-1);
+    return {
+      synthetic: true as const, initialLimitMicros, pendingCalls, unmeteredCalls,
+      // An uncapped task can exceed the safe integer range across calls.
+      settledMicros: amount(settled) ? settled : null,
+      pendingMicros: amount(pending) ? pending : null,
+      last: last && last.inputTokens !== null && last.reservedMicros !== null ? {
+        inputTokens: last.inputTokens, reservedMicros: last.reservedMicros,
+        settlement: last.outputTokens !== null && last.settledMicros !== null
+          ? { outputTokens: last.outputTokens, micros: last.settledMicros } : null,
+      } : null,
+    };
+  }
+
+  #summary(id: string, includeUsage = false) {
     const binding = this.#binding(id);
     if (!binding) return {};
     const last = this.#db.query<Reservation, [string]>(
       'SELECT model,tier,used,budget,reason,version FROM controller_calls WHERE taskId=? ORDER BY rowid DESC LIMIT 1').get(id);
     const calls = this.#calls(id);
     return { controller: { ...(binding.pin ? { pin: binding.pin } : {}), calls,
+      ...(includeUsage ? { usage: this.#usage(id, binding.plannerLimit) } : {}),
       ...(binding.deadline !== null ? { deadline: binding.deadline } : {}),
       ...(binding.maxConcurrent !== null ? { maxConcurrent: binding.maxConcurrent } : {}),
       ...(binding.catalog ? { totalCalls: calls + binding.extraCalls } : {}),
@@ -659,7 +688,7 @@ export class SuperStore {
       return {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
         taskRevision: task.taskRevision,
-        ...this.#summary(id),
+        ...this.#summary(id, query.plannerUsage),
         checksAvailable: this.#checks.has(task.fingerprint),
         ...(task.implementation ? { steps: db.query<{
           step: Step; status: 'running' | 'succeeded' | 'failed' | 'interrupted';
@@ -802,13 +831,15 @@ export class SuperStore {
                 VALUES (?,?,?,?,?,?,?,?,?,?)`,
                 [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason, row.version,
                   charge?.inputTokens ?? null, charge?.reservedMicros ?? null]);
+              this.#record('task.step', id);
               if (!charge) return true;
-              return (output: number, cost: number) => {
+              return (output: number, cost: number) => this.#db.transaction(() => {
                 const settled = this.#db.run(`UPDATE controller_calls SET outputTokens=?,settledMicros=?
                   WHERE rowid=? AND taskId=? AND attemptId=? AND settledMicros IS NULL AND reservedMicros>=?`,
                   [output, cost, call.lastInsertRowid, id, claim.attemptId, cost]);
                 if (!settled.changes) throw Error('Invalid planner settlement');
-              };
+                this.#record('task.step', id);
+              }).immediate();
             }).immediate(),
           });
           if (controller.signal.aborted) return false;

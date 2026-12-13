@@ -1102,7 +1102,7 @@ test('Super Agent encrypted relay round trip, reconnect, revocation and shutdown
     await waitFor(() => eventsOf(client).some(e => e.type === 'super.open.response'), 'open');
     const opened = eventsOf(client).find(e => e.type === 'super.open.response')!;
     expect(opened.enabled).toBe(false);
-    expect(app.machineInfo().superAgent).toEqual({ version: 1, enabled: false });
+    expect(app.machineInfo().superAgent).toEqual({ version: 1, plannerUsage: true, enabled: false });
     const { token, epoch } = opened;
     function write(action: import('@trine/core').SuperCommand['action']) {
       send(client, { type: 'super.command.request', token, reqId: action.type,

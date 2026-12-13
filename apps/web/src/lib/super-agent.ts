@@ -91,6 +91,9 @@ export class SuperWorkspace {
 
   async #read(open: Open, query: SuperQuery) {
     const { token, epoch } = open;
+    if (query.type === 'task' && this.client.machine(this.machineId)?.info?.superAgent?.plannerUsage) {
+      query = { ...query, plannerUsage: true };
+    }
     const reply = await this.#send({ type: 'super.read.request', token, epoch, query });
     if (reply.type !== 'super.read.response' || reply.epoch !== epoch ||
         reply.view.type !== query.type || reply.view.id !== query.id) throw Error('详情与请求不符');

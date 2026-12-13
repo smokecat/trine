@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
+import { SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
 import type { Policy } from './controller.ts';
 import { SuperStore, type IsolatedExecutor } from './store.ts';
 
@@ -1170,6 +1170,16 @@ test('disabling retrieval fences a proposal in flight', async () => {
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'model_unavailable', output: null });
 });
 
+function usage(id: string) {
+  const query = { type: 'task', id, limit: 1 } as const;
+  const legacy = store.read(query);
+  if (legacy?.type !== 'task') throw Error('Missing task');
+  expect(legacy.controller).not.toHaveProperty('usage');
+  const view = SuperViewSchema.parse(store.read({ ...query, plannerUsage: true }));
+  if (view.type !== 'task') throw Error('Missing task');
+  return view.controller!.usage!;
+}
+
 const tokenMeter = { countInput: () => 10, maxInputTokens: 20, maxOutputTokens: 5, inputMicros: 1, outputMicros: 2 };
 
 test('summary and escalated planning share a durable cap and settle only adapter usage', async () => {
@@ -1187,6 +1197,11 @@ test('summary and escalated planning share a durable cap and settle only adapter
   await execute(id, fake(async () => 'candidate'));
   expect(store.task(id)?.status).toBe('verifying');
   const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+  expect(usage(id)).toEqual({
+    synthetic: true, initialLimitMicros: 44, settledMicros: 24, pendingMicros: 20,
+    pendingCalls: 1, unmeteredCalls: 0,
+    last: { inputTokens: 10, reservedMicros: 20, settlement: null },
+  });
   expect(db.query('SELECT reason,inputTokens,reservedMicros,settledMicros FROM controller_calls WHERE taskId=? ORDER BY rowid').all(id))
     .toEqual(['summary', 'initial', 'requested'].map((reason, i) => ({
       reason, inputTokens: 10, reservedMicros: 20, settledMicros: i === 2 ? null : 12,
@@ -1209,6 +1224,7 @@ test('interruption retains the planner reservation and removal of the cap cannot
   store.close();
   delete policy.maxPlannerMicros;
   store = open();
+  expect(usage(id)).toMatchObject({ initialLimitMicros: 39, pendingCalls: 1, pendingMicros: 20, last: { settlement: null } });
   gate.resolve(proposal);
   await pending;
   accepted(command({ type: 'task.retry', taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision }));
@@ -1229,6 +1245,7 @@ test('v11 calls remain unpriced after migration and block retries under a new ca
   store = open();
   const policy = policies.get(env.fingerprint)!;
   policy.maxCalls = 2;
+  expect(usage(id)).toMatchObject({ unmeteredCalls: 1, last: null });
   policy.maxPlannerMicros = 100;
   policy.models = [{ ...policy.models[0]!, meter: tokenMeter }];
   accepted(command({ type: 'task.retry', ...target() }));
@@ -1261,3 +1278,35 @@ for (const mode of ['overrun', 'duplicate', 'repriced', 'tightened']) {
     db.close();
   });
 }
+
+test('zero cost and zero output are known after settlement', async () => {
+  const { policies, create } = planned(async () => proposal);
+  const policy = policies.get(env.fingerprint)!;
+  policy.maxPlannerMicros = 0;
+  policy.models = [{ ...policy.models[0]!, meter: { ...tokenMeter, inputMicros: 0, outputMicros: 0 },
+    run: async ({ reportOutputTokens }) => { reportOutputTokens!(0); return proposal; } }];
+  const id = accepted(command(create.action));
+  await execute(id, fake(async () => 'candidate'));
+  expect(usage(id)).toMatchObject({ initialLimitMicros: 0, settledMicros: 0, pendingCalls: 0, unmeteredCalls: 0,
+    last: { inputTokens: 10, reservedMicros: 0, settlement: { outputTokens: 0, micros: 0 } } });
+});
+
+test('uncapped retries preserve unknown calls and never round an unsafe total', async () => {
+  const { id, policies, target } = planned(async () => ({ type: 'clarify', text: 'Which?' }));
+  const policy = policies.get(env.fingerprint)!;
+  policy.maxCalls = 3;
+  const worker = fake(async () => 'unexpected');
+  await execute(id, worker);
+  const price = 2 ** 52;
+  policy.models = [{ ...policy.models[0]!, meter: { ...tokenMeter, countInput: () => 1, inputMicros: price, outputMicros: 0 },
+    run: async ({ reportOutputTokens }) => {
+      reportOutputTokens!(1);
+      return { type: 'clarify', text: 'Which?' };
+    } }];
+  for (const total of [price, null]) {
+    accepted(command({ type: 'task.retry', ...target() }));
+    await execute(id, worker);
+    expect(usage(id)).toMatchObject({ unmeteredCalls: 1, settledMicros: total,
+      last: { settlement: { outputTokens: 1, micros: price } } });
+  }
+});

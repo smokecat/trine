@@ -64,7 +64,7 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links }),
+  z.strictObject({ type: z.literal('task'), ...links, plannerUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
@@ -77,6 +77,16 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
     controller: z.strictObject({
+      usage: z.strictObject({
+        synthetic: z.literal(true),
+        settledMicros: revision.nullable(), pendingMicros: revision.nullable(),
+        pendingCalls: revision, unmeteredCalls: revision,
+        initialLimitMicros: revision.nullable(),
+        last: z.strictObject({
+          inputTokens: revision, reservedMicros: revision,
+          settlement: z.strictObject({ outputTokens: revision, micros: revision }).nullable(),
+        }).nullable(),
+      }).optional(),
       pin: model.optional(), calls: revision, totalCalls: revision.optional(),
       deadline: revision.optional(), maxConcurrent: revision.optional(),
       last: z.strictObject({ model, version: model.optional(), tier, used: revision, budget: revision,
