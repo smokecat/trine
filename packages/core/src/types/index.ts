@@ -55,8 +55,9 @@ export type ToolResultStatus = z.infer<typeof ToolResultStatusSchema>;
  */
 export const ContextUsageSchema = z.object({
   usedTokens: z.number().int().nonnegative(),
-  /** 用量的分母：自动压缩窗口（可能小于模型的硬上限） */
+  /** 用量的分母，旧 agent 可能只提供自动压缩窗口 */
   maxTokens: z.number().int().positive(),
+  compactWindowTokens: z.number().int().positive().optional(),
   /** usedTokens / maxTokens 的百分比，超窗时可 > 100 */
   percent: z.number().nonnegative(),
   at: TimestampSchema,

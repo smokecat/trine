@@ -125,3 +125,13 @@ describe('planUsageFrom', () => {
     expect(planUsageFrom({ rate_limits_available: true, rate_limits: { five_hour: { utilization: null } } })).toBeUndefined();
   });
 });
+
+test('模型容量与压缩窗口分开，响应模型优先，旧 SDK 回退到当前模型', () => {
+  const sample = { totalTokens: 90_000, maxTokens: 100_000, percentage: 90 };
+  expect(contextUsageFrom({ ...sample, rawMaxTokens: 200_000 }, 1)).toMatchObject({
+    maxTokens: 200_000, compactWindowTokens: 100_000, percent: 45,
+  });
+  expect(contextUsageFrom({ ...sample, rawMaxTokens: 200_000, model: 'test[1M]' }, 1)?.percent).toBe(9);
+  expect(contextUsageFrom(sample, 1, 'test[1m]')?.maxTokens).toBe(1_000_000);
+  expect(contextUsageFrom({ ...sample, rawMaxTokens: NaN, model: 'other' }, 1, 'test[1m]')?.percent).toBe(90);
+});

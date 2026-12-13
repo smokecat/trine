@@ -551,7 +551,7 @@ export class ClaudeSession implements EngineSession {
       CONTEXT_USAGE_TIMEOUT_MS,
       rewind === undefined ? {} : { resumeSessionAt: rewind.resumeAt },
     );
-    const context = contextUsageFrom(response, this.#now());
+    const context = contextUsageFrom(response, this.#now(), this.#model);
     if (context === undefined) throw new Error('context 用量的格式不认识（Claude Code 版本变化？）');
     if (!this.#closed) {
       this.#context = context;
@@ -1260,11 +1260,11 @@ export class ClaudeSession implements EngineSession {
     void Promise.race([q.getContextUsage(), timeout])
       .then((response) => {
         if (this.#closed) return;
-        const context = contextUsageFrom(response, this.#now());
+        const context = contextUsageFrom(response, this.#now(), this.#model);
         if (context === undefined) return;
         const previous = this.#context;
         this.#context = context;
-        if (previous === undefined || previous.usedTokens !== context.usedTokens || previous.maxTokens !== context.maxTokens) {
+        if (previous === undefined || previous.usedTokens !== context.usedTokens || previous.maxTokens !== context.maxTokens || previous.compactWindowTokens !== context.compactWindowTokens) {
           this.#onMeta?.(this.meta());
         }
       })

@@ -93,3 +93,10 @@ describe('usage-model', () => {
     expect(supportsContextRefresh({ agentVersion: '0.12.0' })).toBe(false);
   });
 });
+
+test('模型容量百分比不掩盖自动压缩预警', () => {
+  const view = contextView({ usedTokens: 90_000, maxTokens: 1_000_000, compactWindowTokens: 100_000, percent: 9, at: 1 });
+  expect(view.percent).toBe('9%');
+  expect(view.tone).toBe('warn');
+  expect(view.title).toContain('90%');
+});

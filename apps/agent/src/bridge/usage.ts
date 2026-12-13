@@ -69,13 +69,22 @@ function windowFromFraction(utilization: unknown, resetsAt: unknown): RateLimitW
 }
 
 /** `getContextUsage()` 的应答 → ContextUsage */
-export function contextUsageFrom(response: unknown, now: number): ContextUsage | undefined {
+export function contextUsageFrom(response: unknown, now: number, currentModel?: string): ContextUsage | undefined {
   const r = record(response);
   const used = finite(r?.['totalTokens']);
-  const max = finite(r?.['maxTokens']);
-  if (used === undefined || max === undefined || used < 0 || max <= 0) return undefined;
-  const percent = finite(r?.['percentage']) ?? (used / max) * 100;
-  return { usedTokens: Math.round(used), maxTokens: Math.round(max), percent: roundPercent(percent), at: now };
+  const window = finite(r?.['maxTokens']);
+  const raw = finite(r?.['rawMaxTokens']);
+  const name = r?.['model'];
+  const model = typeof name === 'string' && name.trim() ? name : currentModel;
+  const capacity = raw !== undefined && Number.isSafeInteger(raw) && raw > 0 ? raw : window;
+  const max = /\[1m\]/i.test(model ?? '') ? Math.max(capacity ?? 0, 1_000_000) : capacity;
+  if (used === undefined || used < 0 || max === undefined || !Number.isSafeInteger(max) || max <= 0) return undefined;
+  const percent = (max === window ? finite(r?.['percentage']) : undefined) ?? (used / max) * 100;
+  return {
+    usedTokens: Math.round(used), maxTokens: max, percent: roundPercent(percent), at: now,
+    ...(window !== undefined && Number.isSafeInteger(window) && window > 0 && window < max
+      ? { compactWindowTokens: window } : {}),
+  };
 }
 
 /** `rate_limit_event` 的 rate_limit_info → 限额更新；认不出任何窗口返回 undefined */

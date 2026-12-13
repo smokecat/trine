@@ -132,9 +132,12 @@ export interface ContextView {
 }
 
 export function contextView(context: ContextUsage): ContextView {
+  const compact = context.compactWindowTokens;
+  const pressure = compact ? (context.usedTokens / compact) * 100 : context.percent;
   return {
     percent: percentText(context.percent),
-    tone: usageTone(context.percent),
-    title: `上下文 ${formatTokens(context.usedTokens)} / ${formatTokens(context.maxTokens)} tokens`,
+    tone: usageTone(Math.max(context.percent, pressure)),
+    title: `上下文 ${formatTokens(context.usedTokens)} / ${formatTokens(context.maxTokens)} tokens` +
+      (compact ? ` · 自动压缩窗口 ${formatTokens(compact)} tokens（${percentText(pressure)}）` : ''),
   };
 }
