@@ -13,6 +13,7 @@ interface Model {
 }
 
 export interface Policy {
+  replyOnly?: true;
   models: readonly Model[];
   preset?: Preset;
   memory?: boolean;
@@ -101,7 +102,7 @@ export async function decide(d: Decision): Promise<Block | Reply | null> {
   const { maxCalls, maxInput, preset = 'balanced', defaultModel } = policy;
   const models = policy.models.map(m => ({ ...m, limits: { ...m.limits }, meter: m.meter && { ...m.meter } }));
   let summary = d.segment?.cached;
-  let tier = initial(d.request);
+  let tier: Tier = policy.replyOnly ? 'standard' : initial(d.request);
   let escalation: 'requested' | 'invalid_plan' | undefined;
   decision: for (;;) {
     d.signal.throwIfAborted();

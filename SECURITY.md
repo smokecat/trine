@@ -114,14 +114,23 @@ is not a substitute for those controls, backups or TLS.
 
 ## Super Agent development boundary
 
-The internal task prototype has no production registration or enabled engines.
+The [text pilot](docs/SUPER_AGENT_PILOT.md) requires explicit machine registration,
+one pinned pairing and local confirmation for every external request. Only the
+operator command needs the dedicated API credential. Approval discloses the
+displayed context to Anthropic and can incur charges without a dollar cap.
+Keep the operator database outside agent backups. It holds plaintext prompts
+and replies during handoff, plus a durable turn log and a continuity witness.
+A shared user account or simultaneous rollback of all state defeats this boundary.
+Use a trusted local terminal and host.
+
+The multi-worker prototype remains test-only.
 It adds no network calls or model charges on upgrade. Its separate SQLite
 database contains plaintext topic titles, messages, goals and candidate outputs
-when used in tests. Back up a consistent SQLite snapshot and the separate
+when enabled. Back up a consistent SQLite snapshot and the separate
 `super-agent.epoch` file together. Schema 14 refuses a missing or mismatched
 marker before recovering tasks. An older copy from the same epoch can still
 pass this check. Keep restored copies offline until outstanding operations
-have been reconciled. Paired devices can read any topic while the feature is
+have been reconciled. In the test prototype, paired devices can read any topic while the feature is
 enabled. Topic boundaries keep messages separate but grant no access controls.
 While enabled, the agent also shares project display names, IDs and environment
 revisions with paired devices. Use non-sensitive display names. Raw candidate

@@ -302,6 +302,8 @@ export class SuperStore {
     this.#stop();
   }
 
+  checkContinuity() { this.#continuity?.check(); }
+
   settings() {
     const row = this.#db.query<{ enabled: number; revision: number }, []>(
       'SELECT enabled, revision FROM settings',
@@ -946,16 +948,19 @@ export class SuperStore {
     if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
-    const { executor, team, validate } = bindWorkers(task, executors, resolve, this.admissions);
+    const binding = this.#binding(id);
+    const replyOnly = !!binding && this.policies.get(task.fingerprint)?.replyOnly === true;
+    const { executor, team, validate } = replyOnly
+      ? { executor: undefined, team: undefined, validate: () => checkEnvironment(task, resolve) }
+      : bindWorkers(task, executors, resolve, this.admissions);
     const reason = validate() ?? this.#guard(task, { slots: 1 });
     const claim = this.#claim(id, reason);
-    if (!claim || !executor) return false;
+    if (!claim || (!replyOnly && !executor)) return false;
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
     let pendingSegment: string | undefined;
     let blockedWorker: Task['reason'] = null;
-    const binding = this.#binding(id);
     const active = { ...task, attemptId: claim.attemptId };
     const guardWorker = (group: CallCharge[], slots = group.length) => {
       const current = this.task(id);
@@ -1052,6 +1057,8 @@ export class SuperStore {
             return true;
           }).immediate();
         }
+        // A reply-only controller can never hand off a proposal to a worker.
+        if (replyOnly || !executor) return this.#finish(id, claim.attemptId, 'needs_clarification');
         if (team) {
           // Reserve both preparation calls before either worker can run.
           const charges = {
@@ -1153,7 +1160,7 @@ function checkBinding(candidate: string, instance: string, ticket: string) {
 }
 
 function catalog(policy: Policy) {
-  return JSON.stringify(policy.models.map(({ id, tier, version }) => [id, tier, version]));
+  return (policy.replyOnly ? 'reply:' : '') + JSON.stringify(policy.models.map(({ id, tier, version }) => [id, tier, version]));
 }
 
 // Snapshot all role bindings before any asynchronous work. Never fall back

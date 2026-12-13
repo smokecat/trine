@@ -177,16 +177,21 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   }, [client, machineId, online, enabled, page, pages]);
 
   if (!online) return <p className="text-text-2 text-sm">离线，重新连接后自动同步。</p>;
+  const paid = client.machine(machineId)?.info?.superAgent?.paidText;
   const id = state?.selected;
   const draft = id ? drafts[id] ?? '' : '';
   const target = state?.projects.find(p => p.projectId + '/' + p.revision === project);
   return (
     <>
-      {!standalone && <p className="text-text-2 text-sm">
+      {paid && <p className="text-text-2 text-sm">
+        仅指定配对设备可用。创建任务后 2 分钟内在本机批准，才会将任务和相关上下文发给 Anthropic。
+        每项最多请求一次，按量付费，无金额硬上限。仅返回文字，取消后仍可能计费。
+      </p>}
+      {!paid && !standalone && <p className="text-text-2 text-sm">
         此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。创建任务会尝试运行本机测试执行器。记录消息不会触发执行。
       </p>}
       <div className="flex items-center gap-2">
-        {standalone && <span className="text-text-2 flex-1 text-xs">配对设备共享 · 仅合成执行器</span>}
+        {!paid && standalone && <span className="text-text-2 flex-1 text-xs">配对设备共享 · 仅合成执行器</span>}
         {!standalone && state && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
           {state.enabled ? '停用 Super Agent' : '启用 Super Agent'}
         </Button>}
@@ -195,7 +200,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       {error && <p role="alert" className="text-red text-sm">{error}</p>}
       {state && <ConfirmDialog open={confirm} onOpenChange={setConfirm} destructive={state.enabled}
         title={state.enabled ? '停用 Super Agent？' : '启用 Super Agent？'}
-        description={state.enabled ? '停止派发并请求中止执行，保留已有话题和任务。' : '本机所有已配对设备都能读取和修改话题与任务。'}
+        description={state.enabled ? '停止派发并请求中止执行，保留已有话题和任务。' : paid ? '仅登记的设备可用。每次外发均需本机批准。' : '本机所有已配对设备都能读取和修改话题与任务。'}
         busy={busy} confirmLabel={state.enabled ? '停用' : '启用'} onConfirm={() => {
           setConfirm(false);
           run.current(id, { type: 'configure', expectedRevision: state.revision, enabled: !state.enabled });
@@ -231,19 +236,22 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
               <h3 className="font-medium break-words">{task.goal}</h3>
               {task.controller && <p className="text-text-2 break-words">
-                主控{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · 已调用 {task.controller.calls} 次
+                {paid ? '文本请求' : '主控'}{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · {paid ? '已预留' : '已调用'} {task.controller.calls} 次
                 {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
                 {task.controller.maxConcurrent !== undefined && <> · 创建时并发上限 {task.controller.maxConcurrent}</>}
                 {task.controller.deadline !== undefined && <> · 截止于 {new Date(task.controller.deadline).toLocaleString()}</>}
                 {task.controller.last && <> · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}（{task.controller.last.version ?? '版本未知'}）
                   （{routes[task.controller.last.reason]}）· 输入 {task.controller.last.used}/{task.controller.last.budget} 字节</>}
               </p>}
-              {task.controller && <TaskUsage controller={task.controller} />}
+              {!paid && task.controller && <TaskUsage controller={task.controller} />}
               <p>{statusLabel[task.status]}{task.reason && ' · ' + reasonLabel[task.reason]}</p>
-              <p className="text-text-2">{task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}{!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}</p>
+              {!paid && <p className="text-text-2">{task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}{!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}</p>}
               <p className="text-text-2">关联 {task.conversationIds.length} 个话题 · {state.projects.find(p => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本 {task.environmentRevision}</p>
-              <TaskControls key={task.taskRevision} task={task} revision={state.revision} busy={busy}
-                send={action => run.current(id, action)} />
+              {paid && task.status === 'running' && <Button variant="outline" disabled={busy}
+                onClick={() => run.current(id, { type: 'task.cancel', taskId: task.id,
+                  taskRevision: task.taskRevision, expectedRevision: state.revision })}>取消文本请求</Button>}
+              {!paid && <TaskControls key={task.taskRevision} task={task} revision={state.revision} busy={busy}
+                send={action => run.current(id, action)} />}
               <select aria-label="关联到其他话题" className="bg-surface border-border rounded-lg border p-2" value=""
                 disabled={busy} onChange={e => run.current(id, { type: 'task.link', taskId: task.id, conversationId: e.target.value })}>
                 <option value="" disabled>关联到其他话题…</option>

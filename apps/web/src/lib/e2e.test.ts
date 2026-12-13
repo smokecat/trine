@@ -1405,6 +1405,46 @@ describe('web lib · 扩展（ext.*）', () => {
 });
 
 describe('Super Agent · Web', () => {
+  test('paid text uses encrypted task routing and a separate local approval', async () => {
+    const { SuperWorkspace } = await import('./super-agent.ts');
+    const { initializePilot, pilotApi, approveTurn } = await import('@trine/agent/src/super-agent/pilot.ts');
+    await pair();
+    const owner = agent.app.node.recipients.list()[0]!;
+    await agent.stop();
+    const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-operator-')));
+    const path = join(dir, 'pilot.sqlite');
+    try {
+      initializePilot(path, realpathSync(home), owner.deviceId, 'claude-fixture');
+      agent = await startEchoAgent({
+        home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+        createSuperAgent: connection => pilotApi(realpathSync(home), path, connection),
+      });
+      await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.paidText, 'paid text capability');
+      const workspace = new SuperWorkspace(client, 'mbp');
+      const initial = await workspace.refresh();
+      await workspace.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
+      const enabled = await workspace.refresh();
+      const conversationId = await workspace.command({ type: 'conversation.create', title: 'Synthetic' });
+      const project = enabled.projects[0]!;
+      await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
+        expectedRevision: enabled.revision, environmentRevision: project.revision, goal: 'Synthetic prompt' });
+      let calls = 0;
+      expect(await approveTurn(path, async preview => preview.includes('Synthetic prompt'), async () => {
+        calls++;
+        return { answer: 'Synthetic answer', usage: { input_tokens: 8, output_tokens: 2 } };
+      })).toBeTrue();
+      await Bun.sleep(250);
+      const snapshot = await workspace.refresh(conversationId);
+      expect(snapshot.messages[0]?.text).toBe('Synthetic answer');
+      expect(snapshot.tasks[0]?.reason).toBe('answered');
+      expect(calls).toBe(1);
+      workspace.close();
+    } finally {
+      await agent.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('no capability means no negotiation', async () => {
     const { SuperWorkspace } = await import('./super-agent.ts');
     await pair();

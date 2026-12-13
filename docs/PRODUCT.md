@@ -21,8 +21,7 @@ changes proposed by maintainers as well as community contributions.
 
 Each ordinary session keeps its engine. Super Agent is a planned, opt-in
 exception for one owner coordinating separate tasks across engines on one
-machine. It must preserve ordinary session history and defaults. The machine settings and dedicated
-workspace are available only when tests inject the prototype into the agent. Switching engines mid-session,
+machine. It must preserve ordinary session history and defaults. The [single-device text pilot](SUPER_AGENT_PILOT.md) requires explicit local registration and approval for each paid request. Multi-engine workers remain test-only. Switching engines mid-session,
 dispatching work across machines and executing third-party JavaScript in the
 paired browser remain outside scope. See [security](../SECURITY.md),
 [extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).

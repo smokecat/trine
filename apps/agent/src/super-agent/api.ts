@@ -37,7 +37,7 @@ export class SuperApi {
     }
   }
 
-  capability() {
+  capability(): {version:1; enabled:boolean; plannerUsage?:true; totalUsage?:true; paidText?:true} | undefined {
     try {
       return { version: 1, plannerUsage: true, totalUsage: true, enabled: this.store.settings().enabled } as const;
     } catch {

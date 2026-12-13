@@ -121,7 +121,8 @@ export class SuperWorkspace {
   }
 
   async refresh(selected?: string): Promise<SuperSnapshot> {
-    const open = await this.#send({ type: 'super.open.request', version: 1 });
+    const paidText = this.client.machine(this.machineId)?.info?.superAgent?.paidText;
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#cursor > open.cursor) this.#clear();

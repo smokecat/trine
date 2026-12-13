@@ -110,7 +110,7 @@ const superResponse = { ...a2cBase, ...superBase };
 const superCursor = z.int().nonnegative();
 const superRequests = [
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), version: z.literal(1) }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), version: z.literal(1), paidText: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
