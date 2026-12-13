@@ -17,7 +17,7 @@ interface Props {
 
 const statusLabel = { checking: '验收中', delivered: '验收通过 · 未合并', cancelled: '已取消', queued: '排队中', running: '执行中', verifying: '待验收', waiting: '等待处理' };
 const tiers = { fast: '快速', standard: '标准', deep: '深度' };
-const routes = { initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
+const routes = { summary: '封段摘要', initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
 const reasonLabel = {
   deadline_exceeded: '已超过任务截止时间，请新建任务',
   concurrency_limit: '并发名额不足，请稍后重试或检查环境上限',

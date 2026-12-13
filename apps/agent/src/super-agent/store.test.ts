@@ -964,6 +964,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   db.exec(`DROP TRIGGER remember_removed;
     DROP TABLE context_removed;
     ALTER TABLE context_entries DROP COLUMN excerptEnd;
+    ALTER TABLE context_segments DROP COLUMN summary;
     DROP TRIGGER invalidate_segment_update;
     CREATE TRIGGER invalidate_segment_update AFTER UPDATE ON context_entries BEGIN
       DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
@@ -981,7 +982,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   ]);
   expect(store.task(id)?.status).toBe('verifying');
   const check = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
-  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 10 });
+  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 11 });
   expect(check.query('SELECT sources FROM context_segments').all()).toHaveLength(1);
   check.close();
   accepted(command({ type: 'message.correct', ...ref, text: 'Revised.' }));
@@ -999,4 +1000,110 @@ test('a mismatched index version cannot bind a different message revision during
   expect(calls).toBe(0);
   expect(store.task(id)?.status).toBe('waiting');
   expect(store.read({ type: 'task', id, limit: 10 })).toMatchObject({ controller: { calls: 0 } });
+});
+
+function summaryFixture(policy: Policy, topic: string) {
+  const refs = Array.from({ length: 12 }, (_, i) => reference(topic, 'Original ' + i));
+  const anchor = { id: 'message-' + refs[0]!.source, sourceRevision: 1 };
+  policy.summarize = () => anchor;
+  policy.maxCalls = 2;
+  return { refs, anchor, items: [{ kind: 'decision', ...anchor, text: 'Original 0' }] };
+}
+
+test('summary reservations and cached plans depend on the entire original segment across restart', async () => {
+  const calls: string[] = [];
+  const { scope, id, policies, open, create } = planned(async ({ body }) => {
+    calls.push(body);
+    return JSON.parse(body).type === 'summarize' ? items : proposal;
+  });
+  const { refs, items } = summaryFixture(policies.get(env.fingerprint)!, scope.topic);
+  for (let i = 0; i < 12; i++) reference(scope.topic, 'later');
+  store.context.put(scope, 'rule', 'constraint', 'mandatory');
+  await execute(id, fake(async () => 'candidate'));
+  expect(JSON.parse(calls[0]!).originals).toHaveLength(12);
+  expect(calls[0]).not.toMatch(/later|mandatory/);
+  expect(JSON.parse(calls[1]!)).toMatchObject({ summary: items, constraints: [{ id: 'rule', text: 'mandatory' }] });
+  expect(calls[1]).not.toContain('Original 11');
+  expect(store.read({ type: 'task', id, limit: 10 })).toMatchObject({ controller: { calls: 2, totalCalls: 3 } });
+  store.close();
+  store = open();
+  const second = accepted(command(create.action));
+  await execute(second, fake(async () => 'candidate'));
+  expect(calls).toHaveLength(3);
+  expect(JSON.parse(calls[2]!).summary).toEqual(items);
+  expect(store.task(second)?.status).toBe('verifying');
+  accepted(command({ type: 'message.withdraw', ...refs[11]! }));
+  for (const task of [id, second]) expect(store.task(task)?.reason).toBe('reference_changed');
+});
+
+for (const mode of ['oversize', 'calls', 'invalid', 'revoked', 'expired', 'edited']) {
+  test('no dispatch after summary failure: ' + mode, async () => {
+    let calls = 0;
+    const { scope, id, policies } = planned(async () => {
+      calls++;
+      if (mode === 'revoked') delete policy.summarize;
+      if (mode === 'expired') now += 1001;
+      if (mode === 'edited') accepted(command({ type: 'message.correct', ...refs[2]!, text: 'replacement' }));
+      return mode === 'invalid' ? [{ ...items[0], text: 'fabrication' }] : items;
+    }, undefined, { timeoutMs: 1000 });
+    const policy = policies.get(env.fingerprint)!;
+    const { refs, anchor, items } = summaryFixture(policy, scope.topic);
+    if (mode === 'oversize') policy.maxInput = 200;
+    if (mode === 'calls') policy.maxCalls = 1;
+    let workers = 0;
+    await execute(id, fake(async () => { workers++; return 'unexpected'; }));
+    expect(calls).toBe(mode === 'oversize' ? 0 : 1);
+    expect(workers).toBe(0);
+    expect(store.task(id)?.status).toBe('waiting');
+    if (mode === 'calls' || mode === 'oversize') expect(store.task(id)?.reason).toBe('budget_exhausted');
+    if (mode !== 'calls') expect(store.context.segment(scope, anchor)?.cached).toBeUndefined();
+  });
+}
+
+test('escalation retains both summary dependencies and history only seen by the first tier', async () => {
+  const packets: string[] = [];
+  const { scope, policies, create } = planned(async ({ body }) => {
+    if (JSON.parse(body).type === 'summarize') return items;
+    packets.push(body);
+    return { type: 'escalate' };
+  });
+  const policy = policies.get(env.fingerprint)!;
+  const { items } = summaryFixture(policy, scope.topic);
+  policy.models = [...policy.models, { id: 'beta', version: 'v1', tier: 'deep',
+    limits: { input: 500, overhead: 0, output: 100 }, run: async ({ body }) => {
+      packets.push(body);
+      return proposal;
+    } }];
+  policy.maxCalls = 3;
+  const id = accepted(command(create.action));
+  const recent = reference(scope.topic, 'unique ' + 'x'.repeat(500));
+  await execute(id, fake(async () => 'candidate'));
+  expect(store.task(id)?.status).toBe('verifying');
+  expect(packets).toHaveLength(2);
+  for (const body of packets) expect(JSON.parse(body).summary).toEqual(items);
+  expect(packets[0]).toContain('unique');
+  expect(packets[1]).not.toContain('unique');
+  accepted(command({ type: 'message.withdraw', ...recent }));
+  expect(store.task(id)?.reason).toBe('reference_changed');
+});
+
+test('concurrent tasks cannot charge twice for the same pending segment', async () => {
+  const pending = Promise.withResolvers<void>();
+  let calls = 0;
+  const { scope, id, policies, create } = planned(async ({ body }) => {
+    calls++;
+    await pending.promise;
+    return JSON.parse(body).type === 'summarize' ? items : proposal;
+  });
+  const { items } = summaryFixture(policies.get(env.fingerprint)!, scope.topic);
+  const second = accepted(command(create.action));
+  const worker = fake(async () => 'candidate');
+  const first = execute(id, worker);
+  const other = execute(second, worker);
+  expect(calls).toBe(1);
+  pending.resolve();
+  await Promise.all([first, other]);
+  expect(store.task(second)?.reason).toBe('concurrency_limit');
+  expect(store.task(id)?.status).toBe('verifying');
+  expect(calls).toBe(2);
 });

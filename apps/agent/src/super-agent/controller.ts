@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { assemble, capacity, type Limits, type Preset, type Request, type Scope, type Source } from './context.ts';
+import { assemble, inputCeiling, capacity, type Limits, type Preset, type Request, type Scope, type Segment, type Source } from './context.ts';
 
 export type Tier = 'fast' | 'standard' | 'deep';
 interface Model {
@@ -14,6 +14,7 @@ export interface Policy {
   models: readonly Model[];
   preset?: Preset;
   memory?: boolean;
+  summarize?(scope: Readonly<Scope>, goal: string): Pick<Source, 'id' | 'sourceRevision'> | undefined;
   recall?(scope: Readonly<Scope>, goal: string): readonly Source[];
   maxCalls: number;
   maxTotalCalls: number;
@@ -25,12 +26,13 @@ export interface Policy {
 
 export type Reply = { type: 'answer' | 'clarify'; text: string };
 export type Block = 'model_unavailable' | 'budget_exhausted' | 'needs_clarification' | 'execution_failed';
-export type Reservation = { model: string; version: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' };
+export type Reservation = { model: string; version: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' | 'summary' };
 
 interface Decision {
   policy(): Policy | undefined;
   pin?: string;
   request: Request;
+  segment?: Segment;
   recent: Request['constraints'];
   signal: AbortSignal;
   valid(): boolean;
@@ -54,11 +56,18 @@ function initial({ goal, steps }: Request): Tier {
 
 const rank = { fast: 0, standard: 1, deep: 2 };
 
+function stillAllowed(d: Decision, model: Model, used: number) {
+  const after = d.policy();
+  return after && after.maxInput >= used && after.models.some(m => m.id === model.id &&
+    m.version === model.version && m.tier === model.tier && m.run === model.run && capacity(m.limits) >= used) && d.valid();
+}
+
 export async function decide(d: Decision): Promise<Block | Reply | null> {
   const policy = d.policy();
   if (!policy) return 'model_unavailable';
   const { maxCalls, maxInput, preset = 'balanced', defaultModel } = policy;
   const models = policy.models.map(m => ({ ...m, limits: { ...m.limits } }));
+  let summary = d.segment?.cached;
   let tier = initial(d.request);
   let escalation: 'requested' | 'invalid_plan' | undefined;
   decision: for (;;) {
@@ -77,20 +86,36 @@ export async function decide(d: Decision): Promise<Block | Reply | null> {
       const current = live.models.find(m => m.id === model.id);
       if (!current || current.version !== model.version || current.tier !== model.tier || current.run !== model.run) continue;
       const available = Math.min(input, capacity(model.limits), capacity(current.limits));
-      const packet = assemble({ ...d.request, escalation }, d.recent, model.tier, preset, available);
+      const { segment } = d;
+      if (segment && !summary) {
+        const body = JSON.stringify({ type: 'summarize', originals: segment.originals });
+        const used = Buffer.byteLength(body);
+        const budget = inputCeiling(model.tier, preset, available);
+        if (!Number.isSafeInteger(budget) || used > budget) {
+          failure = 'budget_exhausted';
+          continue;
+        }
+        if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
+          reason: 'summary' }, calls, segment.originals)) return 'budget_exhausted';
+        const value = await model.run({ body, signal: d.signal });
+        d.signal.throwIfAborted();
+        if (!stillAllowed(d, model, used)) return 'model_unavailable';
+        summary = segment.save(value);
+        if (!summary) return 'needs_clarification';
+        continue decision;
+      }
+      const packet = assemble({ ...d.request, summary, escalation }, d.recent, model.tier, preset, available);
       if (!packet) {
         failure = 'budget_exhausted';
         continue;
       }
       const { body, used, budget } = packet;
-      const sources = [...(d.request.references ?? []), ...packet.history];
+      const sources = [...(segment?.originals ?? []), ...(d.request.references ?? []), ...packet.history];
       if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
         reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, sources)) return 'budget_exhausted';
       const response = result.safeParse(await model.run({ body, signal: d.signal }));
       d.signal.throwIfAborted();
-      const after = d.policy();
-      if (!after?.models.some(m => m.id === model.id && m.version === model.version && m.tier === model.tier && m.run === model.run &&
-          capacity(m.limits) >= used) || !(after.maxInput >= used) || !d.valid()) return 'model_unavailable';
+      if (!stillAllowed(d, model, used)) return 'model_unavailable';
       const value = response.data;
       if (value?.type === 'answer' || value?.type === 'clarify') return value;
       // The only admissible plan is the machine's prebound sequence. No

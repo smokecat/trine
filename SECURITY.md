@@ -136,7 +136,16 @@ the local context index. Only planning for tasks originating in that topic
 and matching the project and environment can include this reference. Ordinary
 messages are excluded. A local synthetic policy can request older references
 by ID and version, including explicitly marked first-sentence excerpts.
-The index caches excerpt offsets. Removing a record retains its scope, ID
+The index caches excerpt offsets. A synthetic policy can also explicitly
+select a complete group of 12 references for extractive summarization.
+On a cache miss this costs one additional planning call within the same
+limits. Only current originals are sent to the injected callback. The
+agent stores selected plaintext quotes, categories and source versions
+in the local index across restarts. It checks the quotes against the
+originals, but a quote may lack context or be misclassified. Summaries
+grant no permissions. Editing or withdrawing a source invalidates the
+affected cached summaries and attempts that used that group.
+Removing a record retains its scope, ID
 and version to prevent stale references from matching a replacement.
 Any paired device can correct or withdraw project
 references. Changes invalidate dependent plans, candidates and approvals.

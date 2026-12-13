@@ -1,5 +1,5 @@
 import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
-import { ContextJournal, initialContextSchema, recallSchema, segmentSchema } from './context.ts';
+import { ContextJournal, initialContextSchema, recallSchema, segmentSchema, summaryMigration } from './context.ts';
 import { decide, type Policy, type Reply, type Reservation } from './controller.ts';
 import { develop, validOutput, type Artifacts, type Step, type Team } from './development.ts';
 import { verify, type Checks } from './checks.ts';
@@ -98,7 +98,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 10 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 11 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -197,6 +197,7 @@ export class SuperStore {
           ${recallSchema}
           PRAGMA user_version=10;
         `);
+        if (version < 11) db.exec(`${summaryMigration} PRAGMA user_version=11;`);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
         this.#suspend('interrupted');
@@ -210,6 +211,7 @@ export class SuperStore {
 
   readonly #running = new Map<string, AbortController>();
   #closed = false;
+  readonly #summarizing = new Set<string>();
   readonly #slots = new Slots();
   #cancelAlarm?: () => void;
 
@@ -715,6 +717,7 @@ export class SuperStore {
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
+    let pendingSegment: string | undefined;
     let blockedWorker: Task['reason'] = null;
     const binding = this.#binding(id);
     const guardWorker = (reserve: number, slots = reserve) => {
@@ -731,20 +734,30 @@ export class SuperStore {
             fingerprint: task.fingerprint };
           const memory = policy()?.memory === true;
           const recall = policy()?.recall;
+          const summarize = policy()?.summarize;
+          const anchor = summarize?.({ ...scope }, claim.goal);
           const sources = recall?.({ ...scope }, claim.goal) ?? [];
           const { constraints, recent, required, missing, version } = this.context.read(scope, memory, sources);
-          if (missing) return this.#finish(id, claim.attemptId, 'reference_changed');
-          const valid = () => !controller.signal.aborted && !validate() && this.context.version(scope) === version &&
+          const segment = anchor && this.context.segment(scope, anchor);
+          if (missing || (anchor && !segment)) return this.#finish(id, claim.attemptId, 'reference_changed');
+          if (segment && !segment.cached) {
+            if (this.#summarizing.has(segment.key)) return this.#finish(id, claim.attemptId, 'concurrency_limit');
+            this.#summarizing.add(segment.key);
+            pendingSegment = segment.key;
+          }
+          const valid = () => !controller.signal.aborted && !validate() && !this.#guard(task) &&
+            policy()?.summarize === summarize && this.context.version(scope) === version &&
             (!memory || policy()?.memory === true) && policy()?.recall === recall;
           const decision = await decide({
-            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent,
+            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
             reserve: (row, max, consumed) => this.#db.transaction(() => {
               if (this.#guard(task, { reserve: 1, planning: true }) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
               for (const entry of consumed) {
                 if (!/^message-[1-9]\d*$/.test(entry.id)) continue;
-                const revision = required.find(source => source.id === entry.id)?.sourceRevision;
+                const revision = required.find(source => source.id === entry.id)?.sourceRevision ??
+                  segment?.originals.find(source => source.id === entry.id)?.sourceRevision;
                 const recorded = this.#db.run(`INSERT OR REPLACE INTO plan_sources
                   SELECT cursor,sourceRevision,? FROM message_context JOIN messages USING(cursor)
                   WHERE cursor=? AND conversationId=? AND projectId=? AND environmentRevision=? AND fingerprint=?
@@ -805,6 +818,7 @@ export class SuperStore {
       const failure = validate() ?? blockedWorker ?? this.#guard(task);
       return this.#finish(id, claim.attemptId, failure, output);
     } finally {
+      if (pendingSegment) this.#summarizing.delete(pendingSegment);
       this.#slots.release(id);
       this.#running.delete(id);
     }

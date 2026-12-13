@@ -1,10 +1,17 @@
+import { z } from 'zod';
 import type { Database } from 'bun:sqlite';
 import type { Tier } from './controller.ts';
 
 export type Scope = { topic: string; project: string; fingerprint: string; revision: number };
 type Entry = { id: string; text: string };
 export type Source = { id: string; sourceRevision: number; excerpt?: boolean };
+const summarySchema = z.array(z.strictObject({
+  kind: z.enum(['fact', 'decision', 'open']), id: z.string().min(1).max(128),
+  sourceRevision: z.number().int().positive(), text: z.string().trim().min(1).max(512),
+})).min(1).max(12);
+export type Segment = NonNullable<ReturnType<ContextJournal['segment']>>;
 export type Request = {
+  summary?: z.infer<typeof summarySchema>;
   goal: string;
   steps: string[];
   constraints: Entry[];
@@ -48,7 +55,8 @@ export const initialContextSchema = `
   ${segmentSchema}
 `;
 
-export const contextSchema = initialContextSchema + recallSchema;
+export const summaryMigration = 'ALTER TABLE context_segments ADD COLUMN summary TEXT;';
+export const contextSchema = initialContextSchema + recallSchema + summaryMigration;
 
 function key(s: Scope) {
   return JSON.stringify([s.topic, s.project, s.fingerprint, s.revision]);
@@ -94,11 +102,44 @@ export class ContextJournal {
          AND sequence>COALESCE((SELECT MAX(lastSeq) FROM context_segments WHERE scope=?),0)
          ORDER BY sequence LIMIT 12`).all(scope, scope);
       if (rows.length < 12) return false;
-      this.db.run('INSERT INTO context_segments VALUES (?,?,?,?)',
+      this.db.run('INSERT INTO context_segments(scope,firstSeq,lastSeq,sources) VALUES (?,?,?,?)',
         [scope, rows[0]!.sequence, rows.at(-1)!.sequence, JSON.stringify(rows)]);
       return true;
     });
     while (next.immediate()) { /* resume from the committed high-water mark */ }
+  }
+
+  // Resolve a versioned anchor only after read() has sealed complete segments.
+  segment(scope: Scope, anchor: Pick<Source, 'id' | 'sourceRevision'>) {
+    const k = key(scope);
+    const row = this.db.query<{ lastSeq: number; sources: string; summary: string | null }, [string, string, number]>(
+      `SELECT lastSeq,sources,summary FROM context_segments WHERE scope=?1 AND
+       (SELECT sequence FROM context_entries WHERE scope=?1 AND kind='turn' AND id=?2 AND sourceRevision=?3)
+       BETWEEN firstSeq AND lastSeq`).get(k, anchor.id, anchor.sourceRevision);
+    if (!row) return;
+    const originals = this.db.query<Entry & Source & { sequence: number }, [string, number]>(
+      `SELECT sequence,id,sourceRevision,text FROM context_entries WHERE scope=? AND kind='turn'
+       AND sequence<=? ORDER BY sequence DESC LIMIT 12`).all(k, row.lastSeq).reverse();
+    const manifest = originals.map(({ sequence, id, sourceRevision }) => ({ sequence, id, sourceRevision }));
+    if (manifest.length !== 12 || JSON.stringify(manifest) !== row.sources) return;
+    const validate = (value: unknown) => {
+      const parsed = summarySchema.safeParse(value);
+      if (parsed.success && parsed.data.every(item => originals.some(source =>
+        source.id === item.id && source.sourceRevision === item.sourceRevision && source.text.includes(item.text)))) {
+        return parsed.data;
+      }
+    };
+    return {
+      key: JSON.stringify([k, row.sources]),
+      originals: originals.map(({ id, sourceRevision, text }) => ({ id, sourceRevision, text })),
+      cached: row.summary === null ? undefined : validate(JSON.parse(row.summary)),
+      save: (value: unknown) => {
+        const items = validate(value);
+        if (items && this.db.run(`UPDATE context_segments SET summary=?
+          WHERE scope=? AND lastSeq=? AND sources=? AND summary IS NULL`,
+          [JSON.stringify(items), k, row.lastSeq, row.sources]).changes) return items;
+      },
+    };
   }
 
   // Cache only an offset into the original text. A deferred extraction can
@@ -172,10 +213,14 @@ export function capacity(limits: Limits) {
 const start = { fast: 8000, standard: 24000, deep: 48000 };
 const balanced = { fast: 32000, standard: 128000, deep: 256000 };
 
+export function inputCeiling(tier: Tier, preset: Preset, available: number) {
+  return Math.min(available, balanced[tier] * { conservative: 0.5, balanced: 1, aggressive: 2 }[preset]);
+}
+
 // Synthetic adapters count UTF-8 bytes over the exact serialized request.
 // Never infer a real tokenizer's capacity from this measure.
 export function assemble(request: Request, recent: Entry[], tier: Tier, preset: Preset, available: number) {
-  const hard = Math.min(available, balanced[tier] * { conservative: 0.5, balanced: 1, aggressive: 2 }[preset]);
+  const hard = inputCeiling(tier, preset, available);
   const history: Entry[] = [];
   let body = JSON.stringify({ ...request, history });
   let used = Buffer.byteLength(body);

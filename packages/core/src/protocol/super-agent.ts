@@ -80,7 +80,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
       pin: model.optional(), calls: revision, totalCalls: revision.optional(),
       deadline: revision.optional(), maxConcurrent: revision.optional(),
       last: z.strictObject({ model, version: model.optional(), tier, used: revision, budget: revision,
-        reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan']) }).optional(),
+        reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan', 'summary']) }).optional(),
     }).optional(),
     checksAvailable: z.boolean(),
     steps: z.array(z.strictObject({

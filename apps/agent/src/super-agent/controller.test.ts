@@ -48,9 +48,13 @@ test('10k turns retain corrected constraints and exclude deleted, foreign and di
     expect(journal.read({ ...scope, ...other }, false, [first]).missing).toBe(true);
   }
   expect(journal.read(scope, true, [{ ...first, id: 'memo' }]).missing).toBe(true);
+  const summary = [{ ...first, kind: 'fact', text: '测试' }];
+  expect(journal.segment(scope, first)?.save(summary)).toEqual(summary);
+  expect(journal.segment(scope, last)).toBeUndefined();
   journal.put(scope, '0', 'turn', 'corrected');
   expect(journal.read(scope, false, [first]).missing).toBe(true);
   const current = { ...first, sourceRevision: 2 };
+  expect(journal.segment(scope, current)?.cached).toBeUndefined();
   expect(journal.read(scope, false, [current]).required).toEqual([{ ...current, text: 'corrected' }]);
   journal.remove(scope, '0');
   expect(journal.read(scope, false, [current]).missing).toBe(true);
@@ -135,5 +139,34 @@ test('extracts are bound to original versions and cannot invalidate segment chec
   expect(journal.read(scope, false, [source]).missing).toBe(true);
   expect(journal.read(scope, false, [current]).missing).toBe(true);
   expect(journal.read(scope, false, [{ ...current, sourceRevision: 3 }]).required[0]?.text).toBe('替换。');
+  db.close();
+});
+
+test('segment summaries bind quotes to current originals and expire on reordering', () => {
+  const db = new Database(':memory:');
+  db.exec(contextSchema);
+  const journal = new ContextJournal(db);
+  for (let i = 0; i < 25; i++) journal.put(scope, String(i), 'turn', 'Record ' + i);
+  journal.read(scope, false);
+  const anchor = { id: '12', sourceRevision: 1 };
+  const prepare = () => journal.segment(scope, anchor)!;
+  expect(journal.segment({ ...scope, revision: 2 }, anchor)).toBeUndefined();
+  expect(journal.segment(scope, { ...anchor, sourceRevision: 2 })).toBeUndefined();
+  const segment = prepare();
+  expect(segment.originals.map(r => r.id)).toEqual(Array.from({ length: 12 }, (_, i) => String(i + 12)));
+  const items = (['fact', 'decision', 'open'] as const).map((kind, i) =>
+    ({ kind, id: String(i + 12), sourceRevision: 1, text: 'Record ' + (i + 12) }));
+  expect(segment.save([{ ...items[0]!, text: 'invented' }])).toBeUndefined();
+  expect(segment.save([{ ...items[0]!, sourceRevision: 2 }])).toBeUndefined();
+  expect(segment.save(items)).toEqual(items);
+  expect(new ContextJournal(db).segment(scope, anchor)?.cached).toEqual(items);
+  journal.remove(scope, '0');
+  journal.read(scope, false);
+  expect(segment.save(items)).toBeUndefined();
+  expect(prepare().cached).toBeUndefined();
+  const pending = prepare();
+  journal.put(scope, '11', 'turn', 'replacement');
+  journal.read(scope, false);
+  expect(pending.save(items)).toBeUndefined();
   db.close();
 });
