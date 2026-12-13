@@ -643,14 +643,18 @@ describe('client · 会话元数据命令与永久删除清理（session-list-v2
   test('删除时丢掉该会话 outbox 里的待发帧（断线积压），排队计数随之更新', async () => {
     const h = await connected();
     h.sockets.last.emitMessage(h.a2c({ type: 'session.list.response', reqId: 'x', sessions: [meta('a')] }, 1));
-    h.sockets.last.emitClose();
-    await flushMicrotasks(10);
+    // 只有上行写失败，仍可接收删除通知。已关闭的 socket 不再接收任何消息。
+    const socket = h.sockets.last;
+    const send = socket.send.bind(socket);
+    socket.send = (data) => {
+      if (JSON.parse(data).type === 'relay') throw new Error('send failed');
+      send(data);
+    };
     const queue: number[] = [];
     h.client.on('queue', (n) => void queue.push(n));
     h.client.sendInput('mbp', 'a', 'hi');
     h.client.send('mbp', { type: 'cwd.list.request', reqId: 'c' });
     expect(h.client.queuedCount).toBe(2);
-    // 直接往（已断的）假 socket 注入一帧：只为触发清理路径，验的是队列而不是时序
     h.sockets.last.emitMessage(h.a2c({ type: 'session.removed', targetSessionId: 'a' }, 2));
     expect(h.client.queuedCount).toBe(1);
     expect(queue.at(-1)).toBe(1);
@@ -1003,5 +1007,167 @@ describe('client · 扩展代发的消息（adoptAgentSentInput）', () => {
     h.client.adoptAgentSentInput('mbp', 's1', 'x2', '二');
     expect(localEntry(h, 's1', 'x1')).toMatchObject({ status: 'cancelled', failReason: '已停止，未发送' });
     expect(localEntry(h, 's1', 'x2')).toBeUndefined();
+  });
+});
+
+describe('client · 半开恢复', () => {
+  const done = { type: 'sync.done', machineId: 'mbp', upTo: 0 } as const;
+
+  test('创建超时后探测上行，其他入站不续期，恢复后只发新请求', async () => {
+    const h = await connected();
+    const old = h.sockets.last;
+    const create = () => h.client.createSession('mbp', { cwd: '/', model: 'm', permissionMode: 'default' });
+    const result = create().catch((e: unknown) => e);
+    await h.clock.advance(10_000);
+    expect(await result).toBeInstanceOf(RequestTimeoutError);
+    expect(old.sentFrames.at(-1)?.type).toBe('sync.request');
+    await h.clock.advance(20_000);
+    old.emitMessage(h.a2c({ type: 'run.state', sessionId: 'other', state: 'idle' }, 1));
+    await h.clock.advance(6_000);
+    expect(old.closed).not.toBeNull();
+    const next = h.sockets.last;
+    next.emitOpen();
+    next.emitMessage(done);
+    expect(next.sentFrames.some((f) => f.type === 'relay')).toBe(false);
+    const p = create();
+    const session = { sessionId: 'new', title: '', state: 'idle' as const, lastActivityAt: 1, cwd: '/', model: 'm', permissionMode: 'default' as const, costUsd: 0 };
+    next.emitMessage(h.a2c({ type: 'session.create.response', reqId: 'u2', session }, 1));
+    expect(await p).toMatchObject({ sessionId: 'new' });
+  });
+
+  test('缺 done 时不放行抢先的 live，重复帧不续期，新连接从 40 重补', async () => {
+    const h = await connected({ inCursors: { '': 40 } });
+    const old = h.sockets.last;
+    h.client.wake();
+    const frame = (seq: number) => h.a2c({ type: 'session.list.response', reqId: 'list', sessions: [] }, seq);
+    old.emitMessage(frame(47));
+    await h.clock.advance(20_000);
+    old.emitMessage(frame(42));
+    await h.clock.advance(20_000);
+    expect(old.closed).toBeNull();
+    old.emitMessage(frame(42));
+    await h.clock.advance(6_000);
+    expect(h.events).toEqual([]);
+    expect(old.closed).not.toBeNull();
+    const next = h.sockets.last;
+    next.emitOpen();
+    expect(next.sentFrames[1]).toMatchObject({ sinceSeq: 40 });
+    next.emitMessage(frame(47));
+    old.emitMessage({ ...done, upTo: 47 });
+    old.emitClose(4006);
+    expect(h.events).toEqual([]);
+    next.emitMessage(frame(42));
+    next.emitMessage(frame(45));
+    next.emitMessage({ ...done, upTo: 47 });
+    expect(h.events).toEqual(Array(3).fill('session.list.response'));
+  });
+
+  test('空闲探测与唤醒合并，agent 离线仍可验证 relay，后台暂停，停止后不再探测', async () => {
+    const h = await connected();
+    const socket = h.sockets.last;
+    socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: false, lastSeenAt: 1 });
+    await h.clock.advance(60_000);
+    h.client.wake();
+    h.client.wake();
+    expect(socket.sentFrames).toHaveLength(3);
+    socket.emitMessage(done);
+    await h.clock.advance(60_000);
+    expect(socket.sentFrames).toHaveLength(4);
+    h.client.setHidden(true);
+    await h.clock.advance(600_000);
+    expect(socket.closed).toBeNull();
+    h.client.setHidden(false);
+    await h.clock.advance(24_999);
+    socket.emitMessage(done);
+    expect(h.client.connection.status).toBe('open');
+    h.client.stop();
+    await h.clock.advance(120_000);
+    expect(socket.sentFrames).toHaveLength(4);
+    expect(h.clock.pending).toBe(0);
+  });
+
+  test('下行无应答按 1s、2s 退避，连续三轮失败等待手动重连，不重发输入与审批', async () => {
+    const h = await connected();
+    h.client.sendInput('mbp', 's', 'hi');
+    h.client.respondPermission('mbp', 's', 'r', 'deny');
+    for (const delay of [1000, 2000]) {
+      await h.clock.advance(25_000);
+      expect(h.client.connection.nextRetryAt).toBe(h.clock.now() + delay);
+      await h.clock.advance(delay);
+      h.sockets.last.emitOpen();
+      h.sockets.last.emitMessage(done);
+      expect(h.sockets.last.sentFrames.some((f) => f.type === 'relay')).toBe(false);
+    }
+    await h.clock.advance(120_000);
+    expect(h.client.connection).toMatchObject({ status: 'backoff', nextRetryAt: null });
+    h.client.setHidden(true);
+    h.client.setHidden(false);
+    expect(h.sockets.sockets).toHaveLength(3);
+    h.client.wake();
+    h.sockets.last.emitOpen();
+    h.sockets.last.emitMessage(done);
+    h.sockets.last.emitMessage({ ...done, sessionId: 's' });
+    expect(h.client.connection.status).toBe('open');
+    expect(h.client.syncing).toEqual({});
+  });
+
+  test('尚未发出的创建请求超时后不再冲出队列', async () => {
+    const h = await connected();
+    h.sockets.last.emitClose();
+    const result = h.client.createSession('mbp', { cwd: '/', model: 'm', permissionMode: 'default' }).catch((e: unknown) => e);
+    expect(h.client.queuedCount).toBe(1);
+    await h.clock.advance(10_000);
+    expect(await result).toBeInstanceOf(RequestTimeoutError);
+    expect(h.client.queuedCount).toBe(0);
+    h.sockets.last.emitOpen();
+    expect(h.sockets.last.sentFrames.some((f) => f.type === 'relay')).toBe(false);
+  });
+
+  test('回填中新增本地消息，重连仍从零回填', async () => {
+    const h = await connected({ inCursors: { s: 12 }, sessions: { s: { lastActivityAt: new FakeClock().now() } } });
+    h.client.sendInput('mbp', 's', 'hi');
+    await h.clock.advance(26_000);
+    h.sockets.last.emitOpen();
+    expect(h.sockets.last.sentFrames.at(-1)).toMatchObject({ sessionId: 's', sinceSeq: 0 });
+    expect(h.client.syncing['mbp/s']).toBe('backfill');
+  });
+
+  test('探测中重置游标，等旧 done 后再从零同步，不应用旧暂存', async () => {
+    const h = await connected({ inCursors: { '': 40 } });
+    h.client.wake();
+    h.sockets.last.emitMessage(h.a2c({ type: 'session.list.response', reqId: 'old', sessions: [] }, 47));
+    h.client.resetScopeCursor('mbp', '');
+    expect(h.sockets.last.sentFrames).toHaveLength(3);
+    h.sockets.last.emitMessage({ ...done, upTo: 47 });
+    expect(h.events).toEqual([]);
+    expect(h.sockets.last.sentFrames.at(-1)).toMatchObject({ sinceSeq: 0 });
+    h.sockets.last.emitMessage(h.a2c({ type: 'session.list.response', reqId: 'new', sessions: [] }, 1));
+    h.sockets.last.emitMessage({ ...done, upTo: 1 });
+    expect(h.events).toEqual(['session.list.response']);
+  });
+
+  test('同流持续有新帧但一直缺 done，等待有上限', async () => {
+    const h = await connected();
+    h.client.openSession('mbp', 's');
+    for (let seq = 1; seq <= 15; seq++) {
+      h.sockets.last.emitMessage(h.a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, seq));
+      await h.clock.advance(20_000);
+    }
+    expect(h.client.connection.status).toBe('backoff');
+    expect(h.events).toEqual([]);
+  });
+
+  test('relay 在 done 前反复关闭，不能通过 open 绕过失败上限', async () => {
+    const h = await connected();
+    h.client.wake();
+    for (const delay of [1000, 2000]) {
+      h.sockets.last.emitClose(1011);
+      await h.clock.advance(delay);
+      h.sockets.last.emitOpen();
+    }
+    h.sockets.last.emitClose(1011);
+    expect(h.client.connection).toMatchObject({ status: 'backoff', nextRetryAt: null });
+    await h.clock.advance(60_000);
+    expect(h.sockets.sockets).toHaveLength(3);
   });
 });

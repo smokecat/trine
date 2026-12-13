@@ -18,6 +18,7 @@ import type { AuthToken } from '@trine/core/net';
 import { wsEndpoint } from '@trine/core/net';
 import type { Clock, SocketFactory, SocketLike } from './adapters.ts';
 
+const MAX_SYNC_FAILURES = 3;
 export const CLOSE_UNAUTHENTICATED = 4001;
 export const CLOSE_VERSION_MISMATCH = 4006;
 /** token 提前多少视为过期 */
@@ -107,6 +108,8 @@ export interface ConnectionOptions {
 export class Connection {
   #status: ConnectionStatus = 'idle';
   #attempt = 0;
+  #syncPending = false;
+  #syncFailures = 0;
   #nextRetryAt: number | null = null;
   #lastCloseCode: number | null = null;
   #lastError: string | null = null;
@@ -154,6 +157,7 @@ export class Connection {
   start(): void {
     if (!this.#stopped) return;
     this.#stopped = false;
+    this.#syncFailures = 0;
     this.#attempt = 0;
     void this.#cycle();
   }
@@ -218,6 +222,7 @@ export class Connection {
     if (this.#status !== 'backoff' && !stale) return;
     if (now - this.#lastWakeAt < WAKE_DEBOUNCE_MS) return;
     this.#lastWakeAt = now;
+    if (this.#syncFailures >= MAX_SYNC_FAILURES) this.#syncFailures = 0;
     this.#clearRetry();
     if (stale) {
       // 掐断卡住的那一轮，否则它的 socket/fetch 会和新一轮并存
@@ -239,6 +244,33 @@ export class Connection {
       this.#log(`[conn] send 失败：${String(err)}`);
       return false;
     }
+  }
+
+  /** WS open 并不代表同步成功。整轮收齐 done 后才恢复重试预算。 */
+  setSyncPending(pending: boolean): void {
+    this.#syncPending = pending;
+    if (!pending) this.#syncFailures = 0;
+  }
+
+  syncFailed(): void {
+    if (!this.isOpen) return;
+    this.#lastError = '中继同步失败';
+    this.#abortCycle(this.#lastError);
+    this.options.onClose?.(1000, this.#lastError);
+    this.#retrySync();
+  }
+
+  #retrySync(): void {
+    this.#attempt = this.#syncFailures;
+    this.#syncFailures++;
+    if (this.#syncFailures >= MAX_SYNC_FAILURES) {
+      // 保留 wake 手动恢复入口，不再自动重拉同一批历史。
+      this.#attempt++;
+      this.#nextRetryAt = null;
+      this.#setStatus('backoff');
+      return;
+    }
+    this.#scheduleRetry();
   }
 
   // ---- 内部 ----
@@ -283,6 +315,7 @@ export class Connection {
     socket.addEventListener('open', () => {
       if (generation !== this.#generation) return;
       opened = true;
+      this.#syncPending = false;
       const token = this.#token;
       if (token === null) return;
       socket.send(
@@ -315,6 +348,7 @@ export class Connection {
     socket.addEventListener('close', (ev) => {
       if (generation !== this.#generation || closed) return;
       closed = true;
+      this.#generation++;
       this.#socket = null;
       this.#lastCloseCode = ev.code;
       this.options.onClose?.(ev.code, ev.reason);
@@ -328,6 +362,11 @@ export class Connection {
         this.#log('[conn] 服务端协议版本不符，停止重连');
         this.#clearWatchdog();
         this.#setStatus('needs_upgrade');
+        return;
+      }
+      // relay 写失败时可能先关闭连接（1011），不能靠每次 open 重置预算。
+      if (opened && this.#syncPending && ev.code !== CLOSE_UNAUTHENTICATED) {
+        this.#retrySync();
         return;
       }
       if (opened) this.#attempt = 0;

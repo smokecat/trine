@@ -315,6 +315,15 @@ new line; tap the send button to send. With a physical keyboard, Settings → Se
 chooses between Enter to send (Shift+Enter for a new line, the default) and Cmd/Ctrl+Enter
 to send (Enter for a new line). Cmd/Ctrl+Enter sends in both modes.
 
+While the page is visible, the browser checks the relay when returning to the foreground,
+after a request times out and after a minute without a sync. It uses an incremental sync
+for one paired machine over the existing connection. The agent can be offline. No model
+calls or protocol upgrade are required. If the first outstanding sync stalls for 25 seconds
+or takes five minutes without a completion marker, the browser reconnects and resumes
+from the original cursor. After three consecutive sync failures, click **立即重连** to retry.
+Reconnecting does not resend session creation, messages or approvals already sent.
+A timed-out operation may have succeeded. Check the session before trying again.
+
 Messages sent while Claude is working wait in a queue above the message box and run in order
 when the current task ends. Each queued message can be recalled, or recalled and put back into
 the message box for editing; with an empty message box, the Up arrow edits the last one. A queued

@@ -57,6 +57,7 @@ export interface InboundOptions {
     set(machineId: string, scope: string, seq: number): void;
   };
   apply: (machineId: string, event: AgentToClientEvent) => void;
+  onSyncProgress?: (progress: 'frame' | 'headChanged') => void;
   onDropped?: (info: DroppedInfo) => void;
   onCursorRegression?: (machineId: string, scope: string) => void;
   /** 探测阈值（测试可调小） */
@@ -68,7 +69,7 @@ export const DEFAULT_REGRESSION = { minDrops: 20, minGap: 1_000 };
 
 interface SyncState {
   mode: SyncMode;
-  stash: { seq: number; event: AgentToClientEvent }[];
+  stash: Map<number, AgentToClientEvent>;
 }
 
 /** 机器 + scope 的复合键（sessionId 是 UUID，不含 `|`） */
@@ -91,7 +92,13 @@ export class Inbound {
 
   /** 发出 sync.request 的同时调用：该 scope 进入暂存 */
   beginSync(machineId: string, scope: string, mode: SyncMode): void {
-    this.#syncing.set(scopeKey(machineId, scope || undefined), { mode, stash: [] });
+    this.#syncing.set(scopeKey(machineId, scope || undefined), { mode, stash: new Map() });
+  }
+
+  discardSync(machineId: string, scope: string): void {
+    const key = scopeKey(machineId, scope || undefined);
+    const wasHead = this.#syncing.keys().next().value === key;
+    if (this.#syncing.delete(key) && wasHead) this.options.onSyncProgress?.('headChanged');
   }
 
   isSyncing(machineId: string, scope: string): boolean {
@@ -139,7 +146,13 @@ export class Inbound {
     const key = scopeKey(frame.machineId, frame.sessionId);
     const sync = this.#syncing.get(key);
     if (sync !== undefined) {
-      sync.stash.push({ seq: frame.seq, event });
+      if (sync.stash.has(frame.seq)) return;
+      sync.stash.set(frame.seq, event);
+      // relay 串行响应同步。只有队首流的新帧才算进展，其他流可能一直有 live。
+      if (sync === this.#syncing.values().next().value &&
+          (sync.mode === 'backfill' || frame.seq > this.options.cursor.get(frame.machineId, scope))) {
+        this.options.onSyncProgress?.('frame');
+      }
       return;
     }
     this.#deliver(frame.machineId, scope, frame.seq, event, false);
@@ -149,15 +162,13 @@ export class Inbound {
     const key = scopeKey(frame.machineId, frame.sessionId);
     const sync = this.#syncing.get(key);
     if (sync === undefined) return;
+    const wasHead = sync === this.#syncing.values().next().value;
     this.#syncing.delete(key);
     const scope = frame.sessionId ?? '';
-    const sorted = sync.stash.sort((a, b) => a.seq - b.seq);
-    let lastSeq = -1;
-    for (const item of sorted) {
-      if (item.seq === lastSeq) continue; // 同 seq 去重（补发与 live 可能各一份）
-      lastSeq = item.seq;
-      this.#deliver(frame.machineId, scope, item.seq, item.event, sync.mode === 'backfill');
+    for (const [seq, event] of [...sync.stash].sort(([a], [b]) => a - b)) {
+      this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill');
     }
+    if (wasHead) this.options.onSyncProgress?.('headChanged');
   }
 
   #deliver(machineId: string, scope: string, seq: number, event: AgentToClientEvent, allowBelowCursor: boolean): void {
