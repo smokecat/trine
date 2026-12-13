@@ -304,7 +304,7 @@ export class ClaudeSession implements EngineSession {
 
   readonly #queue: InputQueue;
   /** 排队中消息的回显（clientMsgId → user.message 事件体），出队时发出（见文件头「回显时机」） */
-  readonly #pendingEchoes = new Map<string, EventBodyOf<'user.message'>>();
+  readonly #pendingEchoes = new Map<string, EventBodyOf<'user.message'> & { uuid: ReturnType<typeof randomUUID> }>();
   readonly #heartbeat: Heartbeat;
   readonly permissions: PermissionBridge;
   /** 后台任务表（bgtask.snapshot 的来源） */
@@ -891,9 +891,10 @@ export class ClaudeSession implements EngineSession {
       // 同宏任务内新来的消息（见下面的代际守卫），跑着时 run 状态仍归它
       this.#drainBusy = true;
       this.#currentMsgId = next.clientMsgId;
-      const cli = this.#pendingEchoes.get(next.clientMsgId)?.origin === 'cli';
+      const echo = this.#pendingEchoes.get(next.clientMsgId);
+      const cliId = echo?.origin === 'cli' ? echo.uuid : undefined;
       this.#flushEcho(next.clientMsgId);
-      await this.#runOne(next.content ?? next.text, next.clientMsgId, generation, cli);
+      await this.#runOne(next.content ?? next.text, next.clientMsgId, generation, cliId);
     }
 
     // —— 代际守卫：只有「当代」循环才有资格收尾 ——
@@ -931,7 +932,7 @@ export class ClaudeSession implements EngineSession {
   }
 
   /** 跑一条消息，含瞬时错误自动续跑 */
-  async #runOne(content: UserContent, clientMsgId: string, generation: number, cli: boolean): Promise<void> {
+  async #runOne(content: UserContent, clientMsgId: string, generation: number, cliId: ReturnType<typeof randomUUID> | undefined): Promise<void> {
     this.#queue.setRunning(true);
     this.#setState('running');
     this.#heartbeat.start();
@@ -945,7 +946,7 @@ export class ClaudeSession implements EngineSession {
     let msgId: string | undefined = clientMsgId;
     for (;;) {
       try {
-        await this.#pumpOnce(prompt, msgId, cli);
+        await this.#pumpOnce(prompt, msgId, cliId);
         this.#transientRetries = 0;
         return;
       } catch (err) {
@@ -1033,7 +1034,7 @@ export class ClaudeSession implements EngineSession {
    * 只等 `#inflight` 被解开：result 归它 → resolve；错误型 result / 流意外结束 /
    * query 被拆 → reject，交给 #runOne 分类。
    */
-  async #pumpOnce(content: UserContent, clientMsgId: string | undefined, cli: boolean): Promise<void> {
+  async #pumpOnce(content: UserContent, clientMsgId: string | undefined, cliId: ReturnType<typeof randomUUID> | undefined): Promise<void> {
     if (this.#query === undefined) {
       const resume = this.#resumeRequested;
       this.#startQuery();
@@ -1048,7 +1049,7 @@ export class ClaudeSession implements EngineSession {
 
     // 用户消息沿用 send() 时定下的 uuid；续跑提示等内部推送现生成
     const known = clientMsgId === undefined ? undefined : this.#userMessageUuids.get(clientMsgId);
-    const uuid = known ?? (cli && clientMsgId !== undefined ? clientMsgId : randomUUID());
+    const uuid = known ?? (cliId && clientMsgId !== undefined ? cliId : randomUUID());
     if (clientMsgId !== undefined && known === undefined) this.#rememberUuid(clientMsgId, uuid);
     // 先登记在途、再推送：读取循环处理本轮第一帧时必须已经能看到它
     const settled = new Promise<void>((resolve, reject) => {
@@ -1060,7 +1061,7 @@ export class ClaudeSession implements EngineSession {
       message: { role: 'user', content },
       parent_tool_use_id: null,
       // 本地命令可由自动化调用，不能赋予 SDK 的人工键入信任。
-      origin: cli ? { kind: 'unclassified' } : { kind: 'human' },
+      origin: cliId ? { kind: 'unclassified' } : { kind: 'human' },
     });
 
     await settled;
