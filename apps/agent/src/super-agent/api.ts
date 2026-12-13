@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { SuperProjectsSchema, type ClientToAgentEvent } from '@trine/core';
 import type { EventBody } from '../bridge/types.ts';
 import type { Recipient } from '../net/recipients.ts';
-import type { Environment, SuperStore } from './store.ts';
+import type { Environment, IsolatedExecutor, SuperStore } from './store.ts';
 
 type Request = Extract<ClientToAgentEvent, { type: `super.${string}` }>;
 type Response = Extract<EventBody, { type: `super.${string}` }>;
@@ -15,6 +15,7 @@ export class SuperApi {
     private readonly store: SuperStore,
     private readonly connection: (sender: Recipient) => number | undefined,
     private readonly projects: () => readonly (Environment & { label: string })[] = () => [],
+    private readonly executors: ReadonlyMap<string, IsolatedExecutor> = new Map(),
   ) {}
 
   // 仅允许机器提供的展示名。绝不直接序列化环境记录。
@@ -85,7 +86,7 @@ export class SuperApi {
         return { type: 'super.sync.response', reqId, ...this.store.changes(event.epoch, event.after, event.limit) };
       }
       const result = this.store.apply(deviceId, event.command, id =>
-        this.#catalog().environments.find(project => project.projectId === id));
+        this.#catalog().environments.find(project => project.projectId === id), this.executors);
       return { type: 'super.command.response', reqId, result };
     } catch {
       return { type: 'super.error', reqId, reason: 'unavailable' };

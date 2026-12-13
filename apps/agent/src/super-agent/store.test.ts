@@ -24,7 +24,7 @@ function setup() {
   accepted(enable());
   const conversationId = accepted(topic());
   const create = command({
-    type: 'task.create', conversationId, projectId: env.projectId, environmentRevision: 1, goal: 'Synthetic check',
+    type: 'task.create', expectedRevision: 1, conversationId, projectId: env.projectId, environmentRevision: 1, goal: 'Synthetic check',
   });
   return { conversationId, create, id: accepted(create) };
 }
@@ -35,6 +35,9 @@ function fake(run: IsolatedExecutor['run']): IsolatedExecutor {
     inspect: () => env,
     run,
   };
+}
+function execute(id: string, executor?: IsolatedExecutor) {
+  return store.execute(id, new Map(executor ? [[env.fingerprint, executor]] : []), () => env);
 }
 beforeEach(() => {
   now = 100;
@@ -72,15 +75,18 @@ test('two conversations share one task, retries survive restart and cannot chang
 });
 
 test('unverified engines and drift before launch never start work', async () => {
-  const { id } = setup();
+  const { id, create } = setup();
   let calls = 0;
   const executor = fake(async () => { calls++; return 'unexpected'; });
-  expect(await store.execute(id)).toBe(false);
-  for (const check of Object.keys(executor.verified)) {
-    expect(await store.execute(id, { ...executor, verified: { ...executor.verified, [check]: false } })).toBe(false);
+  for (const candidate of [
+    undefined, { ...executor, verifiedFingerprint: 'unknown' },
+    ...Object.keys(executor.verified).map(key => ({ ...executor, verified: { ...executor.verified, [key]: false } })),
+  ]) {
+    const blocked = accepted(command(create.action));
+    expect(await execute(blocked, candidate)).toBe(false);
+    expect(store.task(blocked)).toMatchObject({ status: 'waiting', reason: 'executor_unavailable', attemptId: null });
   }
-  expect(await store.execute(id, { ...executor, verifiedFingerprint: 'unknown' })).toBe(false);
-  expect(await store.execute(id, { ...executor, inspect: () => ({ ...env, fingerprint: 'synthetic-b' }) })).toBe(false);
+  expect(await execute(id, { ...executor, inspect: () => ({ ...env, fingerprint: 'synthetic-b' }) })).toBe(false);
   expect(store.task(id)?.reason).toBe('environment_changed');
   expect(calls).toBe(0);
 });
@@ -88,9 +94,9 @@ test('unverified engines and drift before launch never start work', async () => 
 test('only one attempt, even a normal end with error text requires verification', async () => {
   const { id } = setup();
   const executor = fake(async () => '404');
-  const pending = store.execute(id, executor);
+  const pending = execute(id, executor);
   expect(store.task(id)?.status).toBe('running');
-  expect(await store.execute(id, executor)).toBe(false);
+  expect(await execute(id, executor)).toBe(false);
   expect(await pending).toBe(true);
   expect(store.task(id)).toMatchObject({ status: 'verifying', output: '404' });
 });
@@ -102,13 +108,13 @@ test('identity drift invalidates returned content', async () => {
     current = { ...env, fingerprint: 'synthetic-b' };
     return 'discard';
   });
-  await store.execute(id, { ...executor, inspect: () => current });
+  await execute(id, { ...executor, inspect: () => current });
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'environment_changed', output: null });
 });
 
 test('native errors stay out of task output', async () => {
   const { id } = setup();
-  await store.execute(id, fake(async () => { throw Error('synthetic detail'); }));
+  await execute(id, fake(async () => { throw Error('synthetic detail'); }));
   expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'execution_failed', output: null });
 });
 
@@ -116,7 +122,7 @@ for (const reason of ['disabled', 'interrupted']) {
   test(reason + ' during launch cancels the attempt and fences late output across reopen', async () => {
     const { id } = setup();
     let signal: AbortSignal | undefined;
-    const pending = store.execute(id, fake(async request => {
+    const pending = execute(id, fake(async request => {
       signal = request.signal;
       return 'late';
     }));
@@ -131,7 +137,7 @@ for (const reason of ['disabled', 'interrupted']) {
     expect(signal?.aborted).toBe(true);
     expect(await pending).toBe(false);
     expect(store.task(id)).toMatchObject({ status: 'waiting', reason, attemptId, output: null });
-    expect(await store.execute(id, fake(async () => 'duplicate'))).toBe(false);
+    expect(await execute(id, fake(async () => 'duplicate'))).toBe(false);
   });
 }
 
@@ -140,14 +146,17 @@ test('failed identity lookup blocks launch and command retries do not re-read th
   const unavailable = () => { throw Error('synthetic failure'); };
   expect(store.apply(device, create, unavailable)).toMatchObject({ ok: true, id });
   const executor = fake(async () => 'unexpected');
-  expect(await store.execute(id, { ...executor, inspect: unavailable })).toBe(false);
+  expect(await execute(id, { ...executor, inspect: unavailable })).toBe(false);
   expect(store.task(id)).toMatchObject({ attemptId: null, status: 'waiting', reason: 'environment_changed' });
 });
 
 test('two devices reconnect and recover one shared task without copying topic messages', async () => {
   const { SuperApi } = await import('./api.ts');
   let generation = 1;
-  const api = new SuperApi(store, () => generation, () => [{ ...env, label: 'Synthetic' }]);
+  let calls = 0;
+  const executor = fake(async () => { calls++; return 'internal candidate'; });
+  const api = new SuperApi(store, () => generation, () => [{ ...env, label: 'Synthetic' }],
+    new Map([[env.fingerprint, executor]]));
   function connect(deviceId: string) {
     const sender = { deviceId, boxPubKey: deviceId, signPubKey: deviceId, pairedAt: now };
     const base = { dir: 'c2a', ts: now, seq: 1, reqId: randomUUID() } as const;
@@ -172,7 +181,7 @@ test('two devices reconnect and recover one shared task without copying topic me
   const note = command({ type: 'message.append', conversationId: first, text: 'first only' });
   a.write(note);
   secondTab.write(note);
-  const create = command({ type: 'task.create', conversationId: first, projectId: env.projectId,
+  const create = command({ type: 'task.create', expectedRevision: 1, conversationId: first, projectId: env.projectId,
     environmentRevision: 1, goal: 'shared' });
   const id = a.write(create);
   const b = connect('tablet');
@@ -186,7 +195,8 @@ test('two devices reconnect and recover one shared task without copying topic me
   const reconnected = connect('tablet');
   expect(reconnected.write(link)).toBe(id);
   expect(connect(device).write(create)).toBe(id);
-  await store.execute(id, fake(async () => 'internal candidate'));
+  await Promise.resolve();
+  expect(calls).toBe(1);
   const result = reconnected.read(query);
   expect(result).toMatchObject({ view: { id, status: 'verifying', evidence: { candidate: true, independent: false },
     conversationIds: [first, second].sort() } });
@@ -213,7 +223,8 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   db.exec('DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
-  expect(store.watermark()).toEqual(head);
+  expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'interrupted', attemptId: null });
   expect(accepted(create)).toBe(id);
   const [first, second] = [other, conversationId].sort();
   expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({ conversationIds: [first] });
@@ -230,4 +241,56 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   expect(store.read({ ...query, after: cursor, limit: 10 })).toEqual({
     type: 'messages', id: conversationId, messages: [{ cursor: cursor + 1, at: now, text: 'two' }],
   });
+});
+
+test('old settings and missing revisions cannot dispatch after disable and re-enable', () => {
+  const { id, create } = setup();
+  accepted(command({ type: 'configure', enabled: false, expectedRevision: 1 }));
+  accepted(command({ type: 'configure', enabled: true, expectedRevision: 2 }));
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'disabled', attemptId: null });
+  let calls = 0;
+  const registry = new Map([[env.fingerprint, fake(async () => { calls++; return 'unexpected'; })]]);
+  const submit = (input: SuperCommand) => store.apply(device, input, () => env, registry);
+  expect(submit(create)).toMatchObject({ ok: true, id });
+  if (create.action.type !== 'task.create') throw Error('wrong fixture');
+  for (const expectedRevision of [1, undefined]) {
+    expect(submit(command({ ...create.action, expectedRevision }))).toEqual({ ok: false, reason: 'conflict' });
+  }
+  expect(calls).toBe(0);
+});
+
+for (const change of ['catalog', 'registry', 'verification'] as const) {
+  test('dispatch discards output after a change to ' + change, async () => {
+    const { create } = setup();
+    let project = { ...env };
+    let calls = 0;
+    const executor = fake(async () => { calls++; return 'discard'; });
+    const registry = new Map([[env.fingerprint, executor]]);
+    const input = command(create.action);
+    const submit = () => store.apply(device, input, () => project, registry);
+    const result = submit();
+    if (!result.ok) throw Error(result.reason);
+    expect(store.task(result.id)?.status).toBe('running');
+    if (change === 'catalog') project = { ...env, revision: 2 };
+    if (change === 'registry') registry.clear();
+    if (change === 'verification') executor.verified.identity = false;
+    expect(submit()).toEqual(result);
+    await Promise.resolve();
+    expect(calls).toBe(1);
+    expect(store.task(result.id)).toMatchObject({
+      status: 'waiting', reason: change === 'catalog' ? 'environment_changed' : 'executor_unavailable', output: null,
+    });
+  });
+}
+
+test('catalog drift between insertion and claim prevents launch', () => {
+  const { create } = setup();
+  let reads = 0;
+  let calls = 0;
+  const executor = fake(async () => { calls++; return 'unexpected'; });
+  const result = store.apply(device, command(create.action), () => ++reads === 1 ? env : undefined,
+    new Map([[env.fingerprint, executor]]));
+  if (!result.ok) throw Error(result.reason);
+  expect(store.task(result.id)).toMatchObject({ status: 'waiting', reason: 'environment_changed', attemptId: null });
+  expect(calls).toBe(0);
 });

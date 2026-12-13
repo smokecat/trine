@@ -26,6 +26,8 @@ export interface IsolatedExecutor {
   run(request: { attemptId: string; goal: string; signal: AbortSignal }): Promise<string>;
 }
 
+type ResolveProject = (projectId: string) => Environment | undefined;
+
 interface Task {
   id: string;
   goal: string;
@@ -141,13 +143,17 @@ export class SuperStore {
 
   #suspend(reason: string) {
     const rows = this.#db.query<{ id: string }, [string]>(
-      "UPDATE tasks SET status='waiting', reason=? WHERE status='running' RETURNING id",
+      "UPDATE tasks SET status='waiting', reason=? WHERE status IN ('queued','running') RETURNING id",
     ).all(reason);
     for (const row of rows) this.#record('task.waiting', row.id);
   }
 
   // device 来自已验证的发送者。环境快照由本机读取，事务内不启动进程。
-  apply(device: string, input: SuperCommand, resolve?: (projectId: string) => Environment | undefined): Result {
+  apply(
+    device: string, input: SuperCommand, resolve?: ResolveProject,
+    executors?: ReadonlyMap<string, IsolatedExecutor>,
+  ): Result {
+    let created = false;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const { commandId, expiresAt, action } = command;
@@ -184,10 +190,13 @@ export class SuperStore {
             break;
           }
           if (action.type === 'task.create') {
+            // 旧原型命令只能取已有回执，不能在停用再启用后触发新工作。
+            if (action.expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
             const env = resolve?.(action.projectId);
             if (!env?.fingerprint || env.projectId !== action.projectId || env.revision !== action.environmentRevision) {
               return { ok: false, reason: 'unavailable' };
             }
+            created = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
           } else {
@@ -205,6 +214,12 @@ export class SuperStore {
       return { ok: true, id, cursor };
     }).immediate();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
+    // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
+    if (result.ok && created && executors && resolve) {
+      void this.execute(result.id, executors, resolve).catch(() => {
+        // 库故障不能中断普通会话。下次打开时核对未结尝试。
+      });
+    }
     return result;
   }
 
@@ -248,16 +263,14 @@ export class SuperStore {
     return { type: 'messages', id, messages };
   }
 
-  async execute(id: string, executor?: IsolatedExecutor): Promise<boolean> {
-    if (!executor || this.#closed || !this.settings().enabled) return false;
+  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject): Promise<boolean> {
+    if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
-    if (task?.status !== 'queued' || task.fingerprint !== executor.verifiedFingerprint) return false;
-    const checks = executor.verified;
-    if (!checks.identity || !checks.privateHistory || !checks.privateProcess ||
-        !checks.toolsDisabled || !checks.descendantsDisabled) return false;
-    const env = inspect(executor);
-    const claim = this.#claim(id, env);
-    if (!claim) return false;
+    if (task?.status !== 'queued') return false;
+    const executor = executors.get(task.fingerprint);
+    const reason = checkEnvironment(task, executor, resolve);
+    const claim = this.#claim(id, reason);
+    if (!claim || !executor) return false;
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
@@ -268,19 +281,20 @@ export class SuperStore {
         // 原生错误可能包含敏感信息，只保留失败类别。
       }
       if (controller.signal.aborted) return false;
-      const current = inspect(executor);
-      return this.#finish(id, claim.attemptId, current, output);
+      const failure = executors.get(task.fingerprint) === executor
+        ? checkEnvironment(task, executor, resolve) : 'executor_unavailable';
+      return this.#finish(id, claim.attemptId, failure, output);
     } finally {
       this.#running.delete(id);
     }
   }
 
-  #claim(id: string, env: Environment | undefined) {
+  #claim(id: string, reason: Task['reason']) {
     return this.#db.transaction(() => {
       const task = this.task(id);
       if (!this.settings().enabled || task?.status !== 'queued') return;
-      if (!env || !matches(task, env)) {
-        this.#db.run("UPDATE tasks SET status='waiting', reason='environment_changed' WHERE id=?", [id]);
+      if (reason) {
+        this.#db.run("UPDATE tasks SET status='waiting', reason=? WHERE id=?", [reason, id]);
         this.#record('task.waiting', id);
         return;
       }
@@ -291,12 +305,11 @@ export class SuperStore {
     }).immediate();
   }
 
-  #finish(id: string, attemptId: string, env: Environment | undefined, output?: string) {
+  #finish(id: string, attemptId: string, failure: Task['reason'], output?: string) {
     return this.#db.transaction(() => {
       const task = this.task(id);
       if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
-      const reason = !env || !matches(task, env) ? 'environment_changed'
-        : !output?.trim() || output.length > 8192 ? 'execution_failed' : null;
+      const reason = failure ?? (typeof output !== 'string' || !output.trim() || output.length > 8192 ? 'execution_failed' : null);
       // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
       const status = reason ? 'waiting' : 'verifying';
       this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?', [status, reason, reason ? null : output!, id]);
@@ -311,10 +324,17 @@ function matches(task: Task, env: Environment) {
 }
 
 // 无法识别环境时阻止派发或丢弃返回值，不把原生异常传给设备。
-function inspect(executor: IsolatedExecutor) {
+function checkEnvironment(task: Task, executor: IsolatedExecutor | undefined, resolve: ResolveProject): Task['reason'] {
   try {
-    return executor.inspect();
+    if (!executor || executor.verifiedFingerprint !== task.fingerprint) return 'executor_unavailable';
+    const checks = executor.verified;
+    if (!checks.identity || !checks.privateHistory || !checks.privateProcess ||
+        !checks.toolsDisabled || !checks.descendantsDisabled) return 'executor_unavailable';
+    const project = resolve(task.projectId);
+    if (!project || !matches(task, project)) return 'environment_changed';
+    const env = executor.inspect();
+    return env && matches(task, env) ? null : 'environment_changed';
   } catch {
-    return undefined;
+    return 'environment_changed';
   }
 }

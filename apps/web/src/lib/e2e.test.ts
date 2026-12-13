@@ -1417,11 +1417,21 @@ describe('Super Agent · Web', () => {
     const store = new SuperStore(home);
     const projectId = crypto.randomUUID();
     const env = { projectId, revision: 1, fingerprint: 'synthetic' };
+    const goals: string[] = [];
+    const candidate = Promise.withResolvers<string>();
+    const executors = new Map<string, import('@trine/agent/src/super-agent/store.ts').IsolatedExecutor>([
+      [env.fingerprint, {
+        verifiedFingerprint: env.fingerprint,
+        verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
+        inspect: () => env,
+        run: ({ goal }) => { goals.push(goal); return candidate.promise; },
+      }],
+    ]);
     agent = await startEchoAgent({
       home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
       createSuperAgent: connection => new SuperApi(store, connection, () => [{
         label: 'Demo', ...env,
-      }]),
+      }], executors),
     });
     await waitFor(() => agent.app.node.online, 'agent online');
     await pair();
@@ -1435,7 +1445,7 @@ describe('Super Agent · Web', () => {
     expect(enabled.projects).toEqual([{ label: 'Demo', projectId, revision: 1 }]);
     const first = await a.command({ type: 'conversation.create', title: 'Alpha' });
     const second = await a.command({ type: 'conversation.create', title: 'Beta' });
-    const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1 } as const;
+    const create = { type: 'task.create', conversationId: first, goal: 'Shared', projectId, environmentRevision: 1, expectedRevision: enabled.revision } as const;
     env.revision++;
     await expect(a.command(create)).rejects.toThrow('操作未生效');
     const updated = await a.refresh(first);
@@ -1448,11 +1458,9 @@ describe('Super Agent · Web', () => {
     const view = await a.refresh(first);
     expect(view.messages.map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
     expect(view.tasks[0]?.conversationIds).toEqual([first]);
-    expect(await store.execute(taskId, {
-      verifiedFingerprint: env.fingerprint,
-      verified: { identity: true, privateHistory: true, privateProcess: true, toolsDisabled: true, descendantsDisabled: true },
-      inspect: () => env, run: async () => 'private candidate',
-    })).toBe(true);
+    expect(view.tasks[0]?.status).toBe('running');
+    expect(goals).toEqual(['Shared']);
+    candidate.resolve('private candidate');
     const verified = await a.refresh(first);
     expect(verified.tasks[0]).toMatchObject({ status: 'verifying', evidence: { candidate: true, independent: false } });
     expect(JSON.stringify(verified)).not.toContain('private candidate');
@@ -1467,7 +1475,18 @@ describe('Super Agent · Web', () => {
       expect(beta.messages).toEqual([]);
       await b.command({ type: 'task.link', taskId, conversationId: second });
       expect((await a.refresh(first)).tasks[0]?.conversationIds).toEqual([first, second].sort());
-      expect((await a.refresh(second)).tasks[0]?.goal).toBe('Shared');
+      const shared = await b.refresh(second);
+      expect(shared.tasks[0]).toMatchObject({
+        id: taskId, goal: 'Shared', status: 'verifying', evidence: { candidate: true, independent: false },
+      });
+      expect(JSON.stringify(shared)).not.toContain('private candidate');
+      expect(goals).toEqual(['Shared']);
+      executors.clear();
+      const blocked = await b.command({ ...create, conversationId: second, environmentRevision: env.revision });
+      expect((await a.refresh(second)).tasks.find(t => t.id === blocked)).toMatchObject({
+        status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false },
+      });
+      expect(goals).toEqual(['Shared']);
       expect((await a.refresh(first)).messages).toHaveLength(101);
       env.revision = -1;
       expect((await b.refresh(second)).projects).toEqual([]);

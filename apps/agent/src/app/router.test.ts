@@ -3227,7 +3227,7 @@ describe('Router · Super Agent', () => {
         return event.result.id;
       }
       await h.router.handle(command({
-        type: 'task.create', conversationId: lastId(), goal: 'Synthetic', projectId, environmentRevision: 1,
+        type: 'task.create', conversationId: lastId(), goal: 'Synthetic', projectId, environmentRevision: 1, expectedRevision: 1,
       }, 4), phone);
       const id = lastId();
       const sync = {
@@ -3236,7 +3236,7 @@ describe('Router · Super Agent', () => {
       await h.router.handle(sync, phone);
       expect(h.events.at(-1)!.event).toMatchObject({ cursor: 2, reset: false });
       await h.router.handle({ ...sync, after: 2, seq: 6 }, phone);
-      expect(h.events.at(-1)!.event).toMatchObject({ cursor: 3, changes: [{ objectId: id }] });
+      expect(h.events.at(-1)!.event).toMatchObject({ cursor: 4, changes: [{ objectId: id }, { kind: 'task.waiting', objectId: id }] });
       await h.router.handle({ ...sync, epoch: crypto.randomUUID(), seq: 7 }, phone);
       expect(h.events.at(-1)!.event).toMatchObject({ reset: true, cursor: 0, changes: [] });
       const read = {
@@ -3247,7 +3247,7 @@ describe('Router · Super Agent', () => {
       const request = ClientToAgentEventSchema.parse(openJson(encrypted, browser.publicKey, agent.secretKey));
       await h.router.handle(request, phone);
       const reply = h.events.at(-1)!.event;
-      expect(reply).toMatchObject({ type: 'super.read.response', view: { id, status: 'queued' } });
+      expect(reply).toMatchObject({ type: 'super.read.response', view: { id, status: 'waiting', reason: 'executor_unavailable' } });
       if (reply.type !== 'super.read.response') throw Error('missing view');
       expect(AgentToClientEventSchema.safeParse({ ...reply, view: { ...reply.view, fingerprint: 'hidden' } }).success).toBe(false);
       expect(ClientToAgentEventSchema.safeParse({ ...read, query: { ...read.query, limit: 101 } }).success).toBe(false);

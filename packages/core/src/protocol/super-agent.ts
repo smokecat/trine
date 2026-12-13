@@ -22,6 +22,7 @@ export const SuperCommandSchema = z.strictObject({
       conversationId: id,
       projectId: id,
       environmentRevision: revision,
+      expectedRevision: revision.optional(),
       goal: text,
     }),
     z.strictObject({ type: z.literal('task.link'), conversationId: id, taskId: id }),
@@ -58,8 +59,9 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   }),
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
+      expectedRevision: revision.optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying']),
-    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed']).nullable(),
+    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.literal(false) }),
     conversationIds: z.array(id).max(100),
   }),

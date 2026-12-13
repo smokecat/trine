@@ -122,6 +122,9 @@ enabled. Topic boundaries keep messages separate but grant no access controls.
 While enabled, the agent also shares project display names, IDs and environment
 revisions with paired devices. Use non-sensitive display names. Raw candidate
 outputs and environment fingerprints stay on the agent.
+In tests, creating a task can start one injected synthetic executor after the
+agent checks the settings revision and project environment. Posting messages
+and linking existing tasks do not start work. The registry defaults to empty.
 Keep it inside the private agent home. A separate history directory does not
 restrict filesystem access. Before enabling an executor, verify its identity,
 history isolation, tool restrictions and child process policy for that exact

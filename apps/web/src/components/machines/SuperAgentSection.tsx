@@ -16,6 +16,7 @@ interface Props {
 const statusLabel = { queued: '排队中', running: '执行中', verifying: '待验收', waiting: '等待处理' };
 const reasonLabel = {
   disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化', execution_failed: '执行失败',
+  executor_unavailable: '本机没有通过验证的执行器',
 };
 
 export function SuperAgentSection(props: Props) {
@@ -113,7 +114,7 @@ function Workspace({ client, machineId, online, enabled }: Props) {
   return (
     <>
       <p className="text-text-2 text-sm">
-        此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。当前仅记录工作，不调用模型。
+        此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。创建任务会尝试运行本机测试执行器。记录消息不会触发执行。
       </p>
       <div className="flex items-center gap-2">
         {state && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
@@ -175,7 +176,7 @@ function Workspace({ client, machineId, online, enabled }: Props) {
               </select>
               <Button variant="outline" disabled={busy || !target || !draft.trim()} onClick={() => target &&
                 run.current(id, { type: 'task.create', conversationId: id, projectId: target.projectId,
-                  environmentRevision: target.revision, goal: draft.trim() })}>创建任务</Button>
+                  environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>创建任务</Button>
             </>}
           </div>
         </>}
