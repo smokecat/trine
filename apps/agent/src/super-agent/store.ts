@@ -411,7 +411,11 @@ export class SuperStore {
           if (action.type === 'task.request' || action.type === 'task.decide') {
             if (task.status !== 'verifying' || !task.output || !task.attemptId) return conflict;
             const candidate = this.#candidate(task);
-            if (!candidate || candidate.binding !== null) return conflict;
+            if (!candidate || candidate.binding !== null) {
+              // Once drift is observed, restoring the old export cannot revive the ticket.
+              this.#rejectEvidence(id);
+              return conflict;
+            }
             if (this.#guard(task) === 'deadline_exceeded') {
               this.#expire(id);
               break;
@@ -750,9 +754,9 @@ export class SuperStore {
 
   #evidence(task: Task, output: string) {
     const observe = this.#checks.get(task.fingerprint)?.delivery;
-    let delivery: Delivery | undefined;
+    let captured: ReturnType<typeof snapshot> | undefined;
     try {
-      if (observe) delivery = snapshot(observe(task.attemptId!));
+      if (observe) captured = snapshot(observe(task.attemptId!));
     } catch {
       // An inaccessible export is never a text-only candidate.
       return;
@@ -763,9 +767,9 @@ export class SuperStore {
     const digest = createHash('sha256').update(JSON.stringify([
       'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
       task.fingerprint, task.implementation, task.samples, sources, output,
-      ...(delivery ? [delivery] : []),
+      ...(captured ? [captured.delivery, captured.identities] : []),
     ])).digest('hex');
-    return { digest, delivery };
+    return { digest, delivery: captured?.delivery };
   }
 
   #candidate(task: Task) {
