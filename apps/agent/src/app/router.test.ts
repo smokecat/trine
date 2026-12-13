@@ -261,6 +261,7 @@ async function makeHarness(options: {
   /** 时间线记录卡（扩展）；省略 = 不支持 */
   records?: SessionRecordsStore;
   codexEngine?: RouterCodexEngine;
+  missingExternalFactory?: boolean;
   /** 原始转录的来源信息；省略 = 不注入（注入了假转录时 router 不读真文件） */
   readTranscriptOriginsFn?: RouterDeps['readTranscriptOriginsFn'];
 } = {}) {
@@ -280,6 +281,11 @@ async function makeHarness(options: {
   for (const info of options.listed ?? []) transcripts.write(info.sessionId, { ...info });
   const flags = await SessionFlagsStore.load(options.flagsPath ?? join(dir, 'sessions.json'));
   let router!: Router;
+  const makeFake = (args: CreateSessionArgs) => {
+    const fake = new FakeSession(args);
+    created.push(fake);
+    return fake as unknown as ClaudeSession;
+  };
   const manager = new SessionManager({
     emitter,
     now,
@@ -296,10 +302,14 @@ async function makeHarness(options: {
     flags,
     ...(options.links === undefined ? {} : { sessionLinks: (sid: string) => options.links!.of(sid) }),
     onRunEnd: (sid) => router.onRunEnd(sid),
-    createSession: (args) => {
-      const fake = new FakeSession(args);
-      created.push(fake);
-      return fake as unknown as ClaudeSession;
+    createSession: makeFake,
+    externalSessions: {
+      list: async () => [],
+      metaOf: () => undefined,
+      rename: async () => {},
+      delete: async () => {},
+      createSession: args => args.engine === 'codex' && options.codexEngine && !options.missingExternalFactory
+        ? makeFake(args) : undefined,
     },
   });
   const state = await AgentState.load({ path: join(dir, 'state.json'), machineId: 'mbp', debounceMs: 5 });
@@ -2906,6 +2916,22 @@ describe('Router · Codex 引擎', () => {
     await h.router.handle({ type: 'session.commands.request', ...c2a('codex-1'), reqId: 'c1' }, phone);
     await h.router.idle();
     expect(h.byType('session.commands.response')[0]).toMatchObject({ slashCommands: [{ name: 'compact' }] });
+  });
+
+  test('外部工厂缺席或新 ID 冲突时不调用 Claude、不覆盖原会话', async () => {
+    for (const missingExternalFactory of [true, false]) {
+      const h = await makeHarness({ codexEngine, missingExternalFactory });
+      if (!missingExternalFactory) h.state.rememberSession('codex-new', {
+        cwd: '/original', model: 'original', permissionMode: 'default', started: true,
+      });
+      await h.router.handle({
+        type: 'session.create', ...c2a(), reqId: 'new', cwd: '/a', model: 'default',
+        permissionMode: 'default', engine: 'codex',
+      }, phone);
+      expect(h.created).toHaveLength(0);
+      expect(h.byType('session.created')).toHaveLength(0);
+      expect(h.state.sessionParams('codex-new')?.cwd).toBe(missingExternalFactory ? undefined : '/original');
+    }
   });
 
   test('新建带推理强度：记下并传给会话', async () => {

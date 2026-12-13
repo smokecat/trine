@@ -22,6 +22,7 @@
  * 且不忙的那个（`makeRoom`）：与空闲回收同一语义，只是不等超时。客户端没有
  * 「结束会话」的入口，单靠拒绝只会让用户干等 15 分钟回收。全都在忙才拒绝。
  */
+import { CLAUDE_ENGINE_ID } from '@trine/core';
 import type { PermissionMode, SessionLink, SessionMeta, SessionState } from '@trine/core';
 import {
   deleteSession,
@@ -287,11 +288,13 @@ export class SessionManager {
     this.#onRateLimits = options.onRateLimits;
     this.#titleRetryMs = options.titleRetryMs ?? DEFAULT_TITLE_RETRY_MS;
     this.#external?.onTitle?.((sessionId, title) => this.#applyEngineTitle(sessionId, title));
-    this.#createSession =
-      (() => {
-        const claude = options.createSession ?? ((args: CreateSessionArgs) => new ClaudeSession(args));
-        return (args: CreateSessionArgs) => this.#external?.createSession(args) ?? claude(args);
-      })();
+    const claude = options.createSession ?? ((args: CreateSessionArgs) => new ClaudeSession(args));
+    this.#createSession = args => {
+      if (args.engine === undefined || args.engine === CLAUDE_ENGINE_ID) return claude(args);
+      const session = this.#external?.createSession(args);
+      if (!session) throw new Error(`引擎不可用：${args.engine}`);
+      return session;
+    };
   }
 
   /** 当前活跃（持有实例的）会话数 */
@@ -351,6 +354,10 @@ export class SessionManager {
     engineMode?: string | undefined;
     effort?: string | undefined;
   }): AcquireResult {
+    const known = this.#meta.get(args.sessionId);
+    if (known && (known.engine ?? CLAUDE_ENGINE_ID) !== (args.engine ?? CLAUDE_ENGINE_ID)) {
+      throw new Error('会话已绑定其他引擎');
+    }
     const existing = this.#sessions.get(args.sessionId);
     if (existing !== undefined) {
       // 复用已有实例（互斥语义）。注意本次传入的 cwd/model/permissionMode

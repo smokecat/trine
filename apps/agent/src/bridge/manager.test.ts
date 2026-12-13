@@ -1120,3 +1120,11 @@ test('冷列表和重启后首条输入保持稳定，正式标题优先', async
   info.customTitle = 'renamed';
   expect((await restarted.list())[0]?.title).toBe('renamed');
 });
+
+test('已绑定的实例不能被另一引擎复用', () => {
+  const { manager, created } = makeHarness();
+  const original = manager.acquire({ sessionId: 'same', ...base });
+  expect(() => manager.acquire({ sessionId: 'same', ...base, engine: 'gemini' })).toThrow('已绑定其他引擎');
+  expect(manager.get('same')).toBe(original.session);
+  expect(created).toHaveLength(1);
+});

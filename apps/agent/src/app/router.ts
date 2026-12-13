@@ -1844,6 +1844,10 @@ export class Router {
     if (engineMode !== undefined && !entry.isMode(engineMode)) throw new Error(`${entry.label} 不认识权限模式 ${engineMode}`);
     await this.#deps.manager.makeRoom();
     const started = await entry.engine.startThread({ cwd, model, engineMode });
+    const id = started.threadId;
+    if (!id.trim() || this.#deps.state.sessionParams(id) || this.#deps.manager.get(id) || this.#deps.flags.isDeleted(id)) {
+      throw new Error('引擎返回的会话 ID 无效或已使用');
+    }
     const params: SessionParams = {
       cwd,
       model: started.model === '' ? entry.defaultModel : started.model,
