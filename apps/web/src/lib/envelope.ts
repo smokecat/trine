@@ -47,6 +47,8 @@ export interface DroppedInfo {
 export type SyncMode = 'normal' | 'backfill';
 
 export interface InboundOptions {
+  /** 通过验签、结构及信封检查后，可同步启动回填，使当前帧与重放帧一起排序去重。 */
+  beforeLive?(machineId: string, scope: string): void;
   /** 本设备 X25519 私钥 */
   boxSecretKey: string;
   /** 已配对机器的 agent 公钥；未配对返回 undefined → 帧被丢 */
@@ -144,6 +146,9 @@ export class Inbound {
     }
 
     const key = scopeKey(frame.machineId, frame.sessionId);
+    if (scope && !this.#syncing.has(key) && frame.seq > this.options.cursor.get(frame.machineId, scope)) {
+      this.options.beforeLive?.(frame.machineId, scope);
+    }
     const sync = this.#syncing.get(key);
     if (sync !== undefined) {
       if (sync.stash.has(frame.seq)) return;

@@ -77,7 +77,32 @@ async function connected(over: Partial<PeerState['machines'][string]> = {}, prep
 }
 
 describe('client · 同步范围', () => {
-  test('onOpen 同步栈内发 sync.request：机器级一律发；会话按游标/时间线/活跃判定；空时间线游标>0 走回填', async () => {
+  test('500 个只有游标的活跃会话只同步机器，新帧触发单会话回填并排序去重', async () => {
+    const ids = Array.from({ length: 500 }, (_, i) => 's' + i);
+    const now = new FakeClock().now();
+    const h = await connected({
+      inCursors: Object.fromEntries(ids.map(id => [id, 5])),
+      sessions: Object.fromEntries(ids.map(id => [id, { lastActivityAt: now }])),
+    });
+    const socket = h.sockets.last;
+    const syncs = () => socket.sentFrames.filter(f => f.type === 'sync.request');
+    expect(syncs()).toHaveLength(1);
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+    const frame = (seq: number) => h.a2c({ type: 'run.state', sessionId: 's37', state: 'idle' }, seq);
+    socket.emitMessage(frame(4));
+    socket.emitMessage({ ...frame(7), seq: 9 });
+    expect(syncs()).toHaveLength(1);
+    socket.emitMessage(frame(7));
+    expect(syncs().at(-1)).toMatchObject({ sessionId: 's37', sinceSeq: 0 });
+    socket.emitMessage(frame(4));
+    socket.emitMessage(frame(7));
+    socket.emitMessage(frame(6));
+    expect(h.client.timeline('mbp', 's37').entries).toHaveLength(0);
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's37', upTo: 7 });
+    expect(h.client.timeline('mbp', 's37').entries.map(e => e.seq)).toEqual([4, 6, 7]);
+    expect(syncs()).toHaveLength(2);
+  });
+  test('onOpen 同步栈内发 sync.request：机器级一律发；会话按游标/时间线/活跃判定；空时间线延迟到打开时回填', async () => {
     const now = new FakeClock().now();
     const h = await connected(
       {
@@ -99,9 +124,10 @@ describe('client · 同步范围', () => {
     expect(syncs.map((s) => [s.sessionId, s.sinceSeq])).toEqual([
       [undefined, 3],
       ['withTl', 5],
-      ['emptyTl', 0], // 回填
       // never：游标 0 无时间线 → 不发；stale：无时间线且 40 天没活跃 → 不发
     ]);
+    h.client.openSession('mbp', 'emptyTl');
+    expect(h.sockets.last.sentFrames.at(-1)).toMatchObject({ sessionId: 'emptyTl', sinceSeq: 0 });
     // 回填模式：seq ≤ 游标的帧在 sync.done 前放行
     h.sockets.last.emitMessage(h.a2c({ type: 'run.state', sessionId: 'emptyTl', state: 'idle' }, 2));
     h.sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 'emptyTl', upTo: 2 });
@@ -737,6 +763,11 @@ describe('client · 会话元数据命令与永久删除清理（session-list-v2
       inCursors: { gone: 4, keep: 2 },
       sessions: { gone: { lastActivityAt: now }, keep: { lastActivityAt: now } },
       removedSessions: { gone: now - 1_000 },
+    }, async docs => {
+      for (const id of ['gone', 'keep']) {
+        await saveTimeline(docs, 'mbp/' + id, { ...emptyTimeline(), lastAppliedSeq: 2,
+          entries: [{ kind: 'run_state', id: 'run.state:2', state: 'idle', seq: 2, ts: 1 }] });
+      }
     });
     const syncs = h.sockets.last.sentFrames.filter((f): f is Extract<TransportFrame, { type: 'sync.request' }> => f.type === 'sync.request');
     expect(syncs.map((f) => f.sessionId)).toEqual([undefined, 'keep']);

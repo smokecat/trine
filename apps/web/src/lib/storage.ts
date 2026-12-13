@@ -100,8 +100,8 @@ export const MachinePeerSchema = z.object({
   /** scope key → 已应用的最大 a2c seq */
   inCursors: SeqMapSchema,
   /**
-   * 已知会话 → 最近活跃时刻。重连时只对「本地有时间线或 30 天内活跃」的
-   * 会话发 sync.request（评审 C6：sessions 只增，不能每次全量同步）。
+   * 已知会话 → 最近活跃时刻。重连仅同步已有时间线或打开的会话。
+   * 近期活跃的空时间线等首个新帧或打开时再回填。
    */
   sessions: z.record(z.string(), z.object({ lastActivityAt: z.number().int().nonnegative() })),
   /**

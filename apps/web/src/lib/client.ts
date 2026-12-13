@@ -16,8 +16,8 @@
  *   目标机器 `online === false` 时本地立即失败、不发帧——机器级帧离线被
  *   服务端静默 ignore，会话级会被 parked 占并发名额（评审 C4）。
  * - **同步范围**：机器级 '' 一律同步（新配对设备要靠它拿 machine.info）；
- *   会话只同步「本地有时间线或 30 天内活跃或正在打开」的；游标 0 且无时间线
- *   的不发（除非用户打开它）。空时间线且游标 > 0 → sinceSeq 0 回填。
+ *   重连时同步有时间线或正在打开的会话。近期活跃但只有游标的会话
+ *   等待用户打开或收到通过验证的新消息后再从零回填。
  */
 import { sodiumReady } from '@trine/core/crypto';
 import { AuthClient, BlobClient, BlobClientError, httpBase, type AuthToken, type BlobConfig } from '@trine/core/net';
@@ -329,6 +329,7 @@ export class TrineClient {
   readonly #listeners = new Map<keyof ClientEvents, Set<Listener>>();
   readonly #machineWaiters: { resolve: (machineId: string) => void }[] = [];
   // 断线时只丢暂存，保留请求参数。期间新增本地消息不应把回填变成增量。
+  readonly #deferredBackfills = new Map<string, string>();
   readonly #unfinished = new Map<string, { machineId: string; scope: string; sinceSeq: number; mode: SyncMode }>();
   readonly #restartSync = new Set<string>();
   #hidden = false;
@@ -391,6 +392,11 @@ export class TrineClient {
         },
       },
       apply: (machineId, event) => this.#apply(machineId, event),
+      beforeLive: (machineId, scope) => {
+        if (this.#deferredBackfills.has(timelineKey(machineId, scope))) {
+          this.#requestSync(machineId, scope, 0, 'backfill');
+        }
+      },
       onSyncProgress: (progress) => this.#armSyncTimer(progress === 'frame'),
       onDropped: (info) => this.#emit('notice', { kind: 'dropped', info }),
       onCursorRegression: (machineId, scope) => this.#emit('notice', { kind: 'cursor_regression', machineId, scope }),
@@ -527,6 +533,7 @@ export class TrineClient {
     this.#connection?.stop();
     this.#connection = null;
     this.#endSuperRequests();
+    this.#deferredBackfills.clear();
     this.#unfinished.clear();
     this.#resetSyncing();
     for (const item of this.#outbox.dropQueue()) {
@@ -674,8 +681,11 @@ export class TrineClient {
       const hasEntries = (this.#timelines.get(key)?.entries.length ?? 0) > 0;
       const open = this.#openSessions.has(key);
       const active = meta.lastActivityAt >= now - this.#activeWindowMs;
-      if (!hasEntries && !open && !active) continue;
-      if (cursor === 0 && !hasEntries && !open) continue; // 无意义的全窗口重放
+      if (!hasEntries && !open) {
+        if (active && cursor > 0) this.#deferredBackfills.set(key, machineId);
+        else this.#deferredBackfills.delete(key);
+        continue;
+      }
       if (cursor > 0 && !hasEntries) {
         this.#requestSync(machineId, sessionId, 0, 'backfill');
       } else {
@@ -703,6 +713,7 @@ export class TrineClient {
     if (!this.#connection?.isOpen) return;
     const key = this.#syncKey(machineId, scope);
     if (this.#inbound.isSyncing(machineId, scope)) return;
+    this.#deferredBackfills.delete(key);
     const previous = this.#unfinished.get(key);
     if (previous) ({ sinceSeq, mode } = previous);
     else this.#unfinished.set(key, { machineId, scope, sinceSeq, mode });
@@ -1588,6 +1599,7 @@ export class TrineClient {
 
     if (this.#capabilities.delete(key)) changed = true;
     if (this.#openSessions.delete(key)) changed = true;
+    this.#deferredBackfills.delete(key);
     this.#unfinished.delete(key);
     this.#restartSync.delete(key);
     this.#inbound.discardSync(machineId, sessionId);
@@ -1907,6 +1919,7 @@ export class TrineClient {
    */
   #resetScopeInMemory(mp: MachinePeer, machineId: string, scope: string): void {
     const keyToReset = this.#syncKey(machineId, scope);
+    this.#deferredBackfills.delete(keyToReset);
     if (this.#unfinished.has(keyToReset)) {
       this.#unfinished.set(keyToReset, { machineId, scope, sinceSeq: 0, mode: 'normal' });
       if (this.#inbound.isSyncing(machineId, scope)) this.#restartSync.add(keyToReset);
@@ -2230,6 +2243,9 @@ export class TrineClient {
   async forgetMachine(machineId: string): Promise<void> {
     if (!this.#peer) return;
     delete this.#peer.machines[machineId];
+    for (const [key, owner] of this.#deferredBackfills) {
+      if (owner === machineId) this.#deferredBackfills.delete(key);
+    }
     for (const [key, request] of this.#unfinished) {
       if (request.machineId !== machineId) continue;
       this.#unfinished.delete(key);
