@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync, statSync } from 'node:fs';
 import { isAbsolute, parse, resolve } from 'node:path';
 import { isWithin } from '../files/access.ts';
+import { repositorySnapshot, type Repository } from './repository.ts';
 import type { Step } from './development.ts';
 
 // Trusted machine observations only. Use stable non-secret account identifiers
@@ -16,6 +17,7 @@ export interface Observation {
   version: string;
   configuration: string;
   policy: string;
+  repository?: Repository;
 }
 
 function directoryIdentity(path: string) {
@@ -40,7 +42,12 @@ export function fingerprint(observation: Observation): string | undefined {
         realpathSync.native(allowedRoot) !== allowedRoot) return;
     const target = realpathSync.native(directory);
     if (!isWithin(target, allowedRoot)) return;
-    const snapshot = ['trine.environment.v1', fields, directoryIdentity(allowedRoot), directoryIdentity(target)];
+    const snapshot: unknown[] = ['trine.environment.v1', fields, directoryIdentity(allowedRoot), directoryIdentity(target)];
+    if (observation.repository !== undefined) {
+      const repo = repositorySnapshot(observation.repository, allowedRoot, target, directoryIdentity);
+      if (!repo) return;
+      snapshot.push(repo);
+    }
     return createHash('sha256').update(JSON.stringify(snapshot)).digest('hex');
   } catch {
     // Do not expose filesystem errors to the caller.

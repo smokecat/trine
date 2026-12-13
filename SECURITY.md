@@ -142,6 +142,15 @@ and configuration data. The agent checks lexical and resolved containment in
 temporary directories. Raw observations stay in memory on the machine. The
 agent stops dispatch when stored fingerprints no longer match. These checks
 cannot detect every filesystem identity reuse or changes between observations.
+
+An optional synthetic Git binding pins the approved main repository and the
+working tree root. The agent checks directory identities and compares bounded
+Git pointers in both directions without using them to discover more roots.
+It binds the current branch name or detached HEAD object ID. New commits on
+the same branch and working tree edits can leave this fingerprint unchanged.
+Remote, author and signing identities are injected test values. No Git process
+runs and no user Git configuration is read.
+
 This mechanism assumes trusted in-process code and provides no OS sandbox.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
