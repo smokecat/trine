@@ -1,3 +1,4 @@
+import { exportSnapshot } from './git-export.ts';
 import { snapshot, type Delivery } from './delivery.ts';
 import { Admissions } from './admission.ts';
 import { amount, CallCharge, type CallBudget } from './metering.ts';
@@ -77,7 +78,7 @@ export class SuperStore {
   readonly admissions: Admissions;
   readonly #tickets = new Map<string, { generation: string; expiresAt: number }>();
 
-  constructor(home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
+  constructor(private readonly home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
     private readonly policies: ReadonlyMap<string, Policy> = new Map(),
     private readonly schedule: Schedule = scheduleAlarm) {
     this.admissions = new Admissions(now);
@@ -752,11 +753,16 @@ export class SuperStore {
       ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
 
-  #evidence(task: Task, output: string) {
+  #evidence(task: Task, output: string, onCreate?: (cleanup: () => void) => void) {
     const observe = this.#checks.get(task.fingerprint)?.delivery;
     let captured: ReturnType<typeof snapshot> | undefined;
     try {
-      if (observe) captured = snapshot(observe(task.attemptId!), task.fingerprint);
+      if (observe) {
+        const source = observe(task.attemptId!);
+        captured = 'generate' in source
+          ? exportSnapshot(source, task.fingerprint, this.home, task.attemptId!, onCreate)
+          : snapshot(source, task.fingerprint);
+      }
     } catch {
       // An inaccessible export is never a text-only candidate.
       return;
@@ -1099,19 +1105,27 @@ export class SuperStore {
   }
 
   #finish(id: string, attemptId: string, failure: Task['reason'], output?: string) {
-    return this.#db.transaction(() => {
-      const task = this.task(id);
-      if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
-      const evidence = !failure && validOutput(output) ? this.#evidence(task, output) : undefined;
-      const reason = failure ?? (!evidence ? 'execution_failed' : null);
-      // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
-      const status = reason ? 'waiting' : 'verifying';
-      if (evidence) this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
-        [attemptId, id, evidence.digest]);
-      this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?', [status, reason, reason ? null : output!, id]);
-      this.#record(reason ? 'task.waiting' : 'task.verifying', id);
-      return true;
-    }).immediate();
+    let discard: (() => void) | undefined;
+    try {
+      const saved = this.#db.transaction(() => {
+        const task = this.task(id);
+        if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
+        const evidence = !failure && validOutput(output) ? this.#evidence(task, output, cleanup => { discard = cleanup; }) : undefined;
+        const reason = failure ?? (!evidence ? 'execution_failed' : null);
+        // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
+        const status = reason ? 'waiting' : 'verifying';
+        if (evidence && this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
+          [attemptId, id, evidence.digest]).changes !== 1) throw Error('Candidate not saved');
+        if (this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?',
+          [status, reason, reason ? null : output!, id]).changes !== 1) throw Error('Task not saved');
+        this.#record(reason ? 'task.waiting' : 'task.verifying', id);
+        return { retained: !!evidence };
+      }).immediate();
+      if (saved && saved.retained) discard = undefined;
+      return !!saved;
+    } finally {
+      discard?.();
+    }
   }
 }
 

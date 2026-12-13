@@ -238,6 +238,18 @@ fixtures only. These synchronous reads cannot prevent concurrent filesystem
 changes, authenticate authors or remotes, or protect against replacement
 of the entire database.
 
+Trusted setup can ask the store to generate both exports when it first
+records a candidate. It validates checkout paths and executable bits against
+the indexes and commits, then writes verified blob bytes under a new private
+attempt directory in the Super Agent state folder. The two copies can use
+up to 2 MiB of file contents per attempt. They may contain sensitive project
+files. Checks receive only the in-memory snapshots. A retry gets a fresh
+directory. Reads and restarts never regenerate missing evidence. A failed
+write or rolled-back transaction removes only the newly created directory.
+A process crash can leave unreferenced files. There is no automatic
+retention limit or garbage collection yet. Keep this state private and
+separate from any executor's accessible directories.
+
 Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.

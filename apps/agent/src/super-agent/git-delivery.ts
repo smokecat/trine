@@ -78,8 +78,10 @@ function verifyIndex(admin: string, files: Files, width: number) {
     pos + 8 + data.readUInt32BE(pos + 4) === data.length));
 }
 
-export function verifyGit(source: GitSource, expected: string, delivery: Delivery,
-  exports: string[], capture: (path: string) => Files) {
+type GitCandidate = Pick<Delivery, 'baseCommit' | 'candidateCommit' | 'reviewVersion' | 'testsVersion'>;
+
+export function verifyGit(source: GitSource, expected: string, delivery: Delivery | GitCandidate,
+  exports: string[], capture: (path: string) => Files, blobs?: Map<string, Buffer>) {
   const { baseline, directory, worktreeId } = source;
   const repo = baseline.repository;
   check(repo && baseline.role === 'integration' && repo.worktreeId === undefined &&
@@ -92,17 +94,22 @@ export function verifyGit(source: GitSource, expected: string, delivery: Deliver
   const admin = join(common, 'worktrees', worktreeId);
   head(common, repo.commit, true);
   check(head(admin, delivery.candidateCommit) === delivery.candidateCommit);
-  function verify(path: string, metadata: string, id: string, files: Files) {
+  function verify(path: string, metadata: string, id: string, files?: Files) {
     for (const other of exports) check(path !== other && !other.startsWith(path + '/') && !path.startsWith(other + '/'));
     const live = capture(path);
+    files ??= live.map(file => ({ ...file, mode: file.mode & 0o100 ? 0o755 : 0o644 }));
     check(live.length === files.length && live.every((f, i) => f.path === files[i]!.path &&
       f.sha256 === files[i]!.sha256 && mode(f.mode) === mode(files[i]!.mode)));
     verifyIndex(metadata, files, id.length / 2);
-    return object(common, id, 'commit', 65536);
+    return { files, commit: object(common, id, 'commit', 65536) };
   }
-  verifyCommits(delivery, {
-    base: verify(repo.mainRoot, common, delivery.baseCommit, delivery.before),
-    candidate: verify(directory, admin, delivery.candidateCommit, delivery.after),
-  }, (type, id, bytes) => check(object(common, id, type, bytes.length).equals(bytes)));
-  return binding;
+  const base = verify(repo.mainRoot, common, delivery.baseCommit, 'before' in delivery ? delivery.before : undefined);
+  const result = verify(directory, admin, delivery.candidateCommit, 'after' in delivery ? delivery.after : undefined);
+  const candidateFiles = { ...delivery, before: base.files, after: result.files };
+  verifyCommits(candidateFiles, { base: base.commit, candidate: result.commit }, (type, id, bytes) => {
+    const body = object(common, id, type, bytes.length);
+    check(body.equals(bytes));
+    if (blobs && type === 'blob') blobs.set(createHash('sha256').update(body).digest('hex'), body);
+  });
+  return { binding, before: base.files, after: result.files };
 }
