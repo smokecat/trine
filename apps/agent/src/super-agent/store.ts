@@ -230,12 +230,8 @@ export class SuperStore {
           "SELECT id FROM tasks WHERE status IN ('verifying','delivered')").all();
         for (const { id } of active) {
           const task = this.task(id)!;
-          const report = this.#report(id);
-          const candidate = this.#candidate(task);
-          if (task.status === 'verifying' && candidate?.binding === null && !report) continue;
-          if (task.status === 'delivered' && candidate?.binding && report?.binding === candidate.binding &&
-              report.attemptId === task.attemptId && report.review === 1 && report.tests === 1 &&
-              report.ticket === null && report.expiresAt === null) continue;
+          if (task.status === 'verifying' && this.#candidate(task)?.binding === null && !this.#report(id)) continue;
+          if (task.status === 'delivered' && this.#deliveryIntact(task)) continue;
           this.#archive(task);
           this.#rejectEvidence(id);
         }
@@ -768,6 +764,13 @@ export class SuperStore {
     if (row && row.digest === this.#digest(task, task.output)) return row;
   }
 
+  #deliveryIntact(task: Task, report = this.#report(task.id)) {
+    const candidate = this.#candidate(task);
+    return !!candidate?.binding && report?.binding === candidate.binding &&
+      report.attemptId === task.attemptId && report.review === 1 && report.tests === 1 &&
+      report.ticket === null && report.expiresAt === null;
+  }
+
   #rejectEvidence(id: string) {
     this.#db.run('DELETE FROM reports WHERE taskId=?', [id]);
     this.#db.run("UPDATE tasks SET status='waiting', reason='verification_failed', output=NULL WHERE id=?", [id]);
@@ -792,6 +795,8 @@ export class SuperStore {
       const task = this.task(id);
       if (!task) return;
       const report = this.#report(id);
+      // A live reader must not certify a damaged result until the next restart.
+      if (task.status === 'delivered' && !this.#deliveryIntact(task, report)) return;
       const previous = db.query<{ revision: number; review: number | null; tests: number | null }, [string]>(
         'SELECT revision, review, tests FROM task_history WHERE taskId=? AND review IS NOT NULL ORDER BY revision DESC LIMIT 1',
       ).get(id);
