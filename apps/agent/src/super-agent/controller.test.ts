@@ -38,6 +38,22 @@ test('10k turns retain corrected constraints and exclude deleted, foreign and di
     expect(input.body).not.toMatch(/deleted|foreign|private/);
     expect(JSON.parse(input.body).constraints).toEqual([{ id: 'rule', text: i < 5000 ? 'early' : 'corrected' }]);
   }
+  const first = { id: '0', sourceRevision: 1 };
+  const last = { id: '9999', sourceRevision: 1 };
+  const data = journal.read(scope, false, [first, last, first]);
+  expect(data.required.map(r => r.id)).toEqual(['0', '9999']);
+  expect(data.recent.map(r => r.id)).not.toContain('9999');
+  expect(assemble({ ...request, references: data.required }, data.recent, 'fast', 'balanced', 200)).toBeUndefined();
+  for (const other of [{ project: 'other' }, { topic: 'b' }, { fingerprint: 'two' }, { revision: 2 }]) {
+    expect(journal.read({ ...scope, ...other }, false, [first]).missing).toBe(true);
+  }
+  expect(journal.read(scope, true, [{ ...first, id: 'memo' }]).missing).toBe(true);
+  journal.put(scope, '0', 'turn', 'corrected');
+  expect(journal.read(scope, false, [first]).missing).toBe(true);
+  const current = { ...first, sourceRevision: 2 };
+  expect(journal.read(scope, false, [current]).required).toEqual([{ ...current, text: 'corrected' }]);
+  journal.remove(scope, '0');
+  expect(journal.read(scope, false, [current]).missing).toBe(true);
   db.close();
 }, 15000);
 
@@ -96,5 +112,28 @@ test('segment coverage recovers from interrupted writes and rebuilds from curren
   expect(ranges()).toEqual([]);
   journal.read(scope, false);
   expect(ranges()).toEqual([{ firstSeq: 2, lastSeq: 13 }]);
+  db.close();
+});
+
+test('extracts are bound to original versions and cannot invalidate segment checkpoints', () => {
+  const db = new Database(':memory:');
+  db.exec(contextSchema);
+  const journal = new ContextJournal(db);
+  const source = { id: '0', sourceRevision: 1, excerpt: true };
+  for (let i = 0; i < 12; i++) journal.put(scope, String(i), 'turn', '早期决定。补充说明。');
+  const late = journal.prepareExcerpt(scope, source)!;
+  journal.put(scope, '0', 'turn', 'New decision. Details.');
+  expect(late()).toBe(false);
+  const current = { ...source, sourceRevision: 2 };
+  expect(journal.read(scope, false, [current]).required).toEqual([{ ...current, text: 'New decision.' }]);
+  expect(journal.prepareExcerpt(scope, current)).toBeUndefined();
+  expect(db.query('SELECT lastSeq FROM context_segments').all()).toHaveLength(1);
+  const full = { id: '0', sourceRevision: 2 };
+  expect(journal.read(scope, false, [current, full, current]).required).toEqual([{ ...full, text: 'New decision. Details.' }]);
+  journal.remove(scope, '0');
+  journal.put(scope, '0', 'turn', '替换。新内容。');
+  expect(journal.read(scope, false, [source]).missing).toBe(true);
+  expect(journal.read(scope, false, [current]).missing).toBe(true);
+  expect(journal.read(scope, false, [{ ...current, sourceRevision: 3 }]).required[0]?.text).toBe('替换。');
   db.close();
 });

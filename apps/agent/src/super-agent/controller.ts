@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { assemble, capacity, type Limits, type Preset, type Request } from './context.ts';
+import { assemble, capacity, type Limits, type Preset, type Request, type Scope, type Source } from './context.ts';
 
 export type Tier = 'fast' | 'standard' | 'deep';
 interface Model {
@@ -14,6 +14,7 @@ export interface Policy {
   models: readonly Model[];
   preset?: Preset;
   memory?: boolean;
+  recall?(scope: Readonly<Scope>, goal: string): readonly Source[];
   maxCalls: number;
   maxTotalCalls: number;
   timeoutMs?: number;
@@ -33,7 +34,7 @@ interface Decision {
   recent: Request['constraints'];
   signal: AbortSignal;
   valid(): boolean;
-  reserve(row: Reservation, maxCalls: number, history: Request['constraints']): boolean;
+  reserve(row: Reservation, maxCalls: number, sources: Request['constraints']): boolean;
 }
 
 const result = z.discriminatedUnion('type', [
@@ -82,8 +83,9 @@ export async function decide(d: Decision): Promise<Block | Reply | null> {
         continue;
       }
       const { body, used, budget } = packet;
+      const sources = [...(d.request.references ?? []), ...packet.history];
       if (!d.reserve({ model: model.id, version: model.version, tier: model.tier, used, budget,
-        reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, packet.history)) return 'budget_exhausted';
+        reason: escalation ?? (d.pin ? 'pinned' : 'initial') }, calls, sources)) return 'budget_exhausted';
       const response = result.safeParse(await model.run({ body, signal: d.signal }));
       d.signal.throwIfAborted();
       const after = d.policy();

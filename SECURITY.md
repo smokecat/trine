@@ -134,7 +134,11 @@ and reserved call counts. Use non-sensitive labels. Explicitly marking a
 message as project reference material stores an additional plaintext copy in
 the local context index. Only planning for tasks originating in that topic
 and matching the project and environment can include this reference. Ordinary
-messages are excluded. Any paired device can correct or withdraw project
+messages are excluded. A local synthetic policy can request older references
+by ID and version, including explicitly marked first-sentence excerpts.
+The index caches excerpt offsets. Removing a record retains its scope, ID
+and version to prevent stale references from matching a replacement.
+Any paired device can correct or withdraw project
 references. Changes invalidate dependent plans, candidates and approvals.
 This does not erase earlier backups, offline copies or already sent inputs.
 Planner answers and clarification questions may quote those inputs. They

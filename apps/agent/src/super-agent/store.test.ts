@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
+import type { Policy } from './controller.ts';
 import { SuperStore, type IsolatedExecutor } from './store.ts';
 
 let home: string;
@@ -220,7 +221,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -489,7 +490,7 @@ for (const mode of ['missing', 'drift', 'removed', 'failure', 'restart', 'pause'
 function planned(run: (input: { body: string; signal: AbortSignal }) => Promise<unknown>, pin?: string,
   limits: { timeoutMs?: number; maxConcurrent?: number } = {}, schedule?: (delay: number, fire: () => void) => () => void) {
   store.close();
-  const policies = new Map([[env.fingerprint, {
+  const policies = new Map<string, Policy>([[env.fingerprint, {
     maxCalls: 1, maxTotalCalls: 6, maxInput: 4000, ...limits,
     models: [{ id: 'alpha', version: 'v1', tier: 'standard' as const, limits: { input: 8000, overhead: 100, output: 500 }, run }],
   }]]);
@@ -623,7 +624,7 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
   await execute(id, fake(async () => 'candidate'));
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec(`DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources;
+  db.exec(`DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources;
     DROP INDEX controller_deadlines;
     ALTER TABLE controllers DROP COLUMN deadline;
     ALTER TABLE controllers DROP COLUMN maxConcurrent;
@@ -635,6 +636,7 @@ test('v5 upgrade recovers reference scope and conservatively invalidates old can
     DROP TRIGGER invalidate_segment_delete;
     DROP TABLE context_segments;
     DROP INDEX context_source;
+    ALTER TABLE context_entries DROP COLUMN excerptEnd;
     ALTER TABLE context_entries DROP COLUMN sourceRevision;
     ALTER TABLE message_context DROP COLUMN sourceRevision;
     ALTER TABLE message_context DROP COLUMN withdrawn;
@@ -903,3 +905,98 @@ for (const type of ['answer', 'clarify'] as const) {
     expect(store.context.read({ topic: conversationId, project: env.projectId, fingerprint: env.fingerprint, revision: 1 }, false).recent).toEqual([]);
   });
 }
+
+test('old references are mandatory, deduplicated and invalidate dependent candidates after restart', async () => {
+  const calls: string[] = [];
+  const { scope, id, policies, open } = planned(async ({ body }) => { calls.push(body); return proposal; });
+  const ref = reference(scope.topic, 'first');
+  accepted(command({ type: 'message.correct', ...ref, text: 'corrected' }));
+  const omitted = reference(scope.topic, 'unused');
+  for (let i = 0; i < 12; i++) reference(scope.topic, 'later');
+  const source = { id: 'message-' + ref.source, sourceRevision: 2 };
+  policies.get(env.fingerprint)!.recall = (s, goal) => {
+    expect(s).toEqual(scope);
+    expect(goal).toBe('Example');
+    return [source, source];
+  };
+  await execute(id, fake(async () => 'candidate'));
+  expect(JSON.parse(calls[0]!).references).toEqual([{ ...source, text: 'corrected' }]);
+  expect(calls[0]).not.toMatch(/first|unused/);
+  store.close();
+  store = open();
+  accepted(command({ type: 'message.withdraw', ...omitted }));
+  expect(store.task(id)?.status).toBe('verifying');
+  accepted(command({ type: 'message.withdraw', ...ref, sourceRevision: 2 }));
+  expect(store.task(id)).toMatchObject({ status: 'waiting', reason: 'reference_changed', output: null });
+});
+
+for (const mode of ['stale', 'oversize', 'revoked', 'environment']) {
+  test('mandatory reference fails closed on ' + mode, async () => {
+    let calls = 0;
+    const { scope, id, policies } = planned(async () => {
+      calls++;
+      if (mode === 'revoked') delete policies.get(env.fingerprint)!.recall;
+      if (mode === 'environment') worker.inspect = () => ({ ...env, revision: 2 });
+      return proposal;
+    });
+    const ref = reference(scope.topic, mode === 'oversize' ? 'x'.repeat(5000) : 'original');
+    policies.get(env.fingerprint)!.recall = () => [{ id: 'message-' + ref.source, sourceRevision: 1 }];
+    if (mode === 'stale') accepted(command({ type: 'message.correct', ...ref, text: 'changed' }));
+    let workers = 0;
+    const worker = fake(async () => { workers++; return 'unexpected'; });
+    await execute(id, worker);
+    expect(calls).toBe(mode === 'stale' || mode === 'oversize' ? 0 : 1);
+    expect(workers).toBe(0);
+    expect(store.task(id)?.status).toBe('waiting');
+    if (mode === 'oversize') expect(store.task(id)?.reason).toBe('budget_exhausted');
+    if (mode === 'stale') expect(store.task(id)?.reason).toBe('reference_changed');
+  });
+}
+
+test('v9 upgrade preserves sealed references and binds excerpt-only planning to the original', async () => {
+  const calls: string[] = [];
+  const { scope, id, policies, open, target } = planned(async ({ body }) => { calls.push(body); return proposal; });
+  const ref = reference(scope.topic, 'Decision. ' + 'x'.repeat(5000));
+  for (let i = 0; i < 12; i++) reference(scope.topic, 'later');
+  store.context.read(scope, false);
+  store.close();
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+  db.exec(`DROP TRIGGER remember_removed;
+    DROP TABLE context_removed;
+    ALTER TABLE context_entries DROP COLUMN excerptEnd;
+    DROP TRIGGER invalidate_segment_update;
+    CREATE TRIGGER invalidate_segment_update AFTER UPDATE ON context_entries BEGIN
+      DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
+    END;
+    PRAGMA user_version=9`);
+  db.close();
+  policies.get(env.fingerprint)!.recall = () => [
+    { id: 'message-' + ref.source, sourceRevision: 1, excerpt: true },
+  ];
+  store = open();
+  accepted(command({ type: 'task.retry', ...target() }));
+  await execute(id, fake(async () => 'candidate'));
+  expect(JSON.parse(calls[0]!).references).toEqual([
+    { id: 'message-' + ref.source, sourceRevision: 1, excerpt: true, text: 'Decision.' },
+  ]);
+  expect(store.task(id)?.status).toBe('verifying');
+  const check = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 10 });
+  expect(check.query('SELECT sources FROM context_segments').all()).toHaveLength(1);
+  check.close();
+  accepted(command({ type: 'message.correct', ...ref, text: 'Revised.' }));
+  expect(store.task(id)?.reason).toBe('reference_changed');
+});
+
+test('a mismatched index version cannot bind a different message revision during reservation', async () => {
+  let calls = 0;
+  const { scope, id, policies } = planned(async () => { calls++; return proposal; });
+  const ref = reference(scope.topic);
+  const source = { id: 'message-' + ref.source, sourceRevision: 2 };
+  store.context.put(scope, source.id, 'turn', 'uncommitted change');
+  policies.get(env.fingerprint)!.recall = () => [source];
+  await execute(id, fake(async () => 'unexpected'));
+  expect(calls).toBe(0);
+  expect(store.task(id)?.status).toBe('waiting');
+  expect(store.read({ type: 'task', id, limit: 10 })).toMatchObject({ controller: { calls: 0 } });
+});

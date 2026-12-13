@@ -3,7 +3,14 @@ import type { Tier } from './controller.ts';
 
 export type Scope = { topic: string; project: string; fingerprint: string; revision: number };
 type Entry = { id: string; text: string };
-export type Request = { goal: string; steps: string[]; constraints: Entry[]; escalation?: string };
+export type Source = { id: string; sourceRevision: number; excerpt?: boolean };
+export type Request = {
+  goal: string;
+  steps: string[];
+  constraints: Entry[];
+  references?: (Entry & Source)[];
+  escalation?: string;
+};
 export type Preset = 'balanced' | 'conservative' | 'aggressive';
 
 export const segmentSchema = `
@@ -12,15 +19,26 @@ export const segmentSchema = `
     scope TEXT NOT NULL, firstSeq INTEGER NOT NULL, lastSeq INTEGER NOT NULL,
     sources TEXT NOT NULL, PRIMARY KEY(scope,lastSeq)
   );
-  CREATE TRIGGER IF NOT EXISTS invalidate_segment_update AFTER UPDATE ON context_entries BEGIN
-    DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
-  END;
   CREATE TRIGGER IF NOT EXISTS invalidate_segment_delete AFTER DELETE ON context_entries BEGIN
     DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
   END;
 `;
 
-export const contextSchema = `
+export const recallSchema = `
+  DROP TRIGGER IF EXISTS invalidate_segment_update;
+  CREATE TRIGGER IF NOT EXISTS invalidate_segment_update AFTER UPDATE OF kind,text,sourceRevision ON context_entries BEGIN
+    DELETE FROM context_segments WHERE scope=OLD.scope AND lastSeq>=OLD.sequence;
+  END;
+  ALTER TABLE context_entries ADD COLUMN excerptEnd INTEGER;
+  CREATE TABLE context_removed (
+    scope TEXT NOT NULL, id TEXT NOT NULL, revision INTEGER NOT NULL, PRIMARY KEY(scope,id)
+  );
+  CREATE TRIGGER remember_removed BEFORE DELETE ON context_entries BEGIN
+    INSERT OR REPLACE INTO context_removed VALUES (OLD.scope,OLD.id,OLD.sourceRevision);
+  END;
+`;
+
+export const initialContextSchema = `
   CREATE TABLE context_versions (scope TEXT PRIMARY KEY, version INTEGER NOT NULL);
   CREATE TABLE context_entries (
     scope TEXT NOT NULL, id TEXT NOT NULL, kind TEXT NOT NULL, text TEXT NOT NULL,
@@ -29,6 +47,8 @@ export const contextSchema = `
   CREATE INDEX context_order ON context_entries(scope,kind,sequence);
   ${segmentSchema}
 `;
+
+export const contextSchema = initialContextSchema + recallSchema;
 
 function key(s: Scope) {
   return JSON.stringify([s.topic, s.project, s.fingerprint, s.revision]);
@@ -42,8 +62,10 @@ export class ContextJournal {
   put(scope: Scope, id: string, kind: 'constraint' | 'turn' | 'memory', text: string) {
     if (!id.trim() || id.length > 128 || !text.trim() || text.length > 8192) throw Error('Invalid record');
     this.change(scope, () => this.db.run(
-      `INSERT INTO context_entries(scope,id,kind,text) VALUES (?,?,?,?)
-       ON CONFLICT(scope,id) DO UPDATE SET kind=excluded.kind,text=excluded.text,sourceRevision=sourceRevision+1`, [key(scope), id, kind, text]));
+      `INSERT INTO context_entries(scope,id,kind,text,sourceRevision)
+       VALUES (?,?,?,?,COALESCE((SELECT revision+1 FROM context_removed WHERE scope=? AND id=?),1))
+       ON CONFLICT(scope,id) DO UPDATE SET kind=excluded.kind,text=excluded.text,
+         excerptEnd=NULL,sourceRevision=sourceRevision+1`, [key(scope), id, kind, text, key(scope), id]));
   }
 
   remove(scope: Scope, id: string) {
@@ -79,7 +101,23 @@ export class ContextJournal {
     while (next.immediate()) { /* resume from the committed high-water mark */ }
   }
 
-  read(scope: Scope, memory: boolean) {
+  // Cache only an offset into the original text. A deferred extraction can
+  // never publish a result against a replacement or a reused source ID.
+  prepareExcerpt(scope: Scope, source: Source) {
+    const row = this.db.query<{ sequence: number; text: string }, [string, string, number]>(
+      `SELECT sequence,text FROM context_entries WHERE scope=? AND kind='turn'
+       AND id=? AND sourceRevision=? AND excerptEnd IS NULL`).get(key(scope), source.id, source.sourceRevision);
+    if (!row) return;
+    const revision = source.sourceRevision;
+    return () => {
+      const sentence = row.text.match(/^[\s\S]*?(?:[。！？]|[.!?](?=\s|$)|\n)/u)?.[0];
+      const end = sentence?.trim() ? sentence.length : row.text.length;
+      return this.db.run(`UPDATE context_entries SET excerptEnd=?
+        WHERE sequence=? AND sourceRevision=? AND excerptEnd IS NULL`, [end, row.sequence, revision]).changes === 1;
+    };
+  }
+
+  read(scope: Scope, memory: boolean, sources: readonly Source[] = []) {
     this.seal(key(scope));
     return this.db.transaction(() => {
       const list = (kind: string, count: number) => this.db.query<Entry, [string, string, number]>(
@@ -87,8 +125,28 @@ export class ContextJournal {
       ).all(key(scope), kind, count);
       const constraints = list('constraint', 257);
       if (constraints.length > 256) throw Error('Too many mandatory records');
-      return { version: this.version(scope), constraints,
-        recent: [...list('turn', 12), ...(memory ? list('memory', 4) : [])] };
+      const version = this.version(scope);
+      const missing = { version, constraints, recent: [], required: [], missing: true };
+      if (sources.length > 32) return missing;
+      const required = new Map<string, Entry & Source>();
+      for (const { id, sourceRevision, excerpt } of sources) {
+        if (!Number.isSafeInteger(sourceRevision) || sourceRevision < 1) return missing;
+        const previous = required.get(id);
+        if (previous && previous.sourceRevision !== sourceRevision) return missing;
+        if (previous && (!previous.excerpt || excerpt)) continue;
+        if (excerpt) this.prepareExcerpt(scope, { id, sourceRevision })?.();
+        const row = this.db.query<Entry & Source & { excerptEnd: number | null }, [string, string, number]>(
+          `SELECT id,text,sourceRevision,excerptEnd FROM context_entries
+           WHERE scope=? AND kind='turn' AND id=? AND sourceRevision=?`).get(key(scope), id, sourceRevision);
+        if (!row) return missing;
+        if (excerpt && row.excerptEnd === null) return missing;
+        required.set(id, excerpt
+          ? { id, sourceRevision, excerpt: true, text: row.text.slice(0, row.excerptEnd!) }
+          : { id, sourceRevision, text: row.text });
+      }
+      const recent = [...list('turn', 12), ...(memory ? list('memory', 4) : [])];
+      return { version, constraints, required: [...required.values()], missing: false,
+        recent: recent.filter(entry => !required.has(entry.id)) };
     })();
   }
 }
