@@ -1,3 +1,4 @@
+import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
@@ -221,7 +222,7 @@ test('v1 migration preserves epoch, links and receipts, pages messages across re
   const head = store.watermark();
   store.close();
   const db = new Database(join(home, 'super-agent', 'state.sqlite'));
-  db.exec('DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
+  db.exec('DROP TRIGGER remember_removed; DROP TABLE context_removed; DROP TABLE planner_replies; DROP TABLE model_aliases; DROP TABLE plan_sources; DROP TABLE context_segments; DROP TABLE message_context; DROP TABLE worker_calls; DROP TABLE controller_calls; DROP TABLE controllers; DROP TABLE context_entries; DROP TABLE context_versions; DROP TABLE teams; DROP TABLE steps; DROP TABLE task_history; DROP TABLE reports; DROP INDEX task_events; DROP TABLE messages; DROP INDEX task_links; PRAGMA user_version=1');
   db.close();
   store = new SuperStore(home, () => now);
   expect(store.watermark()).toEqual({ ...head, cursor: head.cursor + 1 });
@@ -619,6 +620,8 @@ test('withdrawal aborts in-flight planning and fences late proposals', async () 
 });
 
 const dropMetering = `
+  DROP TABLE worker_calls;
+  ALTER TABLE controllers DROP COLUMN totalLimit;
   ALTER TABLE controllers DROP COLUMN plannerLimit;
   ALTER TABLE controller_calls DROP COLUMN inputTokens;
   ALTER TABLE controller_calls DROP COLUMN outputTokens;
@@ -989,7 +992,7 @@ test('v9 upgrade preserves sealed references and binds excerpt-only planning to 
   ]);
   expect(store.task(id)?.status).toBe('verifying');
   const check = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
-  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 12 });
+  expect(check.query('PRAGMA user_version').get()).toEqual({ user_version: 13 });
   expect(check.query('SELECT sources FROM context_segments').all()).toHaveLength(1);
   check.close();
   accepted(command({ type: 'message.correct', ...ref, text: 'Revised.' }));
@@ -1309,4 +1312,186 @@ test('uncapped retries preserve unknown calls and never round an unsafe total', 
     expect(usage(id)).toMatchObject({ unmeteredCalls: 1, settledMicros: total,
       last: { settlement: { outputTokens: 1, micros: price } } });
   }
+});
+
+function priced(total: number | undefined, checks?: Checks, team = false) {
+  store.close();
+  const policy: Policy = {
+    maxPlannerMicros: 40, maxTotalMicros: total, maxCalls: 2, maxTotalCalls: 8, maxInput: 4000,
+    models: [{ id: 'alpha', version: 'v1', tier: team ? 'deep' : 'standard', meter: tokenMeter,
+      limits: { input: 4000, output: 100, overhead: 100 },
+      run: async ({ reportOutputTokens }) => {
+        reportOutputTokens!(1); // Reserve 20, settle 12.
+        return team ? { ...proposal, goal: 'Build', steps: ['implementation', 'samples', 'integration'] }
+          : { ...proposal, goal: 'Synthetic check' };
+      } }],
+  };
+  const open = () => new SuperStore(home, () => now, new Map(checks ? [[env.fingerprint, checks]] : []),
+    new Map([[env.fingerprint, policy]]));
+  store = open();
+  return { policy, open };
+}
+
+function charges(id: string) {
+  const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+  try {
+    return db.query('SELECT role,reservedMicros,settledMicros FROM worker_calls WHERE taskId=? ORDER BY rowid').all(id);
+  } finally { db.close(); }
+}
+
+for (const total of [31, 32]) {
+  test(`preparation reserves both workers before dispatch and integration uses settlements at ${total}`, async () => {
+    const { policy } = priced(total, undefined, true);
+    const w = development();
+    delete policy.maxTotalMicros; // Creation ceiling survives removal.
+    for (const worker of w.registry.values()) worker.maxMicros = 10;
+    const pending = w.start();
+    await Bun.sleep(0);
+    expect(charges(w.id)).toHaveLength(total === 31 ? 0 : 2);
+    for (const call of w.calls) call.budget!.reportMicros(5);
+    w.implementation.resolve('patch');
+    w.samples.resolve('data');
+    await pending;
+    if (total === 31) {
+      expect(w.calls).toHaveLength(0);
+      expect(w.view()).toMatchObject({ reason: 'budget_exhausted', controller: { totalCalls: 1 } });
+    } else {
+      expect(charges(w.id)).toEqual([
+        { role: 'implementation', reservedMicros: 10, settledMicros: 5 },
+        { role: 'samples', reservedMicros: 10, settledMicros: 5 },
+        { role: 'integration', reservedMicros: 10, settledMicros: null },
+      ]);
+      expect(w.view()).toMatchObject({ status: 'verifying', controller: { totalCalls: 4 } });
+    }
+  });
+}
+
+function approve(id: string, worker: IsolatedExecutor) {
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+  const send = (input: SuperCommand) => store.apply(device, input, () => env, new Map([[env.fingerprint, worker]]));
+  expect(send(command({ type: 'task.request', ...target() })).ok).toBe(true);
+  const view = store.read({ type: 'task', id, limit: 1 });
+  if (view?.type !== 'task' || !view.approval) throw Error('Expected ticket');
+  expect(send(command({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true })).ok).toBe(true);
+}
+
+for (const mode of ['short', 'unknown', 'exact', 'duplicate', 'restart']) {
+  test(`review and tests reserve atomically and settle independently: ${mode}`, async () => {
+    const gate = Promise.withResolvers<boolean>();
+    let calls = 0;
+    const { policy, open } = priced(100, {
+      maxMicros: { review: 6, tests: mode === 'unknown' ? undefined : 4 },
+      review: async (_, budget) => {
+        calls++;
+        budget!.reportMicros(0);
+        if (mode === 'duplicate') budget!.reportMicros(0);
+        return true;
+      },
+      tests: async (_, budget) => {
+        calls++;
+        if (mode === 'restart') await gate.promise;
+        budget!.reportMicros(3);
+        return true;
+      },
+    });
+    const { id } = setup();
+    const worker = { ...fake(async ({ budget }) => { budget!.reportMicros(2); return 'candidate'; }), maxMicros: 10 };
+    await execute(id, worker);
+    policy.maxTotalMicros = mode === 'short' ? 23 : 24;
+    approve(id, worker);
+    await Bun.sleep(0);
+    if (mode === 'short' || mode === 'unknown') {
+      expect(calls).toBe(0);
+      expect(charges(id)).toHaveLength(1);
+      expect(store.task(id)?.reason).toBe('budget_exhausted');
+      return;
+    }
+    if (mode === 'restart') {
+      store.close();
+      store = open();
+      gate.resolve(true);
+      await Bun.sleep(0);
+    }
+    expect(calls).toBe(2);
+    expect(charges(id)).toEqual([
+      { role: 'execution', reservedMicros: 10, settledMicros: 2 },
+      { role: 'review', reservedMicros: 6, settledMicros: mode === 'duplicate' ? null : 0 },
+      { role: 'tests', reservedMicros: 4, settledMicros: mode === 'restart' ? null : 3 },
+    ]);
+    expect(store.task(id)?.status).toBe(mode === 'exact' ? 'delivered' : 'waiting');
+  });
+}
+
+for (const mode of ['disable', 'restart', 'overrun', 'repriced', 'missing', 'v12']) {
+  test(`retries include earlier worker charges and reject unknown history: ${mode}`, async () => {
+    const { policy, open } = priced(mode === 'v12' ? undefined : 41);
+    const { id } = setup();
+    const gate = Promise.withResolvers<string>();
+    const started = Promise.withResolvers<void>();
+    const worker: IsolatedExecutor = { ...fake(async ({ budget }) => {
+      started.resolve();
+      const result = await gate.promise;
+      budget!.reportMicros(mode === 'overrun' ? 11 : 0);
+      return result;
+    }), maxMicros: mode === 'missing' ? undefined : 10 };
+    const pending = execute(id, worker);
+    if (mode !== 'missing') await started.promise;
+    if (mode === 'disable') {
+      accepted(command({ type: 'configure', expectedRevision: 1, enabled: false }));
+      accepted(command({ type: 'configure', expectedRevision: 2, enabled: true }));
+    }
+    if (mode === 'restart') {
+      store.close();
+      store = open();
+    }
+    if (mode === 'repriced') worker.maxMicros = 1;
+    gate.resolve(mode === 'v12' ? '' : 'candidate');
+    await pending;
+    expect(store.task(id)?.status).toBe('waiting');
+    if (mode === 'missing') {
+      expect(charges(id)).toHaveLength(0);
+      expect(store.task(id)?.reason).toBe('budget_exhausted');
+      return;
+    }
+    expect(charges(id)).toEqual([{ role: 'execution', reservedMicros: 10, settledMicros: null }]);
+    if (mode === 'v12') {
+      store.close();
+      const db = new Database(join(home, 'super-agent', 'state.sqlite'));
+      db.exec('DROP TABLE worker_calls; ALTER TABLE controllers DROP COLUMN totalLimit; PRAGMA user_version=12');
+      db.close();
+      policy.maxTotalMicros = 100;
+      store = open();
+    }
+    accepted(command({ type: 'task.retry', taskId: id, taskRevision: store.task(id)!.taskRevision,
+      expectedRevision: store.settings().revision }));
+    await execute(id, worker);
+    expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({
+      reason: 'budget_exhausted', controller: { calls: 1, totalCalls: 2 },
+    });
+  });
+}
+
+test('a changed integration ceiling blocks dispatch after preparation', async () => {
+  priced(100, undefined, true);
+  const w = development();
+  for (const worker of w.registry.values()) worker.maxMicros = 10;
+  const pending = w.start();
+  await Bun.sleep(0);
+  w.registry.get(env.fingerprint)!.maxMicros = 11;
+  w.implementation.resolve('patch');
+  w.samples.resolve('samples');
+  await pending;
+  expect(w.calls.map(call => call.step)).toEqual(['implementation', 'samples']);
+  expect(w.view()).toMatchObject({ reason: 'budget_exhausted', controller: { totalCalls: 3 } });
+});
+
+test('a task ceiling alone requires priced planning, even with a free worker', async () => {
+  const { policy } = priced(100);
+  delete policy.maxPlannerMicros;
+  delete policy.models[0]!.meter;
+  const { id } = setup();
+  await execute(id, { ...fake(async () => 'unexpected'), maxMicros: 0 });
+  expect(store.read({ type: 'task', id, limit: 1 })).toMatchObject({
+    reason: 'budget_exhausted', controller: { calls: 0, totalCalls: 0 },
+  });
 });

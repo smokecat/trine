@@ -1,3 +1,4 @@
+import type { CallBudget } from './metering.ts';
 import type { IsolatedExecutor } from './store.ts';
 
 export type Step = 'implementation' | 'samples' | 'integration';
@@ -12,7 +13,7 @@ export function validOutput(value: unknown): value is string {
 // instructions, authority, or a substitute for verification.
 export async function develop(
   team: Team, goal: string, signal: AbortSignal,
-  begin: (step: Step) => string, finish: (step: Step, success: boolean) => void,
+  begin: (step: Step) => { attemptId: string; budget?: CallBudget }, finish: (step: Step, success: boolean) => void,
 ) {
   const failed = new AbortController();
   const combined = AbortSignal.any([signal, failed.signal]);
@@ -20,8 +21,9 @@ export async function develop(
     combined.throwIfAborted();
     let attemptId: string | undefined;
     try {
-      attemptId = begin(step);
-      const output = await team[step].run({ attemptId, goal, signal: combined, step, artifacts });
+      const call = begin(step);
+      attemptId = call.attemptId;
+      const output = await team[step].run({ ...call, goal, signal: combined, step, artifacts });
       combined.throwIfAborted();
       if (!validOutput(output)) throw Error('Invalid step result');
       finish(step, true);

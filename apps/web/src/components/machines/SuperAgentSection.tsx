@@ -47,7 +47,7 @@ const reasonLabel = {
   deadline_exceeded: '已超过任务截止时间，请新建任务',
   concurrency_limit: '并发名额不足，请稍后重试或检查环境上限',
   reference_changed: '主控参考已变更，请复核后重新执行',
-  budget_exhausted: '调用次数或输入额度不足', model_unavailable: '主控不可用或上下文已变化',
+  budget_exhausted: '调用次数、输入或费用额度不足', model_unavailable: '主控不可用或上下文已变化',
   answered: '主控已在原话题回答，未执行任务',
   needs_clarification: '计划未确认，请查看原话题并核对要求和主控档位',
   denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',

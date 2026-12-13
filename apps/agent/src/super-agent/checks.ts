@@ -1,3 +1,4 @@
+import type { CallBudget } from './metering.ts';
 // Only machine-injected synthetic, read-only checks. Neither the executor nor a
 // paired device may supply verdicts or choose the callbacks.
 export interface Candidate {
@@ -8,19 +9,25 @@ export interface Candidate {
 }
 
 export interface Checks {
-  review(candidate: Readonly<Candidate>): Promise<boolean>;
-  tests(candidate: Readonly<Candidate>): Promise<boolean>;
+  maxMicros?: Partial<Record<'review' | 'tests', number>>;
+  review(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean>;
+  tests(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean>;
 }
 
-export async function verify(checks: Checks, candidate: Candidate) {
+export async function verify(checks: Checks, candidate: Candidate,
+  budgets: Record<'review' | 'tests', CallBudget | undefined>,
+  finish: (role: 'review' | 'tests') => boolean) {
   const input = Object.freeze(candidate);
-  const run = async (check: Checks['review']) => {
+  const run = async (role: 'review' | 'tests') => {
     try {
-      return !input.signal.aborted && await check(input) === true;
+      if (input.signal.aborted) return false;
+      const check = checks[role];
+      const result = await check(input, budgets[role]);
+      return !input.signal.aborted && typeof result === 'boolean' && finish(role) && result;
     } catch {
       return false;
     }
   };
-  const [review, tests] = await Promise.all([run(checks.review), run(checks.tests)]);
+  const [review, tests] = await Promise.all([run('review'), run('tests')]);
   return { review, tests };
 }

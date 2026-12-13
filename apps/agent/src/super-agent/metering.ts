@@ -34,3 +34,31 @@ export function quote(body: string, meter: Meter | undefined, remaining?: number
   if (!amount(reservedMicros) || (remaining !== undefined && (!amount(remaining) || reservedMicros > remaining))) return false;
   return { inputTokens, reservedMicros };
 }
+
+// Synthetic workers enforce a whole-call ceiling, including any internal work.
+// Only the adapter receives this handle. Never infer a charge from its output.
+export interface CallBudget {
+  readonly maxMicros: number;
+  reportMicros(actual: number): void;
+}
+
+export class CallCharge {
+  readonly budget?: CallBudget;
+  #reported?: number;
+
+  constructor(readonly role: 'execution' | 'implementation' | 'samples' | 'integration' | 'review' | 'tests',
+    readonly maximum?: number) {
+    if (maximum !== undefined) this.budget = Object.freeze({
+      maxMicros: maximum,
+      reportMicros: (actual: number) => {
+        this.#reported = this.#reported === undefined && amount(actual) ? actual : NaN;
+      },
+    });
+  }
+
+  result(current?: number) {
+    if (current !== this.maximum) return false;
+    if (this.#reported === undefined) return;
+    return amount(this.#reported) && this.#reported <= this.maximum! ? this.#reported : false;
+  }
+}

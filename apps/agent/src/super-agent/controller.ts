@@ -20,6 +20,7 @@ export interface Policy {
   summarize?(scope: Readonly<Scope>, goal: string): Pick<Source, 'id' | 'sourceRevision'> | undefined;
   recall?(scope: Readonly<Scope>, goal: string): readonly Source[];
   maxPlannerMicros?: number;
+  maxTotalMicros?: number;
   maxCalls: number;
   maxTotalCalls: number;
   timeoutMs?: number;
@@ -126,7 +127,8 @@ export async function decide(d: Decision): Promise<Block | Reply | null> {
       }
       if (!sameMeter(meter, current.meter)) continue;
       const remaining = d.remainingMicros();
-      if (live.maxPlannerMicros !== undefined && (remaining === undefined || remaining > live.maxPlannerMicros)) {
+      if ([live.maxPlannerMicros, live.maxTotalMicros].some(cap => cap !== undefined &&
+          (!amount(cap) || remaining === undefined || remaining > cap))) {
         return 'budget_exhausted';
       }
       const fits = (body: string) => quote(body, meter, remaining) !== false;

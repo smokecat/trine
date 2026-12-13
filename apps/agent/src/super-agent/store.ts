@@ -1,4 +1,4 @@
-import { amount } from './metering.ts';
+import { amount, CallCharge, type CallBudget } from './metering.ts';
 import { Slots, scheduleAlarm, type Schedule } from './runtime.ts';
 import { ContextJournal, initialContextSchema, recallSchema, segmentSchema, summaryMigration } from './context.ts';
 import { decide, type Policy, type Reply, type Reservation } from './controller.ts';
@@ -31,9 +31,11 @@ export interface IsolatedExecutor {
     descendantsDisabled: boolean;
   };
   inspect(): Environment | undefined;
-  run(request: { attemptId: string; goal: string; signal: AbortSignal; step?: Step; artifacts?: Artifacts }): Promise<string>;
+  maxMicros?: number;
+  run(request: { budget?: CallBudget; attemptId: string; goal: string; signal: AbortSignal; step?: Step; artifacts?: Artifacts }): Promise<string>;
 }
 
+type CheckCharges = Record<'review' | 'tests', CallCharge>;
 type ResolveProject = (projectId: string) => Environment | undefined;
 
 interface Task {
@@ -86,7 +88,7 @@ export class SuperStore {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
-      [key, Object.freeze({ review: pair.review, tests: pair.tests })]));
+      [key, Object.freeze({ review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
     const dir = join(home, 'super-agent');
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const db = this.#db = new Database(join(dir, 'state.sqlite'), { create: true, strict: true });
@@ -99,7 +101,7 @@ export class SuperStore {
           db.exec(schema);
           db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
         }
-        if (version > 12 || version < 0) throw Error('Unsupported Super Agent database');
+        if (version > 13 || version < 0) throw Error('Unsupported Super Agent database');
         if (version < 2) db.exec(`
           CREATE TABLE messages (
             cursor INTEGER PRIMARY KEY REFERENCES events,
@@ -206,6 +208,14 @@ export class SuperStore {
           ALTER TABLE controller_calls ADD COLUMN reservedMicros INTEGER;
           ALTER TABLE controller_calls ADD COLUMN settledMicros INTEGER;
           PRAGMA user_version=12;
+        `);
+        if (version < 13) db.exec(`
+          ALTER TABLE controllers ADD COLUMN totalLimit INTEGER;
+          CREATE TABLE worker_calls (
+            taskId TEXT REFERENCES controllers(taskId), attemptId TEXT NOT NULL, role TEXT NOT NULL,
+            reservedMicros INTEGER, settledMicros INTEGER, PRIMARY KEY(taskId,attemptId,role)
+          );
+          PRAGMA user_version=13;
         `);
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -346,7 +356,7 @@ export class SuperStore {
     let dispatch = false;
     let stop = false;
     let affected: { id: string }[] = [];
-    let check: Checks | undefined;
+    let check: { pair: Checks; charges: CheckCharges } | undefined;
     const command = SuperCommandSchema.parse(input);
     const digest = createHash('sha256').update(JSON.stringify(command)).digest('hex');
     const { commandId, expiresAt, action } = command;
@@ -406,7 +416,11 @@ export class SuperStore {
               db.run('UPDATE tasks SET reason=NULL WHERE id=?', [id]);
             } else {
               if (this.#running.has(id)) return conflict;
-              const failure = this.#guard(task, { reserve: 2 });
+              const charges = {
+                review: new CallCharge('review', checks.maxMicros?.review),
+                tests: new CallCharge('tests', checks.maxMicros?.tests),
+              };
+              const failure = this.#guard(task, { group: Object.values(charges) });
               if (failure === 'concurrency_limit') {
                 db.run('DELETE FROM reports WHERE taskId=?', [id]);
                 db.run('UPDATE tasks SET reason=? WHERE id=?', [failure, id]);
@@ -417,7 +431,7 @@ export class SuperStore {
                 db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
                 break;
               }
-              check = checks;
+              check = { pair: checks, charges };
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
             }
@@ -501,10 +515,10 @@ export class SuperStore {
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
             if (models) {
               const policy = this.policies.get(env.fingerprint)!;
-              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent,plannerLimit) VALUES (?,?,?,?,?,?,?,?)',
+              db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent,plannerLimit,totalLimit) VALUES (?,?,?,?,?,?,?,?,?)',
                 [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls,
                   policy.timeoutMs === undefined ? null : this.now() + policy.timeoutMs, policy.maxConcurrent ?? null,
-                  policy.maxPlannerMicros ?? null]);
+                  policy.maxPlannerMicros ?? null, policy.maxTotalMicros ?? null]);
             }
             if (plan) db.run('INSERT INTO teams VALUES (?,?,?)', [id, plan.implementation, plan.samples]);
           } else {
@@ -531,7 +545,7 @@ export class SuperStore {
     for (const { id } of affected) this.#running.get(id)?.abort();
     if (result.ok && stop) this.#running.get(result.id)?.abort();
     if (result.ok && check && executors && resolve) {
-      void this.#verify(result.id, check, executors, resolve).catch(() => {
+      void this.#verify(result.id, check.pair, check.charges, executors, resolve).catch(() => {
         // As with execution, recover an interrupted check on next open.
       });
     }
@@ -552,6 +566,7 @@ export class SuperStore {
   models(fingerprint: string) {
     const policy = this.policies.get(fingerprint);
     if (!policy) return;
+    if (policy.maxTotalMicros !== undefined && !amount(policy.maxTotalMicros)) throw Error('Invalid task budget');
     if (policy.maxPlannerMicros !== undefined && !amount(policy.maxPlannerMicros)) throw Error('Invalid planner budget');
     if (policy.timeoutMs !== undefined && (!Number.isSafeInteger(policy.timeoutMs) || policy.timeoutMs < 0 ||
         this.now() + policy.timeoutMs > 8640000000000000)) throw Error('Invalid timeout');
@@ -574,17 +589,24 @@ export class SuperStore {
   }
 
   #binding(id: string) {
-    return this.#db.query<{ topic: string; plannerLimit: number | null; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number; deadline: number | null; maxConcurrent: number | null }, [string]>(
-      'SELECT topic,plannerLimit,pin,catalog,callLimit,extraCalls,deadline,maxConcurrent FROM controllers WHERE taskId=?').get(id);
+    return this.#db.query<{ topic: string; totalLimit: number | null; plannerLimit: number | null; pin: string | null; catalog: string | null; callLimit: number | null; extraCalls: number; deadline: number | null; maxConcurrent: number | null }, [string]>(
+      'SELECT topic,totalLimit,plannerLimit,pin,catalog,callLimit,extraCalls,deadline,maxConcurrent FROM controllers WHERE taskId=?').get(id);
   }
 
   // Unknown historical costs cannot be treated as free when a cap is introduced.
-  #remaining(id: string, initial: number | null, live?: number) {
+  #remaining(id: string, initial: number | null, live?: number, extraCalls?: number) {
     if (initial === null && live === undefined) return;
     if (live !== undefined && !amount(live)) return -1;
     let left = Math.min(initial ?? Infinity, live ?? Infinity);
     const charges = this.#db.query<{ cost: number | null }, [string]>(
       'SELECT COALESCE(settledMicros,reservedMicros) AS cost FROM controller_calls WHERE taskId=?').all(id);
+    if (extraCalls !== undefined) {
+      const workers = this.#db.query<{ cost: number | null }, [string]>(
+        'SELECT COALESCE(settledMicros,reservedMicros) AS cost FROM worker_calls WHERE taskId=?').all(id);
+      // Pre-v13 calls have only a counter, with no trustworthy historical price.
+      if (workers.length !== extraCalls) return -1;
+      for (const worker of workers) charges.push(worker);
+    }
     for (const { cost } of charges) {
       if (cost === null || !amount(cost) || cost > left) return -1;
       left -= cost;
@@ -597,10 +619,9 @@ export class SuperStore {
       'SELECT count(*) AS n FROM controller_calls WHERE taskId=?').get(id)!.n;
   }
 
-  // A controller reservation is charged by its call row. Workers and checks
-  // share a durable counter. Pre-v7 bindings have no trusted version or total.
-  #guard(task: Task, { reserve = 0, planning = false, slots = reserve }: {
-    reserve?: number; planning?: boolean; slots?: number;
+  // Reserve a complete group in the caller’s transaction, before any callback.
+  #guard(task: Task, { group = [], planning = false, slots = group.length || Number(planning) }: {
+    group?: CallCharge[]; planning?: boolean; slots?: number;
   } = {}): Task['reason'] {
     const binding = this.#binding(task.id);
     if (!binding) return null;
@@ -608,14 +629,36 @@ export class SuperStore {
     const policy = this.policies.get(task.fingerprint);
     if (!policy || binding.catalog !== catalog(policy) || binding.callLimit === null) return 'model_unavailable';
     if (this.#remaining(task.id, binding.plannerLimit, policy.maxPlannerMicros) === -1) return 'budget_exhausted';
+    let remaining = this.#remaining(task.id, binding.totalLimit, policy.maxTotalMicros, binding.extraCalls);
+    if (remaining === -1) return 'budget_exhausted';
+    for (const { maximum } of group) {
+      if (maximum !== undefined && !amount(maximum)) return 'budget_exhausted';
+      if (remaining !== undefined) {
+        if (maximum === undefined || maximum > remaining) return 'budget_exhausted';
+        remaining -= maximum;
+      }
+    }
     const limit = Math.min(binding.maxConcurrent ?? Number.MAX_SAFE_INTEGER, policy.maxConcurrent ?? Number.MAX_SAFE_INTEGER);
     if (slots && !this.#slots.available(task.id, task.fingerprint, slots, limit)) return 'concurrency_limit';
     const calls = this.#calls(task.id);
     if (![policy.maxCalls, policy.maxTotalCalls].every(n => Number.isSafeInteger(n) && n >= 0) ||
         calls + Number(planning) > policy.maxCalls ||
-        calls + binding.extraCalls + reserve > Math.min(binding.callLimit, policy.maxTotalCalls)) return 'budget_exhausted';
-    if (reserve && !planning) this.#db.run('UPDATE controllers SET extraCalls=extraCalls+? WHERE taskId=?', [reserve, task.id]);
+        calls + binding.extraCalls + group.length + Number(planning) > Math.min(binding.callLimit, policy.maxTotalCalls)) return 'budget_exhausted';
+    if (group.length) {
+      this.#db.run('UPDATE controllers SET extraCalls=extraCalls+? WHERE taskId=?', [group.length, task.id]);
+      for (const call of group) this.#db.run('INSERT INTO worker_calls VALUES (?,?,?,?,NULL)',
+        [task.id, task.attemptId, call.role, call.maximum ?? null]);
+    }
     return null;
+  }
+
+  #settle(task: Task, call: CallCharge, current?: number) {
+    const cost = call.result(current);
+    if (cost === false) return false;
+    if (cost === undefined) return true;
+    return this.#db.run(`UPDATE worker_calls SET settledMicros=?
+      WHERE taskId=? AND attemptId=? AND role=? AND settledMicros IS NULL AND reservedMicros>=?`,
+      [cost, task.id, task.attemptId, call.role, cost]).changes === 1;
   }
 
   #usage(id: string, initialLimitMicros: number | null) {
@@ -730,18 +773,32 @@ export class SuperStore {
       }) };
   }
 
-  async #verify(id: string, checks: Checks, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
+  async #verify(id: string, checks: Checks, charges: CheckCharges, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject) {
     const task = this.task(id)!;
     const { validate } = bindWorkers(task, executors, resolve);
     const controller = new AbortController();
     this.#running.set(id, controller);
-    if (this.#binding(id)) this.#slots.hold(id, task.fingerprint, 2);
+    const binding = this.#binding(id);
+    if (binding) this.#slots.hold(id, task.fingerprint, 2);
+    let blocked: Task['reason'] = null;
     try {
       const { review, tests } = await verify(checks, {
         goal: task.goal, output: task.output!, attemptId: task.attemptId!, signal: controller.signal,
+      }, { review: binding ? charges.review.budget : undefined, tests: binding ? charges.tests.budget : undefined }, role => {
+        if (!binding) return true;
+        return this.#db.transaction(() => {
+          const current = this.task(id);
+          if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return false;
+          const failure = validate() ?? this.#guard(task);
+          if (failure || !this.#settle(task, charges[role], checks.maxMicros?.[role])) {
+            blocked = failure ?? 'budget_exhausted';
+            return false;
+          }
+          return true;
+        }).immediate();
       });
       if (controller.signal.aborted) return;
-      const failure = validate() ?? this.#guard(task);
+      const failure = validate() ?? this.#guard(task) ?? blocked;
       this.#db.transaction(() => {
         const current = this.task(id);
         if (current?.status !== 'checking' || current.attemptId !== task.attemptId || !this.settings().enabled) return;
@@ -775,10 +832,21 @@ export class SuperStore {
     let pendingSegment: string | undefined;
     let blockedWorker: Task['reason'] = null;
     const binding = this.#binding(id);
-    const guardWorker = (reserve: number, slots = reserve) => {
-      blockedWorker ??= this.#guard(task, { reserve, slots });
+    const active = { ...task, attemptId: claim.attemptId };
+    const guardWorker = (group: CallCharge[], slots = group.length) => {
+      const current = this.task(id);
+      if (current?.status !== 'running' || current.attemptId !== claim.attemptId || controller.signal.aborted)
+        throw Error('Stale attempt');
+      blockedWorker ??= validate() ?? this.#guard(active, { group, slots });
       if (blockedWorker) throw Error('Dispatch blocked');
       if (binding && slots) this.#slots.hold(id, task.fingerprint, slots);
+    };
+    const settle = (call: CallCharge, worker: IsolatedExecutor) => {
+      guardWorker([]);
+      if (binding && !this.#settle(active, call, worker.maxMicros)) {
+        blockedWorker = 'budget_exhausted';
+        throw Error('Invalid worker settlement');
+      }
     };
     try {
       try {
@@ -806,14 +874,18 @@ export class SuperStore {
             policy()?.summarize === summarize && this.context.version(scope) === version &&
             (!retrieval || policy()?.retrieval === true) &&
             (!memory || policy()?.memory === true) && policy()?.recall === recall;
-          const remainingMicros = () => this.#remaining(id, binding.plannerLimit, policy()?.maxPlannerMicros);
+          const remainingMicros = () => {
+            const planner = this.#remaining(id, binding.plannerLimit, policy()?.maxPlannerMicros);
+            const total = this.#remaining(id, binding.totalLimit, policy()?.maxTotalMicros, binding.extraCalls);
+            return total === undefined ? planner : Math.min(total, planner ?? Infinity);
+          };
           const decision = await decide({
             remainingMicros,
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
             reserve: (row, max, consumed, charge) => this.#db.transaction(() => {
-              if (this.#guard(task, { reserve: 1, planning: true }) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
+              if (this.#guard(task, { planning: true }) || this.#calls(id) >= max || this.task(id)?.attemptId !== claim.attemptId || !valid()) return false;
               const left = remainingMicros();
               if (left !== undefined && (!charge || charge.reservedMicros > left)) return false;
               for (const entry of consumed) {
@@ -858,29 +930,41 @@ export class SuperStore {
         }
         if (team) {
           // Reserve both preparation calls before either worker can run.
-          guardWorker(2);
-          const record = (step: Step, success?: boolean) => this.#db.transaction(() => {
-            const current = this.task(id);
-            if (current?.status !== 'running' || current.attemptId !== claim.attemptId) throw Error('Stale attempt');
-            if (success === undefined) {
-              if (step === 'integration') guardWorker(1);
-              else guardWorker(0, 2);
-            } else if (success) guardWorker(0);
-            if (success !== false && validate()) throw Error('Team unavailable');
-            const workerId = randomUUID();
-            if (success === undefined) {
-              this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]);
-            } else {
-              this.#db.run('UPDATE steps SET status=? WHERE attemptId=? AND step=?',
-                [success ? 'succeeded' : 'failed', claim.attemptId, step]);
+          const charges = {
+            implementation: new CallCharge('implementation', team.implementation.maxMicros),
+            samples: new CallCharge('samples', team.samples.maxMicros),
+            integration: new CallCharge('integration', team.integration.maxMicros),
+          };
+          this.#db.transaction(() => guardWorker([charges.implementation, charges.samples])).immediate();
+          const begin = (step: Step) => this.#db.transaction(() => {
+            const call = charges[step];
+            if (binding && call.maximum !== team[step].maxMicros) {
+              blockedWorker = 'budget_exhausted';
+              throw Error('Worker ceiling changed');
             }
+            if (step === 'integration') guardWorker([call]);
+            else guardWorker([], 2);
+            const workerId = randomUUID();
+            this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]);
             this.#record('task.step', id);
-            return workerId;
+            return { attemptId: workerId, ...(binding && call.budget ? { budget: call.budget } : {}) };
           }).immediate();
-          output = await develop(team, claim.goal, controller.signal, record, record);
+          const finish = (step: Step, success: boolean) => this.#db.transaction(() => {
+            if (success) settle(charges[step], team[step]);
+            const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND status='running'",
+              [success ? 'succeeded' : 'failed', claim.attemptId, step]);
+            if (changed.changes) this.#record('task.step', id);
+          }).immediate();
+          output = await develop(team, claim.goal, controller.signal, begin, finish);
         } else {
-          guardWorker(1);
-          output = await executor.run({ ...claim, signal: controller.signal });
+          const call = new CallCharge('execution', executor.maxMicros);
+          this.#db.transaction(() => guardWorker([call])).immediate();
+          const result = await executor.run({ ...claim, signal: controller.signal,
+            ...(binding && call.budget ? { budget: call.budget } : {}) });
+          if (!controller.signal.aborted && validOutput(result)) {
+            this.#db.transaction(() => settle(call, executor)).immediate();
+            output = result;
+          }
         }
       } catch {
         // 原生错误可能包含敏感信息，只保留失败类别。
