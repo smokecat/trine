@@ -211,7 +211,12 @@ setup can also supply two private export directories per attempt. Both checks
 receive the same immutable file contents, relative names, modes, commit IDs
 and check versions. Those contents remain local. The digest covers both
 trees, and the agent reads them again before accepting a verdict or showing
-a delivery. Unavailable or invalid exports block verification. Commit IDs
+a delivery. The agent also binds the canonical roots and filesystem identities
+of directories and files. A replacement with identical contents requires fresh
+verification. Absolute paths and identity metadata stay out of check inputs.
+Older experimental file exports without this binding require an explicit retry.
+These observations cannot guarantee an atomic snapshot of a changing tree.
+Unavailable or invalid exports block verification. Commit IDs
 are supplied by the machine. This does not establish that the exports match
 Git objects or protect against a writer replacing the entire database. Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes

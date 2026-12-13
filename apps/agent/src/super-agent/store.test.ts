@@ -5,7 +5,7 @@ import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
@@ -2047,6 +2047,106 @@ for (const sql of [
   });
 }
 
+const linuxExportTest = test.skipIf(process.platform !== 'linux');
+
+for (const change of ['missing', 'same-bytes', 'hardlink', 'symlink', 'root', 'empty-directory', 'method', 'base']) {
+  linuxExportTest('export approval retires observed drift under the same HEAD: ' + change, async () => {
+    linkedRepository();
+    const { source, file } = exportFixture();
+    let calls = 0;
+    const w = workflow(async () => { calls++; return true; }, async () => { calls++; return true; }, () => source);
+    await w.start();
+    const ticket = w.request();
+    switch (change) {
+      case 'missing': unlinkSync(file); break;
+      case 'same-bytes':
+        renameSync(file, join(home, 'saved'));
+        writeFileSync(file, 'new');
+        break;
+      case 'hardlink': linkSync(file, join(home, 'copy')); break;
+      case 'symlink':
+        renameSync(file, join(home, 'saved'));
+        symlinkSync(join(home, 'saved'), file);
+        break;
+      case 'root':
+        renameSync(source.candidate, source.candidate + '-moved');
+        source.candidate += '-moved';
+        break;
+      case 'empty-directory': mkdirSync(join(source.candidate, 'empty')); break;
+      case 'method': source.reviewVersion = 'review-2'; break;
+      case 'base': writeFileSync(join(source.base, 'removed'), 'other'); break;
+    }
+    expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+    expect(calls).toBe(0);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+    expect(w.view().approval).toBeUndefined();
+    source.reviewVersion = 'review-1';
+    expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+  });
+}
+
+linuxExportTest('export approval excludes private identities and detects same-byte replacement after delivery', async () => {
+  const { source, file } = exportFixture();
+  const seen: string[] = [];
+  const w = workflow(async c => {
+    seen.push(...Object.keys(c.delivery!));
+    return true;
+  }, undefined, () => source);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view().status).toBe('delivered');
+  expect(seen.sort()).toEqual(['after', 'baseCommit', 'before', 'candidateCommit', 'reviewVersion', 'testsVersion']);
+  renameSync(file, join(home, 'saved'));
+  writeFileSync(file, 'new');
+  expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+linuxExportTest('export approval cannot downgrade to text after a restart without the probe', async () => {
+  const { source } = exportFixture();
+  const w = workflow(undefined, undefined, () => source);
+  await w.start();
+  w.request();
+  store.close();
+  store = new SuperStore(home, () => now, new Map([[env.fingerprint, {
+    review: async () => true, tests: async () => true,
+  }]]));
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+  expect(w.view().approval).toBeUndefined();
+});
+
+linuxExportTest('export approval binds an integrated team result to its parent attempt', async () => {
+  linkedRepository();
+  const { source, file } = exportFixture();
+  const observed = new Set<string>();
+  const gate = Promise.withResolvers<boolean>();
+  store.close();
+  store = new SuperStore(home, () => now, new Map<string, Checks>([[env.fingerprint, {
+    delivery: id => { observed.add(id); return source; },
+    review: async c => c.output === 'integrated' && c.delivery?.after[0]?.base64 === 'bmV3',
+    tests: async () => gate.promise,
+  }]]));
+  const w = development();
+  const pending = w.start();
+  w.implementation.resolve('implementation');
+  w.samples.resolve('samples');
+  await pending;
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const send = (action: SuperCommand['action']) => store.apply(device, command(action), () => w.project, w.registry);
+  expect(send({ type: 'task.request', ...target() }).ok).toBe(true);
+  const view = w.view();
+  if (view?.type !== 'task' || !view.approval) throw Error('Missing approval');
+  expect(send({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true }).ok).toBe(true);
+  renameSync(file, join(home, 'saved'));
+  writeFileSync(file, 'new');
+  gate.resolve(true);
+  await Bun.sleep(0);
+  expect([...observed]).toEqual([store.task(w.id)!.attemptId!]);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
 function exportFixture() {
   const base = join(home, 'before');
   const candidate = join(home, 'after');
@@ -2061,7 +2161,7 @@ function exportFixture() {
   return { file, source };
 }
 
-test('both checks see the same immutable export and private evidence survives reopen', async () => {
+linuxExportTest('both checks see the same immutable export and private evidence survives reopen', async () => {
   const { source, file } = exportFixture();
   const seen: unknown[] = [];
   const record: Checks['review'] = async c => {
@@ -2086,7 +2186,7 @@ test('both checks see the same immutable export and private evidence survives re
 });
 
 for (const drift of ['content', 'delete', 'add', 'symlink', 'parent', 'mode', 'method', 'commit', 'base']) {
-  test('export drift blocks delivery during verification: ' + drift, async () => {
+  linuxExportTest('export drift blocks delivery during verification: ' + drift, async () => {
     const { file, source } = exportFixture();
     const gate = Promise.withResolvers<boolean>();
     const w = workflow(async () => gate.promise, undefined, () => source);

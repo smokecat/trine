@@ -39,11 +39,13 @@ function capture(root: string) {
   requireValid(process.platform === 'linux' && resolve(root) === root && root !== '/' &&
     realpathSync.native(root) === root);
   const files: FileImage[] = [];
-  let entries = 0;
+  // Keep local filesystem identities out of both callbacks. Include directories
+  // so replacing an empty subtree cannot preserve an outstanding approval.
+  const identities: string[] = [];
   let remaining = 1024 * 1024;
   const flags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
   function visit(path: string, name: string, depth: number) {
-    requireValid(depth <= 12 && ++entries <= 256);
+    requireValid(depth <= 12 && identities.length < 256);
     const prior = lstatSync(path, { bigint: true });
     const directory = prior.isDirectory();
     requireValid(depth === 0 ? directory : directory || (prior.isFile() && prior.nlink === 1n));
@@ -51,6 +53,9 @@ function capture(root: string) {
     try {
       const stat = fstatSync(fd, { bigint: true });
       requireValid(stat.dev === prior.dev && stat.ino === prior.ino && stat.ctimeNs === prior.ctimeNs);
+      requireValid(stat.ino !== 0n && (directory ? stat.isDirectory() : stat.isFile() && stat.nlink === 1n));
+      identities.push(JSON.stringify([name, stat.dev.toString(), stat.ino.toString(),
+        stat.birthtimeNs.toString(), stat.ctimeNs.toString(), stat.mtimeNs.toString()]));
       if (directory) {
         const pinned = '/proc/self/fd/' + fd;
         const dir = opendirSync(pinned);
@@ -63,7 +68,7 @@ function capture(root: string) {
         } finally { dir.closeSync(); }
       } else {
         const size = Number(stat.size);
-        requireValid(stat.isFile() && stat.nlink === 1n && size <= remaining);
+        requireValid(size <= remaining);
         remaining -= size;
         const bytes = Buffer.alloc(size + 1);
         let used = 0;
@@ -78,20 +83,26 @@ function capture(root: string) {
           sha256: createHash('sha256').update(data).digest('hex'), base64: data.toString('base64') }));
       }
       const end = fstatSync(fd, { bigint: true });
-      requireValid(end.ctimeNs === stat.ctimeNs && end.mtimeNs === stat.mtimeNs);
+      const current = lstatSync(path, { bigint: true });
+      requireValid(end.ctimeNs === stat.ctimeNs && end.mtimeNs === stat.mtimeNs &&
+        current.dev === stat.dev && current.ino === stat.ino && current.ctimeNs === stat.ctimeNs);
     } finally { closeSync(fd); }
   }
   visit(root, '', 0);
-  return Object.freeze(files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const identity = createHash('sha256').update(JSON.stringify([root, identities.sort()])).digest('hex');
+  return { identity, files: Object.freeze(files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) };
 }
 
-export function snapshot(source: DeliverySource): Delivery {
+export function snapshot(source: DeliverySource) {
   const { base, candidate, baseCommit, candidateCommit, reviewVersion, testsVersion } = source;
   requireValid([baseCommit, candidateCommit].every(s => typeof s === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(s)) &&
     [reviewVersion, testsVersion].every(s => typeof s === 'string' && !!s.trim() && s.length <= 128));
   requireValid(base !== candidate && !base.startsWith(candidate + '/') && !candidate.startsWith(base + '/'));
   const before = capture(base);
   const after = capture(candidate);
-  requireValid(before.length + after.length > 0);
-  return Object.freeze({ baseCommit, candidateCommit, reviewVersion, testsVersion, before, after });
+  requireValid(before.files.length + after.files.length > 0);
+  const delivery: Delivery = Object.freeze({
+    baseCommit, candidateCommit, reviewVersion, testsVersion, before: before.files, after: after.files,
+  });
+  return { delivery, identities: [before.identity, after.identity] };
 }
