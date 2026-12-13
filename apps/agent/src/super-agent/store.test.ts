@@ -2779,6 +2779,11 @@ for (const mode of ['pass', 'fail', 'mismatch', 'missing', 'forged']) {
     } satisfies NonNullable<ReturnType<SuperStore['deliveryReport']>>;
     const rows = db.query('SELECT * FROM verdicts ORDER BY role').all();
     const before = store.watermark();
+    const paired = store.read({ type: 'task', id: w.id, limit: 1, fileReport: expected.taskRevision });
+    expect(paired).toMatchObject({ fileReport: { scope: expected.scope,
+      review: { verdict: 'passed', items: ['passed'] },
+      tests: { verdict: missing ? 'unverified' : mode === 'pass' ? 'passed' : reason,
+        items: expected.tests.items.map(item => item.status) } } });
     expect(store.deliveryReport(w.id)).toEqual(expected);
     expect(store.watermark()).toEqual(before);
     w.reopen();
@@ -2812,6 +2817,7 @@ for (const damage of ['missing', 'signature', 'substitution', 'negative', 'legac
       tests: { status: 'unverified', reason: 'evidence_unavailable' } });
     if (damage !== 'negative') {
       expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+      expect(store.read({ type: 'task', id: w.id, limit: 1, fileReport: store.task(w.id)!.taskRevision })).toBeUndefined();
       w.reopen();
       expect(w.view().status).toBe('waiting');
       expect(store.deliveryReport(w.id)).toBeUndefined();
@@ -2838,4 +2844,54 @@ test('unsigned task results never substitute for signed delivery reports', async
   await Bun.sleep(0);
   expect(w.view().status).toBe('delivered');
   expect(store.deliveryReport(w.id)).toBeUndefined();
+});
+
+linuxExportTest('paired file checks require a matching revision and expose only ordered outcomes', async () => {
+  using db = new Database(':memory:');
+  const { source, archive, run } = await signedFixture(db);
+  const w = workflow(run('review', 'fail'), run('tests', 'missing'), () => source, archive);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  const legacy = { type: 'task', id: w.id, limit: 100 } as const;
+  const query = { ...legacy, fileReport: w.view().taskRevision };
+  const oldQuery = SuperQuerySchema.options[1].omit({ fileReport: true });
+  const oldView = SuperViewSchema.options[1].omit({ fileReport: true });
+  expect(oldQuery.safeParse(query).success).toBe(false);
+  expect(oldView.safeParse(store.read(legacy)).success).toBe(true);
+  expect(SuperQuerySchema.safeParse({ ...query, fileReport: true }).success).toBe(false);
+  expect(store.read({ ...query, fileReport: query.fileReport - 1 })).not.toHaveProperty('fileReport');
+  const { SuperApi } = await import('./api.ts');
+  const api = new SuperApi(store, () => 1);
+  expect(api.capability()?.fileReport).toBe(true);
+  function connect(deviceId: string, pairedAt = now) {
+    const sender = { deviceId, boxPubKey: deviceId, signPubKey: deviceId, pairedAt };
+    const base = { dir: 'c2a', ts: now, seq: 1, reqId: randomUUID() } as const;
+    const open = api.handle({ ...base, type: 'super.open.request', version: 1 }, sender);
+    if (open?.type !== 'super.open.response') throw Error('open');
+    return () => api.handle({ ...base, token: open.token, epoch: open.epoch,
+      type: 'super.read.request', query: SuperQuerySchema.parse(query) }, sender);
+  }
+  const first = connect(device);
+  const second = connect(randomUUID());
+  const reply = first();
+  if (reply?.type !== 'super.read.response') throw Error('read');
+  expect(second()).toMatchObject({ view: reply.view });
+  const view = SuperViewSchema.parse(reply.view);
+  if (view.type !== 'task') throw Error('task');
+  expect(oldView.safeParse(view).success).toBe(false);
+  expect(view.fileReport).toEqual({ scope: 'file-check-v1',
+    review: { verdict: 'checker_rejected', items: ['passed'] },
+    tests: { verdict: 'unverified', items: ['unverified', 'unverified'] } });
+  const role = { verdict: 'unverified', items: Array(128).fill('unverified') };
+  const full = { ...view, conversationIds: Array(100).fill(w.id), fileReport: { scope: 'file-check-v1', review: role, tests: role } };
+  expect(JSON.stringify(SuperViewSchema.parse(full)).length).toBeLessThan(10000);
+  for (const review of [{ ...role, id: 'private' }, { ...role, verdict: 'passed' },
+      { ...role, items: [...role.items, 'unverified'] }]) {
+    expect(SuperViewSchema.safeParse({ ...full, fileReport: { ...full.fileReport, review } }).success).toBe(false);
+  }
+  connect(device, now + 1);
+  expect(first()?.type).toBe('super.error');
+  expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'Next' })).ok).toBe(true);
+  expect(second()).not.toHaveProperty('view.fileReport');
 });

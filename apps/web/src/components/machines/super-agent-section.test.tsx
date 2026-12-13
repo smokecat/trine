@@ -18,11 +18,13 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   let submitted: unknown;
   let enabled = true;
   let opens = 0;
+  let taskRevision = 4;
+  let fileReport = true;
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
         case 'super.open.request':
@@ -39,17 +41,24 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           ] };
         case 'super.read.request': {
           if (machine === 'first') await delayed;
-          const { query } = body as { type: string; query: { type: string } };
+          const { query } = body as { type: string; query: { type: string; fileReport?: number } };
           if (machine === 'second') expect(query).not.toHaveProperty('plannerUsage');
           if (query.type === 'task' && machine.startsWith('meter')) expect(query).toHaveProperty('plannerUsage', true);
           if (query.type === 'task' && machine === 'total') {
             expect(query).toHaveProperty('totalUsage', true);
             expect(query).not.toHaveProperty('plannerUsage');
           } else expect(query).not.toHaveProperty('totalUsage');
+          const files = machine === 'files';
+          if (!files || !fileReport || query.type !== 'task') expect(query).not.toHaveProperty('fileReport');
           const pending = machine === 'meter-pending';
           if (query.type === 'task') return { type: 'super.read.response', epoch, view: {
             type: 'task', id: taskId, goal: 'Example', projectId, environmentRevision: 7,
             status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false, independent: false },
+            taskRevision,
+            ...(files && { reason: 'verification_failed', evidence: { candidate: true, independent: false, review: false, tests: false } }),
+            ...(query.fileReport === taskRevision && { fileReport: { scope: 'file-check-v1',
+              review: { verdict: 'checker_rejected', items: ['passed'] },
+              tests: { verdict: 'unverified', items: ['unverified'] } } }),
             conversationIds: [id],
             controller: { calls: 1, last: { tier: 'deep', model: 'alpha', reason: 'initial', used: 23, budget: 1000 },
               totalCalls: 3,
@@ -128,7 +137,32 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.textContent).toContain('创建时上限 30 微美元');
     await render('second');
     expect(host.textContent).not.toContain('模拟任务总费用');
+    expect(host.textContent).not.toContain('查看文件检查报告');
+    await render('files');
+    const show = () => act(async () => button('查看文件检查报告').click());
+    expect(host.textContent).not.toContain('签名者否决');
+    await show();
+    expect(host.textContent).toContain('审查组 · 签名者否决');
+    expect(host.textContent).toContain('测试组 · 证据未验证');
+    expect(host.textContent).toContain('#1 未验证');
+    expect(host.textContent).not.toContain('测试未通过');
+    taskRevision++;
+    await act(async () => button('刷新').click());
+    expect(host.textContent).not.toContain('签名者否决');
+    await show();
+    fileReport = false;
+    await act(async () => button('刷新').click());
+    expect(host.textContent).not.toContain('签名者否决');
+    fileReport = true;
+    await render('files');
+    await show();
+    await render('files', false);
+    expect(host.textContent).not.toContain('签名者否决');
+    await render('files');
+    await show();
     enabled = false;
+    await render('files');
+    expect(host.textContent).not.toContain('签名者否决');
     await render('second');
     expect(host.textContent).not.toContain('second message');
     expect(host.textContent).toContain('启用 Super Agent');

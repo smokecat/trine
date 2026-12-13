@@ -301,12 +301,20 @@ control the keys or that an external test suite ran. The archive contains
 item IDs and results. Keep IDs free of secrets and paths. No checker private
 keys are provisioned by default.
 
-The machine-only delivery report rechecks both positive and negative signed
+The local delivery report rechecks both positive and negative signed
 verdicts for the current attempt. Missing or inconsistent evidence leaves
 the affected role unverified. A verified rejection can coexist with passing
 file items. The report cannot authorize delivery or restore an approval.
 Its scope is limited to file checks. It makes no claim about project tests,
-merges or releases. No report is sent to paired devices.
+merges or releases.
+
+In test mode, a paired browser can request file checks for one task revision
+over the encrypted task channel. It receives each role's verdict and ordered
+item outcomes. Attempt and item IDs, file paths, programs, signatures and keys
+stay on the machine. The agent verifies the evidence. The browser cannot
+independently verify signatures. Opening a report and refreshing it can cause
+local file reads and signature checks without running models or project code.
+The paid text pilot does not offer these reports.
 
 Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes

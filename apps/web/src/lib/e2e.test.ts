@@ -1630,12 +1630,24 @@ describe('Super Agent · Web', () => {
       expect(JSON.stringify(delivered)).not.toContain('private candidate');
       if (files) {
         expect(head).toBeTruthy();
+        expect(delivered).not.toHaveProperty('fileReport');
+        const fromFirst = (await a.refresh(first, delivered)).tasks[0]!;
+        const fromSecond = (await b.refresh(second, delivered)).tasks[0]!;
+        expect(fromFirst.taskRevision).toBe(delivered.taskRevision);
+        expect(fromSecond.taskRevision).toBe(delivered.taskRevision);
+        const local = store.deliveryReport(taskId);
+        const passed: NonNullable<typeof fromFirst.fileReport>['review'] = { verdict: 'passed', items: ['passed'] };
+        expect(fromFirst.fileReport).toEqual(local ? {
+          scope: 'file-check-v1', review: passed, tests: passed,
+        } : null);
+        expect(fromSecond.fileReport).toEqual(fromFirst.fileReport);
         expect(JSON.stringify(delivered)).not.toContain('private-result');
         expect(JSON.stringify(delivered)).not.toContain(Buffer.from('private patch').toString('base64'));
       }
       const source = { conversationId: first, source: view.messages[0]!.cursor, sourceRevision: 1, expectedRevision: shared.revision };
       await b.command({ type: 'message.correct', ...source, text: 'replacement' });
       const corrected = await a.refresh(first);
+      expect(corrected.tasks[0]).not.toHaveProperty('fileReport');
       expect(corrected.messages[0]?.text).toBe('replacement');
       expect(corrected.tasks[0]).toMatchObject({ reason: 'reference_changed', evidence: { independent: false, candidate: false } });
       await expect(a.command({ type: 'message.withdraw', ...source })).rejects.toThrow('其他设备');

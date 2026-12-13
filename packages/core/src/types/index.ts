@@ -648,7 +648,10 @@ export type EngineSummary = z.infer<typeof EngineSummarySchema>;
 
 /** 机器信息（E2E 密文内） */
 export const MachineInfoSchema = z.object({
-  superAgent: z.object({ version: z.literal(1), paidText: z.literal(true).optional(), enabled: z.boolean(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }).optional(),
+  superAgent: z.object({
+    version: z.literal(1), enabled: z.boolean(), paidText: z.literal(true).optional(),
+    plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional(), fileReport: z.literal(true).optional(),
+  }).optional(),
   name: z.string(),
   platform: z.string(),
   osVersion: z.string(),

@@ -64,10 +64,19 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
+
+const fileRole = z.strictObject({
+  verdict: z.enum(['passed', 'item_failed', 'checker_rejected', 'unverified']),
+  items: z.array(z.enum(['passed', 'failed', 'unverified'])).min(1).max(128),
+}).refine(({ verdict, items }) => {
+  if (verdict === 'unverified') return items.every(item => item === 'unverified');
+  if (items.includes('unverified')) return false;
+  return items.includes('failed') === (verdict === 'item_failed');
+});
 
 const usageTotals = {
   synthetic: z.literal(true),
@@ -83,6 +92,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
+    fileReport: z.strictObject({ scope: z.literal('file-check-v1'), review: fileRole, tests: fileRole }).nullable().optional(),
     controller: z.strictObject({
       totalUsage: z.strictObject(usageTotals).optional(),
       usage: z.strictObject({

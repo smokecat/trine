@@ -1133,6 +1133,50 @@ test('Super Agent detail watermark never advances the change index', async () =>
   expect(cursors).toEqual([0, 1]);
 });
 
+test('file reports follow the first page only and cannot survive a changed revision or pairing', async () => {
+  const { SuperWorkspace } = await import('./super-agent.ts');
+  const epoch = crypto.randomUUID();
+  const topic = crypto.randomUUID();
+  const target = { id: crypto.randomUUID(), taskRevision: 7 };
+  const links = Array.from({ length: 101 }, () => crypto.randomUUID()).sort();
+  const requests: (number | undefined)[] = [];
+  let token = crypto.randomUUID();
+  let changed = false;
+  const client = {
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, fileReport: true } } }),
+    connection: { status: 'open' },
+    request: async (_machine: string, { type, query }: {
+      type: string; query: { type: string; afterId?: string; fileReport?: number };
+    }) => {
+      if (type === 'super.open.request') return { type: 'super.open.response', cursor: 1, epoch, token, revision: 1, enabled: true };
+      if (type === 'super.sync.request') return { type: 'super.sync.response', epoch, cursor: 1, changes: [
+        { cursor: 1, kind: 'conversation.create', objectId: topic },
+      ] };
+      const reply = { type: 'super.read.response', epoch };
+      if (query.type === 'conversation') return { ...reply, view: { type: 'conversation', id: topic, taskIds: [target.id] } };
+      requests.push(query.fileReport);
+      const passed = { verdict: 'passed', items: ['passed'] };
+      return { ...reply, view: { type: 'task', ...target,
+        ...(query.afterId && changed && { taskRevision: 8 }),
+        ...(query.fileReport && { fileReport: { scope: 'file-check-v1', review: passed, tests: passed } }),
+        conversationIds: query.afterId ? links.slice(100) : links.slice(0, 100) } };
+    },
+  } as unknown as TrineClient;
+  const workspace = new SuperWorkspace(client, 'synthetic');
+  await workspace.refresh();
+  const read = () => workspace.refresh(topic, target);
+  const task = (await read()).tasks[0]!;
+  expect(task.conversationIds).toEqual(links);
+  expect(task.fileReport?.review.verdict).toBe('passed');
+  expect(requests).toEqual([undefined, undefined, 7, undefined]);
+  changed = true;
+  await expect(read()).rejects.toThrow('任务已更新');
+  changed = false;
+  token = crypto.randomUUID();
+  expect((await read()).tasks[0]).not.toHaveProperty('fileReport');
+  expect(requests.slice(-2)).toEqual([undefined, undefined]);
+});
+
 describe('client · 半开恢复', () => {
   const done = { type: 'sync.done', machineId: 'mbp', upTo: 0 } as const;
 

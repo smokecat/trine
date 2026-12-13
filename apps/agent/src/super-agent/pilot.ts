@@ -189,6 +189,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
           (event.type === 'super.open.request' && !event.paidText) ||
+          (event.type === 'super.read.request' && event.query.type === 'task' && event.query.fileReport !== undefined) ||
           (event.type === 'super.command.request' &&
             ['task.retry', 'task.revise'].includes(event.command.action.type))
         )

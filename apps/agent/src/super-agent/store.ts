@@ -1,3 +1,4 @@
+import type { RoleReport } from './check-archive.ts';
 import { inventory, pinQuota, type ExportQuota } from './export-inventory.ts';
 import { exportSnapshot } from './git-export.ts';
 import { Continuity, type Witness } from './continuity.ts';
@@ -13,6 +14,12 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { openStorage } from './storage.ts';
 import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperQuery, type SuperView, type SuperResult as Result } from '@trine/core/protocol';
+
+function pairedRole(role: RoleReport) {
+  const verdict = role.reason === 'item_failed' || role.reason === 'checker_rejected'
+    ? role.reason : role.status === 'passed' ? 'passed' : 'unverified';
+  return { verdict, items: role.items.map(item => item.status) } as const;
+}
 
 export interface Environment {
   projectId: string;
@@ -837,22 +844,25 @@ export class SuperStore {
     return this.#db.transaction(() => {
       this.checkContinuity();
       const task = this.task(id);
-      if (!task?.attemptId || (task.status !== 'delivered' &&
-          !(task.status === 'waiting' && task.reason === 'verification_failed'))) return;
-      const archive = this.#checks.get(task.fingerprint)?.archive;
-      const report = this.#report(id);
-      if (!archive || !report || report.attemptId !== task.attemptId || report.ticket !== null ||
-          report.expiresAt !== null || report.review === null || report.tests === null) return;
-      const candidate = this.#candidate(task);
-      if (!candidate?.delivery || !candidate.binding || candidate.binding !== report.binding) return;
-      const context = { attempt: task.attemptId, candidate: candidate.digest, binding: candidate.binding };
-      const review = archive.report(context, 'review', candidate.delivery, report.review);
-      const tests = archive.report(context, 'tests', candidate.delivery, report.tests);
-      const status = task.status === 'delivered' && review.status === 'passed' && tests.status === 'passed'
-        ? 'passed' : review.status === 'failed' || tests.status === 'failed' ? 'failed' : 'unverified';
-      return { scope: 'file-check-v1', taskRevision: task.taskRevision, attemptId: task.attemptId,
-        status, review, tests } as const;
+      return task && this.#fileReport(task);
     }).immediate();
+  }
+
+  #fileReport(task: Task, report = this.#report(task.id)) {
+    if (!task?.attemptId || (task.status !== 'delivered' &&
+        !(task.status === 'waiting' && task.reason === 'verification_failed'))) return;
+    const archive = this.#checks.get(task.fingerprint)?.archive;
+    if (!archive || !report || report.attemptId !== task.attemptId || report.ticket !== null ||
+        report.expiresAt !== null || report.review === null || report.tests === null) return;
+    const candidate = this.#candidate(task);
+    if (!candidate?.delivery || !candidate.binding || candidate.binding !== report.binding) return;
+    const context = { attempt: task.attemptId, candidate: candidate.digest, binding: candidate.binding };
+    const review = archive.report(context, 'review', candidate.delivery, report.review);
+    const tests = archive.report(context, 'tests', candidate.delivery, report.tests);
+    const status = task.status === 'delivered' && review.status === 'passed' && tests.status === 'passed'
+      ? 'passed' : review.status === 'failed' || tests.status === 'failed' ? 'failed' : 'unverified';
+    return { scope: 'file-check-v1', taskRevision: task.taskRevision, attemptId: task.attemptId,
+      status, review, tests } as const;
   }
 
   #rejectEvidence(id: string) {
@@ -880,7 +890,10 @@ export class SuperStore {
       if (!task) return;
       const report = this.#report(id);
       // A live reader must not certify a damaged result until the next restart.
-      if (task.status === 'delivered' && !this.#deliveryIntact(task, report)) return;
+      const requested = query.fileReport === task.taskRevision;
+      const signed = requested && this.#checks.get(task.fingerprint)?.archive;
+      const files = signed ? this.#fileReport(task, report) : undefined;
+      if (task.status === 'delivered' && (signed ? files?.status !== 'passed' : !this.#deliveryIntact(task, report))) return;
       const previous = db.query<{ revision: number; review: number | null; tests: number | null }, [string]>(
         'SELECT revision, review, tests FROM task_history WHERE taskId=? AND review IS NOT NULL ORDER BY revision DESC LIMIT 1',
       ).get(id);
@@ -891,6 +904,9 @@ export class SuperStore {
       return {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
         taskRevision: task.taskRevision,
+        ...(requested && { fileReport: files ? {
+          scope: files.scope, review: pairedRole(files.review), tests: pairedRole(files.tests),
+        } : null }),
         ...this.#summary(id, query.plannerUsage, query.totalUsage),
         checksAvailable: this.#checks.has(task.fingerprint),
         ...(task.implementation ? { steps: db.query<{

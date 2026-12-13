@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { SuperProjectsSchema, type ClientToAgentEvent } from '@trine/core';
+import { SuperProjectsSchema, type MachineInfo, type ClientToAgentEvent } from '@trine/core';
 import type { EventBody } from '../bridge/types.ts';
 import type { Recipient } from '../net/recipients.ts';
 import type { Environment, IsolatedExecutor, SuperStore } from './store.ts';
@@ -37,9 +37,9 @@ export class SuperApi {
     }
   }
 
-  capability(): {version:1; enabled:boolean; plannerUsage?:true; totalUsage?:true; paidText?:true} | undefined {
+  capability(): MachineInfo['superAgent'] {
     try {
-      return { version: 1, plannerUsage: true, totalUsage: true, enabled: this.store.settings().enabled } as const;
+      return { version: 1, plannerUsage: true, totalUsage: true, fileReport: true, enabled: this.store.settings().enabled } as const;
     } catch {
       return undefined;
     }

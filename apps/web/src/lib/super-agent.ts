@@ -8,6 +8,8 @@ type Open = Extract<AgentToClientEvent, { type: 'super.open.response' }>;
 type Task = Extract<SuperView, { type: 'task' }>;
 type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 
+export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
+
 export interface SuperSnapshot {
   enabled: boolean;
   revision: number;
@@ -99,13 +101,23 @@ export class SuperWorkspace {
     const reply = await this.#send({ type: 'super.read.request', token, epoch, query });
     if (reply.type !== 'super.read.response' || reply.epoch !== epoch ||
         reply.view.type !== query.type || reply.view.id !== query.id) throw Error('详情与请求不符');
+    if (reply.view.type === 'task' && reply.view.fileReport !== undefined &&
+        (query.type !== 'task' || query.fileReport !== reply.view.taskRevision)) throw Error('文件报告与请求不符');
     return reply.view;
   }
 
-  async #relations(open: Open, type: 'task' | 'conversation', id: string) {
+  async #relations(open: Open, type: 'task' | 'conversation', id: string, revision?: number) {
     const ids: string[] = [];
+    let first: Task | undefined;
     for (;;) {
-      const view = await this.#read(open, { type, id, afterId: ids.at(-1), limit: 100 });
+      const view = await this.#read(open, {
+        type, id, afterId: ids.at(-1), limit: 100,
+        ...(revision !== undefined && !first && { fileReport: revision }),
+      });
+      if (view.type === 'task') {
+        first ??= view;
+        if (first.taskRevision !== view.taskRevision) throw Error('任务已更新，请刷新');
+      }
       if (view.type === 'messages') throw Error('关联数据无效');
       const page = view.type === 'task' ? view.conversationIds : view.taskIds;
       for (const next of page) {
@@ -113,19 +125,25 @@ export class SuperWorkspace {
         ids.push(next);
       }
       if (page.length < 100) {
-        if (view.type === 'task') this.#tasks.set(id, { ...view, conversationIds: ids });
+        if (first) this.#tasks.set(id, { ...first, conversationIds: ids });
         else this.#links.set(id, ids);
         return;
       }
     }
   }
 
-  async refresh(selected?: string): Promise<SuperSnapshot> {
-    const paidText = this.client.machine(this.machineId)?.info?.superAgent?.paidText;
+  async refresh(selected?: string, target?: FileTarget): Promise<SuperSnapshot> {
+    const caps = this.client.machine(this.machineId)?.info?.superAgent;
+    const paidText = caps?.paidText;
+    if (!caps?.fileReport || paidText) target = undefined;
     const open = await this.#send({ type: 'super.open.request', version: 1, ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
-    if (!enabled || this.#opened?.epoch !== epoch || this.#cursor > open.cursor) this.#clear();
+    if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
+        this.#opened.revision !== revision || this.#cursor > open.cursor) {
+      this.#clear();
+      target = undefined;
+    }
     this.#opened = open;
     const snapshot: SuperSnapshot = { enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
@@ -153,8 +171,12 @@ export class SuperWorkspace {
     snapshot.selected = id;
     if (!this.#links.has(id)) await this.#relations(open, 'conversation', id);
     for (const taskId of this.#links.get(id)!) {
-      if (!this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId);
-      snapshot.tasks.push(this.#tasks.get(taskId)!);
+      const revision = target?.id === taskId ? target.taskRevision : undefined;
+      if (revision !== undefined || !this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId, revision);
+      const task = this.#tasks.get(taskId)!;
+      snapshot.tasks.push(task);
+      // Archive and file changes need not advance the event cursor.
+      if (task.fileReport !== undefined) this.#tasks.delete(taskId);
     }
     const messages = this.#messages.get(id) ?? [];
     const latest = this.#latestMessage.get(id) ?? 0;

@@ -10,7 +10,26 @@ const stepState = { running: '进行中', succeeded: '已返回', failed: '失�
 
 type Action = SuperCommand['action'];
 
-export function TaskControls({ task, revision, busy, send }: {
+const verdicts = { passed: '通过', checker_rejected: '签名者否决', item_failed: '检查项失败', unverified: '证据未验证' };
+const outcomes = { passed: '通过', failed: '失败', unverified: '未验证' };
+
+function FileReport({ report }: { report: NonNullable<Task['fileReport']> }) {
+  return <div className="bg-surface-2 space-y-2 rounded-lg p-3">
+    <p>仅核对导出文件，不代表已运行项目测试。</p>
+    {(['review', 'tests'] as const).map(role => {
+      const { verdict, items } = report[role];
+      return <details key={role}>
+        <summary className="cursor-pointer">{role === 'review' ? '审查组' : '测试组'} · {verdicts[verdict]}（{items.length} 项）</summary>
+        <ol className="flex flex-wrap gap-2">
+          {items.map((item, index) => <li key={index}>#{index + 1} {outcomes[item]}</li>)}
+        </ol>
+      </details>;
+    })}
+  </div>;
+}
+
+export function TaskControls({ task, revision, busy, send, toggleReport }: {
+  toggleReport?: () => void;
   task: Task;
   revision: number;
   busy: boolean;
@@ -31,7 +50,12 @@ export function TaskControls({ task, revision, busy, send }: {
     {task.steps && task.steps.length > 0 && <ol className="text-text-2 flex flex-wrap gap-3">
       {task.steps.map(item => <li key={item.step}>{stepLabel[item.step]} · {stepState[item.status]}</li>)}
     </ol>}
-    {evidence.review !== undefined && <p>独立审查{evidence.review ? '通过' : '未通过'} · 测试{evidence.tests ? '通过' : '未通过'}</p>}
+    {toggleReport && (status === 'delivered' || task.reason === 'verification_failed') &&
+      <Button variant="outline" disabled={busy} onClick={toggleReport} aria-expanded={task.fileReport !== undefined}>
+        {task.fileReport === undefined ? '查看文件检查报告' : '收起文件检查报告'}
+      </Button>}
+    {toggleReport && task.fileReport === null && <p>当前版本没有可核验的文件检查报告。</p>}
+    {toggleReport && task.fileReport ? <FileReport report={task.fileReport} /> : evidence.review !== undefined && <p>独立审查{evidence.review ? '通过' : '未通过'} · 测试{evidence.tests ? '通过' : '未通过'}</p>}
     {task.previous && <p className="text-text-2">旧版 #{task.previous.revision} 证据已失效 · 审查{task.previous.review ? '通过' : '未通过'} · 测试{task.previous.tests ? '通过' : '未通过'}</p>}
     {status === 'verifying' && !task.checksAvailable && <p>本机未配置独立验收。</p>}
     {status === 'verifying' && task.checksAvailable && (approval && approval.expiresAt > Date.now() ?

@@ -3,7 +3,7 @@ import { TaskControls } from './TaskControls.tsx';
 import { useContext, useLayoutEffect, useEffect, useRef, useState } from 'react';
 import type { SuperCommand } from '@trine/core';
 import type { TrineClient } from '@/lib/client.ts';
-import { SuperWorkspace, type SuperSnapshot } from '@/lib/super-agent.ts';
+import { SuperWorkspace, type FileTarget, type SuperSnapshot } from '@/lib/super-agent.ts';
 import { Button } from '@/components/ui/button.tsx';
 import { Input } from '@/components/ui/input.tsx';
 import { ConfirmDialog } from './ConfirmDialog.tsx';
@@ -80,7 +80,7 @@ export function SuperAgentSection(props: Props) {
 }
 
 type Action = SuperCommand['action'];
-type Run = (selected?: string, action?: Action) => void;
+type Run = (selected?: string, action?: Action, report?: FileTarget | null) => void;
 
 export function Workspace({ client, machineId, online, enabled, standalone }: Props & { standalone?: boolean }) {
   const pages = useContext(ReadingContext);
@@ -124,7 +124,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
     const workspace = new SuperWorkspace(client, machineId);
     let disposed = false;
     let pending = false;
-    async function refresh(id = selected.current, action?: Action) {
+    let target: FileTarget | undefined;
+    async function refresh(id = selected.current, action?: Action, report?: FileTarget | null) {
       if (disposed || pending) return;
       pending = true;
       setBusy(true);
@@ -141,7 +142,9 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             setDrafts(old => ({ ...old, [action.conversationId]: '' }));
           }
         }
-        const next = await workspace.refresh(id);
+        if (report !== undefined) target = report ?? undefined;
+        const next = await workspace.refresh(id, target);
+        if (!next.tasks.some(task => task.fileReport !== undefined)) target = undefined;
         if (disposed) return;
         if (!next.enabled || (page.generation && page.generation !== workspace.generation)) reset();
         if (next.enabled) {
@@ -153,6 +156,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
         setError('');
       } catch (err) {
         if (!disposed) {
+          target = undefined;
           setState(undefined);
           setError(err instanceof Error ? err.message : '同步失败，请刷新');
         }
@@ -177,7 +181,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   }, [client, machineId, online, enabled, page, pages]);
 
   if (!online) return <p className="text-text-2 text-sm">离线，重新连接后自动同步。</p>;
-  const paid = client.machine(machineId)?.info?.superAgent?.paidText;
+  const caps = client.machine(machineId)?.info?.superAgent;
+  const paid = caps?.paidText;
   const id = state?.selected;
   const draft = id ? drafts[id] ?? '' : '';
   const target = state?.projects.find(p => p.projectId + '/' + p.revision === project);
@@ -251,6 +256,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 onClick={() => run.current(id, { type: 'task.cancel', taskId: task.id,
                   taskRevision: task.taskRevision, expectedRevision: state.revision })}>取消文本请求</Button>}
               {!paid && <TaskControls key={task.taskRevision} task={task} revision={state.revision} busy={busy}
+                toggleReport={caps?.fileReport ? () => run.current(id, undefined, task.fileReport === undefined
+                  ? { id: task.id, taskRevision: task.taskRevision } : null) : undefined}
                 send={action => run.current(id, action)} />}
               <select aria-label="关联到其他话题" className="bg-surface border-border rounded-lg border p-2" value=""
                 disabled={busy} onChange={e => run.current(id, { type: 'task.link', taskId: task.id, conversationId: e.target.value })}>
