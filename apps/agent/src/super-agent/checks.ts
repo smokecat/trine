@@ -1,7 +1,9 @@
+import type { Delivery, DeliverySource } from './delivery.ts';
 import type { CallBudget } from './metering.ts';
 // Only machine-injected synthetic, read-only checks. Neither the executor nor a
 // paired device may supply verdicts or choose the callbacks.
 export interface Candidate {
+  readonly delivery?: Delivery;
   goal: string;
   output: string;
   attemptId: string;
@@ -9,6 +11,7 @@ export interface Candidate {
 }
 
 export interface Checks {
+  delivery?: (attemptId: string) => DeliverySource;
   maxMicros?: Partial<Record<'review' | 'tests', number>>;
   review(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean>;
   tests(candidate: Readonly<Candidate>, budget?: CallBudget): Promise<boolean>;

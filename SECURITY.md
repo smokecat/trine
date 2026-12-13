@@ -210,9 +210,14 @@ and verdicts remain in the local database after revisions.
 The agent stores a SHA-256 digest of each synthetic candidate, its task,
 environment and reference versions. It binds both verdicts to that candidate,
 the approval ticket and the registered callback pair. Digests and bindings stay
-on the agent. These checks cover the returned text only. They cannot establish
-the contents of a working tree or protect against a writer replacing the entire
-database. Upgrading to schema 15 retires pending and delivered candidates
+on the agent. By default, checks cover only the returned text. On Linux, trusted test
+setup can also supply two private export directories per attempt. Both checks
+receive the same immutable file contents, relative names, modes, commit IDs
+and check versions. Those contents remain local. The digest covers both
+trees, and the agent reads them again before accepting a verdict or showing
+a delivery. Unavailable or invalid exports block verification. Commit IDs
+are supplied by the machine. This does not establish that the exports match
+Git objects or protect against a writer replacing the entire database. Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
 inconsistent while the agent is running, task reads return unavailable.
 Reopening the store moves the task to waiting. Prior verdicts remain historical. Retrying requires

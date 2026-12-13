@@ -5,7 +5,7 @@ import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { SuperQuerySchema, SuperViewSchema, SuperCommandSchema, type SuperCommand } from '@trine/core/protocol';
@@ -319,9 +319,9 @@ test('catalog drift between insertion and claim prevents launch', () => {
 });
 
 function workflow(review = async (_input: import('./checks.ts').Candidate) => true,
-                  tests = async (_input: import('./checks.ts').Candidate) => true) {
+                  tests = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery']) {
   store.close();
-  const checks = new Map([[env.fingerprint, { review, tests }]]);
+  const checks = new Map([[env.fingerprint, { review, tests, delivery }]]);
   const worker = fake(async () => 'candidate');
   const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); admit(worker); };
   store = new SuperStore(home, () => now, checks);
@@ -2046,3 +2046,74 @@ for (const sql of [
     expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
   });
 }
+
+function exportFixture() {
+  const base = join(home, 'before');
+  const candidate = join(home, 'after');
+  mkdirSync(base);
+  mkdirSync(candidate);
+  mkdirSync(join(candidate, 'src'));
+  writeFileSync(join(base, 'removed'), 'old');
+  const file = join(candidate, 'src', 'item');
+  writeFileSync(file, 'new');
+  const source = { base, candidate, baseCommit: 'a'.repeat(40), candidateCommit: 'b'.repeat(40),
+    reviewVersion: 'review-1', testsVersion: 'test-1' };
+  return { file, source };
+}
+
+test('both checks see the same immutable export and private evidence survives reopen', async () => {
+  const { source, file } = exportFixture();
+  const seen: unknown[] = [];
+  const record: Checks['review'] = async c => {
+    seen.push(c.delivery);
+    return !!c.delivery && Object.isFrozen(c.delivery) && Object.isFrozen(c.delivery.after) &&
+      Object.isFrozen(c.delivery.after[0]) && c.delivery.before[0]?.path === 'removed' &&
+      c.delivery.after[0]?.path === 'src/item' && c.delivery.after[0].base64 === 'bmV3';
+  };
+  const w = workflow(record, async c => record(c), () => source);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(seen).toHaveLength(2);
+  expect(seen[0]).toBe(seen[1]);
+  w.reopen();
+  expect(w.view().status).toBe('delivered');
+  expect(JSON.stringify(w.view())).not.toContain('src/item');
+  writeFileSync(file, 'replacement');
+  expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+  w.reopen();
+  expect(w.view().reason).toBe('verification_failed');
+});
+
+for (const drift of ['content', 'delete', 'add', 'symlink', 'parent', 'mode', 'method', 'commit', 'base']) {
+  test('export drift blocks delivery during verification: ' + drift, async () => {
+    const { file, source } = exportFixture();
+    const gate = Promise.withResolvers<boolean>();
+    const w = workflow(async () => gate.promise, undefined, () => source);
+    await w.start();
+    expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+    switch (drift) {
+      case 'content': writeFileSync(file, 'bad'); break;
+      case 'delete': unlinkSync(file); break;
+      case 'add': writeFileSync(join(source.candidate, 'extra'), 'new'); break;
+      case 'symlink': unlinkSync(file); symlinkSync(join(source.base, 'removed'), file); break;
+      case 'parent': renameSync(source.candidate, source.candidate + '-saved');
+        symlinkSync(source.candidate + '-saved', source.candidate); break;
+      case 'mode': chmodSync(file, 0o700); break;
+      case 'method': source.testsVersion = 'test-2'; break;
+      case 'commit': source.candidateCommit = 'c'.repeat(40); break;
+      case 'base': writeFileSync(join(source.base, 'removed'), 'changed'); break;
+    }
+    gate.resolve(true);
+    await Bun.sleep(0);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed', evidence: { independent: false } });
+  });
+}
+
+test('an unavailable or oversized export never falls back to text', async () => {
+  const { source, file } = exportFixture();
+  writeFileSync(file, Buffer.alloc(1024 * 1024 + 1));
+  const w = workflow(undefined, undefined, () => source);
+  await w.start();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+});
