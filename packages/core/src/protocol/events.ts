@@ -33,6 +33,7 @@
  * 前三步由 `assertEnvelopeBinding()` 封装，三端复用；seq 单调性需要接收方
  * 自己持有的游标，由调用方在 assert 通过后自行推进。
  */
+import { SuperChangeSchema, SuperCommandSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
 import { SeqSchema } from './transport.ts';
 import {
@@ -101,6 +102,32 @@ const a2cBase = { ...commonBase, dir: z.literal('a2c') } as const;
 
 /** client → agent 帧的通用字段（同上，方向钉死为 `c2a`） */
 const c2aBase = { ...commonBase, dir: z.literal('c2a') } as const;
+
+// 只走机器级密文。显式拒绝会话字段，避免错误地进入普通会话的序列。
+const superBase = { reqId: z.string().min(1).max(128), sessionId: z.never().optional() };
+const superRequest = { ...c2aBase, ...superBase };
+const superResponse = { ...a2cBase, ...superBase };
+const superCursor = z.int().nonnegative();
+const superRequests = [
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), version: z.literal(1) }),
+  z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
+  z.strictObject({
+    ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
+    epoch: z.uuid(), after: superCursor, limit: z.int().min(1).max(100),
+  }),
+] as const;
+const superResponses = [
+  z.strictObject({
+    ...superResponse, type: z.literal('super.open.response'), version: z.literal(1),
+    token: z.uuid(), enabled: z.boolean(), revision: superCursor, epoch: z.uuid(), cursor: superCursor,
+  }),
+  z.strictObject({ ...superResponse, type: z.literal('super.command.response'), result: SuperResultSchema }),
+  z.strictObject({
+    ...superResponse, type: z.literal('super.sync.response'), epoch: z.uuid(), cursor: superCursor,
+    reset: z.boolean(), changes: z.array(SuperChangeSchema).max(100),
+  }),
+  z.strictObject({ ...superResponse, type: z.literal('super.error'), reason: z.enum(['unavailable', 'reopen', 'disabled']) }),
+] as const;
 
 const ReqIdSchema = z.string().min(1);
 
@@ -2016,6 +2043,7 @@ export const ErrorFatalSchema = z.object({
 
 /** agent → client 事件帧 */
 export const AgentToClientEventSchema = z.discriminatedUnion('type', [
+  ...superResponses,
   AssistantDeltaSchema,
   AssistantDoneSchema,
   ThinkingStartSchema,
@@ -2082,6 +2110,7 @@ export type AgentToClientEvent = z.infer<typeof AgentToClientEventSchema>;
 
 /** client → agent 事件帧 */
 export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
+  ...superRequests,
   InputSendSchema,
   InputRecallSchema,
   RunStopSchema,

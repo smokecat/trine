@@ -651,3 +651,9 @@ describe('reducer · 本地斜杠命令', () => {
     expect(withTurns.entries.at(-1)?.kind).toBe('run_done');
   });
 });
+
+test('Super Agent replies leave the ordinary timeline and sequence unchanged', () => {
+  const timeline = emptyTimeline();
+  const event = ev({ type: 'super.error', reason: 'reopen', reqId: 'synthetic' }, 100);
+  expect(applyEvent(timeline, event)).toBe(timeline);
+});

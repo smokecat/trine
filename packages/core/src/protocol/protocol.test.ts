@@ -1429,3 +1429,17 @@ describe('multi-engine 字段', () => {
     expect(parsed.capabilities).toEqual({ interactive: true });
   });
 });
+
+test('Super Agent requests bind to machine scope, direction and supported version', () => {
+  const open = { type: 'super.open.request', version: 1, ts, seq: 1, dir: 'c2a', reqId: 'open' };
+  expect(ClientToAgentEventSchema.safeParse(open).success).toBe(true);
+  for (const patch of [{ sessionId: 's' }, { dir: 'a2c' }, { version: 2 }, { reqId: 'x'.repeat(129) }]) {
+    expect(E2eEventSchema.safeParse({ ...open, ...patch }).success).toBe(false);
+  }
+  const sync = {
+    type: 'super.sync.request', ts, seq: 2, dir: 'c2a', reqId: 'sync', token: crypto.randomUUID(),
+    epoch: crypto.randomUUID(), after: 0, limit: 100,
+  };
+  expect(ClientToAgentEventSchema.safeParse(sync).success).toBe(true);
+  expect(ClientToAgentEventSchema.safeParse({ ...sync, limit: 101 }).success).toBe(false);
+});

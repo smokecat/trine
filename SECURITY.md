@@ -112,6 +112,16 @@ is not a substitute for those controls, backups or TLS.
   keep Claude Code file checkpoints (backups of edited files) in Claude's configuration
   directory.
 
+## Super Agent development boundary
+
+The internal task prototype has no production registration or enabled engines.
+It adds no network calls or model charges on upgrade. Its separate SQLite
+database contains plaintext goals and candidate outputs when used in tests.
+Keep it inside the private agent home. A separate history directory does not
+restrict filesystem access. Before enabling an executor, verify its identity,
+history isolation, tool restrictions and child process policy for that exact
+environment. Ordinary session permission defaults do not authorize task execution.
+
 ## First registration and additional machines
 
 New agents require a local administrator-issued invitation, including on an empty

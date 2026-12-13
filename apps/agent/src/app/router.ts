@@ -186,6 +186,9 @@ const MACHINE_CHAIN = '';
 
 /** 机器级事件类型：按类型而不是按 sessionId 有无判定，client 多带了 sessionId 也不当会话级处理 */
 const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
+  'super.open.request',
+  'super.command.request',
+  'super.sync.request',
   'session.list.request',
   'session.create',
   'machine.rename',
@@ -302,6 +305,7 @@ export interface RouterEngineEntry {
 }
 
 export interface RouterDeps {
+  superAgent?: import('../super-agent/api.ts').SuperApi;
   /** Codex 引擎；不给 = 没有 Codex */
   codexEngine?: RouterCodexEngine | undefined;
   /** 其他引擎（Gemini 等） */
@@ -1622,6 +1626,13 @@ export class Router {
   async #handleMachine(event: ClientToAgentEvent, sender: Recipient): Promise<void> {
     const { manager, cwdStore } = this.#deps;
     switch (event.type) {
+      case 'super.open.request':
+      case 'super.command.request':
+      case 'super.sync.request': {
+        const response = this.#deps.superAgent?.handle(event, sender);
+        if (response) this.#deps.emitter.emit(response, null, { to: sender.deviceId });
+        return;
+      }
       case 'session.create': {
         const codex = event.engine === undefined ? undefined : this.#engines.get(event.engine);
         if (event.engine !== undefined && event.engine !== CLAUDE_ENGINE_ID && codex === undefined) {

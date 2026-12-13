@@ -19,9 +19,12 @@ changes proposed by maintainers as well as community contributions.
 | Extensions and external tools | Workflows tied to a project, vendor or personal setup | An issue tracker panel, prompt templates for one team, desktop launchers |
 | Outside current scope | Products with a different trust model or primary purpose | Shared multi-tenant hosting, a remote shell or full IDE, model gateways and billing, general workflow orchestration |
 
-Session access is the focus. Each session keeps its engine. Switching engines
-mid-session, coordinating multiple engines and executing third-party JavaScript
-in the paired browser are outside scope. See [security](../SECURITY.md),
+Each ordinary session keeps its engine. Super Agent is a planned, opt-in
+exception for one owner coordinating separate tasks across engines on one
+machine. It must preserve ordinary session history and defaults. The current
+internal prototype has no user entry point. Switching engines mid-session,
+dispatching work across machines and executing third-party JavaScript in the
+paired browser remain outside scope. See [security](../SECURITY.md),
 [extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).
 
 ## Principles

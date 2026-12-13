@@ -16,7 +16,10 @@ import type {
   SlashCommand as SdkSlashCommand,
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ClientToAgentEvent, PermissionMode, SessionState } from '@trine/core';
-import { sodiumReady } from '@trine/core/crypto';
+import { SuperStore } from '../super-agent/store.ts';
+import { SuperApi } from '../super-agent/api.ts';
+import { generateKeyPair, openJson, sealJson, sodiumReady } from '@trine/core/crypto';
+import { AgentToClientEventSchema, assertEnvelopeBinding, ClientToAgentEventSchema } from '@trine/core/protocol';
 import { AttachmentStore, type PreparedInput } from '../bridge/attachments.ts';
 import { FileAccess } from '../files/access.ts';
 import { FileService } from '../files/service.ts';
@@ -217,6 +220,7 @@ afterEach(async () => {
 });
 
 async function makeHarness(options: {
+  superAgent?: RouterDeps["superAgent"];
   maxConcurrent?: number;
   listed?: Awaited<ReturnType<typeof listSessions>>;
   listThrows?: boolean;
@@ -303,6 +307,7 @@ async function makeHarness(options: {
   const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
   const renames: string[] = [];
   router = new Router({
+    ...(options.superAgent ? { superAgent: options.superAgent } : {}),
     ...(options.codexEngine === undefined ? {} : { codexEngine: options.codexEngine }),
     manager,
     emitter,
@@ -3165,5 +3170,97 @@ describe('Router · Codex 引擎', () => {
     h.state.rememberSession('c2', { ...params, engine: 'codex', engineMode: 'workspace', started: false });
     await h.router.handle({ type: 'input.send', ...c2a('c2'), clientMsgId: 'c', text: 'hi' }, phone);
     expect(h.created[0]!.args).toMatchObject({ engine: 'codex', engineMode: 'workspace', resume: true });
+  });
+});
+
+describe('Router · Super Agent', () => {
+  const open = { ts: 1, seq: 1, dir: 'c2a', type: 'super.open.request', reqId: 'open', version: 1 } as const;
+
+  test('absent module ignores negotiation, broken module leaves ordinary requests usable', async () => {
+    const old = await makeHarness();
+    await old.router.handle(open, phone);
+    expect(old.events).toHaveLength(0);
+    const store = new SuperStore(dir);
+    const superAgent = new SuperApi(store, () => 1, () => undefined);
+    store.close();
+    const h = await makeHarness({ superAgent });
+    await h.router.handle(open, phone);
+    expect(h.byType('super.error')[0]).toMatchObject({ reason: 'unavailable' });
+    await h.router.handle({ type: 'session.list.request', ...c2a(), reqId: 'list' }, phone);
+    expect(h.byType('session.list.response')).toHaveLength(1);
+  });
+
+  test('directed machine replies, reconnect and revocation, no ordinary task history', async () => {
+    const store = new SuperStore(dir);
+    let generation: number | undefined = 1;
+    const projectId = crypto.randomUUID();
+    const superAgent = new SuperApi(store, () => generation, () => ({
+      projectId, revision: 1, fingerprint: 'synthetic',
+    }));
+    try {
+      const h = await makeHarness({ superAgent });
+      await h.router.handle(open, phone);
+      const opened = h.events[0]!.event;
+      if (opened.type !== 'super.open.response') throw Error('missing open');
+      expect(opened.enabled).toBe(false);
+      const base = { ts: 1, dir: 'c2a', type: 'super.command.request', token: opened.token } as const;
+      const command = (action: import('@trine/core').SuperCommand['action'], seq: number) => ({
+        ...base, seq, reqId: String(seq), command: { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000, action },
+      });
+      const enable = command({ type: 'configure', enabled: true, expectedRevision: 0 }, 2);
+      await h.router.handle(enable, tablet);
+      expect(h.byType('super.error')[0]).toMatchObject({ reason: 'reopen' });
+      expect(store.settings().enabled).toBe(false);
+      await sodiumReady();
+      const agent = generateKeyPair();
+      const browser = generateKeyPair();
+      const box = sealJson(enable, agent.publicKey, browser.secretKey);
+      const decoded = ClientToAgentEventSchema.parse(openJson(box, browser.publicKey, agent.secretKey));
+      assertEnvelopeBinding(decoded, { seq: 2 }, 'c2a');
+      expect(() => assertEnvelopeBinding(decoded, { seq: 2, sessionId: 'foreign' }, 'c2a')).toThrow();
+      expect(() => assertEnvelopeBinding(decoded, { seq: 3 }, 'c2a')).toThrow();
+      await h.router.handle(decoded, phone);
+      await h.router.handle(command({ type: 'conversation.create', title: 'Synthetic' }, 3), phone);
+      function lastId() {
+        const event = h.events.at(-1)!.event;
+        if (event.type !== 'super.command.response' || !event.result.ok) throw Error('missing receipt');
+        return event.result.id;
+      }
+      await h.router.handle(command({
+        type: 'task.create', conversationId: lastId(), goal: 'Synthetic', projectId, environmentRevision: 1,
+      }, 4), phone);
+      const id = lastId();
+      const sync = {
+        ...base, type: 'super.sync.request', reqId: 'sync', seq: 5, after: 0, limit: 2, epoch: opened.epoch,
+      } as const;
+      await h.router.handle(sync, phone);
+      expect(h.events.at(-1)!.event).toMatchObject({ cursor: 2, reset: false });
+      await h.router.handle({ ...sync, after: 2, seq: 6 }, phone);
+      expect(h.events.at(-1)!.event).toMatchObject({ cursor: 3, changes: [{ objectId: id }] });
+      await h.router.handle({ ...sync, epoch: crypto.randomUUID(), seq: 7 }, phone);
+      expect(h.events.at(-1)!.event).toMatchObject({ reset: true, cursor: 0, changes: [] });
+      generation = 2;
+      await h.router.handle({ ...sync, seq: 8 }, phone);
+      expect(h.events.at(-1)!.event).toMatchObject({ reason: 'reopen' });
+      generation = undefined;
+      const count = h.events.length;
+      await h.router.handle(open, phone);
+      expect(h.events).toHaveLength(count);
+      for (const out of h.events) {
+        expect(out.scope).toBeNull();
+        const sealed = sealJson(out.event, browser.publicKey, agent.secretKey);
+        const response = AgentToClientEventSchema.parse(openJson(sealed, agent.publicKey, browser.secretKey));
+        assertEnvelopeBinding(response, { seq: out.event.seq }, 'a2c');
+        expect(out.to).toBe(out.event.type === 'super.error' && out.event.reqId === '2' ? tablet.deviceId : phone.deviceId);
+      }
+      await h.router.handle({ type: 'session.list.request', ...c2a(), reqId: 'list' }, tablet);
+      await h.router.handle({ type: 'session.history.request', ...c2a(id), reqId: 'history' }, tablet);
+      expect(h.byType('session.list.response')[0]).toMatchObject({ sessions: [] });
+      expect(h.byType('session.history.response')[0]).toMatchObject({ items: [] });
+      expect(h.manager.activeCount).toBe(0);
+      expect(h.created).toHaveLength(0);
+    } finally {
+      store.close();
+    }
   });
 });
