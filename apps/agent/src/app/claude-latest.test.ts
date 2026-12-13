@@ -126,11 +126,26 @@ describe('ClaudeLatestChecker', () => {
     expect(checker.current.version).toBeUndefined();
   });
 
+  test('关闭时安装探测尚未完成，不再请求发布源', async () => {
+    const releases = fakeReleases({ latest: '2.1.308' });
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<undefined>();
+    const checker = new ClaudeLatestChecker({ ...releases, configDir: dir,
+      detectInstall: () => { started.resolve(); return gate.promise; },
+    });
+    const pending = checker.check();
+    await started.promise;
+    checker.dispose();
+    gate.resolve(undefined);
+    expect((await pending).ok).toBe(false);
+    expect(releases.urls).toHaveLength(0);
+  });
+
   test('startAuto：按延迟查、之后按间隔再查；关闭后停止；环境关了就不开', async () => {
     const releases = fakeReleases({ latest: '2.1.308' });
     const checker = new ClaudeLatestChecker({ ...releases, configDir: dir, env: {} });
     checker.startAuto(5, 20);
-    await Bun.sleep(60);
+    for (let i = 0; i < 100 && releases.urls.length < 2; i++) await Bun.sleep(10);
     checker.dispose();
     const seen = releases.urls.length;
     expect(seen).toBeGreaterThanOrEqual(2);

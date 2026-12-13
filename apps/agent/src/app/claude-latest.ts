@@ -163,7 +163,9 @@ export class ClaudeLatestChecker {
 
   async #run(): Promise<ClaudeCheckOutcome> {
     let channel = await readUpdateChannel(this.#opts.configDir ?? claudeConfigDir(this.#opts.env));
+    if (this.#disposed) return { ok: false, message: '检查已停止' };
     const packageInstall = await this.#opts.detectInstall?.().catch(() => undefined);
+    if (this.#disposed) return { ok: false, message: '检查已停止' };
     const install = installSummary(packageInstall);
     const withInstall = install === undefined ? {} : { install };
     let outcome: ClaudeCheckOutcome;
