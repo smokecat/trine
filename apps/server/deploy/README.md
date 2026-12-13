@@ -288,6 +288,14 @@ titles. The Bark provider can see notification metadata. Keep aliases non-sensit
 Notifications are best-effort, deduplicated and suppressed while a client is online
 by default. See the environment template for the relevant settings.
 
+## 6b. Optional Web Push
+
+Deploy the relay before updating the web client. Serve the web app and `/sw.js` from the same HTTPS origin. The relay initializes VAPID keys once in `web_push_keys`. Protect the database and its backups, which also contain browser subscriptions and mute lists in `web_push_devices`. These additive tables and a revocation trigger leave the relay schema version unchanged. On rollback, older relays stop sending Web Push and retain these tables. Turn off notifications before rollback to remove subscriptions.
+
+Set `TRINE_VAPID_SUBJECT` to a public contact URI (default `mailto:admin@example.com`). Avoid localhost. The relay accepts standard FCM, Apple, Mozilla autopush and Windows notification hosts. `TRINE_PUSH_ALLOWED_HOSTS` adds exact hostnames separated by commas. Only trust services intended to receive push traffic. Delivery requires public DNS addresses and HTTPS on port 443. Redirects are disabled. Keys must remain stable across restarts. If you replace them, turn notifications off and on again on each device.
+
+Open Settings → 设备与连接 → 系统通知. On iOS, launch from the Home Screen first. Grant permission on each device. Session settings control per-device mutes. The OS may show the locally cached title, including a first prompt, on the lock screen. A foreground response suppresses delivery for that device. A background tab or a stale socket alone does not suppress delivery. Successful deliveries are deduplicated for 30 seconds. A timeout or 5xx allows the next event to retry. Revoking a device removes its subscription and mutes. Notifications already accepted by a provider cannot be recalled. Bark settings operate independently.
+
 ## 7. Backups
 
 Use SQLite's backup mechanism, not a raw copy of a database with an active WAL:

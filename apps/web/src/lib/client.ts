@@ -46,6 +46,7 @@ import type {
 } from '@trine/core';
 import type { Clock, DocStore, KvAdapter, SocketFactory } from './adapters.ts';
 import { Connection, type ConnectionSnapshot } from './connection.ts';
+import { PushChannel } from './push.ts';
 import { FileCache, type FileLease } from './file-cache.ts';
 import { Inbound, type DroppedInfo } from './envelope.ts';
 import { ensureIdentity } from './identity.ts';
@@ -286,6 +287,7 @@ type Listener = (...args: unknown[]) => void;
 export class TrineClient {
   /** 本设备 id（唯一暴露给 UI 的身份信息；私钥留在 lib 内部） */
   readonly deviceId: string;
+  readonly push: PushChannel;
   /** 两把公钥（测试封帧 / 配对展示用）；私钥不暴露 */
   readonly publicKeys: { readonly sign: string; readonly box: string };
   readonly #identity: Identity;
@@ -366,6 +368,7 @@ export class TrineClient {
     this.#prefs = prefs;
     this.#log = deps.log ?? (() => {});
     this.#uuid = deps.uuid ?? (() => crypto.randomUUID());
+    this.push = new PushChannel(deps.clock, this.#uuid, frame => this.#connection?.send(frame) ?? false);
     this.#requestTimeoutMs = deps.requestTimeoutMs ?? 10_000;
     this.#activeWindowMs = deps.sessionActiveWindowMs ?? 30 * DAY_MS;
     this.#debounceMs = deps.persistDebounceMs ?? 200;
@@ -520,6 +523,7 @@ export class TrineClient {
 
   /** 断连 + 待发队列 failed + 落盘；**不改** #started（resetLocalState 复用，重置后再配对要能自动建连） */
   #disconnect(): void {
+    this.push.close();
     this.#connection?.stop();
     this.#connection = null;
     this.#endSuperRequests();
@@ -612,7 +616,7 @@ export class TrineClient {
       ...(this.deps.random === undefined ? {} : { random: this.deps.random }),
       onOpen: () => this.#onOpen(),
       onFrame: (frame) => this.#onFrame(frame),
-      onClose: () => { this.#endSuperRequests(); this.#resetSyncing(); },
+      onClose: () => { this.push.close(); this.#endSuperRequests(); this.#resetSyncing(); },
       onStatus: (snapshot) => {
         this.#connectionSnapshot = snapshot;
         this.#emit('connection', snapshot);
@@ -624,6 +628,7 @@ export class TrineClient {
 
   /** hello 已发出：同步栈内逐 scope 发 sync.request，再冲待发队列 */
   #onOpen(): void {
+    this.push.onOpen?.();
     this.#resetSyncing();
     for (const machineId of Object.keys(this.#peer?.machines ?? {})) this.#syncMachine(machineId);
     // 未完成的流可能已不在活跃窗口内。
@@ -720,6 +725,12 @@ export class TrineClient {
 
   #onFrame(frame: TransportFrame): void {
     switch (frame.type) {
+      case 'push.state':
+        this.push.receive(frame);
+        return;
+      case 'push.probe':
+        if (!this.#hidden) this.#connection?.send({ type: 'push.visible', requestId: frame.requestId });
+        return;
       case 'relay':
         this.#inbound.onRelay(frame);
         return;
@@ -1855,6 +1866,7 @@ export class TrineClient {
 
   /** 忘记服务端与全部时间线，保留 identity（免重配对时换设备身份） */
   async resetLocalState(): Promise<void> {
+    await this.push.onReset?.();
     // 只断连不清 #started：重置是「忘记服务端」，不是「关掉客户端」——
     // 紧接着的 completePairing 必须无需刷新就自动建连（评审阶段 1 B1）
     this.#disconnect();

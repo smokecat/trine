@@ -1,3 +1,4 @@
+import { bindNotifications } from './notifications.ts';
 /**
  * 应用运行时：把 lib/ 与 store/ 接到浏览器上。
  *
@@ -74,6 +75,7 @@ export async function boot(): Promise<void> {
       },
       onClient: (client) => {
         client.setHidden(document.hidden);
+        bindNotifications(client, docs);
         runtimeState.setState({ client });
         return bindClient(store, client);
       },

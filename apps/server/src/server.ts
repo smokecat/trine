@@ -28,6 +28,7 @@ import { ANONYMOUS_SOURCE, AuthService } from './auth/index.ts';
 import { BlobStore } from './blobs.ts';
 import { loadConfig, type ServerConfig } from './config.ts';
 import { clientSource, createHttpApp } from './http.ts';
+import { WebPushService } from './push/webpush.ts';
 import { createPushDispatcher } from './push/index.ts';
 import { Store } from './store/index.ts';
 import { RelayHub } from './ws/hub.ts';
@@ -205,7 +206,10 @@ export async function startServer(
   }
   // auth 注入 hub：背书式登记（D8）——agent 发来合规 pair.confirm 时
   // 由 hub 直接把 client 设备登记进来
-  const hub = new RelayHub<WS>({ store, registry, config, push, auth });
+  let webPush: WebPushService | undefined;
+  try { webPush = new WebPushService(store); }
+  catch { console.warn('[web-push] 初始化失败，已关闭系统通知'); }
+  const hub = new RelayHub<WS>({ store, registry, config, push, auth, ...(webPush ? { webPush } : {}) });
 
   const blobs =
     config.blobDir === ''

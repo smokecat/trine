@@ -87,6 +87,7 @@ export interface HubDeps<T extends Sendable = Sendable> {
    */
   auth?: AuthService;
   push?: PushDispatcher;
+  webPush?: import('../push/webpush.ts').WebPushService;
   now?: () => number;
   drainTimeoutMs?: number;
   log?: (line: string) => void;
@@ -151,6 +152,19 @@ export class RelayHub<T extends Sendable = Sendable> {
     if (this.writers.get(conn.ws)?.closed) return { kind: 'ignored', reason: 'closed' };
     if (conn.role === 'agent' && this.deps.store.restricted(conn.deviceId)) return { kind: 'rejected', reason: 'recovery_required' };
     switch (frame.type) {
+      case 'push.probe':
+      case 'push.state':
+        return { kind: 'rejected', reason: 'server_only_frame' };
+      case 'push.visible':
+      case 'push.request': {
+        const push = this.deps.webPush;
+        if (conn.role !== 'client' || !push) return { kind: 'rejected', reason: 'push_unavailable' };
+        try {
+          if (frame.type === 'push.visible') push.visible(conn.deviceId, frame.requestId);
+          else this.send(conn, encodeTransportFrame(push.handle(conn.deviceId, frame)));
+          return { kind: 'ignored', reason: 'push_handled' };
+        } catch { return { kind: 'rejected', reason: 'push_unavailable' }; }
+      }
       case 'hello':
         // 握手在连接建立时已完成，重复的 hello 无意义但也无害
         return { kind: 'ignored', reason: 'duplicate_hello' };
@@ -322,6 +336,19 @@ export class RelayHub<T extends Sendable = Sendable> {
     // 一个挂掉的推送端点绝不能拖住中转。sessionId 只做去抖分桶，
     // 不进推送内容（push/types.ts 的脱敏约束）。
     if (frame.pushHint) {
+      if (frame.recipientDeviceId) {
+        void this.deps.webPush?.deliver(frame.recipientDeviceId, {
+          machineId: frame.machineId, hint: frame.pushHint, at: now,
+          ...(frame.sessionId ? { sessionId: frame.sessionId } : {}),
+        }, requestId => {
+          let sent = false;
+          for (const client of this.deps.registry.allClients()) {
+            if (client.deviceId === frame.recipientDeviceId && this.send(client,
+              encodeTransportFrame({ type: 'push.probe', requestId }))) sent = true;
+          }
+          return sent;
+        }).catch(() => this.log('[web-push] 投递失败'));
+      }
       this.deps.push?.dispatch({
         machineId: frame.machineId,
         ...(frame.sessionId !== undefined

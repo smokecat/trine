@@ -989,6 +989,7 @@ export function ChatView(): React.JSX.Element {
       />
 
       <SessionSettingsSheet
+        pushScope={[machineId, sessionId]}
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
         section={settingsSection}

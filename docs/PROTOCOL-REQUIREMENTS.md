@@ -405,3 +405,15 @@ agent 侧所有产出 SessionMeta 的出口（list、session.created、session.u
 - 机器侧独立接收库先整批暂存，再核实来源、覆盖范围及游标，原子写入裁决和游标后确认。没有可靠发送方证据时停止。仅保存传输记录，禁止据此自动执行。未接生产见证与签名发送历史。
 
 发送端可单独注入单写者密文日志，先持久保存再发送。签名覆盖机器、配对版本、冻结代次、批次、双方加密公钥、发送方和按会话及序号排序的本地未确认密文集合。每台已配对设备都须出证，空集亦签名。机器使用该设备的密钥解封并核对方向、会话与序号。机器先见证接收、再保存 relay 确认，之后方可按原签名签发登记证明。发送端仅释放对应前缀，保留下批写入。首次签名时发送端与 relay 的冻结集合不一致必须隔离，禁止依照 relay 提供的清单删改本地历史。普通 Web 发件箱未接入此试验，设备间证明交换仍需独立可信通道。
+
+## Optional Web Push transport
+
+[Issues #5](https://github.com/smokecat/trine/issues/5) and [#6](https://github.com/smokecat/trine/issues/6) were split from @kizenY's [proposal](https://github.com/smokecat/trine/pull/2).
+These optional frames run on the authenticated client socket. They carry relay metadata outside the encrypted session stream. Agents and pairing connections cannot manage subscriptions.
+
+- The client sends `push.request` with a fresh UUID, the last observed subscription version (null when absent) and one action. `config` reads the current state. `subscribe` includes the VAPID public key, HTTPS endpoint and browser p256dh/auth material. `mute` sets a boolean for a machine/session pair. `unsubscribe` removes the device subscription and its mutes.
+- The relay derives the device from the connection. `push.state` echoes the UUID and returns the VAPID public key, version, up to 256 muted pairs and an optional error. A stale version rejects the write. The client expires requests after five seconds, discards them on disconnect and reconciles the browser subscription after reconnect.
+- For a subscribed recipient of a live a2c hint the relay can send `push.probe` with a random UUID. A visible client responds with `push.visible`. Only the target device can acknowledge it. Without confirmation within 800 ms the relay attempts delivery. No probe contains session content. Probes and push failures do not gate ordinary frames.
+- The encrypted push contains a short machine label, event description, recipient, route identifiers and a tag scoped to machine, session and pending/result class. Only the browser reads the cached title. Separate Bark delivery retains its existing policy.
+
+Delivery is best effort. Concurrent identical device/machine/session/hint events share one attempt, and success suppresses repeats for 30 seconds. This can coalesce distinct same-kind events within the window. A replayed approval with a new frame after that interval may notify again. HTTP 404/410 removes the matching subscription. Other failures allow the next event to try again.

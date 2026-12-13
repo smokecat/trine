@@ -408,7 +408,29 @@ export const PairAbortSchema = z.object({
 // 联合
 // ---------------------------------------------------------------------------
 
+const pushScope = z.tuple([z.string().min(1).max(128), z.string().min(1).max(256)]);
+const subscription = z.object({
+  endpoint: z.string().min(1).max(4096),
+  keys: z.object({
+    p256dh: z.string().regex(/^[A-Za-z0-9_-]{87}$/),
+    auth: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
+  }),
+});
+const pushAction = z.discriminatedUnion('op', [
+  z.object({ op: z.literal('config') }),
+  z.object({ op: z.literal('subscribe'), subscription, publicKey: z.string().max(128) }),
+  z.object({ op: z.literal('unsubscribe') }),
+  z.object({ op: z.literal('mute'), scope: pushScope, muted: z.boolean() }),
+]);
+export type WebPushAction = z.infer<typeof pushAction>;
+export type WebPushSubscription = z.infer<typeof subscription>;
+const requestId = z.string().uuid();
 export const TransportFrameSchema = z.discriminatedUnion('type', [
+  z.object({ type: z.literal('push.request'), requestId, action: pushAction, version: z.string().uuid().nullable() }),
+  z.object({ type: z.literal('push.state'), requestId, error: z.string().max(120).optional(),
+    publicKey: z.string().max(128), version: z.string().uuid().nullable(), muted: z.array(pushScope).max(256) }),
+  z.object({ type: z.literal('push.probe'), requestId }),
+  z.object({ type: z.literal('push.visible'), requestId }),
   HelloSchema,
   RelayFrameSchema,
   SyncRequestSchema,

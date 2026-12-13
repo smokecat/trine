@@ -1,3 +1,5 @@
+import { WebPushService } from '../push/webpush.ts';
+import { generateVAPIDKeys } from 'web-push';
 import { Inbound } from '../../../web/src/lib/envelope.ts';
 import { sealA2c } from '../../../web/src/lib/test-utils.ts';
 import { beforeAll, beforeEach, describe, expect, test } from 'bun:test';
@@ -2283,4 +2285,30 @@ describe('重连补发的排队终态', () => {
       expect(replay(fresh)).toEqual(['retry']);
     });
   }
+});
+
+test('Web Push uses authenticated client identity and probes only the recipient', async () => {
+  const posts: string[] = [];
+  const webPush = new WebPushService(store, async details => { posts.push(details.endpoint); return 201; }, 'mailto:test@example.org');
+  hub = new RelayHub({ store, registry, config, webPush, push: makeSpyDispatcher() });
+  const phone = connectClient();
+  const other = connectClient('other');
+  const agent = connectAgent();
+  store.registerDevice('phone', 'client', 'synthetic');
+  const frame = { type: 'push.request', requestId: crypto.randomUUID(), action: { op: 'config' }, version: null };
+  expect(hub.handleRaw(agent, JSON.stringify(frame)).kind).toBe('rejected');
+  hub.handleRaw(phone, JSON.stringify(frame));
+  const publicKey = phone.ws.ofType('push.state')[0]!.publicKey;
+  const subscription = { endpoint: 'https://fcm.googleapis.com/test',
+    keys: { auth: Buffer.alloc(16).toString('base64url'), p256dh: generateVAPIDKeys().publicKey } };
+  hub.handleRaw(phone, JSON.stringify({ ...frame, deviceId: 'other', action: { op: 'subscribe', publicKey, subscription } }));
+  expect(phone.ws.ofType('push.state')[1]?.version).toBeTruthy();
+  hub.handleRaw(agent, a2cRelay({ pushHint: 'run_done' }));
+  expect(other.ws.ofType('push.probe')).toHaveLength(0);
+  expect(phone.ws.ofType('relay')).toHaveLength(1);
+  const requestId = phone.ws.ofType('push.probe')[0]!.requestId;
+  hub.handleRaw(phone, JSON.stringify({ type: 'push.visible', requestId }));
+  await Bun.sleep(1);
+  expect(pushed).toHaveLength(1);
+  expect(posts).toHaveLength(0);
 });

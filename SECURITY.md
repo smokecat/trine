@@ -24,6 +24,8 @@ stores the ciphertext and can see each attachment's size and upload time.
 Optional Bark notifications reveal the event type and a machine identifier or
 configured alias, not the session title or message body.
 
+Opting into Web Push gives the relay a browser subscription endpoint, subscription keys, per-device muted session identifiers and event-time visibility acknowledgements. Protect these records and VAPID private keys as secrets. The push provider receives an encrypted notification and delivery metadata. The browser may add a locally cached session title on the lock screen, including text from the first prompt. Disable system notifications on shared devices.
+
 The relay must still enforce authentication, quotas and replay checks. Encryption
 is not a substitute for those controls, backups or TLS.
 

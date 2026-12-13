@@ -1,3 +1,4 @@
+import { PushSetting } from '../components/PushSetting.tsx';
 /**
  * 设置（方案 §4.1 / §5）：主题、发送键、prompt 片段、已知模型、新会话默认值、附件、设备信息、两级重置。
  *
@@ -837,6 +838,8 @@ export function SettingsView(): React.JSX.Element {
 
             <SettingsSection id="devices" title="设备与连接" description="机器资源刷新、配对设备和当前连接信息。">
               <MachineStatsSetting />
+              <Separator />
+              <PushSetting />
               <Separator />
               <section className="flex flex-col gap-2">
                 <h2 className="font-medium">本设备</h2>

@@ -5,7 +5,7 @@
 import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { App } from './app/App.tsx';
-import { consumeLaunches } from './app/launch.ts';
+import { consumeLaunches, launchPath } from './app/launch.ts';
 import { router } from './app/router.tsx';
 import { matchRoutes } from 'react-router';
 import { initTheme } from './app/theme.ts';
@@ -24,6 +24,15 @@ createRoot(root).render(
 );
 
 // Register once, outside React StrictMode. The data router already exists at startup.
-consumeLaunches(window, path => {
+function navigateLaunch(path: string) {
   if (matchRoutes(router.routes, path)) void router.navigate(path);
-});
+}
+consumeLaunches(window, navigateLaunch);
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.addEventListener('message', event => {
+    if (event.origin !== location.origin || event.data?.type !== 'push.navigate') return;
+    const path = launchPath(event.data.targetURL, new URL(location.href));
+    if (path) navigateLaunch(path);
+  });
+}

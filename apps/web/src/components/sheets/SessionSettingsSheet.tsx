@@ -1,3 +1,4 @@
+import { PushSetting } from '../PushSetting.tsx';
 /**
  * 会话设置 sheet（头部元信息行点开，原型 `openSessionSheet`）。
  *
@@ -67,6 +68,7 @@ export function SessionSettingsSheet({
   resolvedModel,
   cwd,
   actions,
+  pushScope,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -81,6 +83,7 @@ export function SessionSettingsSheet({
   /** agent 端的目录 favorites（`cwd.list.response`），null = 还没拿到 */
   cwd: { favorites: string[]; defaultCwd: string } | null;
   actions: SessionSettingsActions;
+  pushScope?: [string, string];
 }): React.JSX.Element {
   const [customModel, setCustomModel] = useState('');
   const [newCwd, setNewCwd] = useState('');
@@ -143,6 +146,7 @@ export function SessionSettingsSheet({
         </SheetHeader>
 
         <div className="flex flex-col gap-5 px-4 pb-6">
+          {pushScope && <PushSetting scope={pushScope} />}
           {/* --- 模型 --- */}
           <Section title="模型" highlight={section === 'model'}>
             <div className="flex flex-wrap gap-1.5">
