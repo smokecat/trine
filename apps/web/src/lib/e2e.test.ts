@@ -1455,6 +1455,102 @@ describe('Super Agent · Web', () => {
     expect(requests).not.toContain('relay');
   });
 
+  test('paired workspaces retain brief references, policy and exclusive takeover across reconnect', async () => {
+    const { SuperWorkspace } = await import('./super-agent.ts');
+    const { SuperApi } = await import('@trine/agent/src/super-agent/api.ts');
+    const { SuperStore } = await import('@trine/agent/src/super-agent/store.ts');
+    await agent.stop();
+    const now = Date.now();
+    const projectId = crypto.randomUUID();
+    const fingerprint = 'a'.repeat(64);
+    let calls = 0;
+    const store = new SuperStore(home, () => now, new Map(), new Map([[fingerprint, {
+      maxCalls: 1, maxTotalCalls: 6, maxInput: 1000,
+      models: ['alpha', 'beta'].map(id => ({
+        id, version: 'v1', tier: 'deep' as const, limits: { input: 4000, overhead: 100, output: 500 },
+        async run() { calls++; return {}; },
+      })),
+    }]]));
+    store.installPolicy(fingerprint, {
+      baseline: 'alpha', candidate: 'beta', scope: 'fixture', scene: 'planning', lowRisk: () => false,
+      observe: m => ({ compatible: true, version: m.version, observedAt: now }),
+    });
+    const briefing = store.installBriefing({
+      async calendar() { return { version: '1', text: '<b>Meeting</b>' }; },
+      async todos() { return { version: '1', text: 'Review notes' }; },
+      async summarize() { return 'Morning update'; },
+    });
+    agent = await startEchoAgent({
+      home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+      createSuperAgent: connection => new SuperApi(store, connection, () => [
+        { projectId, fingerprint, label: 'Demo', revision: 1 },
+      ], new Map(), undefined, 'local'),
+    });
+    await waitFor(() => agent.app.node.online, 'agent online');
+    await pair();
+    await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.ownership, 'development capability');
+    const a = new SuperWorkspace(client, 'mbp');
+    const initial = await a.refresh();
+    await a.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
+    const { revision: expectedRevision } = await a.refresh();
+    const peers = new ControlledSockets();
+    const other = await newClient({ kv: new MemoryKv(), docs: new MemoryDocStore(), sockets: peers });
+    const b = new SuperWorkspace(other, 'mbp');
+    try {
+      await pair(other, peers);
+      await waitFor(() => !!other.machine('mbp')?.info?.superAgent?.enabled, 'second device');
+      const before = await b.refresh();
+      expect(before.modelPolicy).toMatchObject({ analytics: false, preset: 'balanced', revision: 0 });
+      expect(before.briefing).toMatchObject({ enabled: false, revision: 0 });
+      const subscribe = { type: 'brief.configure', enabled: true, revision: 0, expectedRevision } as const;
+      await a.command(subscribe);
+      await expect(b.command(subscribe)).rejects.toThrow('其他设备已修改');
+      briefing.signal('calendar', 'meeting', now);
+      await briefing.tick();
+      const ready = await b.refresh();
+      expect(ready.briefing?.history).toMatchObject([{ status: 'ready', summary: 'Morning update' }]);
+      const brief = ready.briefing!.history[0]!.id;
+      const topic = await b.command({ type: 'conversation.create', title: 'Morning', brief });
+      const view = await a.refresh(topic);
+      expect(view.messages[0]?.text).toContain(brief);
+      expect(view.messages[0]?.text).toContain('<b>Meeting</b>');
+      expect(view.messages[0]?.context).toBeUndefined();
+      expect(view.tasks).toEqual([]);
+      const change = { type: 'policy.change', revision: 0, expectedRevision, option: 'conservative' } as const;
+      await a.command(change);
+      await expect(b.command({ ...change, option: 'enable' })).rejects.toThrow('其他设备已修改');
+      const taskId = await a.command({ type: 'task.create', conversationId: topic, goal: 'Check notes',
+        projectId, environmentRevision: 1, expectedRevision });
+      const snapshot = await b.refresh(topic);
+      expect(snapshot.modelPolicy).toMatchObject({ preset: 'conservative', analytics: false, revision: 1 });
+      expect(snapshot.tasks[0]).toMatchObject({ id: taskId, status: 'waiting', ownership: 'free' });
+      const take = { type: 'task.takeover', taskId, expectedRevision, release: false,
+        taskRevision: snapshot.tasks[0]!.taskRevision } as const;
+      await a.command(take);
+      const held = (await b.refresh(topic)).tasks[0]!;
+      expect(held.ownership).toBe('other');
+      const release = { ...take, release: true, taskRevision: held.taskRevision };
+      await expect(b.command(release)).rejects.toThrow('其他设备已修改');
+      await b.refresh(topic);
+      sockets.current.close();
+      await waitFor(() => client.connection.status === 'backoff', 'owner offline');
+      await b.command({ ...subscribe, enabled: false, revision: 1 });
+      await b.command({ ...change, option: 'enable', revision: 1 });
+      await waitFor(() => client.connection.status === 'open' && !!client.machine('mbp')?.online, 'owner back');
+      const resumed = await a.refresh(topic);
+      expect(resumed.tasks[0]?.ownership).toBe('mine');
+      expect(resumed.modelPolicy).toMatchObject({ analytics: true, revision: 2 });
+      expect(resumed.briefing).toMatchObject({ enabled: false, revision: 2 });
+      await a.command(release);
+      expect((await b.refresh(topic)).tasks[0]).toMatchObject({ ownership: 'free', status: 'waiting' });
+      expect(calls).toBe(0);
+    } finally {
+      a.close();
+      b.close();
+      other.stop();
+    }
+  }, 15000);
+
   test.each(process.platform === 'linux' ? ['text', 'export'] : ['text'])(
     'paired browsers sync paged topics, task links and messages, then disable across devices · %s', async mode => {
     const { SuperWorkspace } = await import('./super-agent.ts');
