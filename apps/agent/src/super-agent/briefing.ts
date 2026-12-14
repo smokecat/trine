@@ -52,9 +52,10 @@ export class Briefing {
   }
   configure(revision: number, enabled: boolean) {
     return this.db.transaction(() => {
-      if (!this.db.run('UPDATE brief_rule SET revision=revision+1,enabled=?,since=? WHERE revision=?',
+      if (!this.db.run('UPDATE brief_rule SET revision=revision+1,enabled=?,since=?,mark=NULL WHERE revision=?',
         [Number(enabled), this.now(), revision]).changes) return false;
-      this.db.run("UPDATE brief_tasks SET status='cancelled',retry=NULL WHERE status='pending'");
+      this.db.run(`UPDATE brief_tasks SET status='cancelled',retry=NULL,lease=NULL
+        WHERE status IN ('pending','reading') OR retry IS NOT NULL`);
       return true;
     }).immediate();
   }
@@ -82,7 +83,8 @@ export class Briefing {
   private claim() {
     const now = this.now(), at = slot(now, -1);
     const rule = this.rule();
-    if (rule.enabled && at > rule.since && now - at < 12 * hour)
+    if (!rule.enabled) return;
+    if (at > rule.since && now - at < 12 * hour)
       this.db.run("INSERT OR IGNORE INTO brief_tasks(id,at,slot,status) VALUES(?,?,?,'pending')", [randomUUID(),at,at]);
     this.db.run("UPDATE brief_tasks SET status='cancelled',retry=NULL,lease=NULL WHERE at<=? AND retry IS NOT NULL", [now - 12*hour]);
     this.db.run("UPDATE brief_tasks SET status='cancelled' WHERE status='pending' AND at<=?", [now - 12*hour]);

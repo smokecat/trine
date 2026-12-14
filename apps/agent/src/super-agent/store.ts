@@ -729,6 +729,8 @@ export class SuperStore {
       this.#continuity?.advance(['command', device, commandId, digest, cursor, id]);
       return { ok: true, id, cursor };
     }).immediate();
+    if (result.ok && action.type === 'brief.configure' && !action.enabled && !this.briefing?.view().enabled)
+      this.briefing?.stop();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
     // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
     for (const { id } of affected) {

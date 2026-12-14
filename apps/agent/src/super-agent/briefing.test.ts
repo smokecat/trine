@@ -74,3 +74,33 @@ test('burst events coalesce and an expired claim cannot overwrite its successor'
   expect(f.rule.view().history[0]).toMatchObject({ id: first, status: 'ready', summary: 'summary' });
   f.db.close();
 });
+
+test('pausing revokes pending retries even across restart and resubscription', async () => {
+  const f = setup();
+  f.missing(true);
+  f.advance(2);
+  await f.rule.tick();
+  expect(f.rule.view().history[0]?.retry).toBeTruthy();
+  expect(f.rule.configure(1, false)).toBe(true);
+  f.missing(false);
+  f.advance(1);
+  await f.open().tick();
+  expect(f.calls()).toBe(0);
+  expect(f.rule.configure(2, true)).toBe(true);
+  await f.open().tick();
+  expect(f.calls()).toBe(0);
+  expect(f.rule.view().history[0]).toMatchObject({ status: 'cancelled', retry: null });
+  f.db.close();
+});
+
+test('pausing during a read fences its completion and prevents synthesis', async () => {
+  const f = setup();
+  f.advance(2);
+  const pending = f.rule.tick();
+  expect(f.rule.view().history[0]?.status).toBe('reading');
+  expect(f.open().configure(1, false)).toBe(true);
+  await pending;
+  expect(f.calls()).toBe(0);
+  expect(f.rule.view().history[0]?.status).toBe('cancelled');
+  f.db.close();
+});
