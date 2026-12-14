@@ -82,7 +82,26 @@ afterEach(async () => {
   await rm(dir, { recursive: true, force: true });
 });
 
-const settle = (ms = 40) => new Promise((r) => setTimeout(r, ms));
+// 等待协议状态。只有断言没有额外帧或没有回应时才保留观察窗口。
+async function waitFor(ready: () => boolean, label: string) {
+  const deadline = performance.now() + 3000;
+  while (!ready()) {
+    if (performance.now() >= deadline) throw new Error(`等待「${label}」超时`);
+    await Bun.sleep(10);
+  }
+}
+
+async function connectAgent() {
+  await agent.connect();
+  await waitFor(() => agent.online && server.registry.isAgentOnline('mbp'), 'agent 接入');
+}
+
+async function beginPairing(client: MockClient, token: string) {
+  client.sendPairBegin(token);
+  await waitFor(() => !!agent.pairing.get(token)?.pending, 'pair.begin 到达');
+}
+
+const settle = (ms = 40) => Bun.sleep(ms);
 
 /**
  * 完整走一遍配对，返回已配对且已正常接入的 client。
@@ -93,17 +112,14 @@ async function pairSuccessfully(deviceId = 'phone'): Promise<{
   agentSas: Sas;
   clientSas: Sas;
 }> {
-  await agent.connect();
-  await settle();
+  await connectAgent();
 
   const session = agent.startPairing();
   const client = new MockClient(deviceId, server.port);
   await client.connectForPairing();
-  await settle();
 
   const scanned = client.scan(session.payload);
-  client.sendPairBegin(scanned.pairingToken);
-  await settle();
+  await beginPairing(client, scanned.pairingToken);
 
   const pending = agent.pairing.get(scanned.pairingToken)?.pending;
   if (!pending) throw new Error('agent 没有收到 pair.begin');
@@ -119,8 +135,7 @@ async function pairSuccessfully(deviceId = 'phone'): Promise<{
 
 describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
   test('走完整条路，双端 SAS 一致且消息双向可解', async () => {
-    await agent.connect();
-    await settle();
+    await connectAgent();
     // agent 通过邀请成功接入
     expect(agent.online).toBe(true);
     expect(server.registry.isAgentOnline('mbp')).toBe(true);
@@ -132,7 +147,6 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
     // 2. client 免认证接入并扫码
     const client = new MockClient('phone', server.port);
     await client.connectForPairing();
-    await settle();
     const scanned = client.scan(session.payload);
     expect(scanned.pairingToken).toBe(session.pairingToken);
     // AgentNode 把本机 machineId 写进了 QR：client 不必再靠「首条在线
@@ -140,8 +154,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
     expect(decodePairingPayload(session.payload).machineId).toBe('mbp');
 
     // 3. pair.begin 送达 agent
-    client.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(client, scanned.pairingToken);
     const pending = agent.pairing.get(session.pairingToken)?.pending;
     expect(pending).toBeTruthy();
     expect(pending!.clientDeviceId).toBe('phone');
@@ -167,7 +180,6 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
 
     // 6. client 换 token 正常接入
     client.close();
-    await settle();
     const paired = new MockClient('phone', server.port);
     // 复用同一套密钥（现实中是同一台设备重连）
     Object.assign(paired, {
@@ -189,7 +201,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
       text: '这是只有两端读得懂的正文',
     };
     paired.sendEvent(c2a);
-    await settle();
+    await waitFor(() => inbound.length >= 1, '收到 1 条入站消息');
     expect(inbound).toHaveLength(1);
     expect(inbound[0]!.event).toEqual(c2a);
     expect(inbound[0]!.sender.deviceId).toBe('phone');
@@ -214,7 +226,6 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
   test('零知识：服务端库里只有密文与 † 字段，没有任何正文', async () => {
     const { client } = await pairSuccessfully();
     client.close();
-    await settle();
 
     const paired = new MockClient('phone', server.port);
     Object.assign(paired, {
@@ -223,7 +234,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
       agentBoxPubKey: client.agentBoxPubKey,
     });
     await paired.connectAsClient();
-    await settle();
+    await paired.wait('machine.status');
 
     const SECRET_C2A = '客户端的机密正文-ABCDEF';
     const SECRET_A2C = '代理端的机密正文-123456';
@@ -246,7 +257,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
       text: SECRET_A2C,
     });
     await paired.wait('relay');
-    await settle();
+    await waitFor(() => inbound.length >= 1, '收到 1 条入站消息');
 
     // relay_frames 表：列集合就是 transport.ts 的明文字段，没有正文的位置。
     // recipient_id 是路由字段，† 判据下成立——服务端本来就持有设备清单，
@@ -300,23 +311,19 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
   test('矩阵式配对：两台设备各自独立，各收各的那一份密文', async () => {
     const first = await pairSuccessfully('phone');
     first.client.close();
-    await settle();
 
     // 第二台设备走一遍全新的配对（新 token、新 qrSecret）
     const session = agent.startPairing();
     const tablet = new MockClient('tablet', server.port);
     await tablet.connectForPairing();
-    await settle();
     const scanned = tablet.scan(session.payload);
-    tablet.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(tablet, scanned.pairingToken);
     expect(agent.pairing.get(session.pairingToken)?.pending?.sas).toEqual(
       scanned.sas,
     );
     await agent.confirmPairing(session.pairingToken);
     await tablet.wait('pair.confirm');
     tablet.close();
-    await settle();
 
     expect(agent.recipients.size).toBe(2);
 
@@ -335,7 +342,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
     });
     await phone.connectAsClient();
     await pad.connectAsClient();
-    await settle();
+    await Promise.all([phone.wait('machine.status'), pad.wait('machine.status')]);
 
     const event: AgentToClientEvent = {
       type: 'assistant.done',
@@ -380,19 +387,15 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
     // 先把两台设备都配对好
     const first = await pairSuccessfully('phone');
     first.client.close();
-    await settle();
 
     const session = agent.startPairing();
     const tabletPairing = new MockClient('tablet', server.port);
     await tabletPairing.connectForPairing();
-    await settle();
     const scanned = tabletPairing.scan(session.payload);
-    tabletPairing.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(tabletPairing, scanned.pairingToken);
     await agent.confirmPairing(session.pairingToken);
     await tabletPairing.wait('pair.confirm');
     tabletPairing.close();
-    await settle();
 
     // phone 在线，tablet 离线：agent 发两条，只有 phone 当场收到
     const phone = new MockClient('phone', server.port);
@@ -402,7 +405,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
       agentBoxPubKey: first.client.agentBoxPubKey,
     });
     await phone.connectAsClient();
-    await settle();
+    await phone.wait('machine.status');
 
     for (let seq = 1; seq <= 3; seq++) {
       agent.publish({
@@ -415,8 +418,7 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
         text: `第 ${seq} 条`,
       });
     }
-    await phone.wait('relay');
-    await settle();
+    await waitFor(() => phone.ofType('relay').length >= 3, 'phone 收到 3 帧');
     expect(phone.ofType('relay')).toHaveLength(3);
 
     // tablet 上线后请求补发
@@ -427,16 +429,16 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
       agentBoxPubKey: tabletPairing.agentBoxPubKey,
     });
     await pad.connectAsClient();
-    await settle();
+    await pad.wait('machine.status');
     pad.send({
       type: 'sync.request',
       machineId: 'mbp',
       sessionId: 's1',
       sinceSeq: 0,
     });
-    await pad.wait('relay');
-    await settle();
+    await waitFor(() => pad.ofType('relay').length >= 3, 'pad 收到 3 帧');
 
+    await settle(); // 观察是否串入其他设备的额外帧
     const resent = pad.ofType('relay');
     // 只补到自己那条子流：3 条，全是发给 tablet 的，全都解得开。
     // 不过滤的话这里会是 6 条，其中 3 条是 phone 的密文——解不开，
@@ -456,16 +458,14 @@ describe('三端贯通：配对 → 登记 → 接入 → 密文往返', () => {
 /** 断线重连（进程内）：同一 AgentNode，游标不丢 */
 async function reconnectAgent(): Promise<void> {
   agent.disconnect();
-  await settle();
-  await agent.connect();
-  await settle(80);
+  await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
+  await connectAgent();
 }
 
 describe('接线层依赖的钩子', () => {
   test('重连后逐流发 sync.request：会话级与机器级各带自己的 sinceSeq', async () => {
     const { client } = await pairSuccessfully();
     client.close();
-    await settle();
     const phone = new MockClient('phone', server.port);
     Object.assign(phone, {
       signKeys: client.signKeys,
@@ -473,7 +473,7 @@ describe('接线层依赖的钩子', () => {
       agentBoxPubKey: client.agentBoxPubKey,
     });
     await phone.connectAsClient();
-    await settle();
+    await phone.wait('machine.status');
 
     // 会话 s1 上收到 3 帧、机器级收到 1 帧、s2 一帧都没有
     for (let seq = 1; seq <= 3; seq++) {
@@ -494,7 +494,7 @@ describe('接线层依赖的钩子', () => {
       dir: 'c2a',
       reqId: 'r1',
     });
-    await settle(80);
+    await waitFor(() => inbound.length >= 4, '收到 4 条入站消息');
     expect(inbound).toHaveLength(4);
     expect(agent.cursors.lastSeen('phone', 's1')).toBe(3);
     expect(agent.cursors.lastSeen('phone', undefined)).toBe(1);
@@ -504,6 +504,8 @@ describe('接线层依赖的钩子', () => {
     expect(server.store.getCursor('mbp', 'mbp', 's1')).toBeNull();
     // 断线重连
     await reconnectAgent();
+    await waitFor(() => server.store.getCursor('mbp', 'mbp', 's1') === 3 &&
+      server.store.getCursor('mbp', 'mbp', undefined) === 1, '重连游标落库');
 
     // 断言必须落到**具体的 sid**：只断言「存在某条 sync.request」会被机器级
     // 那一条假绿（v1 方案的坑，评审 B3）
@@ -523,14 +525,11 @@ describe('接线层依赖的钩子', () => {
     const session = agent.startPairing();
     const tabletPairing = new MockClient('tablet', server.port);
     await tabletPairing.connectForPairing();
-    await settle();
     const scanned = tabletPairing.scan(session.payload);
-    tabletPairing.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(tabletPairing, scanned.pairingToken);
     await agent.confirmPairing(session.pairingToken);
     await tabletPairing.wait('pair.confirm');
     tabletPairing.close();
-    await settle();
 
     const connect = async (deviceId: string, keys: MockClient): Promise<MockClient> => {
       const c = new MockClient(deviceId, server.port);
@@ -544,27 +543,28 @@ describe('接线层依赖的钩子', () => {
     };
     const phone = await connect('phone', first.client);
     const tablet = await connect('tablet', tabletPairing);
-    await settle();
+    await Promise.all([phone.wait('machine.status'), tablet.wait('machine.status')]);
 
     const listRequest = (seq: number) =>
       ({ type: 'session.list.request', ts: Date.now(), seq, dir: 'c2a', reqId: `r${seq}` }) as const;
     // phone 机器级发到 5，tablet 只发了 1：两条序列各走各的，互不撞号
     for (let seq = 1; seq <= 5; seq++) phone.sendEvent(listRequest(seq));
     tablet.sendEvent(listRequest(1));
-    await settle(80);
+    await waitFor(() => inbound.length >= 6, '收到 6 条入站消息');
     expect(inbound).toHaveLength(6);
     expect(phone.ofType('relay.reject')).toHaveLength(0);
     expect(tablet.ofType('relay.reject')).toHaveLength(0);
 
     // agent 断线期间 tablet 又发了一帧：机器级不排队，只落在 tablet 的子流里
     agent.disconnect();
-    await settle();
+    await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
     tablet.sendEvent(listRequest(2));
-    await settle();
-    await agent.connect();
-    await settle(80);
+    await waitFor(() => server.store.framesSince('mbp', undefined, 'c2a', 1, 1, 'tablet').length > 0, '离线帧落库');
+    await connectAgent();
+    await waitFor(() => inbound.length >= 7, '收到 7 条入站消息');
 
     // 按发送方补发：补回 tablet 的 2；phone 的 2..5 不会被重放（共享最小游标的旧做法会）
+    await settle(); // 观察是否重放了其他发送方的帧
     expect(inbound).toHaveLength(7);
     expect(inbound[6]!.sender.deviceId).toBe('tablet');
     expect(dropped).toEqual([]);
@@ -578,13 +578,10 @@ describe('接线层依赖的钩子', () => {
     const session = agent.startPairing();
     const tabletPairing = new MockClient('tablet', server.port);
     await tabletPairing.connectForPairing();
-    await settle();
-    tabletPairing.sendPairBegin(tabletPairing.scan(session.payload).pairingToken);
-    await settle();
+    await beginPairing(tabletPairing, tabletPairing.scan(session.payload).pairingToken);
     await agent.confirmPairing(session.pairingToken);
     await tabletPairing.wait('pair.confirm');
     tabletPairing.close();
-    await settle();
 
     const phone = new MockClient('phone', server.port);
     Object.assign(phone, {
@@ -600,22 +597,22 @@ describe('接线层依赖的钩子', () => {
       agentBoxPubKey: tabletPairing.agentBoxPubKey,
     });
     await tablet.connectAsClient();
-    await settle();
+    await Promise.all([phone.wait('machine.status'), tablet.wait('machine.status')]);
 
     const listRequest = (seq: number) =>
       ({ type: 'session.list.request', ts: Date.now(), seq, dir: 'c2a', reqId: `r${seq}` }) as const;
     // 只有 phone 在机器级流上有过往来
     phone.sendEvent(listRequest(1));
-    await settle(80);
+    await waitFor(() => inbound.length >= 1, '收到 1 条入站消息');
     expect(inbound).toHaveLength(1);
 
     agent.disconnect();
-    await settle();
+    await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
     // tablet 头一次发机器级帧时 agent 正好断线：机器级不排队，只落在 tablet 的子流
     tablet.sendEvent(listRequest(1));
-    await settle();
-    await agent.connect();
-    await settle(80);
+    await waitFor(() => server.store.framesSince('mbp', undefined, 'c2a', 0, 1, 'tablet').length > 0, '离线帧落库');
+    await connectAgent();
+    await waitFor(() => inbound.length >= 2, '收到 2 条入站消息');
 
     expect(inbound).toHaveLength(2);
     expect(inbound[1]!.sender.deviceId).toBe('tablet');
@@ -634,12 +631,12 @@ describe('接线层依赖的钩子', () => {
       onOpen: () => opens.push(Date.now()),
     });
     await node.connect();
-    await settle(80);
+    await waitFor(() => opens.length >= 1 && server.registry.isAgentOnline('mbp'), '第 1 次接入');
     expect(opens).toHaveLength(1);
     node.disconnect();
-    await settle();
+    await waitFor(() => !server.registry.isAgentOnline('mbp'), 'agent 离线');
     await node.connect();
-    await settle(80);
+    await waitFor(() => opens.length >= 2 && server.registry.isAgentOnline('mbp'), '第 2 次接入');
     expect(opens).toHaveLength(2);
     node.disconnect();
   });
@@ -647,18 +644,14 @@ describe('接线层依赖的钩子', () => {
   test('publishTo 只封给指定收件人，其他设备一帧都收不到', async () => {
     const first = await pairSuccessfully('phone');
     first.client.close();
-    await settle();
     const session = agent.startPairing();
     const tabletPairing = new MockClient('tablet', server.port);
     await tabletPairing.connectForPairing();
-    await settle();
     const scanned = tabletPairing.scan(session.payload);
-    tabletPairing.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(tabletPairing, scanned.pairingToken);
     await agent.confirmPairing(scanned.pairingToken);
     await tabletPairing.wait('pair.confirm');
     tabletPairing.close();
-    await settle();
 
     const phone = new MockClient('phone', server.port);
     Object.assign(phone, {
@@ -674,7 +667,7 @@ describe('接线层依赖的钩子', () => {
     });
     await phone.connectAsClient();
     await pad.connectAsClient();
-    await settle();
+    await Promise.all([phone.wait('machine.status'), pad.wait('machine.status')]);
 
     const event: AgentToClientEvent = {
       type: 'assistant.done',
@@ -714,15 +707,12 @@ function tryOpen(
 
 describe('异常路径', () => {
   test('SAS 不一致：用户 abort → 双端清理，token 再也用不了', async () => {
-    await agent.connect();
-    await settle();
+    await connectAgent();
     const session = agent.startPairing();
     const client = new MockClient('phone', server.port);
     await client.connectForPairing();
-    await settle();
     const scanned = client.scan(session.payload);
-    client.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(client, scanned.pairingToken);
 
     // 假设用户看出两端 SAS 对不上，中止（不做自动重试——默认假设是中间人）
     expect(agent.abortPairing(session.pairingToken, 'SAS 不一致')).toBe(true);
@@ -747,12 +737,10 @@ describe('异常路径', () => {
   });
 
   test('token 过期：TTL 到点后 pair.begin 被 agent 静默忽略', async () => {
-    await agent.connect();
-    await settle();
+    await connectAgent();
     const session = agent.startPairing();
     const client = new MockClient('phone', server.port);
     await client.connectForPairing();
-    await settle();
     const scanned = client.scan(session.payload);
 
     // 把 agent 侧的会话核销掉（等价于 TTL 到点被 sweep 清理）
@@ -771,7 +759,6 @@ describe('异常路径', () => {
     const usedToken = agent.recipients.get('phone') ? null : null;
     void usedToken;
     client.close();
-    await settle();
 
     // 攻击者拿走已核销的 token，冒充 agent 复述另一个 deviceId。
     // 这里直接用 agent 的连接发（等价于「agent 被诱导重发」的最强假设）
@@ -788,15 +775,12 @@ describe('异常路径', () => {
   });
 
   test('agent 复述与 begin 不一致 → server 拒绝登记且不转发 confirm', async () => {
-    await agent.connect();
-    await settle();
+    await connectAgent();
     const session = agent.startPairing();
     const client = new MockClient('phone', server.port);
     await client.connectForPairing();
-    await settle();
     const scanned = client.scan(session.payload);
-    client.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(client, scanned.pairingToken);
 
     // agent 复述了一把不是它收到的公钥（现实中对应中间人换过公钥，
     // 那种情况下 SAS 已经该让用户拒绝了；这里直接测最后一道防线）
@@ -816,15 +800,12 @@ describe('异常路径', () => {
   });
 
   test('client 自己发 confirm 想给自己背书 → 被 server 拒', async () => {
-    await agent.connect();
-    await settle();
+    await connectAgent();
     const session = agent.startPairing();
     const client = new MockClient('phone', server.port);
     await client.connectForPairing();
-    await settle();
     const scanned = client.scan(session.payload);
-    client.sendPairBegin(scanned.pairingToken);
-    await settle();
+    await beginPairing(client, scanned.pairingToken);
 
     client.send({
       type: 'pair.confirm',
@@ -838,12 +819,9 @@ describe('异常路径', () => {
   });
 
   test('未配对设备发的密文被 agent 丢弃（解不开）', async () => {
-    await agent.connect();
-    await settle();
     // 先配对一台，让名册非空，从而走的是 decrypt_failed 而不是 unknown_sender
     const { client } = await pairSuccessfully('phone');
     client.close();
-    await settle();
 
     const dropped: string[] = [];
     const node = await AgentNode.create({
@@ -886,11 +864,9 @@ describe('异常路径', () => {
   });
 
   test('pairing 连接不能用来读会话流（受限连接的白名单）', async () => {
-    await agent.connect();
-    await settle();
+    await connectAgent();
     const client = new MockClient('sneaky', server.port);
     await client.connectForPairing();
-    await settle();
 
     const closed = new Promise<number>((resolve) => {
       client.socket!.addEventListener('close', (ev: CloseEvent) => resolve(ev.code));
