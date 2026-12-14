@@ -1463,6 +1463,51 @@ describe('Super Agent · Web', () => {
     }
   });
 
+  test('mobile subscription approval sends two live decisions over the encrypted pairing', async () => {
+    const { SuperWorkspace } = await import('./super-agent.ts');
+    const { initializeMobileSubscriptions, pilotApi } = await import('@trine/agent/src/super-agent/pilot.ts');
+    await pair();
+    const owner = agent.app.node.recipients.list()[0]!;
+    await agent.stop();
+    const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-mobile-')));
+    const path = join(dir, 'operator.sqlite');
+    const calls: string[] = [];
+    const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
+    const workspace = new SuperWorkspace(client, 'mbp');
+    try {
+      initializeMobileSubscriptions(path, realpathSync(home), owner.deviceId, accounts);
+      agent = await startEchoAgent({
+        home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+        createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, true, {
+          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+          async invoke(provider) { calls.push(provider); return 'Synthetic ' + provider; },
+        }),
+      });
+      await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.mobileApproval, 'mobile capability');
+      const initial = await workspace.refresh();
+      await workspace.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
+      const enabled = await workspace.refresh();
+      const conversationId = await workspace.command({ type: 'conversation.create', title: 'Synthetic' });
+      const project = enabled.projects[0]!;
+      await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
+        expectedRevision: enabled.revision, environmentRevision: project.revision, goal: 'Synthetic prompt' });
+      for (const stage of ['prepare','share']) {
+        await waitFor(async () => (await workspace.refresh(conversationId)).mobileApproval?.stage === stage, stage);
+        const view = (await workspace.refresh(conversationId)).mobileApproval!;
+        expect(calls.length).toBe(stage === 'prepare' ? 0 : 2);
+        expect(view.preview).toContain('Synthetic prompt');
+        if (stage === 'share') expect(view.preview).toContain('Synthetic gemini');
+        await workspace.decide(view.ticket, true);
+      }
+      await waitFor(async () => (await workspace.refresh(conversationId)).messages[0]?.text === 'Synthetic claude', 'answer');
+      expect(calls).toEqual(['codex','gemini','claude']);
+    } finally {
+      workspace.close();
+      await agent.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('no capability means no negotiation', async () => {
     const { SuperWorkspace } = await import('./super-agent.ts');
     await pair();

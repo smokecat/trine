@@ -96,3 +96,30 @@ The agent assembles the report locally without model calls and retains
 plaintext report history in the task store. The paired workspace shows
 the latest eight periods. It can copy a ready report into a new topic.
 Review any subsequent sharing through the usual task approval flow.
+
+## Approval on a paired device
+
+A trusted embedding can use `initializeMobileSubscriptions(path, home,
+deviceId, accounts, dailyRepo?)` for a new registration. Pass the trusted
+`SubscriptionHost` to `superAgentFactory(home, env, host)` in that embedding.
+The stock CLI has no verified host and refuses this registration. The
+terminal and paired-device modes reject each other's approvals. Upgrading
+does not transfer authority from a terminal to a browser.
+
+Only the pinned pairing can open the workspace. Both peers must advertise
+`mobileApproval` and negotiate a live session. Open the workspace, create
+a task and review both serialized preparation requests on the paired
+device. Approve sending them to OpenAI and Google or decline. A separate
+preview shows the original context and both untrusted results before
+sharing them with Anthropic. Read the full preview, including the account
+fingerprints. A second approval consumes a separate one-use ticket.
+The same time limits, billing risks and recovery procedure apply as for
+terminal approval. A rejected handoff cannot undo preparation costs.
+
+Previews travel over the encrypted connection to that device. The two
+decisions use online-only challenges with a five-second response window
+after each click. A disconnect, changed pairing or restart invalidates
+outstanding challenges. A closed tab alone does not guarantee cancellation.
+Protect the paired browser as carefully as the operator terminal. Anyone
+with control of it can authorize these requests. No approval allows
+executing generated code, applying patches or publishing changes.

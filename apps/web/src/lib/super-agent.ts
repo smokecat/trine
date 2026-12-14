@@ -14,6 +14,7 @@ export interface SuperSnapshot {
   modelPolicy?: Open['modelPolicy'];
   briefing?: Open['briefing'];
   liveActions?: Open['liveActions'];
+  mobileApproval?: Open['mobileApproval'];
   enabled: boolean;
   revision: number;
   projects: SuperProject[];
@@ -81,9 +82,10 @@ export class SuperWorkspace {
 
   async decide(ticket: string, allow: boolean) {
     const open = this.#opened;
+    const mobile = open?.mobileApproval?.ticket === ticket;
     const current = () => this.#opened === open && this.client.liveGeneration === this.#liveGeneration &&
-      this.client.machine(this.machineId)?.info?.superAgent?.liveActions === true;
-    if (!open?.liveActions?.some(a => a.ticket === ticket) || !current()) throw Error('操作已失效，请刷新');
+      this.client.machine(this.machineId)?.info?.superAgent?.[mobile ? 'mobileApproval' : 'liveActions'] === true;
+    if (!open || (!mobile && !open.liveActions?.some(a => a.ticket === ticket)) || !current()) throw Error('操作已失效，请刷新');
     const body = { type: 'super.action.request', token: open.token, ticket } as const;
     const ready = await this.#send(body);
     if (!current() || ready.type !== 'super.action.response' || !ready.challenge) throw Error('审批连接已变更');
@@ -164,8 +166,9 @@ export class SuperWorkspace {
       this.#liveGeneration = this.client.liveGeneration;
       this.#liveSession = undefined;
     }
-    const liveSession = caps?.liveActions && !paidText && !subscriptionText ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
+    const mobileApproval = subscriptionText && caps?.mobileApproval;
+    const liveSession = mobileApproval || (caps?.liveActions && !paidText && !subscriptionText) ? this.#liveSession ??= crypto.randomUUID() : undefined;
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
@@ -174,7 +177,7 @@ export class SuperWorkspace {
       target = undefined;
     }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。

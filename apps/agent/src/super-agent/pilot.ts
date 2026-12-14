@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
 import { checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { dailySources, repository } from './daily-sources.ts';
+import { MobileApproval } from './mobile-approval.ts';
 import { SuperApi } from './api.ts';
 import { SuperStore } from './store.ts';
 import type { Policy } from './controller.ts';
@@ -24,8 +25,9 @@ const configSchema = z.strictObject({
   model: z.union([modelName, z.literal(subscriptionModel)]),
   accounts: accountsSchema.optional(),
   dailyRepo: repository.optional(),
+  mobileApproval: z.literal(true).optional(),
   home: z.string(),
-}).refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.dailyRepo || !!c.accounts));
+}).refine(c => (c.model === subscriptionModel) === !!c.accounts && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
 
 // The legacy pilot keeps its original digest. A subscription approval also
 // commits to the owner, witness slot, agent home and all three account pins.
@@ -53,7 +55,11 @@ export function initializeSubscriptions(path: string, home: string, device: stri
   register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo));
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string) {
+export function initializeMobileSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), true);
+}
+
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true) {
   privatePath(dirname(path), true);
   const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
   const owners = book.recipients.filter((r) => r.deviceId === device);
@@ -72,7 +78,7 @@ function register(path: string, home: string, device: string, model: string, acc
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval }),
     ]);
   } finally {
     db.close();
@@ -114,10 +120,12 @@ function cancel(db: Database, id: string) {
   );
 }
 
-export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false) {
+export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false, host?: SubscriptionHost) {
   const { db, config } = openPilotFile(path);
   try {
     if (subscriptions !== !!config.accounts || home !== config.home) throw Error('Wrong pilot home');
+    if (!!host !== !!config.mobileApproval) throw Error('Wrong approval channel');
+    const mobile = host ? new MobileApproval() : undefined;
     const witness = openWitness(db, config.slot);
     const project = {
       projectId: config.slot,
@@ -151,6 +159,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, turnDigest(config, body), body, expires]);
             }).immediate();
             current = id;
+            if (mobile && host) {
+              let stage = 0;
+              const activeTurn = () => !closed && current === id && !signal.aborted && valid();
+              void approve(path, (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview,
+                AbortSignal.any([signal, abort]), activeTurn), { host, mobile: true, id }).catch(() => {
+                if (!closed && current === id) cancel(db, id);
+              });
+            }
             const stop = () => {
               if (!closed) cancel(db, id);
             };
@@ -181,6 +197,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             } finally {
               signal.removeEventListener('abort', stop);
               stop();
+              mobile?.cancel();
               current = undefined;
             }
           },
@@ -214,9 +231,10 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       throw error;
     }
     class Pilot extends SuperApi {
+      protected override mobile = mobile;
       override capability() {
         const info = super.capability();
-        return info && ({ version: 1, enabled: info.enabled, ...(info.briefing && { briefing: info.briefing }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
@@ -229,12 +247,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         return super.handle(event, sender);
       }
       override forgetDevice(deviceId: string) {
+        mobile?.cancel();
         if (current) cancel(db, current);
         super.forgetDevice(deviceId);
       }
       override close() {
         if (closed) return;
         try {
+          mobile?.cancel();
           super.close();
         } finally {
           closed = true;
@@ -311,17 +331,18 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; id?: string } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
     if (!!accounts !== ('host' in mode)) throw Error('Wrong approval mode');
+    if ('host' in mode && mode.mobile !== config.mobileApproval) throw Error('Wrong approval channel');
     if (accounts && 'host' in mode) {
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
       checkAccounts(mode.host, accounts);
     }
     const turn = db.query<Turn, []>("SELECT * FROM turns WHERE state='waiting'").get();
-    if (!turn || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
+    if (!turn || ('host' in mode && mode.mobile && turn.id !== mode.id) || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
       throw Error('No pending turn');
     const { id, prompt, digest, expires } = turn;
     const preview = accounts

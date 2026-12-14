@@ -194,6 +194,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const caps = client.machine(machineId)?.info?.superAgent;
   const subscription = caps?.subscriptionText;
   const paid = caps?.paidText || subscription;
+  const approval = state?.mobileApproval;
   const id = state?.selected;
   const draft = id ? drafts[id] ?? '' : '';
   const suggested = !paid && !project && state ? suggestProject(state.projects, draft) : undefined;
@@ -201,11 +202,11 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   return (
     <>
       {subscription && <p className="text-text-2 text-sm">
-        仅指定设备可用。创建任务后 2 分钟内在本机批准，任务和上下文才会发送给 OpenAI（Codex）和 Google（Gemini）。
+        仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给 OpenAI（Codex）和 Google（Gemini）。
         再次批准后，Anthropic（Claude）会收到原文和两份回答。仅返回文字，使用现有订阅，超额可能收费。
       </p>}
       {caps?.paidText && <p className="text-text-2 text-sm">
-        仅指定配对设备可用。创建任务后 2 分钟内在本机批准，才会将任务和相关上下文发给 Anthropic。
+        仅指定配对设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，才会将任务和相关上下文发给 Anthropic。
         每项最多请求一次，按量付费，无金额硬上限。仅返回文字，取消后仍可能计费。
       </p>}
       {caps?.development && <p className="text-text-2 text-sm">
@@ -225,12 +226,26 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       {error && <p role="alert" className="text-red text-sm">{error}</p>}
       {state && <ConfirmDialog open={confirm} onOpenChange={setConfirm} destructive={state.enabled}
         title={state.enabled ? '停用 Super Agent？' : '启用 Super Agent？'}
-        description={state.enabled ? '停止派发并请求中止执行，保留已有话题和任务。' : paid ? '仅登记的设备可用。每次外发均需本机批准。' : '本机所有已配对设备都能读取和修改话题与任务。'}
+        description={state.enabled ? '停止派发并请求中止执行，保留已有话题和任务。' : caps?.mobileApproval ? '此设备可以分两次批准外发，使用三家订阅额度。' : paid ? '仅登记的设备可用。每次外发均需本机批准。' : '本机所有已配对设备都能读取和修改话题与任务。'}
         busy={busy} confirmLabel={state.enabled ? '停用' : '启用'} onConfirm={() => {
           setConfirm(false);
           run.current(id, { type: 'configure', expectedRevision: state.revision, enabled: !state.enabled });
         }} />}
       {state?.enabled && <>
+        {approval && <section key={approval.ticket} className="border-border rounded-xl border p-3 text-sm">
+          <h3 className="font-medium">{approval.stage === 'prepare' ? '首次审批 · OpenAI 和 Google' : '交接审批 · Anthropic'}</h3>
+          <p>{approval.stage === 'prepare' ? '核对两份请求。批准后将并行发送，消耗订阅额度。' :
+            '两份准备请求已发送。请核对将要转交的原文和两份回答。'}超额可能收费。</p>
+          <pre dir="ltr" className="my-2 max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs">{approval.preview}</pre>
+          <div className="flex flex-wrap gap-2">
+            <Button variant="outline" disabled={busy} onClick={() =>
+              run.current(id, { type: 'live.decide', ticket: approval.ticket, allow: false })}>拒绝</Button>
+            <Button disabled={busy} onClick={() => {
+              if (window.confirm(approval.stage === 'prepare' ? '确认发送给 OpenAI 和 Google？' : '确认转交给 Anthropic？'))
+                run.current(id, { type: 'live.decide', ticket: approval.ticket, allow: true });
+            }}>{approval.stage === 'prepare' ? '批准发送' : '批准转交'}</Button>
+          </div>
+        </section>}
         {state.modelPolicy && <PolicyPanel policy={state.modelPolicy} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
         {state.briefing && <BriefingPanel subscription={!!subscription} rule={state.briefing} busy={busy} expectedRevision={state.revision}

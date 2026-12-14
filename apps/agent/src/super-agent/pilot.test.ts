@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
 import { superAgentFactory } from './startup.ts';
 import type { SubscriptionHost } from './subscriptions.ts';
-import { approveSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
+import { approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -14,19 +14,20 @@ afterEach(() => {
 });
 
 const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
-function fixture(subscription = false, repo?: string) {
+function fixture(subscription = false, repo?: string, host?: SubscriptionHost) {
   const root = mkdtempSync(join(tmpdir(), 'pilot-'));
   const home = join(root, 'home');
   mkdirSync(home, { mode: 0o700 });
   const path = join(root, 'witness');
   const sender = { deviceId: 'device', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
   writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
-  if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts, repo);
+  if (host) initializeMobileSubscriptions(path, home, sender.deviceId, accounts, repo);
+  else if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts, repo);
   else initializePilot(path, home, sender.deviceId, 'claude-fixture');
   let generation = 1;
   if (subscription) expect(() => pilotApi(home, path, () => generation)).toThrow();
   const connect = () => subscription
-    ? superAgentFactory(home, { TRINE_SUPER_SUBSCRIPTIONS: path })!(() => generation)
+    ? superAgentFactory(home, { TRINE_SUPER_SUBSCRIPTIONS: path }, host)!(() => generation)
     : pilotApi(home, path, () => generation);
   let api = connect();
   cleanups.push(() => {
@@ -35,8 +36,8 @@ function fixture(subscription = false, repo?: string) {
   });
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
   const mode = subscription ? { subscriptionText: true } as const : { paidText: true } as const;
-  const hello = { ...base, type: 'super.open.request', version: 1, ...mode, ...(repo && { briefing: true as const }) } as const;
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(repo && { briefing: true }) });
+  const hello = { ...base, type: 'super.open.request', version: 1, ...mode, ...(host && { mobileApproval: true as const, liveSession: randomUUID() }), ...(repo && { briefing: true as const }) } as const;
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(host && { mobileApproval: true }), ...(repo && { briefing: true }) });
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
   expect(api.handle(hello, { ...sender, pairedAt: 2 })).toBeUndefined();
@@ -90,6 +91,10 @@ function fixture(subscription = false, repo?: string) {
     path,
     create,
     messages, open, command,
+    decision(ticket: string, challenge?: string, allow = true, deviceId = sender.deviceId) {
+      return api.handle({ ...base, type: 'super.action.request', ticket, token: opened.token,
+        ...(challenge && { challenge, allow }) }, { ...sender, deviceId });
+    },
     disconnect: () => generation++,
     restart() {
       api.close();
@@ -329,3 +334,63 @@ test('only explicit subscription registration offers daily sources to the pinned
   f.restart();
   expect(f.open().briefing).toMatchObject({ enabled: false, revision: 2 });
 });
+
+function mobileTurn() {
+  const calls: string[] = [];
+  const host: SubscriptionHost = {
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+    async invoke(provider) { calls.push(provider); return provider; },
+  };
+  const f = fixture(true, undefined, host);
+  f.create();
+  async function pending() {
+    for (let i = 0; i < 50; i++) {
+      const view = f.open().mobileApproval;
+      if (view) return view;
+      await Bun.sleep(20);
+    }
+    throw Error('No pending approval');
+  }
+  function challenge(ticket: string) {
+    const reply = f.decision(ticket);
+    if (reply?.type !== 'super.action.response' || !reply.challenge) throw Error('No challenge');
+    return reply.challenge;
+  }
+  return { ...f, calls, host, pending, challenge };
+}
+
+test('mobile approvals require the original device and separate one-use challenges for both exact previews', async () => {
+  const f = mobileTurn();
+  const first = await f.pending();
+  expect(first.stage).toBe('prepare');
+  expect(first.preview).toContain('解释 synthetic');
+  expect(f.calls).toEqual([]);
+  await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow('Wrong approval channel');
+  expect(f.decision(first.ticket, undefined, true, 'other')).toBeUndefined();
+  const token = f.challenge(first.ticket);
+  expect(f.decision(first.ticket, token)).toMatchObject({ accepted: true });
+  expect(f.decision(first.ticket, token)?.type).toBe('super.error');
+  const second = await f.pending();
+  expect(second.stage).toBe('share');
+  expect(JSON.parse(JSON.parse(second.preview).body).artifacts).toEqual({ implementation: 'codex', samples: 'gemini' });
+  expect(f.calls).toEqual(['codex','gemini']);
+  expect(f.decision(second.ticket, token)).toMatchObject({ accepted: false });
+  expect(f.decision(second.ticket, f.challenge(second.ticket))).toMatchObject({ accepted: true });
+  await Bun.sleep(350);
+  expect(f.calls).toEqual(['codex','gemini','claude']);
+  expect(JSON.stringify(f.messages())).toContain('claude');
+});
+
+for (const reason of ['disconnect','restart','decline'] as const)
+  test('mobile preparation stops on ' + reason, async () => {
+    const f = mobileTurn();
+    const { ticket } = await f.pending();
+    const token = f.challenge(ticket);
+    if (reason === 'disconnect') f.disconnect();
+    if (reason === 'restart') f.restart();
+    const result = f.decision(ticket, token, reason !== 'decline');
+    if (reason === 'decline') expect(result).toMatchObject({ accepted: true });
+    else expect(result?.type).toBe('super.error');
+    await Bun.sleep(250);
+    expect(f.calls).toEqual([]);
+  });

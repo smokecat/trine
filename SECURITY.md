@@ -126,7 +126,9 @@ A shared user account or simultaneous rollback of all state defeats this boundar
 Use a trusted local terminal and host.
 
 [Subscription text collaboration](docs/SUPER_AGENT_SUBSCRIPTIONS.md)
-pins a single pairing and three account fingerprints. A local operator must
+pins a single pairing and three account fingerprints. The designated
+approver (a local operator by default, or the pinned device for an explicit
+mobile registration with a trusted embedded host) must
 approve the task context for OpenAI and Google, then separately approve
 forwarding the context and both results to Anthropic. The trusted host
 enforces identity, quota, tool isolation and subscription-only invocation.

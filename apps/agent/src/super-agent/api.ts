@@ -1,3 +1,4 @@
+import type { MobileApproval } from './mobile-approval.ts';
 import { LiveActions, type ReadAccess } from './live-actions.ts';
 import { randomUUID } from 'node:crypto';
 import { SuperProjectsSchema, type MachineInfo, type ClientToAgentEvent } from '@trine/core';
@@ -15,6 +16,7 @@ export class SuperApi {
     challenge?: { id: string; ticket: string; issued: number };
   }>();
   readonly actions?: LiveActions;
+  protected mobile?: MobileApproval;
 
   constructor(
     private readonly store: SuperStore,
@@ -96,20 +98,24 @@ export class SuperApi {
       if (event.type === 'super.open.request') {
         if (event.development !== this.development || (this.development && this.actions && !event.liveSession))
           return { type: 'super.error', reqId, reason: 'unavailable' };
+        if (!!this.mobile !== !!event.mobileApproval || (this.mobile && !event.liveSession))
+          return { type: 'super.error', reqId, reason: 'unavailable' };
         const prior = this.#opened.get(deviceId);
-        const session = this.actions && event.liveSession;
+        const session = (this.actions || this.mobile) && event.liveSession;
         const token = prior?.generation === generation && prior.key === key && prior.session === session ? prior.token : randomUUID();
         const settings = this.store.settings();
-        const liveActions = settings.enabled && session ? this.actions!.list() : undefined;
+        const liveActions = settings.enabled && session ? this.actions?.list() : undefined;
+        const mobileApproval = settings.enabled && session ? this.mobile?.view() : undefined;
         const response = {
           ...(settings.enabled && event.modelPolicy && this.store.modelPolicy && { modelPolicy: this.store.modelPolicy.view() }),
           ...(settings.enabled && event.briefing && this.store.briefing && { briefing: this.store.briefing.view() }),
           ...(liveActions && { liveActions }),
+          ...(mobileApproval && { mobileApproval }),
           type: 'super.open.response', reqId, version: 1, token, ...settings, ...this.store.watermark(),
           ...(settings.enabled ? { projects: this.#summaries() } : {}),
         } as const;
         this.#opened.set(deviceId, { generation, token, key, session, sender: { ...sender },
-          offered: new Set(liveActions?.map(a => a.ticket)) });
+          offered: new Set(mobileApproval ? [mobileApproval.ticket] : liveActions?.map(a => a.ticket)) });
         return response;
       }
       const opened = this.#opened.get(deviceId);
@@ -119,8 +125,8 @@ export class SuperApi {
       if (event.type === 'super.action.request') {
         const previous = opened.challenge;
         opened.challenge = undefined;
-        if (!this.actions || !opened.session || !opened.offered.has(event.ticket) ||
-            !this.store.settings().enabled || this.actions.ledger.status(event.ticket) !== 'pending')
+        if (!opened.session || !opened.offered.has(event.ticket) || !this.store.settings().enabled ||
+            (this.mobile ? this.mobile.view()?.ticket !== event.ticket : this.actions?.ledger.status(event.ticket) !== 'pending'))
           return { type: 'super.error', reqId, reason: 'unavailable' };
         const now = performance.now();
         if (event.allow === undefined && event.challenge === undefined) {
@@ -130,7 +136,8 @@ export class SuperApi {
         }
         const accepted = !!previous && previous.ticket === event.ticket && previous.id === event.challenge &&
           now >= previous.issued && now - previous.issued < 5000 && typeof event.allow === 'boolean' &&
-          this.actions.ledger.decide(event.ticket, deviceId, event.allow);
+          (this.mobile ? this.mobile.decide(event.ticket, event.allow) :
+            this.actions!.ledger.decide(event.ticket, deviceId, event.allow));
         return { type: 'super.action.response', reqId, accepted };
       }
       if (event.type === 'super.read.request') {

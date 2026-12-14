@@ -110,10 +110,10 @@ const superResponse = { ...a2cBase, ...superBase };
 const superCursor = z.int().nonnegative();
 const superRequests = [
   z.strictObject({ ...superRequest, type: z.literal('super.action.request'), token: z.uuid(),
-    ticket: ActionPreviewSchema.shape.ticket, challenge: z.uuid().optional(), allow: z.boolean().optional() })
+    ticket: z.union([ActionPreviewSchema.shape.ticket, z.string().regex(/^subscription:[0-9a-f-]{36}$/)]), challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), mobileApproval: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
@@ -125,7 +125,12 @@ const superResponses = [
     accepted: z.boolean().optional() }).refine(v => (v.accepted === undefined) !== (v.challenge === undefined)),
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
-    ...superResponse, type: z.literal('super.open.response'), liveActions: z.array(ActionPreviewSchema).max(32).optional(), version: z.literal(1),
+    ...superResponse, type: z.literal('super.open.response'),
+    mobileApproval: z.strictObject({
+      ticket: z.string().regex(/^subscription:[0-9a-f-]{36}$/),
+      preview: z.string().min(1).max(131072), stage: z.enum(['prepare','share']),
+    }).optional(),
+    liveActions: z.array(ActionPreviewSchema).max(32).optional(), version: z.literal(1),
     modelPolicy: z.strictObject({
       revision: superCursor, preset: z.enum(['balanced','conservative','aggressive']),
       trial: z.strictObject({ maxTasks: superCursor, maxPlannerMicros: superCursor }).optional(),
