@@ -205,8 +205,26 @@ investigation. Never reset the slot from the action database.
 
 This protects against rollback of the action database alone. Restoring
 both storage domains together defeats the check. Reopening a witnessed v1
-ledger verifies the original digest before adding the review table and
-advancing the same slot to v2. Older writers cannot reopen v2 ledgers.
+or v2 ledger verifies the original digest before adding any missing tables
+and advancing the same slot to v3. Older writers cannot reopen v3 ledgers.
+Creation or migration pins the optional receipt public key, including its
+absence. A subsequent open must match that choice. Pre-upgrade actions
+lack receipt challenges and cannot acquire receipts retroactively.
+
+Fixtures without a receipt key retain their boolean callback. With a receipt
+key, the ledger commits a fresh challenge alongside the unknown outcome.
+It binds the ticket, approved scope, controller, operation and receipt key.
+The callback receives that challenge. Completion requires a separate
+Ed25519 signature over the challenge, action, outcome and result digest.
+The receipt key must differ from the local review key. The fixture checks
+the live scope, approving identity, cancellation and deadline again when
+accepting the reply. Only live completion permits handoff.
+
+A valid signature for a stale invocation or a later submission can be
+recorded once as historical evidence. This leaves the outcome unknown
+and the task blocked. The witness covers the challenge, result digest,
+signature and historical flag. New evidence invalidates an outstanding
+review revision and preserves any recorded review.
 
 After a callback exits without a confirmed outcome, a local operator can
 record one signed decision to mark the ticket reviewed or stop follow-up.
@@ -215,8 +233,9 @@ ticket, inspection revision and decision. Reopening changes the writer
 and invalidates outstanding inspection revisions. A separate table retains
 the decision, revision, timestamp, public key and signature under the same
 witness. Either decision leaves the outcome unknown and the task blocked.
-The fixture provides no real tool isolation or independent proof of
-completion. It does not migrate task storage or change the text pilot.
+The signature authenticates a synthetic signer's assertion. The fixture
+cannot establish whether an external system changed or isolate real tools.
+It does not migrate task storage or change the text pilot.
 
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,

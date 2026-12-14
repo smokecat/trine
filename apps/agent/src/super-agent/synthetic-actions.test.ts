@@ -8,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { actionReviewMessage, SyntheticActions, type ActionScope } from './synthetic-actions.ts';
+import { actionReceiptMessage, type ActionReceipt, type ActionChallenge, actionReviewMessage, SyntheticActions, type ActionScope } from './synthetic-actions.ts';
 
 function scope(): ActionScope {
   return {
@@ -597,11 +597,13 @@ for (const first of ['reviewed', 'stop-followup'] as const) {
   });
 }
 
-test('upgrade only a verified v1 action ledger and reject downgrade after migration', () => {
+for (const version of [1, 2]) test('upgrade only a verified action ledger and reject downgrade from v3: v' + version, async () => {
+  await sodiumReady();
+  const signer = generateSignKeyPair();
   using db = new Database(':memory:');
-  // Reproduce the exact original schema text and a frozen v1 witness.
+  // Reproduce the exact original schema text and a frozen witness.
   const { witness } = freshActionStorage();
-  const open = () => new SyntheticActions(db, { mode: 'reopen', witness }, () => undefined, async () => false);
+  const open = () => new SyntheticActions(db, { mode: 'reopen', witness, receiptKey: signer.publicKey }, () => undefined, async () => false);
   db.exec(`CREATE TABLE action_epoch (id TEXT PRIMARY KEY, writer TEXT NOT NULL);
           CREATE TABLE synthetic_actions (
             ticket TEXT PRIMARY KEY, task TEXT NOT NULL, operation TEXT NOT NULL,
@@ -612,16 +614,27 @@ test('upgrade only a verified v1 action ledger and reject downgrade after migrat
             WHERE status IN ('unknown','completed');
           INSERT INTO action_epoch VALUES('fixture','first');
           INSERT INTO synthetic_actions VALUES('action:fixture','task','op','binding',1,60001,'unknown','controller');`);
-  const head = '4417cf6e29266765ee6c385c8f215b74d3a15b3936fa833306cc3af5a6452279';
+  if (version === 2) db.exec(`CREATE TABLE action_reviews (
+          ticket TEXT PRIMARY KEY REFERENCES synthetic_actions(ticket), revision TEXT NOT NULL,
+          action TEXT NOT NULL CHECK(action IN ('reviewed','stop-followup')),
+          recorded INTEGER NOT NULL, reviewer TEXT NOT NULL, signature TEXT NOT NULL
+        );
+        INSERT INTO action_reviews VALUES('action:fixture','rev','reviewed',3,'key','sig');`);
+  const head = version === 2 ? '0dda600f2d7d617e56648d37ba6e6021a56d7b84d58cd7bbc11768dcc1aa5512'
+    : '4417cf6e29266765ee6c385c8f215b74d3a15b3936fa833306cc3af5a6452279';
   witness.compareAndSwap(null, head);
   db.exec("UPDATE synthetic_actions SET status='completed'");
   expect(open).toThrow();
   expect(witness.current()).toBe(head);
   db.exec("UPDATE synthetic_actions SET status='unknown'");
-  expect(open().inspect('action:fixture')?.review).toBe('open');
+  const upgraded = open();
+  expect(upgraded.inspect('action:fixture')?.review).toBe(version === 2 ? 'reviewed' : 'open');
+  expect(upgraded.recordReceipt('action:fixture', receipt(
+    { ticket: 'action:fixture', binding: '1'.repeat(64) }, signer.secretKey))).toBe(false);
   expect(witness.current()).not.toBe(head);
   expect(open().status('action:fixture')).toBe('unknown');
-  db.exec("DROP TABLE action_reviews; UPDATE action_epoch SET writer='first'");
+  db.exec("DROP TABLE action_receipts; ALTER TABLE action_epoch DROP COLUMN receipt_key; UPDATE action_epoch SET writer='first'");
+  if (version === 1) db.exec('DROP TABLE action_reviews');
   expect(open).toThrow();
 });
 
@@ -652,4 +665,122 @@ test('a review cannot cross tickets or succeed without independent witness advan
   expect(recovered.inspect(a.ticket)?.review).toBe('open');
   expect(recovered.inspect(b.ticket)?.review).toBe('open');
   expect(recovered.uncertain()).toHaveLength(2);
+});
+
+const resultDigest = '7'.repeat(64);
+function receipt(challenge: ActionChallenge, key: string): ActionReceipt {
+  return { result: resultDigest, signature: signDetached(actionReceiptMessage(challenge, resultDigest), key) };
+}
+
+for (const mode of ['valid', 'boolean', 'wrong ticket', 'wrong claim', 'review key', 'review message',
+  'different result', 'expired', 'cancelled', 'unpaired', 'obsolete attempt', 'lost reply']) {
+  test('signed synthetic completion: ' + mode, async () => {
+    await sodiumReady();
+    using db = new Database(':memory:');
+    const signer = generateSignKeyPair(), reviewer = generateSignKeyPair();
+    const storage = { ...freshActionStorage(), receiptKey: signer.publicKey, reviewer: reviewer.publicKey };
+    let input = scope(), now = 100, calls = 0, device = 'paired';
+    const worker = new AbortController();
+    let proof!: ActionReceipt;
+    const actions = new SyntheticActions(db, storage, () => device, async (_, challenge) => {
+      calls++;
+      proof = receipt(challenge!, signer.secretKey);
+      switch (mode) {
+        case 'boolean': return true;
+        case 'wrong ticket': return receipt({ ...challenge!, ticket: 'action:' + randomUUID() }, signer.secretKey);
+        case 'wrong claim': return receipt({ ...challenge!, binding: '1'.repeat(64) }, signer.secretKey);
+        case 'review key': return receipt(challenge!, reviewer.secretKey);
+        case 'review message': return { result: resultDigest, signature: signDetached(
+          actionReviewMessage(challenge!.ticket, challenge!.binding, 'reviewed'), signer.secretKey) };
+        case 'different result': return { ...proof, result: '5'.repeat(64) };
+        case 'expired': now += 60000; break;
+        case 'cancelled': worker.abort(); break;
+        case 'unpaired': device = 'replaced'; break;
+        case 'obsolete attempt': input = { ...input, attemptId: randomUUID() }; break;
+        case 'lost reply': throw Error('missing');
+      }
+      return proof;
+    }, () => now);
+    const { ticket } = actions.request(() => input, worker.signal)!;
+    expect(actions.decide(ticket, 'first', true)).toBe(true);
+    expect(await actions.run(ticket)).toBe(mode === 'valid');
+    const historical = ['expired', 'cancelled', 'unpaired', 'obsolete attempt'].includes(mode);
+    expect(actions.receipt(ticket)).toEqual(mode === 'valid' || historical
+      ? { result: resultDigest, historical } : undefined);
+    expect(actions.status(ticket)).toBe(mode === 'valid' ? 'completed' : 'unknown');
+    expect(await actions.run(ticket)).toBe(false);
+    expect(calls).toBe(1);
+    expect(actions.request(() => input, new AbortController().signal)).toBeUndefined();
+    if (mode === 'valid' || historical) expect(actions.recordReceipt(ticket, proof)).toBe(false);
+  });
+}
+
+test('late receipts preserve review, uncertainty and pinned signer across writer changes', async () => {
+  await sodiumReady();
+  using db = new Database(':memory:');
+  const owner = generateSignKeyPair(), signer = generateSignKeyPair();
+  const { witness } = freshActionStorage();
+  const proofs = new Map<string, ActionReceipt>();
+  const open = (mode: 'create' | 'reopen', receiptKey?: string, reviewer = owner.publicKey) =>
+    new SyntheticActions(db, { mode, witness, reviewer, receiptKey }, () => 'paired', async (_, challenge) => {
+      proofs.set(challenge!.ticket, receipt(challenge!, signer.secretKey));
+      return false;
+    });
+  expect(() => open('create', owner.publicKey)).toThrow();
+  expect(() => open('create', 'malformed')).toThrow();
+  expect(witness.current()).toBeNull();
+  const actions = open('create', signer.publicKey);
+  const unresolved = async (input: ActionScope) => {
+    const { ticket } = actions.request(() => input, new AbortController().signal)!;
+    actions.decide(ticket, 'first', true);
+    expect(await actions.run(ticket)).toBe(false);
+    return ticket;
+  };
+  const input = scope(), a = await unresolved(input), b = await unresolved(scope());
+  const { revision } = actions.inspect(a)!;
+  expect(actions.review(a, revision, 'reviewed', signDetached(
+    actionReviewMessage(a, revision, 'reviewed'), owner.secretKey))).toBe(true);
+  expect(() => open('reopen')).toThrow();
+  expect(() => open('reopen', generateSignKeyPair().publicKey)).toThrow();
+  expect(() => open('reopen', signer.publicKey, signer.publicKey)).toThrow();
+  const next = open('reopen', signer.publicKey);
+  const proof = proofs.get(a)!;
+  expect(next.recordReceipt(b, proof)).toBe(false);
+  expect(next.recordReceipt(a, { ...proof, extra: true } as ActionReceipt)).toBe(false);
+  expect(next.recordReceipt(a, proof)).toBe(true);
+  expect(next.recordReceipt(a, proof)).toBe(false);
+  const reopened = open('reopen', signer.publicKey);
+  expect(reopened.receipt(a)).toEqual({ result: resultDigest, historical: true });
+  expect(reopened.inspect(a)?.review).toBe('reviewed');
+  expect(reopened.uncertain()).toHaveLength(2);
+  expect(reopened.request(() => ({ ...input, change: '3'.repeat(64) }), new AbortController().signal)).toBeUndefined();
+  db.exec("UPDATE action_receipts SET result='changed' WHERE result IS NOT NULL");
+  expect(() => reopened.receipt(a)).toThrow();
+  expect(() => open('reopen', signer.publicKey)).toThrow();
+});
+
+test('receipt and live completion commit together, late evidence invalidates an open review', async () => {
+  await sodiumReady();
+  using db = new Database(':memory:');
+  const owner = generateSignKeyPair(), signer = generateSignKeyPair();
+  const storage = { ...freshActionStorage(), receiptKey: signer.publicKey, reviewer: owner.publicKey };
+  const input = scope();
+  let proof!: ActionReceipt;
+  const actions = new SyntheticActions(db, storage, () => 'paired', async (_, challenge) => {
+    proof = receipt(challenge!, signer.secretKey);
+    return proof;
+  });
+  const { ticket } = actions.request(() => input, new AbortController().signal)!;
+  expect(actions.decide(ticket, 'device', true)).toBe(true);
+  db.exec(`CREATE TEMP TRIGGER skip_completion BEFORE UPDATE ON synthetic_actions
+    WHEN NEW.status='completed' BEGIN SELECT RAISE(IGNORE); END`);
+  expect(await actions.run(ticket)).toBe(false);
+  expect(actions.receipt(ticket)).toBeUndefined();
+  const { revision } = actions.inspect(ticket)!;
+  const signature = signDetached(actionReviewMessage(ticket, revision, 'reviewed'), owner.secretKey);
+  expect(actions.recordReceipt(ticket, proof)).toBe(true);
+  expect(actions.review(ticket, revision, 'reviewed', signature)).toBe(false);
+  expect(actions.inspect(ticket)?.revision).not.toBe(revision);
+  expect(actions.status(ticket)).toBe('unknown');
+  expect(actions.receipt(ticket)).toEqual({ result: resultDigest, historical: true });
 });

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { verifyDetached } from '@trine/core/crypto';
+import { isValidSignPublicKey, verifyDetached } from '@trine/core/crypto';
 import { z } from 'zod';
 import { ActionLedger, type ActionStorage } from './action-ledger.ts';
 import { scheduleAlarm, type Schedule } from './runtime.ts';
@@ -21,6 +21,14 @@ type Review = 'reviewed' | 'stop-followup';
 
 export function actionReviewMessage(ticket: string, revision: string, action: Review) {
   return JSON.stringify(['trine-action-review-v1', ticket, revision, action]);
+}
+
+export type ActionChallenge = Readonly<{ ticket: string; binding: string }>;
+const receiptSchema = z.strictObject({ result: hash, signature: z.string().length(86) });
+export type ActionReceipt = z.infer<typeof receiptSchema>;
+
+export function actionReceiptMessage({ ticket, binding }: ActionChallenge, result: string) {
+  return JSON.stringify(['trine-action-receipt-v1', ticket, binding, 'synthetic.commit', 'completed', result]);
 }
 
 type Status = 'pending' | 'approved' | 'denied' | 'revoked' | 'unknown' | 'completed';
@@ -49,14 +57,18 @@ export class SyntheticActions {
     wake?: (approved: boolean) => void; cleanup: () => void;
   }>();
   readonly #reviewer?: string;
+  readonly #receiptKey?: string;
   readonly #running = new Set<string>();
   #closed = false;
   readonly #ledger: ActionLedger;
 
   constructor(private readonly db: Database, storage: ActionStorage, private readonly controller: Controller,
-    private readonly invoke: (scope: ActionScope) => Promise<boolean>, private readonly now = Date.now,
+    private readonly invoke: (scope: ActionScope, challenge?: ActionChallenge) => Promise<boolean | ActionReceipt>, private readonly now = Date.now,
     private readonly schedule: Schedule = scheduleAlarm) {
     this.#reviewer = storage.reviewer;
+    this.#receiptKey = storage.receiptKey;
+    if (this.#receiptKey !== undefined && (!isValidSignPublicKey(this.#receiptKey) ||
+        this.#receiptKey === this.#reviewer)) throw Error('Independent action receipt key required');
     this.#ledger = new ActionLedger(db, storage, () => {
       this.#closed = true;
       for (const ticket of this.#live.keys()) this.#release(ticket);
@@ -89,7 +101,7 @@ export class SyntheticActions {
     const entry = this.db.query<{ action: Review; recorded: number }, [string]>(
       'SELECT action,recorded FROM action_reviews WHERE ticket=?').get(ticket);
     return { ticket, task: row.task, status: row.status,
-      revision: digest(['trine-action-inspection-v1', epoch, row, entry]),
+      revision: digest(['trine-action-inspection-v2', epoch, row, entry, this.#receipt(ticket)]),
       review: entry?.action ?? 'open' as const, recorded: entry?.recorded };
   }
 
@@ -110,6 +122,43 @@ export class SyntheticActions {
         [ticket, revision, action, recorded, reviewer, signature]).changes);
       return true;
     });
+  }
+
+  #receipt(ticket: string) {
+    const row = this.db.query<{ result: string; historical: number }, [string]>(
+      'SELECT result,historical FROM action_receipts WHERE ticket=? AND signature IS NOT NULL').get(ticket);
+    if (row) return { result: row.result, historical: row.historical === 1 };
+  }
+
+  receipt(ticket: string) {
+    return this.#ledger.transaction(() => this.#receipt(ticket));
+  }
+
+  // Only the live redemption can complete. A later signature is evidence
+  // about that specific invocation, never a continuation of its worker.
+  recordReceipt(ticket: string, proof: ActionReceipt) {
+    if (this.#closed || this.#running.has(ticket)) return false;
+    return this.#ledger.transaction(() => this.#record(ticket, proof) === 'historical');
+  }
+
+  #record(ticket: string, proof: unknown, current?: () => boolean) {
+    if (!this.#receiptKey || this.#row(ticket)?.status !== 'unknown') return false;
+    const parsed = receiptSchema.safeParse(proof);
+    const claim = this.db.query<{ binding: string }, [string]>(
+      'SELECT binding FROM action_receipts WHERE ticket=? AND signature IS NULL').get(ticket);
+    if (!claim || !parsed.success) return false;
+    const { result, signature } = parsed.data;
+    if (!verifyDetached(actionReceiptMessage({ ticket, binding: claim.binding }, result), signature, this.#receiptKey)) return false;
+    const live = current?.() === true;
+    requireChange(this.db.run(`UPDATE action_receipts SET result=?, signature=?, historical=?
+      WHERE ticket=? AND signature IS NULL`, [result, signature, live ? 0 : 1, ticket]).changes);
+    if (live) this.#complete(ticket);
+    return live ? 'completed' : 'historical';
+  }
+
+  #complete(ticket: string) {
+    requireChange(this.db.run(
+      "UPDATE synthetic_actions SET status='completed' WHERE ticket=? AND status='unknown'", [ticket]).changes);
   }
 
   status(ticket: string) {
@@ -257,12 +306,20 @@ export class SyntheticActions {
         return;
       }
       requireChange(this.db.run("UPDATE synthetic_actions SET status='unknown' WHERE ticket=? AND status='approved'", [ticket]).changes);
-      return { scope: current, spent: { ...row, status: 'unknown' as const } };
+      // Commit a fresh challenge with the spend. No challenge can be
+      // retrofitted to an unknown action from a pre-receipt ledger.
+      const challenge = this.#receiptKey ? Object.freeze({ ticket,
+        binding: digest(['trine-action-claim-v1', ticket, row.digest, row.authority, row.operation, this.#receiptKey, randomUUID()]),
+      }) : undefined;
+      if (challenge) requireChange(this.db.run('INSERT INTO action_receipts(ticket,binding) VALUES(?,?)',
+        [ticket, challenge.binding]).changes);
+      return { scope: current, challenge, spent: { ...row, status: 'unknown' as const } };
     });
     if (!claim) return false;
     // Storage can stall past expiry. A failed final check leaves the
     // committed uncertainty intact, even if invocation never started.
-    const signal = this.#live.get(ticket)?.signal;
+    const live = this.#live.get(ticket);
+    const signal = live?.signal;
     const valid = this.#current(ticket, claim.spent);
     this.#release(ticket);
     if (!valid || this.#closed) return false;
@@ -273,9 +330,19 @@ export class SyntheticActions {
     if (!signal || signal.aborted || this.#closed || !Number.isSafeInteger(now) ||
         now < claim.spent.issued || now >= claim.spent.expires) return false;
     try {
-      if (await this.invoke(claim.scope) !== true) return false;
-      this.#ledger.transaction(() => requireChange(this.db.run(
-        "UPDATE synthetic_actions SET status='completed' WHERE ticket=? AND status='unknown'", [ticket]).changes));
+      const reply = await this.invoke(claim.scope, claim.challenge);
+      if (claim.challenge) {
+        return this.#ledger.transaction(() => this.#record(ticket, reply, () => {
+          const scope = observe(live.probe);
+          const authority = live.device && this.#authority(live.device);
+          const finished = this.now();
+          return !!scope && digest([ticket, scope, claim.spent.issued, claim.spent.expires]) === claim.spent.digest &&
+            authority === claim.spent.authority && !signal.aborted && !this.#closed &&
+            Number.isSafeInteger(finished) && finished >= now && finished < claim.spent.expires;
+        }) === 'completed');
+      }
+      if (reply !== true) return false;
+      this.#ledger.transaction(() => this.#complete(ticket));
       return true;
     } catch {
       // Lost replies and uncertain commits never authorize a second call.

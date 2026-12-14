@@ -1,5 +1,5 @@
 import { freshActionStorage } from './action-storage.fixture.ts';
-import { SyntheticActions } from './synthetic-actions.ts';
+import { SyntheticActions, actionReceiptMessage } from './synthetic-actions.ts';
 import { execFileSync } from 'node:child_process';
 import type { ExportQuota } from './export-inventory.ts';
 import { snapshot } from './delivery.ts';
@@ -3301,14 +3301,23 @@ test('a candidate acceptance ticket cannot approve a synthetic action', async ()
   expect(await actions.run(ticket)).toBe(false);
 });
 
-for (const mode of ['approved', 'denied', 'unknown'] as const) {
+for (const mode of ['approved', 'denied', 'unknown', 'signed', 'unsigned'] as const) {
   test('synthetic implementation requires a completed action before handing off: ' + mode, async () => {
     using db = new Database(':memory:');
     const w = development();
     const worker = w.registry.get(w.project.preparation.implementation)!;
     let calls = 0;
-    const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => {
+    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+    await sodiumReady();
+    const signer = generateSignKeyPair();
+    const storage = freshActionStorage();
+    if (mode === 'signed' || mode === 'unsigned') storage.receiptKey = signer.publicKey;
+    const actions = new SyntheticActions(db, storage, () => 'paired', async (_, challenge) => {
       calls++;
+      if (mode === 'signed') {
+        const result = '3'.repeat(64);
+        return { result, signature: signDetached(actionReceiptMessage(challenge!, result), signer.secretKey) };
+      }
       return mode !== 'unknown';
     }, () => now);
     let ticket = '';
@@ -3327,10 +3336,11 @@ for (const mode of ['approved', 'denied', 'unknown'] as const) {
     expect(w.calls.map(c => c.step)).toEqual(['samples']);
     expect(actions.decide(ticket, device, mode !== 'denied')).toBe(true);
     await pending;
-    expect(actions.status(ticket)).toBe(mode === 'approved' ? 'completed' : mode);
+    const completed = mode === 'approved' || mode === 'signed';
+    expect(actions.status(ticket)).toBe(completed ? 'completed' : mode === 'denied' ? 'denied' : 'unknown');
     expect(calls).toBe(mode === 'denied' ? 0 : 1);
-    expect(w.calls.map(c => c.step)).toEqual(mode === 'approved' ? ['samples', 'integration'] : ['samples']);
-    expect(w.view()).toMatchObject({ status: mode === 'approved' ? 'verifying' : 'waiting' });
+    expect(w.calls.map(c => c.step)).toEqual(completed ? ['samples', 'integration'] : ['samples']);
+    expect(w.view()).toMatchObject({ status: completed ? 'verifying' : 'waiting' });
   });
 }
 
