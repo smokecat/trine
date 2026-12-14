@@ -1,5 +1,5 @@
 // Run under one checker identity. Never load this command in the agent.
-import { chmodSync, lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, lstatSync, readFileSync, realpathSync, unlinkSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { dirname, resolve } from 'node:path';
 import { z } from 'zod';
@@ -60,6 +60,12 @@ async function main() {
   server.setTimeout(55000, socket => socket.destroy());
   process.umask(0o077);
   server.listen(socket, () => {
+    // Bun 1.3.11 can leave the socket behind after a graceful close.
+    const bound = lstatSync(socket);
+    server.once('close', () => {
+      const current = lstatSync(socket, { throwIfNoEntry: false });
+      if (current?.isSocket() && current.dev === bound.dev && current.ino === bound.ino) unlinkSync(socket);
+    });
     chmodSync(socket, 0o660);
     console.log('ready');
   });

@@ -164,7 +164,8 @@ replace approval for another attempt.
 
 #### Taking a checker offline
 
-Drain checks before stopping a service with SIGTERM.
+Drain checks before stopping a service with SIGTERM. A graceful close
+cleans up the bound socket. Confirm the path is clear before restart.
 To suspend new connections immediately, remove group access to that
 role's socket directory (0700). This survives checker restarts. Existing
 connections can still finish. Stop the checker and verify process exit
