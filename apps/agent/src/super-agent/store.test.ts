@@ -3562,3 +3562,36 @@ test('paired policy changes reach the frozen controller and only attributed call
   expect(settings.outcome(task,'alpha',result)).toBe(true);
   expect(settings.view().baselineSamples).toBe(1);
 });
+
+test('a failed worker inspection cannot hide peer drift or revive old grants after recovery', async () => {
+  const w = development();
+  const integration = w.registry.get(w.project.fingerprint)!;
+  const peer = w.registry.get(w.project.preparation.samples)!;
+  const inspect = integration.inspect;
+  const proof = w.proofs.get('samples')!;
+  const account = proof.account;
+  integration.inspect = () => undefined;
+  proof.account = 'changed';
+  await w.start();
+  expect(store.task(w.id)).toMatchObject({ status: 'waiting', reason: 'environment_changed' });
+  integration.inspect = inspect;
+  proof.account = account;
+  w.implementation.resolve('implementation');
+  w.samples.resolve('samples');
+  async function next() {
+    const created = store.apply(device, command({
+      type: 'task.create', expectedRevision: 1, conversationId: accepted(topic()),
+      projectId: env.projectId, environmentRevision: 1, goal: 'Next',
+    }), () => w.project);
+    if (!created.ok) throw Error(created.reason);
+    await store.execute(created.id, w.registry, () => w.project);
+    return store.task(created.id);
+  }
+  expect(await next()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable' });
+  expect(store.admissions.bind(integration)).toBeUndefined();
+  admit(integration);
+  expect(await next()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable' });
+  expect(w.calls).toHaveLength(0);
+  admit(peer, 'samples');
+  expect((await next())?.output).toBe('integrated');
+});

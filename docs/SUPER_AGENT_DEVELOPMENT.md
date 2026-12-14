@@ -497,3 +497,30 @@ returning the expected answer or structured proposal in the fixture.
 
 These results test routing and refusal to downgrade. They provide no
 evidence of real provider quality, latency, prices or savings.
+
+## Release and rollback checks
+
+For an ordinary update, inventory both registration variables before stopping
+the agent. Preserve the existing home, device identities, cursors, preferences
+and any intentional text pilot. An unregistered agent needs neither variable.
+An existing pilot can incur charges when used. Keep it out of offline tests.
+Never set both variables or point a pilot at team state.
+
+After a quiet stop, retain a consistent protected backup of each store and
+its sidecars, including approval records, exports and ledgers. Keep independent
+witnesses under separate custody. Record high-water marks. On startup check
+relay health, reconnection, cursor progression, ordinary session settings and
+the expected machine capabilities. Stop on a registration error, unexpected
+capability, lost history, cursor regression or failed continuity check.
+
+Treat team activation as a separate operation under Offline CLI registration.
+A failed worker inspection invalidates its grant. The agent checks peer grants
+too. Restoring an account alone cannot renew a failed grant. Review the host
+and explicitly readmit affected workers before starting a new attempt.
+
+For code rollback, disable the team while connected, drain, stop and remove
+its registration variable. Return to compatible binaries with the latest
+state. Leave unsupported stores closed. Verify the same health checks and
+reconcile interrupted attempts, pending charges and approvals before resuming.
+Never rewind cursors, replay old tickets or restore witnesses alongside a
+snapshot to bypass a continuity failure.

@@ -1513,10 +1513,18 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
     const failure = checkEnvironment(task, resolve);
     if (failure) return failure;
     if ((task.implementation || task.samples) && !team) return 'executor_unavailable';
+    let problem: Task['reason'] = null;
     for (const { fingerprint, worker, grant } of roles) {
-      if (!worker || !grant || registry.get(fingerprint) !== worker) return 'executor_unavailable';
-      const problem = inspectWorker(task, fingerprint, worker);
-      if (problem) return problem;
+      if (!worker || !grant || registry.get(fingerprint) !== worker) {
+        problem ??= 'executor_unavailable';
+        continue;
+      }
+      const failed = inspectWorker(task, fingerprint, worker);
+      if (failed) {
+        // An inspection may itself renew the grant. Only invalidate the captured one.
+        if (admissions.bind(worker) === grant) admissions.revoke(worker);
+        problem ??= failed;
+      }
     }
     // A shared root may have changed for multiple roles. Probe every grant
     // so that restoring the root cannot revive any observed stale admission.
@@ -1528,7 +1536,7 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
     for (const { grant } of preparation) {
       if (grant?.boundary !== integration.grant?.boundary && (!grant?.allowHandoff || !grant.allowGoal)) available = false;
     }
-    return available ? null : 'executor_unavailable';
+    return problem ?? (available ? null : 'executor_unavailable');
   }
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
