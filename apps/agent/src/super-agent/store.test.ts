@@ -3407,3 +3407,106 @@ for (const mode of ['timeout', 'pause', 'disconnect', 'sibling failure']) {
     expect(calls).toBe(0);
   });
 }
+
+test('revisions reuse only unchanged pure inputs and reauthorize each handoff', async () => {
+  const w = development();
+  const samples = w.registry.get(w.project.preparation.samples)!;
+  let source = 'v1', transfers = 0;
+  const register = () => store.admissions.admit(samples, () => w.proofs.get('samples'),
+    () => { transfers++; return true; }, undefined, goal => source + '/' + goal.split(':')[0]);
+  expect(register()).toBe(true);
+  w.samples.resolve('data');
+  w.implementation.resolve('patch');
+  await w.start();
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const revise = async (goal: string) => {
+    accepted(command({ type: 'task.revise', ...target(), goal }));
+    accepted(command({ type: 'task.retry', ...target() }));
+    expect(await w.start()).toBe(true);
+    expect(w.view()).toMatchObject({ status: 'verifying' });
+  };
+  await revise('Build:new');
+  expect(w.calls.map(c => c.step)).toEqual(['implementation','samples','integration','implementation','integration']);
+  expect(w.calls.at(-1)?.artifacts?.samples).toBe('data');
+  await revise('Other:new');
+  source = 'v2';
+  await revise('Other:more');
+  expect(register()).toBe(true);
+  await revise('Other:again');
+  expect(w.calls.filter(c => c.step === 'samples').map(c => c.goal)).toEqual(['v1/Build','v1/Other','v2/Other','v2/Other']);
+  expect(transfers).toBe(5);
+});
+
+for (const mode of ['approve', 'deny', 'pause', 'disconnect', 'unpair', 'new browser', 'resource drift', 'lost signer']) {
+  test('live pre-release read checks the visible candidate and current pairing: ' + mode, async () => {
+    const { SuperApi } = await import('./api.ts');
+    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+    await sodiumReady();
+    using db = new Database(':memory:');
+    const signer = generateSignKeyPair();
+    const w = development();
+    let generation = 1, version = 'v1', reads = 0;
+    const phone = { deviceId: 'phone', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
+    const other = { ...phone, deviceId: 'other' };
+    const api = new SuperApi(store, () => generation, () => [], w.registry, {
+      db, storage: { ...freshActionStorage(), receiptKey: signer.publicKey },
+      observe: () => ({ account: 'team', target: 'preview', change: 'New field', impact: 'Read only', version }),
+      async read(scope, challenge) {
+        reads++;
+        const result = '4'.repeat(64);
+        const key = mode === 'lost signer' ? generateSignKeyPair() : signer;
+        return { result, signature: signDetached(actionReceiptMessage(challenge, result), key.secretKey) };
+      },
+    });
+    const worker = w.registry.get(w.project.fingerprint)!;
+    worker.run = async request => {
+      if (!await api.actions!.request(request.attemptId, 'candidate', request.signal)) throw Error('blocked');
+      return 'candidate';
+    };
+    admit(worker);
+    const pending = w.start();
+    w.samples.resolve('data');
+    w.implementation.resolve('code');
+    await Bun.sleep(0);
+    const head = { seq: 1, ts: now, reqId: 'live', dir: 'c2a' } as const;
+    const open = (sender = phone, liveSession?: string) => {
+      const event = api.handle({ ...head, type: 'super.open.request', version: 1, liveSession }, sender);
+      if (event?.type !== 'super.open.response') throw Error('missing open');
+      return event;
+    };
+    const legacy = open();
+    expect(legacy.liveActions).toBeUndefined();
+    const a = open(phone, randomUUID()), b = open(other, randomUUID());
+    const { ticket } = a.liveActions![0]!;
+    expect(b.liveActions).toEqual(a.liveActions);
+    const send = (token: string, sender = phone, challenge?: string) => api.handle({
+      ...head, type: 'super.action.request', token, ticket,
+      ...(challenge && { challenge, allow: mode !== 'deny' }),
+    }, sender);
+    expect(send(legacy.token)?.type).toBe('super.error');
+    const ready = send(a.token);
+    if (ready?.type !== 'super.action.response' || !ready.challenge) throw Error('missing challenge');
+    expect(send(b.token, other, ready.challenge)).toMatchObject({ accepted: false });
+    const second = send(b.token, other);
+    if (second?.type !== 'super.action.response' || !second.challenge) throw Error('missing challenge');
+    if (mode === 'pause') accepted(command({ type: 'task.pause', taskId: w.id, expectedRevision: 1,
+      taskRevision: store.task(w.id)!.taskRevision }));
+    if (mode === 'disconnect') generation++;
+    if (mode === 'unpair') api.forgetDevice(phone.deviceId);
+    if (mode === 'new browser') open(phone, randomUUID());
+    if (mode === 'resource drift') version = 'v2';
+    const reply = send(a.token, phone, ready.challenge);
+    if (['approve','deny','lost signer'].includes(mode)) {
+      expect(reply).toMatchObject({ accepted: true });
+      expect(send(b.token, other, second.challenge)?.type).toBe('super.error');
+    } else {
+      expect(reply?.type).toBe('super.error');
+      api.actions!.ledger.revoke(ticket);
+    }
+    expect(send(a.token, phone, ready.challenge)?.type).toBe('super.error');
+    await pending;
+    expect(reads).toBe(['approve','lost signer'].includes(mode) ? 1 : 0);
+    expect(w.view()).toMatchObject({ status: mode === 'approve' ? 'verifying' : 'waiting' });
+    expect(api.actions!.list()).toEqual([]);
+  });
+}

@@ -273,6 +273,13 @@ export class SuperStore {
     environmentRevision: number; environment: string; plan: string;
   } | undefined>();
 
+  integrationStep(workerId: string) {
+    if (this.#closed) return;
+    const task = this.#db.query<{ id: string }, [string]>(`SELECT id FROM tasks JOIN steps USING(attemptId)
+      WHERE tasks.status='running' AND steps.status='running' AND step='integration' AND workerId=?`).get(workerId);
+    if (task) return this.activeStep(task.id, 'integration', workerId);
+  }
+
   activeStep(id: string, role: Step, workerId: string) {
     if (this.#closed) return;
     return this.#teamProbes.get(id)?.(role, workerId);
@@ -282,6 +289,13 @@ export class SuperStore {
   #closed = false;
   readonly #summarizing = new Set<string>();
   readonly #slots = new Slots();
+  // Volatile and bounded. Each hit still requires a new attempt, admission,
+  // transfer policy decision, integration and independent verification.
+  readonly #prepared = new Map<string, { input: string; generation: string; output: string }>();
+  #forgetPrepared(id: string) {
+    this.#prepared.delete(id + '/implementation');
+    this.#prepared.delete(id + '/samples');
+  }
   #cancelAlarm?: () => void;
 
   #expire(id: string) {
@@ -318,6 +332,7 @@ export class SuperStore {
   }
 
   #stop() {
+    this.#prepared.clear();
     const active = [...this.#running.values()];
 
     for (const controller of active) controller.abort();
@@ -632,7 +647,11 @@ export class SuperStore {
     }).immediate();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
     // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
-    for (const { id } of affected) this.#running.get(id)?.abort();
+    for (const { id } of affected) {
+      this.#forgetPrepared(id);
+      this.#running.get(id)?.abort();
+    }
+    if (result.ok && action.type === 'task.cancel') this.#forgetPrepared(result.id);
     if (result.ok && stop) this.#running.get(result.id)?.abort();
     if (result.ok && check) {
       void this.#verify(check.task, check.digest, check.seal, check.pair, check.charges, check.validate, check.delivery).catch(() => {
@@ -1200,13 +1219,26 @@ export class SuperStore {
           for (const role of ['implementation', 'samples'] as const) workers.set(role, randomUUID());
           checkScope();
           guardWorker([]);
-          if (!allowGoals?.(claim.attemptId, workers)) {
+          const inputs = new Map<Step, string>();
+          const cached = new Map<Step, string>();
+          const generation = (['implementation', 'samples', 'integration'] as const)
+            .map(role => this.admissions.bind(team[role])!.id).join('/');
+          for (const role of ['implementation', 'samples'] as const) {
+            const project = this.admissions.bind(team[role])!.pureInput;
+            if (!project) continue;
+            const input = project(claim.goal);
+            if (!validOutput(input) || /[\ud800-\udfff]/u.test(input)) throw Error('Invalid preparation input');
+            inputs.set(role, input);
+            const prior = this.#prepared.get(id + '/' + role);
+            if (prior?.generation === generation && prior.input === input) cached.set(role, prior.output);
+          }
+          if (!allowGoals?.(claim.attemptId, workers, inputs)) {
             blockedWorker = 'executor_unavailable';
             throw Error('Goal dispatch denied');
           }
           this.#db.transaction(() => {
             checkScope();
-            guardWorker([charges.implementation, charges.samples]);
+            guardWorker((['implementation', 'samples'] as const).filter(role => !cached.has(role)).map(role => charges[role]));
           }).immediate();
           const checkPreparation = () => {
             checkScope();
@@ -1231,7 +1263,7 @@ export class SuperStore {
               guardWorker([call]);
             } else {
               checkScope();
-              guardWorker([], 2);
+              guardWorker([], 2 - cached.size);
             }
             if (binding && call.maximum !== team[step].maxMicros) {
               blockedWorker = 'budget_exhausted';
@@ -1242,16 +1274,24 @@ export class SuperStore {
               throw Error('Step not recorded');
             workers.set(step, workerId);
             this.#record('task.step', id);
-            return { attemptId: workerId, ...(binding && call.budget ? { budget: call.budget } : {}) };
+            return { attemptId: workerId, input: inputs.get(step), cached: cached.get(step), ...(binding && call.budget ? { budget: call.budget } : {}) };
           }).immediate();
-          const finish = (step: Step, success: boolean) => this.#db.transaction(() => {
-            if (success && step === 'integration') checkPreparation();
-            if (success) settle(charges[step], team[step]);
-            const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND workerId=? AND status='running'",
-              [success ? 'succeeded' : 'failed', claim.attemptId, step, workers.get(step)!]);
-            if (success && changed.changes !== 1) throw Error('Step not completed');
-            if (changed.changes) this.#record('task.step', id);
-          }).immediate();
+          const finish = (step: Step, success: boolean, result?: string) => {
+            this.#db.transaction(() => {
+              if (success && step === 'integration') checkPreparation();
+              if (success && !cached.has(step)) settle(charges[step], team[step]);
+              else if (success) guardWorker([]);
+              const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND workerId=? AND status='running'",
+                [success ? 'succeeded' : 'failed', claim.attemptId, step, workers.get(step)!]);
+              if (success && changed.changes !== 1) throw Error('Step not completed');
+              if (changed.changes) this.#record('task.step', id);
+            }).immediate();
+            const input = inputs.get(step);
+            if (success && input && result && !cached.has(step)) {
+              this.#prepared.set(id + '/' + step, { generation, input, output: result });
+              if (this.#prepared.size > 128) this.#prepared.delete(this.#prepared.keys().next().value!);
+            }
+          };
           // One fixed development plan per parent attempt. A retry or revision
           // creates a new attempt even when the goal text remains unchanged.
           const plan = createHash('sha256').update(JSON.stringify(['development-v1', claim.attemptId,
@@ -1389,9 +1429,8 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
   const validate = () => failure ??= inspect();
-  function allowGoals(attemptId: string, workers: ReadonlyMap<Step, string>): boolean {
+  function allowGoals(attemptId: string, workers: ReadonlyMap<Step, string>, inputs: ReadonlyMap<Step, string>): boolean {
     if (!integration.grant || /[\ud800-\udfff]/u.test(task.goal)) return false;
-    const goalSha256 = createHash('sha256').update(task.goal).digest('hex');
     for (const { role, fingerprint, grant } of preparation) {
       if (!grant) return false;
       if (!grant.allowGoal) {
@@ -1399,10 +1438,12 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
         continue;
       }
       try {
+        const input = inputs.get(role) ?? task.goal;
+        const goalSha256 = createHash('sha256').update(input).digest('hex');
         if (grant.allowGoal(Object.freeze({
           taskId: task.id, attemptId, workerId: workers.get(role)!, role,
           projectId: task.projectId, environmentRevision: task.environmentRevision,
-          source: task.fingerprint, destination: fingerprint, goalSha256, bytes: Buffer.byteLength(task.goal),
+          source: task.fingerprint, destination: fingerprint, goalSha256, bytes: Buffer.byteLength(input),
         })) !== true) return false;
       } catch {
         return false;

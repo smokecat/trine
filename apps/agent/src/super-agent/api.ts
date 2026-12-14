@@ -1,3 +1,4 @@
+import { LiveActions, type ReadAccess } from './live-actions.ts';
 import { randomUUID } from 'node:crypto';
 import { SuperProjectsSchema, type MachineInfo, type ClientToAgentEvent } from '@trine/core';
 import type { EventBody } from '../bridge/types.ts';
@@ -9,14 +10,25 @@ type Response = Extract<EventBody, { type: `super.${string}` }>;
 
 /** 只回请求设备。连接代次由传输层提供，入队后再次检查配对。 */
 export class SuperApi {
-  readonly #opened = new Map<string, { token: string; generation: number; key: string }>();
+  readonly #opened = new Map<string, { token: string; generation: number; key: string;
+    session?: string; sender: Recipient; offered: Set<string>;
+    challenge?: { id: string; ticket: string; issued: number };
+  }>();
+  readonly actions?: LiveActions;
 
   constructor(
     private readonly store: SuperStore,
     private readonly connection: (sender: Recipient) => number | undefined,
     private readonly projects: () => readonly (Environment & { label: string })[] = () => [],
     private readonly executors: ReadonlyMap<string, IsolatedExecutor> = new Map(),
-  ) {}
+    access?: ReadAccess,
+  ) {
+    if (access) this.actions = new LiveActions(store, access, device => {
+      const opened = this.#opened.get(device);
+      if (opened?.session && this.connection(opened.sender) === opened.generation &&
+          this.store.settings().enabled) return opened.token;
+    });
+  }
 
   // 仅允许机器提供的展示名。绝不直接序列化环境记录。
   #catalog() {
@@ -39,7 +51,7 @@ export class SuperApi {
 
   capability(): MachineInfo['superAgent'] {
     try {
-      return { version: 1, plannerUsage: true, totalUsage: true, fileReport: true, enabled: this.store.settings().enabled } as const;
+      return { version: 1, ...(this.actions && { liveActions: true as const }), plannerUsage: true, totalUsage: true, fileReport: true, enabled: this.store.settings().enabled } as const;
     } catch {
       return undefined;
     }
@@ -51,6 +63,7 @@ export class SuperApi {
 
   close() {
     this.#opened.clear();
+    this.actions?.ledger.close();
     this.store.close();
   }
 
@@ -64,18 +77,39 @@ export class SuperApi {
       if (generation === undefined) return;
       if (event.type === 'super.open.request') {
         const prior = this.#opened.get(deviceId);
-        const token = prior?.generation === generation && prior.key === key ? prior.token : randomUUID();
+        const session = this.actions && event.liveSession;
+        const token = prior?.generation === generation && prior.key === key && prior.session === session ? prior.token : randomUUID();
         const settings = this.store.settings();
+        const liveActions = settings.enabled && session ? this.actions!.list() : undefined;
         const response = {
+          ...(liveActions && { liveActions }),
           type: 'super.open.response', reqId, version: 1, token, ...settings, ...this.store.watermark(),
           ...(settings.enabled ? { projects: this.#summaries() } : {}),
         } as const;
-        this.#opened.set(deviceId, { generation, token, key });
+        this.#opened.set(deviceId, { generation, token, key, session, sender: { ...sender },
+          offered: new Set(liveActions?.map(a => a.ticket)) });
         return response;
       }
       const opened = this.#opened.get(deviceId);
       if (!opened || opened.generation !== generation || opened.token !== event.token || opened.key !== key) {
         return { type: 'super.error', reqId, reason: 'reopen' };
+      }
+      if (event.type === 'super.action.request') {
+        const previous = opened.challenge;
+        opened.challenge = undefined;
+        if (!this.actions || !opened.session || !opened.offered.has(event.ticket) ||
+            !this.store.settings().enabled || this.actions.ledger.status(event.ticket) !== 'pending')
+          return { type: 'super.error', reqId, reason: 'unavailable' };
+        const now = performance.now();
+        if (event.allow === undefined && event.challenge === undefined) {
+          const challenge = randomUUID();
+          opened.challenge = { id: challenge, ticket: event.ticket, issued: now };
+          return { type: 'super.action.response', reqId, challenge };
+        }
+        const accepted = !!previous && previous.ticket === event.ticket && previous.id === event.challenge &&
+          now >= previous.issued && now - previous.issued < 5000 && typeof event.allow === 'boolean' &&
+          this.actions.ledger.decide(event.ticket, deviceId, event.allow);
+        return { type: 'super.action.response', reqId, accepted };
       }
       if (event.type === 'super.read.request') {
         if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };

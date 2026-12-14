@@ -130,3 +130,11 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;
+
+const label = z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+$/u);
+export const ActionPreviewSchema = z.strictObject({
+  taskId: id, ticket: z.string().regex(/^action:[0-9a-f-]{36}$/), expires: revision,
+  action: z.enum(['synthetic.commit', 'staging.read']), account: label, target: label,
+  change: label, impact: label, candidate: z.hash('sha256'),
+});
+export type ActionPreview = z.infer<typeof ActionPreviewSchema>;

@@ -186,6 +186,7 @@ const MACHINE_CHAIN = '';
 
 /** 机器级事件类型：按类型而不是按 sessionId 有无判定，client 多带了 sessionId 也不当会话级处理 */
 const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
+  'super.action.request',
   'super.open.request',
   'super.command.request',
   'super.read.request',
@@ -1627,6 +1628,7 @@ export class Router {
   async #handleMachine(event: ClientToAgentEvent, sender: Recipient): Promise<void> {
     const { manager, cwdStore } = this.#deps;
     switch (event.type) {
+      case 'super.action.request':
       case 'super.open.request':
       case 'super.command.request':
       case 'super.read.request':

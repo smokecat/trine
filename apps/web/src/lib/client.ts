@@ -623,7 +623,11 @@ export class TrineClient {
   }
 
   /** hello 已发出：同步栈内逐 scope 发 sync.request，再冲待发队列 */
+  #liveGeneration = 0;
+  get liveGeneration() { return this.#liveGeneration; }
+
   #onOpen(): void {
+    this.#liveGeneration++;
     this.#resetSyncing();
     for (const machineId of Object.keys(this.#peer?.machines ?? {})) this.#syncMachine(machineId);
     // 未完成的流可能已不在活跃窗口内。

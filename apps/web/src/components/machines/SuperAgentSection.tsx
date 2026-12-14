@@ -79,7 +79,7 @@ export function SuperAgentSection(props: Props) {
   );
 }
 
-type Action = SuperCommand['action'];
+type Action = SuperCommand['action'] | { type: 'live.decide'; ticket: string; allow: boolean };
 type Run = (selected?: string, action?: Action, report?: FileTarget | null) => void;
 
 export function Workspace({ client, machineId, online, enabled, standalone }: Props & { standalone?: boolean }) {
@@ -130,7 +130,9 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       pending = true;
       setBusy(true);
       try {
-        if (action) {
+        if (action?.type === 'live.decide') {
+          await workspace.decide(action.ticket, action.allow);
+        } else if (action) {
           const result = await workspace.command(action);
           if (disposed) return;
           if (action.type === 'conversation.create') {
@@ -255,6 +257,20 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               {paid && task.status === 'running' && <Button variant="outline" disabled={busy}
                 onClick={() => run.current(id, { type: 'task.cancel', taskId: task.id,
                   taskRevision: task.taskRevision, expectedRevision: state.revision })}>取消文本请求</Button>}
+              {!paid && state.liveActions?.filter(item => item.taskId === task.id).map(item =>
+                <div key={item.ticket} className="my-2 space-y-2 rounded-lg border p-3 break-words">
+                  <strong>{item.action === 'staging.read' ? '申请读取预发布资源' : '模拟提交审批'}</strong>
+                  <p>账号 {item.account} · 目标 {item.target}</p>
+                  <p>变更 {item.change}</p><p>影响 {item.impact}</p>
+                  <p className="break-all text-xs">候选 SHA-256 {item.candidate}</p>
+                  <p>仅限此次 · {new Date(item.expires).toLocaleTimeString()} 失效</p>
+                  <div className="flex flex-wrap gap-2">
+                    {[false, true].map(allow => <Button key={String(allow)} variant="outline"
+                      disabled={busy || Date.now() >= item.expires}
+                      onClick={() => run.current(id, { type: 'live.decide', ticket: item.ticket, allow })}>
+                      {allow ? '允许一次' : '拒绝'}</Button>)}
+                  </div>
+                </div>)}
               {!paid && <TaskControls key={task.taskRevision} task={task} revision={state.revision} busy={busy}
                 toggleReport={caps?.fileReport ? () => run.current(id, undefined, task.fileReport === undefined
                   ? { id: task.id, taskRevision: task.taskRevision } : null) : undefined}

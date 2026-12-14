@@ -31,6 +31,9 @@ export type GoalDispatch = Readonly<{
 
 // For a handoff the direction reverses and bytes measures the artifact.
 export type Handoff = GoalDispatch & Readonly<{ sha256: string }>;
+// Only for tool-free deterministic preparations. This projection is the
+// complete input the worker receives, including every mutable dependency.
+export type PureInput = (goal: string) => string;
 type AllowGoal = (request: GoalDispatch) => boolean;
 type AllowHandoff = (request: Handoff) => boolean;
 type Probe = (worker: IsolatedExecutor) => IsolationEvidence | undefined;
@@ -56,6 +59,7 @@ export class Admissions {
     boundary: string;
     allowHandoff?: AllowHandoff;
     allowGoal?: AllowGoal;
+    pureInput?: PureInput;
     expiresAt: number;
     valid(project: string, revision: number, role: Step, fingerprint: string): boolean;
   }>();
@@ -66,16 +70,17 @@ export class Admissions {
     this.#grants.delete(worker);
   }
 
-  admit(worker: IsolatedExecutor, probe: Probe, allowHandoff?: AllowHandoff, allowGoal?: AllowGoal): boolean {
+  admit(worker: IsolatedExecutor, probe: Probe, allowHandoff?: AllowHandoff, allowGoal?: AllowGoal, pureInput?: PureInput): boolean {
     this.revoke(worker);
     try {
       const issued = this.now();
       const initial = observe(worker, probe, issued);
-      if (!initial || (allowHandoff !== undefined && typeof allowHandoff !== 'function') ||
+      if (!initial || (pureInput !== undefined && (initial.role === 'integration' || typeof pureInput !== 'function')) ||
+          (allowHandoff !== undefined && typeof allowHandoff !== 'function') ||
           (allowGoal !== undefined && typeof allowGoal !== 'function')) return false;
       const run = worker.run;
       const grant = {
-        id: randomUUID(), expiresAt: initial.expiresAt, boundary: initial.boundary, allowHandoff, allowGoal,
+        id: randomUUID(), expiresAt: initial.expiresAt, boundary: initial.boundary, allowHandoff, allowGoal, pureInput,
         valid: (project: string, revision: number, role: Step, fingerprint: string) => {
           if (this.#grants.get(worker) !== grant) return false;
           try {

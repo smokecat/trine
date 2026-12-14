@@ -858,6 +858,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'machine.engine.restart.response':
     case 'machine.engine.autoupdate.response':
     case 'machine.usage.response':
+    case 'super.action.response':
     case 'super.open.response':
     case 'super.command.response':
     case 'super.read.response':

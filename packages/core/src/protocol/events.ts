@@ -33,7 +33,7 @@
  * 前三步由 `assertEnvelopeBinding()` 封装，三端复用；seq 单调性需要接收方
  * 自己持有的游标，由调用方在 assert 通过后自行推进。
  */
-import { SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
+import { ActionPreviewSchema, SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
 import { SeqSchema } from './transport.ts';
 import {
@@ -109,8 +109,11 @@ const superRequest = { ...c2aBase, ...superBase };
 const superResponse = { ...a2cBase, ...superBase };
 const superCursor = z.int().nonnegative();
 const superRequests = [
+  z.strictObject({ ...superRequest, type: z.literal('super.action.request'), token: z.uuid(),
+    ticket: ActionPreviewSchema.shape.ticket, challenge: z.uuid().optional(), allow: z.boolean().optional() })
+    .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), version: z.literal(1), paidText: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
@@ -118,9 +121,11 @@ const superRequests = [
   }),
 ] as const;
 const superResponses = [
+  z.strictObject({ ...superResponse, type: z.literal('super.action.response'), challenge: z.uuid().optional(),
+    accepted: z.boolean().optional() }).refine(v => (v.accepted === undefined) !== (v.challenge === undefined)),
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
-    ...superResponse, type: z.literal('super.open.response'), version: z.literal(1),
+    ...superResponse, type: z.literal('super.open.response'), liveActions: z.array(ActionPreviewSchema).max(32).optional(), version: z.literal(1),
     projects: SuperProjectsSchema.optional(),
     token: z.uuid(), enabled: z.boolean(), revision: superCursor, epoch: z.uuid(), cursor: superCursor,
   }),

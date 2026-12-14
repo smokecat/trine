@@ -11,7 +11,7 @@ const scopeSchema = z.strictObject({
   taskId: z.uuid(), attemptId: z.uuid(), workerId: z.uuid(),
   role: z.enum(['implementation', 'samples', 'integration']),
   projectId: z.uuid(), environmentRevision: z.int().nonnegative(),
-  environment: hash, plan: hash, account: hash, action: z.literal('synthetic.commit'),
+  environment: hash, plan: hash, account: hash, action: z.enum(['synthetic.commit', 'staging.read']),
   change: hash, target: hash, resourceVersion: hash, permissions: hash,
 });
 export type ActionScope = Readonly<z.infer<typeof scopeSchema>>;
@@ -23,12 +23,12 @@ export function actionReviewMessage(ticket: string, revision: string, action: Re
   return JSON.stringify(['trine-action-review-v1', ticket, revision, action]);
 }
 
-export type ActionChallenge = Readonly<{ ticket: string; binding: string }>;
+export type ActionChallenge = Readonly<{ ticket: string; binding: string; action?: ActionScope['action'] }>;
 const receiptSchema = z.strictObject({ result: hash, signature: z.string().length(86) });
 export type ActionReceipt = z.infer<typeof receiptSchema>;
 
-export function actionReceiptMessage({ ticket, binding }: ActionChallenge, result: string) {
-  return JSON.stringify(['trine-action-receipt-v1', ticket, binding, 'synthetic.commit', 'completed', result]);
+export function actionReceiptMessage({ ticket, binding, action }: ActionChallenge, result: string) {
+  return JSON.stringify(['trine-action-receipt-v1', ticket, binding, action ?? 'synthetic.commit', 'completed', result]);
 }
 
 type Status = 'pending' | 'approved' | 'denied' | 'revoked' | 'unknown' | 'completed';
@@ -148,7 +148,7 @@ export class SyntheticActions {
       'SELECT binding FROM action_receipts WHERE ticket=? AND signature IS NULL').get(ticket);
     if (!claim || !parsed.success) return false;
     const { result, signature } = parsed.data;
-    if (!verifyDetached(actionReceiptMessage({ ticket, binding: claim.binding }, result), signature, this.#receiptKey)) return false;
+    if (!verifyDetached(actionReceiptMessage({ ticket, binding: claim.binding, action: claim.binding.startsWith('read:') ? 'staging.read' : 'synthetic.commit' }, result), signature, this.#receiptKey)) return false;
     const live = current?.() === true;
     requireChange(this.db.run(`UPDATE action_receipts SET result=?, signature=?, historical=?
       WHERE ticket=? AND signature IS NULL`, [result, signature, live ? 0 : 1, ticket]).changes);
@@ -199,7 +199,7 @@ export class SyntheticActions {
     if (signal.aborted) return;
     const scope = observe(probe);
     const issued = this.now(), expires = issued + 60000;
-    if (!scope || signal.aborted || !Number.isSafeInteger(issued) || !Number.isSafeInteger(expires)) return;
+    if (!scope || (scope.action === 'staging.read' && !this.#receiptKey) || signal.aborted || !Number.isSafeInteger(issued) || !Number.isSafeInteger(expires)) return;
     const ticket = 'action:' + randomUUID();
     // An interrupted task cannot sidestep an uncertain result by retrying
     // with fresh step IDs or an updated resource version.
@@ -308,8 +308,8 @@ export class SyntheticActions {
       requireChange(this.db.run("UPDATE synthetic_actions SET status='unknown' WHERE ticket=? AND status='approved'", [ticket]).changes);
       // Commit a fresh challenge with the spend. No challenge can be
       // retrofitted to an unknown action from a pre-receipt ledger.
-      const challenge = this.#receiptKey ? Object.freeze({ ticket,
-        binding: digest(['trine-action-claim-v1', ticket, row.digest, row.authority, row.operation, this.#receiptKey, randomUUID()]),
+      const challenge = this.#receiptKey ? Object.freeze({ ticket, action: current.action,
+        binding: (current.action === 'staging.read' ? 'read:' : '') + digest(['trine-action-claim-v1', ticket, row.digest, row.authority, row.operation, this.#receiptKey, randomUUID()]),
       }) : undefined;
       if (challenge) requireChange(this.db.run('INSERT INTO action_receipts(ticket,binding) VALUES(?,?)',
         [ticket, challenge.binding]).changes);

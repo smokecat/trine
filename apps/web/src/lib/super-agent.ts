@@ -11,6 +11,7 @@ type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
 
 export interface SuperSnapshot {
+  liveActions?: Open['liveActions'];
   enabled: boolean;
   revision: number;
   projects: SuperProject[];
@@ -24,6 +25,8 @@ export interface SuperSnapshot {
 export class SuperWorkspace {
   #closed = false;
   #opened?: Open;
+  #liveSession?: string;
+  #liveGeneration?: number;
   #cursor = 0;
   #topics = new Map<string, string>();
   #messages = new Map<string, Message[]>();
@@ -70,6 +73,18 @@ export class SuperWorkspace {
       throw Error(reply.reason === 'disabled' ? '此机器已停用 Super Agent' : '请刷新以重新连接');
     }
     return reply;
+  }
+
+  async decide(ticket: string, allow: boolean) {
+    const open = this.#opened;
+    const current = () => this.#opened === open && this.client.liveGeneration === this.#liveGeneration &&
+      this.client.machine(this.machineId)?.info?.superAgent?.liveActions === true;
+    if (!open?.liveActions?.some(a => a.ticket === ticket) || !current()) throw Error('操作已失效，请刷新');
+    const body = { type: 'super.action.request', token: open.token, ticket } as const;
+    const ready = await this.#send(body);
+    if (!current() || ready.type !== 'super.action.response' || !ready.challenge) throw Error('审批连接已变更');
+    const reply = await this.#send({ ...body, challenge: ready.challenge, allow });
+    if (reply.type !== 'super.action.response' || !reply.accepted) throw Error('审批已过期或已处理，请刷新');
   }
 
   async command(action: SuperCommand['action']) {
@@ -136,7 +151,12 @@ export class SuperWorkspace {
     const caps = this.client.machine(this.machineId)?.info?.superAgent;
     const paidText = caps?.paidText;
     if (!caps?.fileReport || paidText) target = undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(paidText ? { paidText } : {}) });
+    if (this.#liveGeneration !== this.client.liveGeneration) {
+      this.#liveGeneration = this.client.liveGeneration;
+      this.#liveSession = undefined;
+    }
+    const liveSession = caps?.liveActions && !paidText ? this.#liveSession ??= crypto.randomUUID() : undefined;
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
@@ -145,7 +165,7 @@ export class SuperWorkspace {
       target = undefined;
     }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。
