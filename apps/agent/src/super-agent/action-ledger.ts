@@ -2,7 +2,7 @@ import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import type { Witness } from './continuity.ts';
 
-export type ActionStorage = { mode: 'create' | 'reopen'; witness: Witness };
+export type ActionStorage = { mode: 'create' | 'reopen'; witness: Witness; reviewer?: string };
 
 function check(ok: boolean): asserts ok {
   if (!ok) throw Error('Synthetic action ledger requires reconciliation');
@@ -21,6 +21,7 @@ export class ActionLedger {
     check(!db.inTransaction && (storage.mode === 'create' || storage.mode === 'reopen'));
     db.exec('PRAGMA synchronous=FULL');
     db.transaction(() => {
+      const legacy = !db.query("SELECT 1 FROM sqlite_schema WHERE name='action_reviews'").get();
       if (storage.mode === 'create') {
         check(!db.query('SELECT 1 FROM sqlite_schema').get() && this.#witness.current() === null);
         db.exec(`CREATE TABLE action_epoch (id TEXT PRIMARY KEY, writer TEXT NOT NULL);
@@ -33,23 +34,32 @@ export class ActionLedger {
             WHERE status IN ('unknown','completed');`);
         db.run('INSERT INTO action_epoch VALUES(?,?)', [randomUUID(), randomUUID()]);
       } else {
-        this.#head = this.#digest();
-        this.#verify();
+        this.#head = this.#digest(legacy);
+        this.#verify(legacy);
         check(db.run('UPDATE action_epoch SET writer=?', [randomUUID()]).changes === 1);
         db.run("UPDATE synthetic_actions SET status='revoked' WHERE status IN ('pending','approved')");
         check(!db.query("SELECT 1 FROM synthetic_actions WHERE status IN ('pending','approved')").get());
+      }
+      if (legacy) {
+        db.exec(`CREATE TABLE action_reviews (
+          ticket TEXT PRIMARY KEY REFERENCES synthetic_actions(ticket), revision TEXT NOT NULL,
+          action TEXT NOT NULL CHECK(action IN ('reviewed','stop-followup')),
+          recorded INTEGER NOT NULL, reviewer TEXT NOT NULL, signature TEXT NOT NULL
+        )`);
       }
       this.#advance();
     }).immediate();
   }
 
-  #digest() {
-    const hash = createHash('sha256').update('trine-synthetic-actions-v1');
-    for (const sql of [
+  #digest(legacy = false) {
+    const hash = createHash('sha256').update(legacy ? 'trine-synthetic-actions-v1' : 'trine-synthetic-actions-v2');
+    const queries = [
       'SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name',
       'SELECT id,writer FROM action_epoch ORDER BY id',
       'SELECT ticket,task,operation,digest,issued,expires,status,authority FROM synthetic_actions ORDER BY ticket',
-    ]) {
+    ];
+    if (!legacy) queries.push('SELECT ticket,revision,action,recorded,reviewer,signature FROM action_reviews ORDER BY ticket');
+    for (const sql of queries) {
       hash.update(sql);
       const query = this.db.query(sql);
       try { for (const row of query.iterate()) hash.update(JSON.stringify(row)); }
@@ -58,9 +68,9 @@ export class ActionLedger {
     return hash.digest('hex');
   }
 
-  #verify() {
+  #verify(legacy = false) {
     check(this.db.query('PRAGMA synchronous').values()[0]?.[0] === 2);
-    check(this.#head === this.#digest() && this.#witness.current() === this.#head);
+    check(this.#head === this.#digest(legacy) && this.#witness.current() === this.#head);
   }
 
   #advance() {

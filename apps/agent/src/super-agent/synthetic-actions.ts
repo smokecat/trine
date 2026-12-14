@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
+import { verifyDetached } from '@trine/core/crypto';
 import { z } from 'zod';
 import { ActionLedger, type ActionStorage } from './action-ledger.ts';
 import { scheduleAlarm, type Schedule } from './runtime.ts';
@@ -16,6 +17,12 @@ const scopeSchema = z.strictObject({
 export type ActionScope = Readonly<z.infer<typeof scopeSchema>>;
 type Probe = () => ActionScope | undefined;
 type Controller = (device: string) => string | undefined;
+type Review = 'reviewed' | 'stop-followup';
+
+export function actionReviewMessage(ticket: string, revision: string, action: Review) {
+  return JSON.stringify(['trine-action-review-v1', ticket, revision, action]);
+}
+
 type Status = 'pending' | 'approved' | 'denied' | 'revoked' | 'unknown' | 'completed';
 type Row = { task: string; operation: string; status: Status; issued: number; expires: number; digest: string; authority: string | null };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -41,12 +48,15 @@ export class SyntheticActions {
     probe: Probe; signal: AbortSignal; device?: string;
     wake?: (approved: boolean) => void; cleanup: () => void;
   }>();
+  readonly #reviewer?: string;
+  readonly #running = new Set<string>();
   #closed = false;
   readonly #ledger: ActionLedger;
 
   constructor(private readonly db: Database, storage: ActionStorage, private readonly controller: Controller,
     private readonly invoke: (scope: ActionScope) => Promise<boolean>, private readonly now = Date.now,
     private readonly schedule: Schedule = scheduleAlarm) {
+    this.#reviewer = storage.reviewer;
     this.#ledger = new ActionLedger(db, storage, () => {
       this.#closed = true;
       for (const ticket of this.#live.keys()) this.#release(ticket);
@@ -67,6 +77,39 @@ export class SyntheticActions {
   uncertain() {
     return this.#ledger.transaction(() => this.db.query<{ task: string; ticket: string }, []>(
       "SELECT task,ticket FROM synthetic_actions WHERE status='unknown' ORDER BY rowid").all());
+  }
+
+  // The durable unknown marker also covers the interval before a live
+  // callback returns. Only offer follow-up once that interval has ended.
+  #inspection(ticket: string) {
+    if (this.#closed || this.#running.has(ticket)) return;
+    const row = this.#row(ticket);
+    if (row?.status !== 'unknown') return;
+    const epoch = this.db.query('SELECT id,writer FROM action_epoch').get();
+    const entry = this.db.query<{ action: Review; recorded: number }, [string]>(
+      'SELECT action,recorded FROM action_reviews WHERE ticket=?').get(ticket);
+    return { ticket, task: row.task, status: row.status,
+      revision: digest(['trine-action-inspection-v1', epoch, row, entry]),
+      review: entry?.action ?? 'open' as const, recorded: entry?.recorded };
+  }
+
+  inspect(ticket: string) {
+    return this.#ledger.transaction(() => this.#inspection(ticket));
+  }
+
+  review(ticket: string, revision: string, action: Review, signature: string) {
+    const reviewer = this.#reviewer;
+    if (!reviewer || (action !== 'reviewed' && action !== 'stop-followup') || typeof signature !== 'string') return false;
+    return this.#ledger.transaction(() => {
+      const current = this.#inspection(ticket);
+      if (current?.review !== 'open' || current.revision !== revision ||
+          !verifyDetached(actionReviewMessage(ticket, revision, action), signature, reviewer)) return false;
+      const recorded = this.now();
+      if (this.#closed || !Number.isSafeInteger(recorded) || recorded < 0) return false;
+      requireChange(this.db.run('INSERT INTO action_reviews VALUES(?,?,?,?,?,?)',
+        [ticket, revision, action, recorded, reviewer, signature]).changes);
+      return true;
+    });
   }
 
   status(ticket: string) {
@@ -197,6 +240,13 @@ export class SyntheticActions {
   }
 
   async run(ticket: string) {
+    if (this.#running.has(ticket)) return false;
+    this.#running.add(ticket);
+    try { return await this.#redeem(ticket); }
+    finally { this.#running.delete(ticket); }
+  }
+
+  async #redeem(ticket: string) {
     const claim = this.#ledger.transaction(() => {
       const row = this.#row(ticket);
       if (row?.status !== 'approved') return;

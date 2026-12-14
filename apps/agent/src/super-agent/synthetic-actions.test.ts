@@ -1,3 +1,4 @@
+import { generateSignKeyPair, signDetached, sodiumReady } from '@trine/core/crypto';
 import { freshActionStorage } from './action-storage.fixture.ts';
 import { Database } from 'bun:sqlite';
 import { expect, test } from 'bun:test';
@@ -7,7 +8,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { SyntheticActions, type ActionScope } from './synthetic-actions.ts';
+import { actionReviewMessage, SyntheticActions, type ActionScope } from './synthetic-actions.ts';
 
 function scope(): ActionScope {
   return {
@@ -538,3 +539,117 @@ for (const mode of ['timeout', 'abort']) {
     expect(calls).toBe(0);
   });
 }
+
+for (const first of ['reviewed', 'stop-followup'] as const) {
+  test('only the first signed follow-up survives reopening and keeps the task blocked: ' + first, async () => {
+    await sodiumReady();
+    using db = new Database(':memory:');
+    using slots = new Database(':memory:');
+    const witness = openWitness(slots, provisionWitness(slots));
+    const owner = generateSignKeyPair();
+    const input = scope(), signal = new AbortController().signal;
+    let calls = 0;
+    const open = (mode: 'create' | 'reopen', reviewer?: string) =>
+      new SyntheticActions(db, { mode, witness, reviewer }, () => 'paired', async () => {
+        calls++;
+        return false;
+      }, () => 100);
+    const original = open('create');
+    const { ticket } = original.request(() => input, signal)!;
+    expect(original.inspect(ticket)).toBeUndefined();
+    original.decide(ticket, 'device', true);
+    const running = original.run(ticket);
+    expect(original.inspect(ticket)).toBeUndefined();
+    expect(await running).toBe(false);
+    const prior = original.inspect(ticket)!.revision;
+    const sign = (version: string, choice: typeof first) =>
+      signDetached(actionReviewMessage(ticket, version, choice), owner.secretKey);
+    expect(original.review(ticket, prior, first, sign(prior, first))).toBe(false);
+    const actions = open('reopen', owner.publicKey);
+    const { revision } = actions.inspect(ticket)!;
+    expect(revision).not.toBe(prior);
+    expect(actions.review(ticket, prior, first, sign(prior, first))).toBe(false);
+    const second = first === 'reviewed' ? 'stop-followup' : 'reviewed';
+    const signature = sign(revision, first);
+    expect(actions.review(ticket, revision, second, signature)).toBe(false);
+    expect(actions.review('report:' + randomUUID(), revision, first, signature)).toBe(false);
+    expect(actions.review(ticket, revision, first, signDetached(
+      JSON.stringify(['trine-effect-review-v1', ticket, revision, first]), owner.secretKey))).toBe(false);
+    expect(actions.review(ticket, revision, first, signDetached(
+      actionReviewMessage(ticket, revision, first), generateSignKeyPair().secretKey))).toBe(false);
+    expect(actions.review(ticket, revision, 'completed' as never, signature)).toBe(false);
+    expect(actions.inspect(ticket)?.review).toBe('open');
+    expect(await Promise.all(([first, second, first] as const).map(async choice =>
+      actions.review(ticket, revision, choice, sign(revision, choice))))).toEqual([true, false, false]);
+    const reopened = open('reopen', owner.publicKey);
+    const view = reopened.inspect(ticket)!;
+    expect(view).toEqual({ ticket, task: input.taskId, revision: view.revision,
+      status: 'unknown', review: first, recorded: 100 });
+    expect(reopened.review(ticket, view.revision, second, sign(view.revision, second))).toBe(false);
+    expect(reopened.uncertain()).toEqual([{ ticket, task: input.taskId }]);
+    expect(reopened.request(() => ({ ...input, attemptId: randomUUID(), change: '8'.repeat(64) }), signal)).toBeUndefined();
+    expect(await reopened.run(ticket)).toBe(false);
+    expect(calls).toBe(1);
+    expect(() => actions.inspect(ticket)).toThrow();
+    db.exec(first === 'reviewed' ? "UPDATE action_reviews SET action='stop-followup'" : 'DELETE FROM action_reviews');
+    expect(() => reopened.inspect(ticket)).toThrow();
+    expect(() => open('reopen')).toThrow();
+  });
+}
+
+test('upgrade only a verified v1 action ledger and reject downgrade after migration', () => {
+  using db = new Database(':memory:');
+  // Reproduce the exact original schema text and a frozen v1 witness.
+  const { witness } = freshActionStorage();
+  const open = () => new SyntheticActions(db, { mode: 'reopen', witness }, () => undefined, async () => false);
+  db.exec(`CREATE TABLE action_epoch (id TEXT PRIMARY KEY, writer TEXT NOT NULL);
+          CREATE TABLE synthetic_actions (
+            ticket TEXT PRIMARY KEY, task TEXT NOT NULL, operation TEXT NOT NULL,
+            digest TEXT NOT NULL, issued INTEGER NOT NULL, expires INTEGER NOT NULL,
+            status TEXT NOT NULL, authority TEXT
+          );
+          CREATE UNIQUE INDEX consumed_action ON synthetic_actions(operation)
+            WHERE status IN ('unknown','completed');
+          INSERT INTO action_epoch VALUES('fixture','first');
+          INSERT INTO synthetic_actions VALUES('action:fixture','task','op','binding',1,60001,'unknown','controller');`);
+  const head = '4417cf6e29266765ee6c385c8f215b74d3a15b3936fa833306cc3af5a6452279';
+  witness.compareAndSwap(null, head);
+  db.exec("UPDATE synthetic_actions SET status='completed'");
+  expect(open).toThrow();
+  expect(witness.current()).toBe(head);
+  db.exec("UPDATE synthetic_actions SET status='unknown'");
+  expect(open().inspect('action:fixture')?.review).toBe('open');
+  expect(witness.current()).not.toBe(head);
+  expect(open().status('action:fixture')).toBe('unknown');
+  db.exec("DROP TABLE action_reviews; UPDATE action_epoch SET writer='first'");
+  expect(open).toThrow();
+});
+
+test('a review cannot cross tickets or succeed without independent witness advancement', async () => {
+  await sodiumReady();
+  using db = new Database(':memory:');
+  const { witness } = freshActionStorage();
+  const { publicKey: reviewer, secretKey } = generateSignKeyPair();
+  const open = (mode: 'create' | 'reopen') => new SyntheticActions(db, { mode, witness, reviewer },
+    () => 'paired', async () => false);
+  const actions = open('create');
+  const signal = new AbortController().signal;
+  const unresolved = async () => {
+    const input = scope();
+    const { ticket } = actions.request(() => input, signal)!;
+    actions.decide(ticket, 'device', true);
+    expect(await actions.run(ticket)).toBe(false);
+    return actions.inspect(ticket)!;
+  };
+  const a = await unresolved(), b = await unresolved();
+  const signature = signDetached(actionReviewMessage(a.ticket, a.revision, 'reviewed'), secretKey);
+  expect(actions.review(b.ticket, b.revision, 'reviewed', signature)).toBe(false);
+  const advance = witness.compareAndSwap;
+  witness.compareAndSwap = () => false;
+  expect(() => actions.review(a.ticket, a.revision, 'reviewed', signature)).toThrow();
+  witness.compareAndSwap = advance;
+  const recovered = open('reopen');
+  expect(recovered.inspect(a.ticket)?.review).toBe('open');
+  expect(recovered.inspect(b.ticket)?.review).toBe('open');
+  expect(recovered.uncertain()).toHaveLength(2);
+});

@@ -204,9 +204,19 @@ workers. A local commit failure after witness advancement requires manual
 investigation. Never reset the slot from the action database.
 
 This protects against rollback of the action database alone. Restoring
-both storage domains together defeats the check. The fixture has no
-operator reconciliation, real tool isolation or independent proof that a
-callback completed. It does not migrate task storage or change the text pilot.
+both storage domains together defeats the check. Reopening a witnessed v1
+ledger verifies the original digest before adding the review table and
+advancing the same slot to v2. Older writers cannot reopen v2 ledgers.
+
+After a callback exits without a confirmed outcome, a local operator can
+record one signed decision to mark the ticket reviewed or stop follow-up.
+The machine must supply the review public key. The signature binds the
+ticket, inspection revision and decision. Reopening changes the writer
+and invalidates outstanding inspection revisions. A separate table retains
+the decision, revision, timestamp, public key and signature under the same
+witness. Either decision leaves the outcome unknown and the task blocked.
+The fixture provides no real tool isolation or independent proof of
+completion. It does not migrate task storage or change the text pilot.
 
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,
