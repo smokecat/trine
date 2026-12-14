@@ -14,14 +14,14 @@ afterEach(() => {
 });
 
 const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
-function fixture(subscription = false) {
+function fixture(subscription = false, repo?: string) {
   const root = mkdtempSync(join(tmpdir(), 'pilot-'));
   const home = join(root, 'home');
   mkdirSync(home, { mode: 0o700 });
   const path = join(root, 'witness');
   const sender = { deviceId: 'device', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
   writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
-  if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts);
+  if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts, repo);
   else initializePilot(path, home, sender.deviceId, 'claude-fixture');
   let generation = 1;
   if (subscription) expect(() => pilotApi(home, path, () => generation)).toThrow();
@@ -35,8 +35,8 @@ function fixture(subscription = false) {
   });
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
   const mode = subscription ? { subscriptionText: true } as const : { paidText: true } as const;
-  const hello = { ...base, type: 'super.open.request', version: 1, ...mode } as const;
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode });
+  const hello = { ...base, type: 'super.open.request', version: 1, ...mode, ...(repo && { briefing: true as const }) } as const;
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(repo && { briefing: true }) });
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
   expect(api.handle(hello, { ...sender, pairedAt: 2 })).toBeUndefined();
@@ -89,7 +89,7 @@ function fixture(subscription = false) {
   return {
     path,
     create,
-    messages,
+    messages, open, command,
     disconnect: () => generation++,
     restart() {
       api.close();
@@ -318,4 +318,14 @@ test('changing registration after task creation cannot redirect a subscription a
   f.host.inspect = p => p === 'claude' ? { ...inspect(p), fingerprint: '9'.repeat(64) } : inspect(p);
   await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow('No pending turn');
   expect(f.calls).toEqual([]);
+});
+
+test('only explicit subscription registration offers daily sources to the pinned device', () => {
+  const f = fixture(true, 'example/app');
+  expect(f.open().briefing).toMatchObject({ enabled: false, history: [] });
+  f.command({ type: 'brief.configure', enabled: true, expectedRevision: 1, revision: 0 });
+  expect(f.open().briefing?.enabled).toBe(true);
+  f.command({ type: 'brief.configure', enabled: false, expectedRevision: 1, revision: 1 });
+  f.restart();
+  expect(f.open().briefing).toMatchObject({ enabled: false, revision: 2 });
 });

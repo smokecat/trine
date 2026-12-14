@@ -63,3 +63,36 @@ across restarts. Use the text operator's `list` and `resolve` commands
 only after stopping the previous operator and checking all three accounts.
 Resolution does not resend a request. The API pilot's `approve` command
 cannot authorize a subscription turn.
+
+## Optional weekday briefing
+
+A new registration can pass a fifth argument to `initializeSubscriptions`,
+the name of a public GitHub repository such as `example/app`. Omitting it
+keeps briefing unavailable. Existing registrations retain their behavior.
+The designated device must enable Super Agent and subscribe separately.
+A registration with this new field requires a compatible agent. Older
+versions reject it. Pause the rule and drain the agent before rollback,
+preserving the registration, witness and latest task store together.
+
+At 09:00 Singapore time on weekdays the agent requests the ten most
+recently updated open issues and pull requests from that repository.
+GitHub sees the public repository name and source IP. The request uses
+no account credentials and follows no redirects. Only item numbers,
+types and an update digest contribute to the report.
+
+A trusted local collector must atomically replace a private file named
+by appending `.daily.json` to the registration path. It must be owned by
+the agent user, accessible only to that user and at most 1024 bytes.
+Supply a JSON object with `at` (Unix milliseconds at collection), `events`
+(today's Google Calendar event count in Singapore time) and optionally
+`unread` (Gmail inbox unread count). Never include credentials or message
+content. This release does not install or authenticate a Google collector.
+A missing, invalid, future, previous-day or over-one-hour-old snapshot
+produces a partial report. Partial reports retry after one and two minutes.
+Pausing cancels outstanding reads and retries. Subscribe again to start
+a new comparison period.
+
+The agent assembles the report locally without model calls and retains
+plaintext report history in the task store. The paired workspace shows
+the latest eight periods. It can copy a ready report into a new topic.
+Review any subsequent sharing through the usual task approval flow.

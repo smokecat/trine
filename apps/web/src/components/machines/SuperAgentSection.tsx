@@ -233,7 +233,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       {state?.enabled && <>
         {state.modelPolicy && <PolicyPanel policy={state.modelPolicy} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
-        {state.briefing && <BriefingPanel rule={state.briefing} busy={busy} expectedRevision={state.revision}
+        {state.briefing && <BriefingPanel subscription={!!subscription} rule={state.briefing} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
         <form className="flex gap-2" onSubmit={e => {
           e.preventDefault();

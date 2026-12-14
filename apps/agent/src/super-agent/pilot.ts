@@ -5,6 +5,7 @@ import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
 import { checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
+import { dailySources, repository } from './daily-sources.ts';
 import { SuperApi } from './api.ts';
 import { SuperStore } from './store.ts';
 import type { Policy } from './controller.ts';
@@ -22,8 +23,9 @@ const configSchema = z.strictObject({
   owner: z.string().regex(/^[a-f0-9]{64}$/),
   model: z.union([modelName, z.literal(subscriptionModel)]),
   accounts: accountsSchema.optional(),
+  dailyRepo: repository.optional(),
   home: z.string(),
-}).refine(c => (c.model === subscriptionModel) === !!c.accounts);
+}).refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.dailyRepo || !!c.accounts));
 
 // The legacy pilot keeps its original digest. A subscription approval also
 // commits to the owner, witness slot, agent home and all three account pins.
@@ -47,11 +49,11 @@ export function initializePilot(path: string, home: string, device: string, mode
   register(path, home, device, modelName.parse(model));
 }
 
-export function initializeSubscriptions(path: string, home: string, device: string, accounts: Accounts) {
-  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts));
+export function initializeSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo));
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts) {
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string) {
   privatePath(dirname(path), true);
   const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
   const owners = book.recipients.filter((r) => r.deviceId === device);
@@ -70,7 +72,7 @@ function register(path: string, home: string, device: string, model: string, acc
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo }),
     ]);
   } finally {
     db.close();
@@ -194,6 +196,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       witness,
     );
     try {
+      if (config.dailyRepo) {
+        store.installBriefing(dailySources(config.dailyRepo, () => {
+          const file = path + '.daily.json';
+          privatePath(file, false);
+          if (lstatSync(file).size > 1024) throw Error('Invalid daily snapshot');
+          return JSON.parse(readFileSync(file, 'utf8'));
+        }));
+      }
       for (const row of db
         .query<{ id: string }, []>('SELECT id FROM turns WHERE ' + active + " AND state!='unknown'")
         .all())
@@ -206,7 +216,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     class Pilot extends SuperApi {
       override capability() {
         const info = super.capability();
-        return info && ({ version: 1, enabled: info.enabled, ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(info.briefing && { briefing: info.briefing }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
