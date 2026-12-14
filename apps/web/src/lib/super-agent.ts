@@ -219,3 +219,15 @@ export class SuperWorkspace {
     return snapshot;
   }
 }
+
+// A suggestion only. The command still carries an explicitly displayed revision.
+export function suggestProject(projects: SuperProject[], text: string) {
+  const normalized = text.normalize('NFKC').toLowerCase();
+  const matches = projects.filter(p => {
+    const key = p.label.normalize('NFKC').toLowerCase();
+    const index = normalized.indexOf(key);
+    return index >= 0 && !/[a-z0-9_-]/.test(normalized[index - 1] ?? '') &&
+      !/[a-z0-9_-]/.test(normalized[index + key.length] ?? '');
+  });
+  return matches.length === 1 ? matches[0] : undefined;
+}

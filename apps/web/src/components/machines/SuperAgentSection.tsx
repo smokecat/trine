@@ -1,3 +1,4 @@
+import { suggestProject } from '../../lib/super-agent.ts';
 import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
 import { TaskControls } from './TaskControls.tsx';
 import { useContext, useLayoutEffect, useEffect, useRef, useState } from 'react';
@@ -156,6 +157,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           page.generation = workspace.generation;
           pages?.set(machineId, page);
         }
+        if (selected.current !== next.selected) { setProject(''); setModel(''); }
         page.selected = selected.current = next.selected;
         setState(next);
         setError('');
@@ -190,7 +192,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const paid = caps?.paidText;
   const id = state?.selected;
   const draft = id ? drafts[id] ?? '' : '';
-  const target = state?.projects.find(p => p.projectId + '/' + p.revision === project);
+  const suggested = !paid && !project && state ? suggestProject(state.projects, draft) : undefined;
+  const target = suggested ?? state?.projects.find(p => p.projectId + '/' + p.revision === project);
   return (
     <>
       {paid && <p className="text-text-2 text-sm">
@@ -302,7 +305,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             <Button disabled={busy || !draft.trim()} onClick={() =>
               run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() })}>记录消息</Button>
             {state.projects.length > 0 && <>
-              <select aria-label="任务项目" className="bg-surface border-border max-w-full rounded-lg border px-2" value={target ? project : ''}
+              {suggested && <span>匹配到 {suggested.label} · v{suggested.revision}，创建前请核对</span>}
+              <select aria-label="任务项目" className="bg-surface border-border max-w-full rounded-lg border px-2" value={target ? target.projectId + '/' + target.revision : ''}
                 disabled={busy} onChange={e => { setProject(e.target.value); setModel(''); }}>
                 <option value="">选择项目</option>
                 {state.projects.map(p => <option key={p.projectId} value={p.projectId + '/' + p.revision}>{p.label} · v{p.revision}</option>)}

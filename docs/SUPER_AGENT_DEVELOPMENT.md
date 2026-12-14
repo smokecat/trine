@@ -131,3 +131,19 @@ on a Linux host with bubblewrap and a working user systemd manager. The
 integration tests use temporary workspaces and fake providers. Provider
 identity, permissions, real billing and production isolation require
 independent qualification for each installation.
+
+## Workspace registration
+
+For local routes, use `identifyWorkspace` on the approved entries for one
+role and a canonical working directory. Ambiguous matches require selection.
+Review `fingerprint(inspectWorkspace(spec))` independently before granting
+`trustedRoute` a short-lived isolation approval. Supply a machine-owned,
+non-secret identity descriptor as profile. Only regular file mounts up to
+16 MiB and an explicitly mounted executable are supported. The probe reads
+local Git config without includes, loose branch refs or detached HEAD,
+origin, author, signing key and linked checkout metadata. Unsupported
+layouts fail closed. Protect these files against concurrent replacement.
+The host still qualifies tool and descendant isolation and owns account
+authentication. A matching file digest alone cannot prove either property.
+A unique project display name in a draft suggests a visible binding.
+Check the version before creating a task. Existing tasks retain their binding.
