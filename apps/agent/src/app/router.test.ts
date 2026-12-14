@@ -3405,6 +3405,9 @@ test('Gemini CLI binds the exact message before splitting, truncation and pagina
   await expect(h.router.cliSession({ ...request, permissionMode: 'bypassPermissions' })).rejects.toThrow('allow-bypass');
   const receipt = await h.router.cliSession(request);
   const second = await h.router.cliSession({ op: 'session.send', sessionId: 'gem', text: 'long'.repeat(3000), allowBypass: false });
+  await h.router.handle({ type: 'input.send', ...c2a('gem'), clientMsgId: receipt.clientMsgId, text: 'same' }, phone);
+  expect(h.byType('input.rejected')[0]).toMatchObject({ clientMsgId: receipt.clientMsgId });
+  expect(h.created[0]!.sent).toHaveLength(2);
   const [one, two] = h.created[0]!.sent.map(m => String(m.prepared?.content));
   const history = async () => {
     await h.router.handle({ type: 'session.history.request', ...c2a('gem'), reqId: 'h' }, phone);

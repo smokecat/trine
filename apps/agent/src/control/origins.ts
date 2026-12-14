@@ -21,6 +21,11 @@ export class CliOrigins {
     if (!existsSync(this.path)) return false;
     const db = new Database(this.path, { readonly: true });
     try {
+      if (engine === 'gemini') {
+        // Gemini stores UUID:digest. Bound the primary-key scan to this exact UUID.
+        return !!db.query('SELECT 1 FROM origins WHERE engine=? AND session=? AND id>=? AND id<? LIMIT 1')
+          .get(engine, session, id + ':', id + ';');
+      }
       return !!db.query('SELECT 1 FROM origins WHERE engine=? AND session=? AND id=?').get(engine, session, id);
     } finally { db.close(); }
   }

@@ -745,14 +745,15 @@ export class Router {
         const key = `${sessionId}\n${event.clientMsgId}`;
         const prepared = this.#prepared.get(key);
         this.#prepared.delete(key);
-        if (this.#deps.manager.metaOf(sessionId)?.engine === GEMINI_ENGINE_ID && event.text.includes(GEMINI_CLI_PREFIX)) {
+        const inputEngine = this.#deps.manager.metaOf(sessionId)?.engine;
+        if (inputEngine === GEMINI_ENGINE_ID && /\[trine-cli:[a-f0-9-]{36}:\d+\]/.test(event.text)) {
           this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: '请移除本机 CLI 来源标记' });
           return;
         }
-        // Codex 将客户端 ID 原样写进历史。重启后内存去重表已空，不能允许复用 CLI ID。
-        if (this.#deps.cliOrigins && this.#deps.manager.metaOf(sessionId)?.engine === CODEX_ENGINE_ID) {
+        // 重启后内存去重表已空，不能允许复用 CLI ID。
+        if (this.#deps.cliOrigins && (inputEngine === CODEX_ENGINE_ID || inputEngine === GEMINI_ENGINE_ID)) {
           try {
-            if (this.#deps.cliOrigins.has(CODEX_ENGINE_ID, sessionId, event.clientMsgId)) {
+            if (this.#deps.cliOrigins.has(inputEngine, sessionId, event.clientMsgId)) {
               this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: '消息 ID 已被本机命令使用' });
               return;
             }
