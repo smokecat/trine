@@ -49,8 +49,16 @@ request. Honor cancellation and deadlines. An unknown quota or an
 unverifiable identity must block dispatch. Trine relies on the host for
 these guarantees. A login status alone cannot establish them.
 
-Requests consume subscription allowance. Provider-side overage settings
-may permit additional charges. There is no monetary cap or verified usage
+The host interface now requires an asynchronous, read-only `refresh(signal)`
+before the first preview and after each approval. Honor the abort signal.
+The synchronous `inspect` must reject stale evidence and explicitly report
+`overage: false` and `retries: false` alongside the existing checks. Hosts
+without these guarantees cannot dispatch after upgrade. Recheck atomically
+inside `invoke`. A failed refresh after the first approval cancels the
+unsent turn. A failure after preparation leaves the turn for operator review.
+
+Requests consume subscription allowance. Trine relies on the host to
+exclude additional charges. There is no monetary cap or verified usage
 receipt here. Missing usage stays unknown. Cancelling a task cannot retract
 data already sent. Closing a browser does not prove the pairing disconnected.
 

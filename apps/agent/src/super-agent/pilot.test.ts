@@ -219,7 +219,8 @@ function subscriptions() {
   const f = fixture(true);
   const calls: string[] = [];
   const host: SubscriptionHost = {
-    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+    async refresh(signal) { signal.throwIfAborted(); },
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false, overage: false, retries: false }),
     async invoke(provider, fingerprint, body) {
       expect(fingerprint).toBe(accounts[provider]);
       expect(body).toContain('解释 synthetic');
@@ -249,11 +250,11 @@ test('subscription approvals bind both destinations and the exact handoff, never
   expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'done', usage: null });
 });
 
-for (const failure of ['quota','apiFallback','tools','auth','fingerprint'] as const) {
+for (const failure of ['quota','apiFallback','overage','retries','tools','auth','fingerprint'] as const) {
   test('subscription blocks before any invocation on invalid ' + failure, async () => {
     const f = subscriptions();
     const inspect = f.host.inspect;
-    const invalid = { quota: 'exhausted', auth: 'api', apiFallback: true, tools: true, fingerprint: '0'.repeat(64) };
+    const invalid = { quota: 'exhausted', overage: 'unknown', retries: true, auth: 'api', apiFallback: true, tools: true, fingerprint: '0'.repeat(64) };
     f.host.inspect = provider => ({ ...inspect(provider), [failure]: invalid[failure] });
     await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow();
     expect(f.calls).toEqual([]);
@@ -338,7 +339,8 @@ test('only explicit subscription registration offers daily sources to the pinned
 function mobileTurn() {
   const calls: string[] = [];
   const host: SubscriptionHost = {
-    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+    async refresh(signal) { signal.throwIfAborted(); },
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false, overage: false, retries: false }),
     async invoke(provider) { calls.push(provider); return provider; },
   };
   const f = fixture(true, undefined, host);
@@ -394,3 +396,42 @@ for (const reason of ['disconnect','restart','decline'] as const)
     await Bun.sleep(250);
     expect(f.calls).toEqual([]);
   });
+
+for (const stage of [2, 3]) {
+  test('fresh quota loss after approval blocks dispatch at refresh ' + stage, async () => {
+    const f = subscriptions();
+    let checks = 0;
+    const inspect = f.host.inspect;
+    f.host.refresh = async () => { checks++; };
+    f.host.inspect = p => ({
+      ...inspect(p),
+      quota: checks === stage && p === 'claude' ? 'unknown' : 'available',
+    });
+    await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow('Subscription unavailable');
+    expect(checks).toBe(stage);
+    expect(f.calls).toEqual(stage === 2 ? [] : ['codex', 'gemini']);
+    expect(reviewTurns(f.path)[0]).toMatchObject({ state: stage === 2 ? 'cancelled' : 'unknown' });
+  });
+}
+
+test('mobile disconnect cancels an outstanding account refresh before dispatch', async () => {
+  const f = mobileTurn();
+  const { ticket } = await f.pending();
+  let started = false;
+  let aborted = false;
+  f.host.refresh = async signal => {
+    started = true;
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => {
+      aborted = true;
+      resolve();
+    }, { once: true }));
+  };
+  expect(f.decision(ticket, f.challenge(ticket))).toMatchObject({ accepted: true });
+  await Bun.sleep(20);
+  expect(started).toBeTrue();
+  f.disconnect();
+  await Bun.sleep(250);
+  expect(aborted).toBeTrue();
+  expect(f.calls).toEqual([]);
+  expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'cancelled' });
+});

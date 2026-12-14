@@ -131,7 +131,9 @@ approver (a local operator by default, or the pinned device for an explicit
 mobile registration with a trusted embedded host) must
 approve the task context for OpenAI and Google, then separately approve
 forwarding the context and both results to Anthropic. The trusted host
-enforces identity, quota, tool isolation and subscription-only invocation.
+enforces identity, quota, tool isolation and subscription-only invocation
+with automatic retries and overage disabled. An absent or unknown setting
+blocks dispatch. The agent cannot independently verify host declarations.
 Unverified usage and potential overage charges remain operator risks.
 
 The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is

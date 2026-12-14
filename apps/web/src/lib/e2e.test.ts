@@ -1438,7 +1438,8 @@ describe('Super Agent · Web', () => {
           approvals.push(preview);
           return preview.includes('Synthetic prompt');
         }, {
-          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+          async refresh(signal) { signal.throwIfAborted(); },
+          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'available', tools: false, apiFallback: false, overage: false, retries: false }),
           async invoke(p, _, body) {
             calls++;
             if (p !== 'claude') return 'Synthetic ' + p;
@@ -1479,7 +1480,8 @@ describe('Super Agent · Web', () => {
       agent = await startEchoAgent({
         home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
         createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, true, {
-          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+          async refresh(signal) { signal.throwIfAborted(); },
+          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'available', tools: false, apiFallback: false, overage: false, retries: false }),
           async invoke(provider) { calls.push(provider); return 'Synthetic ' + provider; },
         }),
       });

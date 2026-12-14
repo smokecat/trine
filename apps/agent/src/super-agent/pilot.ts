@@ -163,11 +163,12 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, turnDigest(config, body), body, expires]);
             }).immediate();
             current = id;
+            const lifetime = new AbortController();
             if (mobile && host) {
               let stage = 0;
               const activeTurn = () => !closed && current === id && !signal.aborted && valid();
               void approve(path, (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview,
-                AbortSignal.any([signal, abort]), activeTurn), { host, mobile: true, id }).catch(() => {
+                AbortSignal.any([signal, abort]), activeTurn), { host, mobile: true, id, lifetime: lifetime.signal }).catch(() => {
                 if (!closed && current === id) cancel(db, id);
               });
             }
@@ -201,6 +202,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             } finally {
               signal.removeEventListener('abort', stop);
               stop();
+              lifetime.abort();
               mobile?.cancel();
               current = undefined;
             }
@@ -353,7 +355,7 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; id?: string } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; id?: string; lifetime?: AbortSignal } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -361,19 +363,42 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     if ('host' in mode && mode.mobile !== config.mobileApproval) throw Error('Wrong approval channel');
     if (accounts && 'host' in mode) {
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
-      checkAccounts(mode.host, accounts);
     }
     const turn = db.query<Turn, []>("SELECT * FROM turns WHERE state='waiting'").get();
     if (!turn || ('host' in mode && mode.mobile && turn.id !== mode.id) || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
       throw Error('No pending turn');
     const { id, prompt, digest, expires } = turn;
+    const deadline = AbortSignal.timeout(Math.max(0, expires - Date.now()));
+    const beforeDispatch = 'host' in mode && mode.lifetime ? AbortSignal.any([deadline, mode.lifetime]) : deadline;
+    async function refresh(signal: AbortSignal) {
+      if (!accounts || !('host' in mode)) return;
+      signal.throwIfAborted();
+      await mode.host.refresh(signal);
+      signal.throwIfAborted();
+      if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
+      checkAccounts(mode.host, accounts);
+    }
+    if (accounts) {
+      await refresh(beforeDispatch);
+      if (getTurn(db, id)?.state !== 'waiting' || Date.now() >= expires) throw Error('Approval obsolete');
+    }
     const preview = accounts
       ? { id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
       : { id, model: config.model, max_tokens: 1024, prompt };
-    const allowed = await confirm(display(preview), AbortSignal.timeout(Math.max(0, expires - Date.now())));
+    const allowed = await confirm(display(preview), beforeDispatch);
     if (!allowed) {
       db.run("UPDATE turns SET state='denied',prompt=NULL WHERE id=? AND state='waiting'", [id]);
       return false;
+    }
+    // Recheck before claiming the turn. A failed read here cannot have sent
+    // anything, so it must not strand the ledger in the unknown state.
+    if (accounts) {
+      try {
+        await refresh(beforeDispatch);
+      } catch (error) {
+        db.run("UPDATE turns SET state='cancelled',prompt=NULL WHERE id=? AND state='waiting'", [id]);
+        throw error;
+      }
     }
     if (
       !db.run(
@@ -413,6 +438,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
           const allow = await confirm(display({ id, accounts, recipient: 'Anthropic', body }), signal);
           signal.throwIfAborted();
           if (!allow) return false;
+          await refresh(signal);
           // Recheck the live pairing and store witness in the agent process.
           if (!db.run("UPDATE turns SET state='handoff' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Handoff cancelled');

@@ -8,12 +8,17 @@ const providers = { implementation: 'codex', samples: 'gemini', integration: 'cl
 // The trusted local operator owns the native transports. No executable paths,
 // credentials or provider selections are accepted from the paired client.
 export interface SubscriptionHost {
+  // Refresh read-only account evidence without blocking the agent loop.
+  // Never start inference here. inspect() reads the latest evidence synchronously.
+  refresh(signal: AbortSignal): Promise<void>;
   inspect(provider: Provider): {
     fingerprint: string;
     auth: 'subscription' | 'unknown' | 'api';
     quota: 'available' | 'exhausted' | 'unknown';
     tools: boolean;
     apiFallback: boolean;
+    overage: boolean | 'unknown';
+    retries: boolean | 'unknown';
   };
   // Must atomically check the pinned identity and limits at invocation time.
   invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal): Promise<string>;
@@ -23,7 +28,8 @@ export function checkAccounts(host: SubscriptionHost, accounts: Accounts) {
   for (const provider of Object.values(providers)) {
     const view = host.inspect(provider);
     if (view.fingerprint !== accounts[provider] || view.auth !== 'subscription' ||
-        view.quota !== 'available' || view.tools !== false || view.apiFallback !== false)
+        view.quota !== 'available' || view.tools !== false || view.apiFallback !== false ||
+        view.overage !== false || view.retries !== false)
       throw Error('Subscription unavailable');
   }
 }
