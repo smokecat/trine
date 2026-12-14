@@ -1,5 +1,9 @@
 import { expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openWitness, provisionWitness } from './witness-store.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { generateSignKeyPair, signDetached, sodiumReady } from '@trine/core/crypto';
 import { approvalMessage, Effects, settlementMessage, type Authorization } from './effects.ts';
@@ -91,4 +95,63 @@ test('meter signature binds token counts and price revision even when the amount
   expect(() => ledger.settle(attemptId, { output, micros: 3, signature })).toThrow();
   ledger.settle(attemptId, { output, micros: 3, signature, usage });
   expect(open().inspect(attemptId)).toMatchObject({ usage, charge: 3, status: 'settled' });
+});
+
+test('reopened ledger checks the original signed tariff and observed output before accepting a late charge', async () => {
+  await sodiumReady();
+  const root = mkdtempSync(join(tmpdir(), 'late-receipt-'));
+  using cleanup = { [Symbol.dispose]() { rmSync(root, { recursive: true, force: true }); } };
+  const ledgerFile = join(root, 'effects.sqlite'), witnessFile = join(root, 'witness.sqlite');
+  const owner = generateSignKeyPair(), meter = generateSignKeyPair();
+  using initial = new Database(ledgerFile);
+  using slots = new Database(witnessFile);
+  const slot = provisionWitness(slots);
+  const rate = { version: 'price1', maxInputTokens: 100, maxOutputTokens: 10,
+    inputMicrosPerMillion: 1000000, outputMicrosPerMillion: 2000000 };
+  const usage = { version: rate.version, inputTokens: 5, outputTokens: 1 };
+  const attemptId = randomUUID();
+  let signed: Authorization | undefined;
+  let invoked = 0;
+  const run = (ledger: Effects, maxMicros: number) => ledger.run({
+    attemptId, rate, goal: 'input', signal: new AbortController().signal,
+    budget: { maxMicros, reportMicros() { throw Error('No synchronous settlement'); } },
+  }, 'a'.repeat(64), 'samples', async intent => signDetached(approvalMessage(intent), owner.secretKey),
+  async grant => {
+    signed = grant;
+    invoked++;
+    return 'ok';
+  }, async () => undefined);
+  const ledger = Effects.open(initial, openWitness(slots, slot), owner.publicKey, meter.publicKey, true);
+  await expect(run(ledger, 119)).rejects.toThrow();
+  expect(ledger.list()).toEqual([]);
+  await expect(run(ledger, 120)).rejects.toThrow();
+  const { intent } = signed!;
+  expect(Object.isFrozen(intent.rate)).toBe(true);
+  initial.close();
+  slots.close();
+  using db = new Database(ledgerFile);
+  using restored = new Database(witnessFile);
+  const open = () => Effects.open(db, openWitness(restored, slot), owner.publicKey, meter.publicKey);
+  const reopened = open();
+  const original = reopened.inspect(attemptId);
+  expect(original).toMatchObject({ status: 'unknown', rate, charge: null });
+  const observed = createHash('sha256').update(JSON.stringify('ok')).digest('hex');
+  const receipt = (micros: number, counts?: typeof usage, output = observed, approval = intent) => ({
+    output, micros, usage: counts,
+    signature: signDetached(settlementMessage(approval, output, micros, counts), meter.secretKey),
+  });
+  rate.inputMicrosPerMillion = 0;
+  for (const bad of [
+    { ...receipt(7, usage), extraFee: 1 }, receipt(7), receipt(6, usage), receipt(7, usage, 'b'.repeat(64)),
+    receipt(7, { ...usage, version: 'price2' }), receipt(27, { ...usage, outputTokens: 11 }),
+    receipt(103, { ...usage, inputTokens: 101 }), receipt(7, usage, observed, { ...intent, rate }),
+  ]) {
+    expect(() => reopened.settle(attemptId, bad)).toThrow();
+    expect(open().inspect(attemptId)).toEqual(original);
+  }
+  reopened.settle(attemptId, receipt(7, usage));
+  expect(open().inspect(attemptId)).toMatchObject({ status: 'settled', usage, charge: 7 });
+  expect(() => reopened.settle(attemptId, receipt(7, usage))).toThrow();
+  await expect(run(open(), 20)).rejects.toThrow();
+  expect(invoked).toBe(1);
 });

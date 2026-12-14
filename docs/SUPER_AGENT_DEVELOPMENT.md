@@ -174,8 +174,17 @@ suitable only for tests.
   tokens. The agent reserves the upper bound, rounds the combined charge
   upward once per call, and checks the signed settlement against the
   observed counts, version, result digest and authorized input. The operator
-  can inspect signed usage via `Effects.inspect`. Missing evidence retains
-  the reservation. Reject unsupported fees, cache tiers or subscriptions
+  can inspect signed usage and the original tariff via `Effects.inspect`.
+  New metered workers sign a v2 approval including the complete tariff and
+  require a v3 settlement with usage. Upgrade both signers together. Older
+  ledger entries retain their original signature formats and lack enough
+  information to recompute historical prices. Never infer an old tariff
+  from the current registration.
+- Before requesting a receipt the ledger records the observed output digest.
+  Immediate and late receipts must match that digest when present. A late
+  receipt updates the operator ledger only. The task keeps its reservation
+  and does not resume, publish or retry. Missing evidence retains the
+  reservation. Reject unsupported fees, cache tiers or subscriptions
   without a verifiable ceiling. No live price list is bundled.
 - The integration host publishes the approved output to a fresh private
   export for the parent attempt. The public API accepts no file paths from

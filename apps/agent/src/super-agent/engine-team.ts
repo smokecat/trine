@@ -5,7 +5,7 @@ import type { Checks } from './checks.ts';
 import type { Policy } from './controller.ts';
 import type { Witness } from './continuity.ts';
 import { validOutput, type Step } from './development.ts';
-import type { Authorization, Effects, Settlement, Usage } from './effects.ts';
+import { charge, type Price, type Authorization, type Effects, type Settlement, type Usage } from './effects.ts';
 import { fingerprint } from './environment.ts';
 import { isolatedTurn, type Fixture } from './linux-turn.ts';
 import { LiveActions, type ReadAccess } from './live-actions.ts';
@@ -13,23 +13,7 @@ import { amount } from './metering.ts';
 import { SuperStore, type Environment, type IsolatedExecutor } from './store.ts';
 
 type Role = Exclude<Step, 'integration'>;
-export type Price = Readonly<{ version: string; inputMicrosPerMillion: number; outputMicrosPerMillion: number;
-  maxInputTokens: number; maxOutputTokens: number }>;
-
-// Integer microdollars, rounded up once per call. Unsupported billing categories
-// must be rejected by the trusted meter instead of being treated as free.
-export function charge(rate: Price, usage: Usage) {
-  const { inputTokens, outputTokens } = usage;
-  if (!rate.version || rate.version !== usage.version || !inputTokens ||
-      ![inputTokens, outputTokens, rate.inputMicrosPerMillion, rate.outputMicrosPerMillion,
-        rate.maxInputTokens, rate.maxOutputTokens].every(amount) ||
-      inputTokens > rate.maxInputTokens || outputTokens > rate.maxOutputTokens) throw Error('Invalid usage');
-  const total = BigInt(inputTokens) * BigInt(rate.inputMicrosPerMillion) +
-    BigInt(outputTokens) * BigInt(rate.outputMicrosPerMillion);
-  const micros = Number((total + 999999n) / 1000000n);
-  if (!amount(micros)) throw Error('Invalid charge');
-  return micros;
-}
+export { charge, type Price } from './effects.ts';
 
 interface Metered {
   rate: Price;
@@ -136,15 +120,11 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
             budget.reportMicros(0);
           } else {
             requireValid(service && rate);
-            output = await service.ledger.run({ ...request, goal: body }, id, role,
+            output = await service.ledger.run({ ...request, goal: body, rate }, id, role,
               intent => service.authorize(intent), approval => {
                 current();
                 return service.invoke(body, approval, rate, signal);
-              }, async attempt => {
-                const settlement = await service.receipt(attempt);
-                requireValid(settlement.micros === charge(rate, settlement.usage));
-                return settlement;
-              });
+              }, attempt => service.receipt(attempt));
           }
           current();
           if (role === 'integration') {

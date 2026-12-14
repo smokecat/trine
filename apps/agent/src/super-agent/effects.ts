@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { verifyDetached } from '@trine/core/crypto';
 import { z } from 'zod';
 import type { Witness } from './continuity.ts';
-import type { CallBudget } from './metering.ts';
+import { amount, type CallBudget } from './metering.ts';
 import { validOutput } from './development.ts';
 
 function requireValid(value: unknown): asserts value {
@@ -11,26 +11,50 @@ function requireValid(value: unknown): asserts value {
 }
 
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+const version = z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/);
+const priceSchema = z.strictObject({
+  version, inputMicrosPerMillion: z.int().nonnegative(), outputMicrosPerMillion: z.int().nonnegative(),
+  maxInputTokens: z.int().positive(), maxOutputTokens: z.int().nonnegative(),
+}).readonly();
+export type Price = z.infer<typeof priceSchema>;
 const intentSchema = z.strictObject({
   attempt: z.uuid(), environment: z.hash('sha256'), role: z.enum(['implementation','samples','integration']),
   input: z.hash('sha256'), ceiling: z.int().nonnegative(), expires: z.int().positive(), nonce: z.uuid(),
+  rate: priceSchema.optional(),
 });
 type Intent = z.infer<typeof intentSchema>;
 type Signed = { signature: string };
 const usageSchema = z.strictObject({
-  version: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+  version,
   inputTokens: z.int().positive(), outputTokens: z.int().nonnegative(),
 });
 export type Usage = Readonly<z.infer<typeof usageSchema>>;
-export type Settlement = Signed & { output: string; micros: number; usage?: Usage };
+const settlementSchema = z.strictObject({
+  output: z.hash('sha256'), micros: z.int().nonnegative(), signature: z.string(), usage: usageSchema.optional(),
+});
+export type Settlement = z.infer<typeof settlementSchema>;
 export type Authorization = Signed & { intent: Intent };
 
+// Integer microdollars, rounded up once per call. Unsupported billing categories
+// must be rejected by the trusted meter instead of being treated as free.
+export function charge(rate: Price, usage: Usage) {
+  priceSchema.parse(rate);
+  const { inputTokens, outputTokens } = usageSchema.parse(usage);
+  if (rate.version !== usage.version ||
+      inputTokens > rate.maxInputTokens || outputTokens > rate.maxOutputTokens) throw Error('Invalid usage');
+  const total = BigInt(inputTokens) * BigInt(rate.inputMicrosPerMillion) +
+    BigInt(outputTokens) * BigInt(rate.outputMicrosPerMillion);
+  const micros = Number((total + 999999n) / 1000000n);
+  if (!amount(micros)) throw Error('Invalid charge');
+  return micros;
+}
+
 export function approvalMessage(intent: Intent) {
-  return JSON.stringify(['trine-turn-approval-v1', intentSchema.parse(intent)]);
+  return JSON.stringify([intent.rate ? 'trine-turn-approval-v2' : 'trine-turn-approval-v1', intentSchema.parse(intent)]);
 }
 
 export function settlementMessage(intent: Intent, output: string, micros: number, usage?: Usage) {
-  if (usage !== undefined) return JSON.stringify(['trine-turn-settlement-v2',
+  if (usage !== undefined) return JSON.stringify([intent.rate ? 'trine-turn-settlement-v3' : 'trine-turn-settlement-v2',
     intentSchema.parse(intent), output, micros, usageSchema.parse(usage)]);
   return JSON.stringify(['trine-turn-settlement-v1', intentSchema.parse(intent), output, micros]);
 }
@@ -110,8 +134,9 @@ export class Effects {
         'SELECT revision,action FROM reviews WHERE attempt=? ORDER BY rowid').all(attempt);
       const version = (n: number) => digest([row, history.slice(0,n)]);
       const latest = history.at(-1);
+      const { rate } = intentSchema.parse(JSON.parse(row.intent));
       const usage = row.proof?.startsWith('{') ? usageSchema.parse(JSON.parse(row.proof).usage) : undefined;
-      return { attempt, ...(usage && { usage }), revision: version(history.length), charge: row.charge,
+      return { attempt, ...(rate && { rate }), ...(usage && { usage }), revision: version(history.length), charge: row.charge,
         status: row.proof ? 'settled' : 'unknown',
         review: latest?.revision === version(-1) ? latest.action : 'open' };
     })();
@@ -134,29 +159,33 @@ export class Effects {
   }
 
   settle(attempt: string, evidence: Settlement) {
+    const { micros, output, signature, usage } = settlementSchema.parse(evidence);
     this.write(() => {
       const row = this.row(attempt);
       const intent = intentSchema.parse(JSON.parse(row.intent));
-      const { micros, output, signature } = evidence;
-      const usage = evidence.usage === undefined ? undefined : usageSchema.parse(evidence.usage);
-      requireValid(intent.attempt === attempt && row.proof === null && Number.isSafeInteger(micros) &&
-        micros >= 0 && micros <= intent.ceiling && /^[a-f0-9]{64}$/.test(output) &&
+      if (intent.rate) requireValid(usage && charge(intent.rate, usage) === micros);
+      requireValid(intent.attempt === attempt && row.proof === null && micros <= intent.ceiling &&
+        (row.outcome === null || row.outcome === output) &&
         verifyDetached(settlementMessage(intent, output, micros, usage), signature, this.meter));
       requireValid(this.db.run('UPDATE effects SET outcome=?, charge=?, proof=? WHERE attempt=? AND proof IS NULL',
         [output, micros, usage ? JSON.stringify({ signature, usage }) : signature, attempt]).changes === 1);
     });
+    return micros;
   }
 
-  async run(request: { attemptId: string; signal: AbortSignal; goal: string; budget?: CallBudget },
+  async run(request: { attemptId: string; signal: AbortSignal; goal: string; budget?: CallBudget; rate?: Price },
     environment: string, role: Intent['role'],
     authorize: (intent: Readonly<Intent>) => Promise<string>,
     invoke: (approval: Authorization) => Promise<string>,
     receipt: (attempt: string) => Promise<Settlement | undefined>) {
     const { attemptId, goal, signal, budget } = request;
     requireValid(budget && validOutput(goal) && !signal.aborted);
+    const rate = priceSchema.optional().parse(request.rate);
+    if (rate) requireValid(budget.maxMicros === charge(rate, { version: rate.version,
+      inputTokens: rate.maxInputTokens, outputTokens: rate.maxOutputTokens }));
     const issued = this.now();
     const intent = Object.freeze(intentSchema.parse({ attempt: attemptId, environment, role, input: digest(goal),
-      ceiling: budget.maxMicros, expires: issued + 60000, nonce: randomUUID() }));
+      ...(rate && { rate }), ceiling: budget.maxMicros, expires: issued + 60000, nonce: randomUUID() }));
     this.check();
     requireValid(!this.db.query('SELECT 1 FROM effects WHERE attempt=?').get(attemptId));
     const signature = await authorize(intent);
@@ -172,11 +201,18 @@ export class Effects {
     });
     valid();
     const result = await invoke({ intent, signature });
+    requireValid(validOutput(result));
+    // Preserve the observed output across a lost receipt or a restart.
+    const output = digest(result);
+    this.write(() => {
+      requireValid(this.db.run('UPDATE effects SET outcome=? WHERE attempt=? AND outcome IS NULL AND proof IS NULL',
+        [output, attemptId]).changes === 1);
+    });
     const evidence = await receipt(attemptId);
-    requireValid(validOutput(result) && evidence && evidence.output === digest(result));
-    this.settle(attemptId, evidence);
+    requireValid(evidence);
+    const micros = this.settle(attemptId, evidence);
     requireValid(!signal.aborted);
-    budget.reportMicros(evidence.micros);
+    budget.reportMicros(micros);
     return result;
   }
 }

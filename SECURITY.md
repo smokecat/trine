@@ -462,7 +462,11 @@ Separate files on the same restored volume do not supply independent evidence.
 
 The optional local turn ledger requires a one-time signed owner intent and
 a separate meter signature bound to the attempt, environment, input, ceiling
-and output digest. Missing results remain unresolved. A signed manual review
+and output digest. New metered team approvals also pin the tariff and token
+limits. The ledger rechecks these limits, the calculated charge and any
+previously observed result digest on late settlement. Older approvals
+without a tariff retain their original ceiling-only price check.
+Missing results remain unresolved. A signed manual review
 can record follow-up without approving work or settling money. Late receipts
 reopen review. The ledger retains metadata and digests, which may reveal
 low-entropy inputs. Keep it private. The tests use synthetic keys and charges.

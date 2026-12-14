@@ -25,8 +25,9 @@ test('pinned price versions, aggregate rounding and safe token ceilings', () => 
 });
 
 const integration = test.skipIf(process.env.TRINE_TEST_CGROUP !== '1');
-for (const mode of ['local', 'metered'] as const)
-integration('paired team hands off output, approves one read and independently verifies an export: ' + mode, async () => {
+for (const scenario of ['local', 'mixed', 'paid', 'limit', 'denied', 'lost', 'mispriced'] as const)
+integration('paired development team with signed worker charges: ' + scenario, async () => {
+  const mode = scenario === 'local' ? 'local' : 'metered';
   await sodiumReady();
   using archiveDB = new Database(':memory:');
   using slots = new Database(':memory:');
@@ -70,25 +71,41 @@ integration('paired team hands off output, approves one read and independently v
   using effects = new Database(':memory:');
   const owner = generateSignKeyPair(), meter = generateSignKeyPair();
   const ledger = Effects.open(effects, witness(), owner.publicKey, meter.publicKey, true);
-  let signed: Authorization | undefined;
-  const sample = '41';
+  const grants = new Map<string, Authorization>();
+  const approvals: Step[] = [];
+  const outputs = { implementation: 'def export(x): return x + 1', samples: '41',
+    integration: 'def export(x): return x + 1\nassert export(41)==42' };
   const usage = { version: 'r1', inputTokens: 10, outputTokens: 1 };
-  if (mode === 'metered') routes.samples.execution = { metered: {
-    rate: { version: 'r1', inputMicrosPerMillion: 1000000, outputMicrosPerMillion: 2000000,
-      maxInputTokens: 1000, maxOutputTokens: 10 },
-    ledger, authorize: async intent => signDetached(approvalMessage(intent), owner.secretKey),
-    async invoke(body, approval) {
-      if (JSON.parse(body).role !== 'samples') throw Error('Unexpected input');
-      signed = approval;
-      return sample;
-    },
-    async receipt(attempt) {
-      if (attempt !== signed?.intent.attempt) throw Error('Attempt mismatch');
-      const output = hash(JSON.stringify(sample));
-      return { usage, output, micros: 12,
-        signature: signDetached(settlementMessage(signed.intent, output, 12, usage), meter.secretKey) };
-    },
-  } };
+  const proof = (attempt: string, micros = 12) => {
+    const { intent } = grants.get(attempt)!;
+    const output = hash(JSON.stringify(outputs[intent.role]));
+    return { usage, output, micros,
+      signature: signDetached(settlementMessage(intent, output, micros, usage), meter.secretKey) };
+  };
+  for (const role of ['implementation', 'samples', 'integration'] as const) {
+    if (mode === 'local' || (scenario === 'mixed' && role !== 'samples')) continue;
+    routes[role].execution = { metered: {
+      rate: { version: 'r1', inputMicrosPerMillion: 1000000, outputMicrosPerMillion: 2000000,
+        maxInputTokens: 1000, maxOutputTokens: 10 },
+      ledger, async authorize(intent) {
+        approvals.push(intent.role);
+        if (scenario === 'denied' && role === 'integration') throw Error('Declined');
+        return signDetached(approvalMessage(intent), owner.secretKey);
+      },
+      async invoke(body, approval, rate) {
+        expect(approval.intent).toMatchObject({ role, input: hash(JSON.stringify(body)), rate, ceiling: 1020 });
+        expect(JSON.parse(body).role).toBe(role);
+        if (role === 'integration') expect(JSON.parse(body).artifacts).toEqual({
+          implementation: outputs.implementation, samples: outputs.samples });
+        grants.set(approval.intent.attempt, approval);
+        return outputs[role];
+      },
+      async receipt(attempt) {
+        if (role === 'integration' && scenario === 'lost') throw Error('Missing receipt');
+        return proof(attempt, role === 'integration' && scenario === 'mispriced' ? 11 : 12);
+      },
+    } };
+  }
   const manifest = join(home, 'manifest');
   writeFileSync(manifest, 'schema 1');
   const access = stagingFile(manifest,
@@ -98,7 +115,7 @@ integration('paired team hands off output, approves one read and independently v
   const taskWitness = witness();
   const openApi = () => developmentApi(home, () => 1, {
     label: 'Orders', routes, checks, allowGoal: () => true, allowHandoff: () => true,
-    policy: { maxTotalMicros: 1100, maxCalls: 4, maxTotalCalls: 12, maxInput: 4000,
+    policy: { maxTotalMicros: scenario === 'limit' ? 2051 : 2052, maxCalls: 4, maxTotalCalls: 12, maxInput: 4000,
       models: [{ id: 'plan', version: 'v1', tier: 'deep', limits: { input: 4000, output: 100, overhead: 100 },
         meter: { countInput: () => 10, maxInputTokens: 4000, maxOutputTokens: 10, inputMicros: 1, outputMicros: 2 },
         run: async ({ body, reportOutputTokens }) => {
@@ -157,6 +174,34 @@ integration('paired team hands off output, approves one read and independently v
         await Bun.sleep(40);
       }
     };
+    if (['limit', 'denied', 'lost', 'mispriced'].includes(scenario)) {
+      await until(() => a.task(id)?.status === 'waiting');
+      const blocked = a.task(id)!;
+      expect(blocked.reason).toBe(scenario === 'limit' ? 'budget_exhausted' : 'execution_failed');
+      expect(blocked.evidence.candidate).toBe(false);
+      expect(path).toBe('');
+      expect(api.actions!.list()).toHaveLength(0);
+      const count = scenario === 'limit' ? 0 : scenario === 'denied' ? 2 : 3;
+      expect(approvals).toHaveLength(scenario === 'limit' ? 0 : 3);
+      expect(grants.size).toBe(count);
+      expect(ledger.list()).toHaveLength(count);
+      if (count === 3) {
+        const pending = ledger.list().at(-1)!.attempt;
+        expect(ledger.inspect(pending).status).toBe('unknown');
+        expect(blocked.controller?.totalUsage).toMatchObject({ settledMicros: 36, pendingMicros: 1020 });
+        api.close();
+        access.storage.mode = 'reopen';
+        api = openApi();
+        ledger.settle(pending, proof(pending));
+        expect(ledger.inspect(pending)).toMatchObject({ status: 'settled', charge: 12 });
+        const restored = device(phone).task(id)!;
+        expect(restored.status).toBe('waiting');
+        expect(restored.controller?.totalUsage).toEqual(blocked.controller?.totalUsage);
+        expect(grants.size).toBe(3);
+        expect(reads).toBe(0);
+      }
+      return;
+    }
     await until(() => !!api.actions!.list().length);
     const ticket = b.open().liveActions![0]!.ticket;
     const body = { ...head, type: 'super.action.request', ticket, token: b.token } as const;
@@ -173,8 +218,9 @@ integration('paired team hands off output, approves one read and independently v
     const report = b.task(id, target().taskRevision)!;
     expect(report.fileReport).toMatchObject({ review: { verdict: 'passed' }, tests: { verdict: 'passed' } });
     expect(report.controller?.totalUsage).toMatchObject({ pendingCalls: 0, synthetic: false,
-      settledMicros: mode === 'local' ? 12 : 24 });
-    if (mode === 'metered') expect(ledger.inspect(signed!.intent.attempt)).toMatchObject({ charge: 12, usage });
+      settledMicros: mode === 'local' ? 12 : scenario === 'mixed' ? 24 : 48 });
+    expect(grants.size).toBe(mode === 'local' ? 0 : scenario === 'mixed' ? 1 : 3);
+    for (const attempt of grants.keys()) expect(ledger.inspect(attempt)).toMatchObject({ charge: 12, usage });
     expect(report.conversationIds.sort()).toEqual([one, two].sort());
     a.send({ type: 'conversation.archive', expectedRevision: 1, conversationId: one });
     expect(b.task(id)?.status).toBe('delivered');
