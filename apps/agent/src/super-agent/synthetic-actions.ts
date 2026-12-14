@@ -35,7 +35,12 @@ type Status = 'pending' | 'approved' | 'denied' | 'revoked' | 'unknown' | 'compl
 type Row = { task: string; operation: string; status: Status; issued: number; expires: number; digest: string; authority: string | null };
 const digest = (value: unknown) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
-const operationId = (scope: ActionScope) => digest([scope.taskId, scope.action, scope.target, scope.change]);
+// A read is scoped to one candidate-producing worker. A new attempt needs
+// a fresh approval even when the candidate bytes happen to be identical.
+export type ReadBinding = Pick<ActionScope, 'action' | 'taskId' | 'workerId' | 'change' | 'account' | 'permissions' | 'target' | 'resourceVersion'>;
+const operationId = (scope: ReadBinding) => scope.action === 'staging.read'
+  ? digest([scope.action, scope.workerId, scope.change, scope.target, scope.account, scope.resourceVersion, scope.permissions])
+  : digest([scope.taskId, scope.action, scope.target, scope.change]);
 
 function observe(probe: Probe) {
   try {
@@ -128,6 +133,18 @@ export class SyntheticActions {
     const row = this.db.query<{ result: string; historical: number }, [string]>(
       'SELECT result,historical FROM action_receipts WHERE ticket=? AND signature IS NOT NULL').get(ticket);
     if (row) return { result: row.result, historical: row.historical === 1 };
+  }
+
+  readEvidence(scope: ReadBinding) {
+    if (!this.#receiptKey || scope.action !== 'staging.read') return;
+    return this.#ledger.transaction(() => {
+      const row = this.db.query<{ ticket: string; binding: string; result: string; signature: string }, [string, string]>(
+        `SELECT ticket,binding,result,signature FROM action_receipts JOIN synthetic_actions USING(ticket)
+         WHERE task=? AND operation=? AND status='completed' AND historical=0`).get(scope.taskId, operationId(scope));
+      if (row && row.binding.startsWith('read:') &&
+          verifyDetached(actionReceiptMessage({ ...row, action: scope.action }, row.result), row.signature, this.#receiptKey!))
+        return digest(row);
+    });
   }
 
   receipt(ticket: string) {

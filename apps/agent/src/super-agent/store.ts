@@ -1,3 +1,4 @@
+import { ReadBlocked } from './live-actions.ts';
 import type { RoleReport } from './check-archive.ts';
 import { inventory, pinQuota, type ExportQuota } from './export-inventory.ts';
 import { exportSnapshot } from './git-export.ts';
@@ -103,7 +104,7 @@ export class SuperStore {
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
-      [key, Object.freeze({ instance: randomUUID(), archive: pair.archive, delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
+      [key, Object.freeze({ instance: randomUUID(), archive: pair.archive, readEvidence: pair.readEvidence, delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
     const storage = openStorage(home);
     const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
@@ -579,13 +580,26 @@ export class SuperStore {
           affected = this.#invalidate(source, sourceRevision);
           break;
         }
+        case 'conversation.archive':
+          id = action.conversationId;
+          if (action.expectedRevision !== settings.revision ||
+              !db.query('SELECT 1 FROM conversations WHERE id=?').get(id) ||
+              db.query("SELECT 1 FROM events WHERE kind='conversation.archive' AND objectId=?").get(id) ||
+              db.query(`SELECT 1 FROM links current JOIN tasks ON tasks.id=current.taskId
+                WHERE current.conversationId=? AND tasks.status NOT IN ('delivered','cancelled')
+                AND NOT EXISTS(SELECT 1 FROM links other WHERE other.taskId=current.taskId
+                  AND other.conversationId!=current.conversationId AND NOT EXISTS(
+                    SELECT 1 FROM events WHERE kind='conversation.archive' AND objectId=other.conversationId))`).get(id))
+            return { ok: false, reason: 'conflict' };
+          break;
         case 'conversation.create':
           db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
           break;
         case 'message.append':
         case 'task.create':
         case 'task.link':
-          if (!db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId)) {
+          if (!db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId) ||
+              db.query("SELECT 1 FROM events WHERE kind='conversation.archive' AND objectId=?").get(action.conversationId)) {
             return { ok: false, reason: 'unavailable' };
           }
           if (action.type === 'message.append') {
@@ -854,7 +868,13 @@ export class SuperStore {
     const observe = checks?.delivery;
     const methods = checks?.archive?.methods;
     let captured: ReturnType<typeof snapshot> | undefined;
+    let receipt: string | undefined;
     try {
+      if (checks?.readEvidence) {
+        const worker = inputs.find(([role]) => role === 'integration')?.[1];
+        receipt = worker && checks.readEvidence(task.id, worker, output);
+        if (!receipt || !/^[a-f0-9]{64}$/.test(receipt)) return;
+      }
       checks?.archive?.validate();
       if (observe) {
         const source = observe(task.attemptId!);
@@ -878,6 +898,7 @@ export class SuperStore {
       ...(hashes ? [inputs] : []),
       ...(captured ? [captured.delivery, captured.identities] : []),
       ...(methods ? [methods] : []),
+      ...(receipt ? ['staging.read', receipt] : []),
     ])).digest('hex');
     const stored = hashes ? `team-v2:${hashes.implementation}:${hashes.samples}:${digest}` : digest;
     return { digest, stored, delivery: captured?.delivery };
@@ -1320,7 +1341,8 @@ export class SuperStore {
             output = result;
           }
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof ReadBlocked) blockedWorker = error.reason;
         // 原生错误可能包含敏感信息，只保留失败类别。
       }
       if (controller.signal.aborted) return false;

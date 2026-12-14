@@ -13,9 +13,9 @@ type Action = SuperCommand['action'];
 const verdicts = { passed: '通过', checker_rejected: '签名者否决', item_failed: '检查项失败', unverified: '证据未验证' };
 const outcomes = { passed: '通过', failed: '失败', unverified: '未验证' };
 
-function FileReport({ report }: { report: NonNullable<Task['fileReport']> }) {
+function FileReport({ report, development }: { development?: boolean; report: NonNullable<Task['fileReport']> }) {
   return <div className="bg-surface-2 space-y-2 rounded-lg p-3">
-    <p>仅核对导出文件，不代表已运行项目测试。</p>
+    <p>{development ? '未合并 · 下列为签名验收中的文件检查项，套件失败也会阻止交付。' : '仅核对导出文件，不代表已运行项目测试。'}</p>
     {(['review', 'tests'] as const).map(role => {
       const { verdict, items } = report[role];
       return <details key={role}>
@@ -28,7 +28,8 @@ function FileReport({ report }: { report: NonNullable<Task['fileReport']> }) {
   </div>;
 }
 
-export function TaskControls({ task, revision, busy, send, toggleReport }: {
+export function TaskControls({ task, revision, busy, send, toggleReport, development }: {
+  development?: boolean;
   toggleReport?: () => void;
   task: Task;
   revision: number;
@@ -41,7 +42,7 @@ export function TaskControls({ task, revision, busy, send, toggleReport }: {
   const { status, approval, evidence } = task;
   const confirmations = {
     cancel: ['取消任务', '所有关联话题都会停止跟进。已发生的操作无法撤回，取消后不能重试。'],
-    retry: ['重新执行', '请先核对上一次尝试已结束。将按当前要求从头运行，旧候选和验收结果会失效。'],
+    retry: ['重新执行', '请先核对上一次尝试已结束。未变化的纯准备步骤可能复用，旧候选和验收结果会失效。'],
     pause: ['暂停任务', '会请求中止执行并丢弃候选及旧审批。执行器退出前不能重试。'],
     revise: ['修订要求', '将请求中止当前工作并使旧候选、审批和验收失效。保存后需手动重新执行。'],
   };
@@ -55,12 +56,12 @@ export function TaskControls({ task, revision, busy, send, toggleReport }: {
         {task.fileReport === undefined ? '查看文件检查报告' : '收起文件检查报告'}
       </Button>}
     {toggleReport && task.fileReport === null && <p>当前版本没有可核验的文件检查报告。</p>}
-    {toggleReport && task.fileReport ? <FileReport report={task.fileReport} /> : evidence.review !== undefined && <p>独立审查{evidence.review ? '通过' : '未通过'} · 测试{evidence.tests ? '通过' : '未通过'}</p>}
+    {toggleReport && task.fileReport ? <FileReport development={development} report={task.fileReport} /> : evidence.review !== undefined && <p>独立审查{evidence.review ? '通过' : '未通过'} · 测试{evidence.tests ? '通过' : '未通过'}</p>}
     {task.previous && <p className="text-text-2">旧版 #{task.previous.revision} 证据已失效 · 审查{task.previous.review ? '通过' : '未通过'} · 测试{task.previous.tests ? '通过' : '未通过'}</p>}
     {status === 'verifying' && !task.checksAvailable && <p>本机未配置独立验收。</p>}
     {status === 'verifying' && task.checksAvailable && (approval && approval.expiresAt > Date.now() ?
       <div className="bg-surface-2 rounded-lg p-3">
-        <p>只允许本机合成审查与测试读取本次要求和候选一次，不写文件。拒绝后保留候选。</p>
+        <p>{development ? '仅授权本机独立审查和测试本次候选，不合并。拒绝后保留候选。' : '只允许本机合成审查与测试读取本次要求和候选一次，不写文件。拒绝后保留候选。'}</p>
         <p>有效至 {new Date(approval.expiresAt).toLocaleString()}</p>
         <div className="mt-2 flex flex-wrap gap-2">
           {[false, true].map(allow => <Button key={String(allow)} disabled={busy} variant={allow ? 'default' : 'outline'}
@@ -72,11 +73,11 @@ export function TaskControls({ task, revision, busy, send, toggleReport }: {
         {approval ? '审批过期，重新申请' : '申请独立验收'}
       </Button>)}
     <div className="flex flex-wrap gap-2">
-      {status !== 'delivered' && task.reason !== 'deadline_exceeded' && <Button disabled={busy} size="sm" variant="outline"
+      {status !== 'delivered' && task.reason !== 'deadline_exceeded' && task.reason !== 'read_unknown' && <Button disabled={busy} size="sm" variant="outline"
         onClick={() => setDialog(status === 'waiting' ? 'retry' : 'pause')}>
         {status === 'waiting' ? '重新执行' : '暂停任务'}
       </Button>}
-      {task.reason !== 'deadline_exceeded' && <Button disabled={busy} size="sm" variant="outline" onClick={() => setDialog('revise')}>修订要求</Button>}
+      {task.reason !== 'deadline_exceeded' && task.reason !== 'read_unknown' && <Button disabled={busy} size="sm" variant="outline" onClick={() => setDialog('revise')}>修订要求</Button>}
       {status !== 'delivered' && <Button disabled={busy} size="sm" variant="ghost" onClick={() => setDialog('cancel')}>取消任务</Button>}
     </div>
     {dialog && <ConfirmDialog open onOpenChange={open => { if (!open) setDialog(undefined); }}

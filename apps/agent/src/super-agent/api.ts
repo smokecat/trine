@@ -21,13 +21,17 @@ export class SuperApi {
     private readonly connection: (sender: Recipient) => number | undefined,
     private readonly projects: () => readonly (Environment & { label: string })[] = () => [],
     private readonly executors: ReadonlyMap<string, IsolatedExecutor> = new Map(),
-    access?: ReadAccess,
+    access?: ReadAccess | LiveActions,
+    private readonly development?: 'local' | 'metered',
   ) {
-    if (access) this.actions = new LiveActions(store, access, device => {
-      const opened = this.#opened.get(device);
-      if (opened?.session && this.connection(opened.sender) === opened.generation &&
-          this.store.settings().enabled) return opened.token;
-    });
+    if (access) this.actions = access instanceof LiveActions ? access :
+      new LiveActions(() => store, access, device => this.authority(device));
+  }
+
+  authority(device: string) {
+    const opened = this.#opened.get(device);
+    if (opened?.session && this.connection(opened.sender) === opened.generation &&
+        this.store.settings().enabled) return opened.token;
   }
 
   // 仅允许机器提供的展示名。绝不直接序列化环境记录。
@@ -51,7 +55,12 @@ export class SuperApi {
 
   capability(): MachineInfo['superAgent'] {
     try {
-      return { version: 1, ...(this.actions && { liveActions: true as const }), plannerUsage: true, totalUsage: true, fileReport: true, enabled: this.store.settings().enabled } as const;
+      return {
+        version: 1, enabled: this.store.settings().enabled,
+        ...(this.development && { development: this.development }),
+        ...(this.actions && { liveActions: true as const }),
+        plannerUsage: true, totalUsage: true, fileReport: true,
+      } as const;
     } catch {
       return undefined;
     }
@@ -76,6 +85,8 @@ export class SuperApi {
       const generation = this.connection(sender);
       if (generation === undefined) return;
       if (event.type === 'super.open.request') {
+        if (event.development !== this.development || (this.development && this.actions && !event.liveSession))
+          return { type: 'super.error', reqId, reason: 'unavailable' };
         const prior = this.#opened.get(deviceId);
         const session = this.actions && event.liveSession;
         const token = prior?.generation === generation && prior.key === key && prior.session === session ? prior.token : randomUUID();
@@ -116,6 +127,8 @@ export class SuperApi {
         const head = this.store.watermark();
         if (event.epoch !== head.epoch) return { type: 'super.error', reqId, reason: 'reopen' };
         const view = this.store.read(event.query);
+        if (this.development && view?.type === 'task' && view.controller?.totalUsage)
+          view.controller.totalUsage.synthetic = false;
         if (!view) return { type: 'super.error', reqId, reason: 'unavailable' };
         return { type: 'super.read.response', reqId, ...head, view };
       }
@@ -123,6 +136,11 @@ export class SuperApi {
         if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };
         return { type: 'super.sync.response', reqId, ...this.store.changes(event.epoch, event.after, event.limit) };
       }
+      const action = event.command.action;
+      if (action.type === 'task.retry' && this.actions?.ledger.uncertain().some(row => row.task === action.taskId))
+        return { type: 'super.error', reqId, reason: 'unavailable' };
+      if (event.command.action.type === 'conversation.archive' && !this.development)
+        return { type: 'super.error', reqId, reason: 'unavailable' };
       const result = this.store.apply(deviceId, event.command, id =>
         this.#catalog().environments.find(project => project.projectId === id), this.executors);
       return { type: 'super.command.response', reqId, result };

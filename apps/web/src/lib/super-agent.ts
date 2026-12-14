@@ -156,7 +156,7 @@ export class SuperWorkspace {
       this.#liveSession = undefined;
     }
     const liveSession = caps?.liveActions && !paidText ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
@@ -179,6 +179,11 @@ export class SuperWorkspace {
       for (const { kind, objectId, title, cursor } of page.changes) {
         if (kind === 'message.correct' || kind === 'message.withdraw' || kind === 'message.invalidate') this.#messages.delete(objectId);
         if (kind === 'message.append') this.#latestMessage.set(objectId, cursor);
+        if (kind === 'conversation.archive') {
+          this.#topics.delete(objectId);
+          this.#messages.delete(objectId);
+          this.#links.delete(objectId);
+        }
         if (kind === 'conversation.create') this.#topics.set(objectId, title ?? objectId);
         if (kind === 'task.create' || kind === 'task.link') this.#links.clear();
         if (kind.startsWith('task.')) this.#tasks.delete(objectId);
@@ -192,7 +197,7 @@ export class SuperWorkspace {
     if (!this.#links.has(id)) await this.#relations(open, 'conversation', id);
     for (const taskId of this.#links.get(id)!) {
       const revision = target?.id === taskId ? target.taskRevision : undefined;
-      if (revision !== undefined || !this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId, revision);
+      if (revision !== undefined || !this.#tasks.has(taskId) || (caps?.development && this.#tasks.get(taskId)?.status === 'delivered')) await this.#relations(open, 'task', taskId, revision);
       const task = this.#tasks.get(taskId)!;
       snapshot.tasks.push(task);
       // Archive and file changes need not advance the event cursor.

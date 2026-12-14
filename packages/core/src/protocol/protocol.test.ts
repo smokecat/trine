@@ -1443,3 +1443,15 @@ test('Super Agent requests bind to machine scope, direction and supported versio
   expect(ClientToAgentEventSchema.safeParse(sync).success).toBe(true);
   expect(ClientToAgentEventSchema.safeParse({ ...sync, limit: 101 }).success).toBe(false);
 });
+
+test('live approval has its own direction, ticket domain and paired challenge fields', () => {
+  const request = { type: 'super.action.request', token: crypto.randomUUID(),
+    ticket: 'action:' + crypto.randomUUID(), ts, seq: 1, dir: 'c2a', reqId: 'live' };
+  expect(ClientToAgentEventSchema.safeParse(request).success).toBe(true);
+  const decision = { ...request, allow: true, challenge: crypto.randomUUID() };
+  expect(ClientToAgentEventSchema.safeParse(decision).success).toBe(true);
+  for (const patch of [{ allow: undefined }, { challenge: undefined }, { sessionId: 'session' },
+    { ticket: crypto.randomUUID() }, { dir: 'a2c' }, { commandId: crypto.randomUUID() }]) {
+    expect(E2eEventSchema.safeParse({ ...decision, ...patch }).success).toBe(false);
+  }
+});

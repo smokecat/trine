@@ -21,6 +21,7 @@ export const SuperCommandSchema = z.strictObject({
   expiresAt: z.int().positive(),
   action: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('configure'), enabled: z.boolean(), expectedRevision: revision }),
+    z.strictObject({ type: z.literal('conversation.archive'), conversationId: id, expectedRevision: revision }),
     z.strictObject({ type: z.literal('conversation.create'), title: text.max(120) }),
     z.strictObject({ type: z.literal('message.correct'), ...source, text }),
     z.strictObject({ type: z.literal('message.withdraw'), ...source }),
@@ -53,7 +54,7 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
-  kind: z.enum(['configure', 'conversation.create', 'message.append', 'message.correct', 'message.withdraw', 'message.invalidate', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
+  kind: z.enum(['configure', 'conversation.create', 'conversation.archive', 'message.append', 'message.correct', 'message.withdraw', 'message.invalidate', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
     'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered', 'task.step']),
   objectId: z.union([id, z.literal('settings')]),
   title: text.max(120).optional(),
@@ -79,7 +80,7 @@ const fileRole = z.strictObject({
 });
 
 const usageTotals = {
-  synthetic: z.literal(true),
+  synthetic: z.boolean(),
   settledMicros: revision.nullable(), pendingMicros: revision.nullable(),
   pendingCalls: revision, unmeteredCalls: revision,
   initialLimitMicros: revision.nullable(),
@@ -115,7 +116,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     previous: z.strictObject({ revision, review: z.boolean(), tests: z.boolean() }).optional(),
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
-    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
+    reason: z.enum(['disabled', 'read_denied', 'read_expired', 'read_unknown', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
       'deadline_exceeded', 'concurrency_limit', 'budget_exhausted', 'model_unavailable', 'answered', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),

@@ -2,9 +2,8 @@ import { randomUUID } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import { validOutput } from './development.ts';
 
-// Trusted, machine-owned fixtures only. No command, mounts or environment
-// come from the request. Each fixture must use a fake provider inside the
-// namespace. This runner has no authority to settle a reservation.
+// Trusted machine-owned commands and mounts only. The namespace has no
+// external network or user home. Inputs arrive solely on stdin.
 export interface Fixture {
   mounts: ReadonlyArray<readonly [source: string, target: string]>;
   command: readonly string[];
@@ -60,7 +59,20 @@ async function confirmRemoved(group: string) {
 }
 
 export async function isolatedTurn(fixture: Fixture, goal: string, signal: AbortSignal) {
-  if (signal.aborted || !validOutput(goal)) fail();
+  if (!validOutput(goal)) fail();
+  return run(fixture, goal, signal);
+}
+
+// A machine-pinned test script consumes a bounded, immutable file snapshot.
+// No candidate directory, repository hooks or inherited user config is mounted.
+export async function isolatedCheck(program: string, payload: string, signal: AbortSignal) {
+  if (!program.trim() || program.includes('\0') || Buffer.byteLength(program) > 65536 ||
+      Buffer.byteLength(payload) > 4 * 1024 * 1024) fail();
+  return run({ mounts: [], command: ['/usr/bin/python3', '-I', '-c', program] }, payload, signal);
+}
+
+async function run(fixture: Fixture, goal: string, signal: AbortSignal) {
+  if (signal.aborted) fail();
   const unit = 'trine-turn-' + randomUUID() + '.service';
   const proc = launch(unit, fixture);
   let group: string | undefined;

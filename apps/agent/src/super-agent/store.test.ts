@@ -3507,6 +3507,9 @@ for (const mode of ['approve', 'deny', 'pause', 'disconnect', 'unpair', 'new bro
     await pending;
     expect(reads).toBe(['approve','lost signer'].includes(mode) ? 1 : 0);
     expect(w.view()).toMatchObject({ status: mode === 'approve' ? 'verifying' : 'waiting' });
+    if (mode === 'deny') expect(w.view()).toMatchObject({ reason: 'read_denied' });
+    if (mode === 'resource drift') expect(w.view()).toMatchObject({ reason: 'read_expired' });
+    if (mode === 'lost signer') expect(w.view()).toMatchObject({ reason: 'read_unknown' });
     expect(api.actions!.list()).toEqual([]);
   });
 }

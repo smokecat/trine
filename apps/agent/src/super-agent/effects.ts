@@ -17,14 +17,21 @@ const intentSchema = z.strictObject({
 });
 type Intent = z.infer<typeof intentSchema>;
 type Signed = { signature: string };
-export type Settlement = Signed & { output: string; micros: number };
+const usageSchema = z.strictObject({
+  version: z.string().regex(/^[a-zA-Z0-9._-]{1,64}$/),
+  inputTokens: z.int().positive(), outputTokens: z.int().nonnegative(),
+});
+export type Usage = Readonly<z.infer<typeof usageSchema>>;
+export type Settlement = Signed & { output: string; micros: number; usage?: Usage };
 export type Authorization = Signed & { intent: Intent };
 
 export function approvalMessage(intent: Intent) {
   return JSON.stringify(['trine-turn-approval-v1', intentSchema.parse(intent)]);
 }
 
-export function settlementMessage(intent: Intent, output: string, micros: number) {
+export function settlementMessage(intent: Intent, output: string, micros: number, usage?: Usage) {
+  if (usage !== undefined) return JSON.stringify(['trine-turn-settlement-v2',
+    intentSchema.parse(intent), output, micros, usageSchema.parse(usage)]);
   return JSON.stringify(['trine-turn-settlement-v1', intentSchema.parse(intent), output, micros]);
 }
 
@@ -103,7 +110,8 @@ export class Effects {
         'SELECT revision,action FROM reviews WHERE attempt=? ORDER BY rowid').all(attempt);
       const version = (n: number) => digest([row, history.slice(0,n)]);
       const latest = history.at(-1);
-      return { attempt, revision: version(history.length), charge: row.charge,
+      const usage = row.proof?.startsWith('{') ? usageSchema.parse(JSON.parse(row.proof).usage) : undefined;
+      return { attempt, ...(usage && { usage }), revision: version(history.length), charge: row.charge,
         status: row.proof ? 'settled' : 'unknown',
         review: latest?.revision === version(-1) ? latest.action : 'open' };
     })();
@@ -130,11 +138,12 @@ export class Effects {
       const row = this.row(attempt);
       const intent = intentSchema.parse(JSON.parse(row.intent));
       const { micros, output, signature } = evidence;
+      const usage = evidence.usage === undefined ? undefined : usageSchema.parse(evidence.usage);
       requireValid(intent.attempt === attempt && row.proof === null && Number.isSafeInteger(micros) &&
         micros >= 0 && micros <= intent.ceiling && /^[a-f0-9]{64}$/.test(output) &&
-        verifyDetached(settlementMessage(intent, output, micros), signature, this.meter));
+        verifyDetached(settlementMessage(intent, output, micros, usage), signature, this.meter));
       requireValid(this.db.run('UPDATE effects SET outcome=?, charge=?, proof=? WHERE attempt=? AND proof IS NULL',
-        [output, micros, signature, attempt]).changes === 1);
+        [output, micros, usage ? JSON.stringify({ signature, usage }) : signature, attempt]).changes === 1);
     });
   }
 

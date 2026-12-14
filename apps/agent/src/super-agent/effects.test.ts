@@ -65,3 +65,30 @@ for (const mode of ['success','lost','overrun','wrong-key','changed','denied','e
     } finally { db.close(); }
   });
 }
+
+test('meter signature binds token counts and price revision even when the amount rounds to the same value', async () => {
+  await sodiumReady();
+  using db = new Database(':memory:');
+  const owner = generateSignKeyPair(), meter = generateSignKeyPair();
+  let head: string | null = null;
+  const witness = { current: () => head, compareAndSwap: (old: string | null, next: string) => {
+    if (head !== old) return false;
+    head = next;
+    return true;
+  }};
+  const open = (create = false) => Effects.open(db, witness, owner.publicKey, meter.publicKey, create);
+  const ledger = open(true);
+  const attemptId = randomUUID(), output = createHash('sha256').update(JSON.stringify('ok')).digest('hex');
+  const usage = { version: 'rate-2', inputTokens: 13, outputTokens: 1 };
+  let signature = '';
+  await expect(ledger.run({ attemptId, goal: 'input', signal: new AbortController().signal,
+    budget: { maxMicros: 5, reportMicros() {} } }, 'd'.repeat(64), 'implementation',
+    async intent => signDetached(approvalMessage(intent), owner.secretKey), async ({ intent }) => {
+      signature = signDetached(settlementMessage(intent, output, 3, usage), meter.secretKey);
+      return 'ok';
+    }, async () => ({ output, micros: 3, signature, usage: { ...usage, inputTokens: 12 } }))).rejects.toThrow();
+  expect(ledger.inspect(attemptId).status).toBe('unknown');
+  expect(() => ledger.settle(attemptId, { output, micros: 3, signature })).toThrow();
+  ledger.settle(attemptId, { output, micros: 3, signature, usage });
+  expect(open().inspect(attemptId)).toMatchObject({ usage, charge: 3, status: 'settled' });
+});

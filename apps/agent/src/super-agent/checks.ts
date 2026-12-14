@@ -14,6 +14,7 @@ export interface Candidate {
 }
 
 export interface Checks {
+  readEvidence?: (task: string, worker: string, output: string) => string | undefined;
   archive?: CheckArchive;
   delivery?: (attemptId: string) => DeliverySource | GitExport;
   maxMicros?: Partial<Record<'review' | 'tests', number>>;

@@ -123,7 +123,11 @@ and replies during handoff, plus a durable turn log and a continuity witness.
 A shared user account or simultaneous rollback of all state defeats this boundary.
 Use a trusted local terminal and host.
 
-The multi-worker prototype remains test-only.
+The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is
+available through a trusted host registration. The standard CLI leaves it
+unregistered. Local execution runs in isolated Linux processes. A metered
+adapter needs its own enforced limits, authorization and settlement service.
+Machine registration and live provider qualification remain separate.
 It adds no network calls or model charges on upgrade. Its separate SQLite
 database contains plaintext topic titles, messages, goals and candidate outputs
 when enabled. Back up a consistent SQLite snapshot and the separate
@@ -146,7 +150,7 @@ instance. It must confirm identity, private history and process isolation,
 disabled tools and disabled native descendants. The agent checks the same
 project, environment revision, fingerprint, run function and expiry before
 dispatch and before accepting results. Revocation takes effect at the next
-check. It cannot undo work already started. Only synthetic probes exist.
+check. It cannot undo work already started. The bundled tests use synthetic probes.
 
 If a preparation worker and the integrator differ in engine ID or account
 ID, the worker admission must include two independent trusted local policies.
@@ -167,7 +171,7 @@ digest and byte count. Both preparation records must still match when
 integration starts and returns. Denial prevents integration. Completed
 preparation can still incur charges.
 
-These test-only checks rely on machine probes to distinguish providers and
+These checks rely on machine probes to distinguish providers and
 accounts. They do not inspect content, authorize real provider access or
 enforce network isolation.
 
@@ -262,7 +266,12 @@ requests stop the unit. A manager deadline limits runtime after launcher loss.
 The runner cannot settle charges, authorize tools or prove account isolation.
 Its read-only mounts and command must come from trusted test setup. Run the
 optional integration tests with TRINE_TEST_CGROUP=1 on a compatible host.
-No production executor uses this runner.
+The same runner supports explicitly registered offline team roles and
+machine-pinned verification programs. A trusted host must restrict all mounts,
+enforce the registered identity and protect signer keys. Development-mode
+clients can approve a designated staging read for a candidate through the
+encrypted machine protocol. No paired device can supply a command or path.
+The trial commit action stays local to tests.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
 and reserved call counts. An optional synthetic adapter can enforce an

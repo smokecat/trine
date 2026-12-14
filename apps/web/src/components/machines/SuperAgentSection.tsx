@@ -29,7 +29,7 @@ function TaskUsage({ controller: { totalUsage, totalCalls, usage, calls } }: { c
   const last = usage?.last;
   return <div className="text-text-2 break-words">
     {totalUsage && totalCalls !== undefined && <>
-      <p>模拟任务总费用（已含主控、执行和验收）</p>
+      <p>{totalUsage.synthetic ? '模拟任务总费用' : '任务计量汇总'}（已含主控、执行和验收）</p>
       <CostSummary usage={totalUsage} calls={totalCalls} />
     </>}
     {calls > 0 && (!usage || usage.unmeteredCalls === calls ? <p>主控 token 用量和费用未知</p> : <>
@@ -53,6 +53,9 @@ const statusLabel = { checking: '验收中', delivered: '验收通过 · 未合�
 const tiers = { fast: '快速', standard: '标准', deep: '深度' };
 const routes = { summary: '封段摘要', initial: '自动', pinned: '固定', requested: '主控请求升档', invalid_plan: '计划未通过，升档' };
 const reasonLabel = {
+  read_denied: '已拒绝预发布读取，重新执行需再次申请',
+  read_expired: '读取授权过期或环境已变更，请核对后重新执行',
+  read_unknown: '读取结果未知，已阻止重试，请在本机核对回执',
   deadline_exceeded: '已超过任务截止时间，请新建任务',
   concurrency_limit: '并发名额不足，请稍后重试或检查环境上限',
   reference_changed: '主控参考已变更，请复核后重新执行',
@@ -194,11 +197,15 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
         仅指定配对设备可用。创建任务后 2 分钟内在本机批准，才会将任务和相关上下文发给 Anthropic。
         每项最多请求一次，按量付费，无金额硬上限。仅返回文字，取消后仍可能计费。
       </p>}
-      {!paid && !standalone && <p className="text-text-2 text-sm">
+      {caps?.development && <p className="text-text-2 text-sm">
+        研发模式 · 所有配对设备共享。创建或重试会并行准备实现和样本，再交给集成引擎。
+        {caps.development === 'metered' ? '目标和产物可能发往已登记的服务，须在本机逐次授权，按用量计费。' : '隔离执行器使用本机资源。'}
+      </p>}
+      {!paid && !caps?.development && !standalone && <p className="text-text-2 text-sm">
         此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。创建任务会尝试运行本机测试执行器。记录消息不会触发执行。
       </p>}
       <div className="flex items-center gap-2">
-        {!paid && standalone && <span className="text-text-2 flex-1 text-xs">配对设备共享 · 仅合成执行器</span>}
+        {!paid && !caps?.development && standalone && <span className="text-text-2 flex-1 text-xs">配对设备共享 · 仅合成执行器</span>}
         {!standalone && state && <Button variant="outline" disabled={busy} onClick={() => setConfirm(true)}>
           {state.enabled ? '停用 Super Agent' : '启用 Super Agent'}
         </Button>}
@@ -226,6 +233,10 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             disabled={busy} onChange={e => { setProject(''); setModel(''); run.current(e.target.value); }}>
             {state.topics.map(t => <option key={t.id} value={t.id}>{t.title}</option>)}
           </select>
+          {caps?.development && <Button variant="outline" disabled={busy}
+            onClick={() => { if (window.confirm('归档当前话题？话题会从列表隐藏，关联任务仍可从其他话题查看。'))
+              run.current(id, { type: 'conversation.archive', conversationId: id, expectedRevision: state.revision }); }}>
+            归档话题</Button>}
           <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
             className="bg-surface-2 max-h-72 shrink-0 overflow-auto rounded-xl p-3 text-sm">
             {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
@@ -271,7 +282,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                       {allow ? '允许一次' : '拒绝'}</Button>)}
                   </div>
                 </div>)}
-              {!paid && <TaskControls key={task.taskRevision} task={task} revision={state.revision} busy={busy}
+              {!paid && <TaskControls key={task.taskRevision} task={task} development={!!caps?.development} revision={state.revision} busy={busy}
                 toggleReport={caps?.fileReport ? () => run.current(id, undefined, task.fileReport === undefined
                   ? { id: task.id, taskRevision: task.taskRevision } : null) : undefined}
                 send={action => run.current(id, action)} />}

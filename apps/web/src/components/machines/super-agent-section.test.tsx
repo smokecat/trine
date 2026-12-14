@@ -16,6 +16,9 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const projectId = crypto.randomUUID();
   const taskId = crypto.randomUUID();
   let submitted: unknown;
+  let permits = 0;
+  const liveTicket = 'action:' + crypto.randomUUID();
+  const challenge = crypto.randomUUID();
   let enabled = true;
   let opens = 0;
   let taskRevision = 4;
@@ -24,12 +27,22 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
+        case 'super.action.request':
+          expect(body).toMatchObject({ token, ticket: liveTicket });
+          if (!('allow' in body)) return { type: 'super.action.response', challenge };
+          expect(body).toMatchObject({ challenge, allow: true });
+          permits++;
+          return { type: 'super.action.response', accepted: true };
         case 'super.open.request':
+          if (machine === 'dev') expect(body).toMatchObject({ development: 'local', liveSession: expect.any(String) });
           opens++;
           return { type: 'super.open.response', token, epoch, enabled, revision: 3, cursor: 2,
+            ...(machine === 'dev' && { liveActions: permits ? [] : [{ ticket: liveTicket, taskId,
+              action: 'staging.read', candidate: '5'.repeat(64), expires: Date.now()+60000, account: 'Reader',
+              target: 'Preview', change: 'Schema', impact: 'One read' }] }),
             projects: [{ projectId, label: 'Demo', revision: 7, models: [{ id: 'alpha', tier: 'deep' }] }] };
         case 'super.command.request':
           submitted = body.command?.action;
@@ -113,6 +126,12 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
       goal: 'New task', model: 'alpha', environmentRevision: 7, expectedRevision: 3 });
     await act(async () => release());
     expect(host.textContent).not.toContain('first message');
+    await render('dev');
+    expect(host.textContent).toContain('申请读取预发布资源');
+    expect(host.textContent).toContain('One read');
+    await act(async () => button('允许一次').click());
+    expect(permits).toBe(1);
+    expect(host.textContent).not.toContain('申请读取预发布资源');
     await render('second', false);
     expect(host.textContent).not.toContain('second message');
     await render('second');

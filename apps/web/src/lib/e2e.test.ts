@@ -1507,17 +1507,25 @@ describe('Super Agent · Web', () => {
           return { type: 'propose', goal: 'Shared', steps: ['implementation', 'samples', 'integration'], checks: ['review', 'tests'] };
         } }],
     }]]), undefined, witness);
+    const { Database } = await import('bun:sqlite');
+    const { freshActionStorage } = await import('@trine/agent/src/super-agent/action-storage.fixture.ts');
+    const { actionReceiptMessage } = await import('@trine/agent/src/super-agent/synthetic-actions.ts');
+    const { generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+    using actionDB = new Database(':memory:');
+    const signer = generateSignKeyPair();
+    let api!: InstanceType<typeof SuperApi>, reads = 0;
     const goals: string[] = [];
     const candidate = Promise.withResolvers<string>();
     const executors = new Map<string, import('@trine/agent/src/super-agent/store.ts').IsolatedExecutor>([
       [env.fingerprint, {
         inspect: () => env,
         maxMicros: 8,
-        run: ({ goal, artifacts, budget }) => {
+        run: async ({ goal, artifacts, budget, attemptId, signal }) => {
           budget!.reportMicros(5);
           if (artifacts?.implementation !== 'private patch' || artifacts.samples !== 'private samples') throw Error('Missing input');
           if (files) writeFileSync(join(output, 'private-result'), artifacts.implementation);
           goals.push(goal);
+          if (files && !await api.actions!.request(attemptId, 'private candidate', signal)) throw Error('Not approved');
           return candidate.promise;
         },
       }],
@@ -1534,9 +1542,17 @@ describe('Super Agent · Web', () => {
     }
     agent = await startEchoAgent({
       home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
-      createSuperAgent: connection => new SuperApi(store, connection, () => [{
+      createSuperAgent: connection => api = new SuperApi(store, connection, () => [{
         label: 'Demo', ...env,
-      }], executors),
+      }], executors, files ? {
+        db: actionDB, storage: { ...freshActionStorage(), receiptKey: signer.publicKey },
+        observe: () => ({ account: 'reader', target: 'preview', version: 'v1', impact: 'Read one flag', change: 'Export field' }),
+        async read(_, challenge) {
+          reads++;
+          const result = '2'.repeat(64);
+          return { result, signature: signDetached(actionReceiptMessage(challenge, result), signer.secretKey) };
+        },
+      } : undefined),
     });
     await waitFor(() => agent.app.node.online, 'agent online');
     await pair();
@@ -1608,6 +1624,12 @@ describe('Super Agent · Web', () => {
     expect(JSON.stringify(view)).not.toContain('private');
     expect(transfers).toEqual(files ? ['implementation', 'samples'] : []);
     expect(goals).toEqual(['Shared']);
+    if (files) {
+      expect(view.liveActions).toHaveLength(1);
+      expect(view.liveActions![0]).toMatchObject({ taskId, action: 'staging.read', account: 'reader' });
+      await a.decide(view.liveActions![0]!.ticket, true);
+      await waitFor(() => reads === 1, 'approved one read');
+    } else expect(view.liveActions).toBeUndefined();
     candidate.resolve('private candidate');
     const verified = await a.refresh(first);
     expect(verified.tasks[0]).toMatchObject({ status: 'verifying', evidence: { candidate: true, independent: false } });
