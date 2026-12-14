@@ -26,7 +26,8 @@ test('pinned price versions, aggregate rounding and safe token ceilings', () => 
 
 const integration = test.skipIf(process.env.TRINE_TEST_CGROUP !== '1');
 const drift = ['account drift', 'tools enabled', 'tariff drift'] as const;
-for (const scenario of ['local', 'mixed', 'paid', 'limit', 'denied', 'lost', 'mispriced', ...drift] as const)
+const mixed = ['mixed', 'mixed peer drift', 'mixed integration drift', 'mixed dispatch drift', 'mixed late receipt'] as const;
+for (const scenario of ['local', ...mixed, 'paid', 'limit', 'denied', 'lost', 'mispriced', ...drift] as const)
 integration('paired development team with signed worker charges: ' + scenario, async () => {
   const mode = scenario === 'local' ? 'local' : 'metered';
   await sodiumReady();
@@ -50,6 +51,7 @@ integration('paired development team with signed worker charges: ' + scenario, a
     samples: route('samples', 'print("41")'),
     integration: route('integration', 'a=request["artifacts"]; print(a["implementation"].strip()+"\\nassert export("+a["samples"].strip()+")==42")'),
   };
+  const observeSamples = routes.samples.observe;
   const review = generateSignKeyPair(), tests = generateSignKeyPair(), reader = generateSignKeyPair();
   const read = 'import base64,json,sys; doc=json.load(sys.stdin); code=base64.b64decode(doc["delivery"]["after"][0]["base64"]); ';
   const suites = {
@@ -71,7 +73,20 @@ integration('paired development team with signed worker charges: ' + scenario, a
   const witness = () => openWitness(slots, provisionWitness(slots));
   using effects = new Database(':memory:');
   const owner = generateSignKeyPair(), meter = generateSignKeyPair();
-  const ledger = Effects.open(effects, witness(), owner.publicKey, meter.publicKey, true);
+  const changePeer = () => {
+    const observe = routes.implementation.observe;
+    routes.implementation.observe = () => ({ ...observe(), account: 'changed' });
+  };
+  const slot = witness();
+  const ledger = Effects.open(effects, {
+    current: slot.current,
+    compareAndSwap(previous, next) {
+      const advanced = slot.compareAndSwap(previous, next);
+      // Change a peer after the intent is recorded but before dispatch.
+      if (advanced && previous !== null && scenario === 'mixed dispatch drift') changePeer();
+      return advanced;
+    },
+  }, owner.publicKey, meter.publicKey, true);
   const grants = new Map<string, Authorization>();
   const approvals: Step[] = [];
   const outputs = { implementation: 'def export(x): return x + 1', samples: '41',
@@ -83,13 +98,16 @@ integration('paired development team with signed worker charges: ' + scenario, a
     return { usage, output, micros,
       signature: signDetached(settlementMessage(intent, output, micros, usage), meter.secretKey) };
   };
+  const isMixed = mixed.some(name => name === scenario);
+  const paidRole = scenario === 'mixed integration drift' ? 'integration' : 'samples';
   for (const role of ['implementation', 'samples', 'integration'] as const) {
-    if (mode === 'local' || (scenario === 'mixed' && role !== 'samples')) continue;
+    if (mode === 'local' || (isMixed && role !== paidRole)) continue;
     routes[role].execution = { metered: {
       rate: { version: 'r1', inputMicrosPerMillion: 1000000, outputMicrosPerMillion: 2000000,
         maxInputTokens: 1000, maxOutputTokens: 10 },
       ledger, async authorize(intent) {
         approvals.push(intent.role);
+        if (scenario === 'mixed peer drift' || scenario === 'mixed integration drift') changePeer();
         if (scenario === 'denied' && role === 'integration') throw Error('Declined');
         if (role === 'integration') {
           const original = routes.integration.observe;
@@ -103,14 +121,19 @@ integration('paired development team with signed worker charges: ' + scenario, a
         return signDetached(approvalMessage(intent), owner.secretKey);
       },
       async invoke(body, approval, rate) {
+        grants.set(approval.intent.attempt, approval);
         expect(approval.intent).toMatchObject({ role, input: hash(JSON.stringify(body)), rate, ceiling: 1020 });
         expect(JSON.parse(body).role).toBe(role);
         if (role === 'integration') expect(JSON.parse(body).artifacts).toEqual({
           implementation: outputs.implementation, samples: outputs.samples });
-        grants.set(approval.intent.attempt, approval);
         return outputs[role];
       },
       async receipt(attempt) {
+        if (scenario === 'mixed late receipt') {
+          const observe = routes.samples.observe;
+          routes.samples.observe = () => ({ ...observe(), identity: false });
+          throw Error('Missing receipt');
+        }
         if (role === 'integration' && scenario === 'lost') throw Error('Missing receipt');
         return proof(attempt, role === 'integration' && scenario === 'mispriced' ? 11 : 12);
       },
@@ -184,6 +207,44 @@ integration('paired development team with signed worker charges: ' + scenario, a
         await Bun.sleep(40);
       }
     };
+    if (isMixed && scenario !== 'mixed') {
+      await until(() => a.task(id)?.status === 'waiting');
+      const blocked = a.task(id)!;
+      expect(blocked.evidence.candidate).toBe(false);
+      expect(path).toBe('');
+      expect(api.actions!.list()).toHaveLength(0);
+      expect(approvals).toEqual([paidRole]);
+      if (scenario !== 'mixed late receipt') {
+        expect(grants.size).toBe(0);
+        if (scenario === 'mixed dispatch drift') {
+          expect(ledger.list()).toHaveLength(1);
+          expect(ledger.inspect(ledger.list()[0]!.attempt).status).toBe('unknown');
+        } else expect(ledger.list()).toHaveLength(0);
+        return;
+      }
+      expect(grants.size).toBe(1);
+      expect(ledger.list()).toHaveLength(1);
+      const pending = ledger.list()[0]!.attempt;
+      expect(ledger.inspect(pending).status).toBe('unknown');
+      expect(blocked.controller?.totalUsage).toMatchObject({ settledMicros: 12, pendingMicros: 1020 });
+      api.close();
+      routes.samples.observe = observeSamples;
+      access.storage.mode = 'reopen';
+      api = openApi();
+      expect(() => ledger.settle(pending, proof(pending, 11))).toThrow();
+      expect(ledger.settle(pending, proof(pending))).toBe(12);
+      expect(() => ledger.settle(pending, proof(pending))).toThrow();
+      expect(ledger.inspect(pending)).toMatchObject({ status: 'settled', charge: 12 });
+      for (const sender of [phone, tablet]) {
+        const restored = device(sender).task(id)!;
+        expect(restored.status).toBe('waiting');
+        expect(restored.evidence.candidate).toBe(false);
+        expect(restored.controller?.totalUsage).toEqual(blocked.controller?.totalUsage);
+      }
+      expect(approvals).toEqual(['samples']);
+      expect(reads).toBe(0);
+      return;
+    }
     if (drift.some(name => name === scenario)) {
       await until(() => a.task(id)?.status === 'waiting');
       expect(approvals).toHaveLength(3);

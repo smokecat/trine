@@ -58,7 +58,7 @@ export class LiveActions {
     const { account, change, impact, version, target: name } = target;
     const digest = hash(candidate);
     const probe = (): ActionScope | undefined => {
-      const step = this.store().integrationStep(workerId);
+      const step = this.store().workerStep('integration', workerId);
       const current = this.access.observe();
       if (!step || !current || current.version !== version || current.account !== account ||
           current.target !== name || current.change !== change || current.impact !== impact) return;

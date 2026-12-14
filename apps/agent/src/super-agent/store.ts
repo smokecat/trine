@@ -270,18 +270,18 @@ export class SuperStore {
     }
   }
 
-  // Machine-only probe for the synthetic action fixture. It exposes no
-  // invocation capability to the worker or the paired client.
+  // Machine-only probe for metered dispatch and staging reads. It exposes
+  // no invocation capability to the worker or the paired client.
   readonly #teamProbes = new Map<string, (role: Step, workerId: string) => {
     taskId: string; attemptId: string; workerId: string; role: Step; projectId: string;
     environmentRevision: number; environment: string; plan: string;
   } | undefined>();
 
-  integrationStep(workerId: string) {
+  workerStep(role: Step, workerId: string) {
     if (this.#closed) return;
-    const task = this.#db.query<{ id: string }, [string]>(`SELECT id FROM tasks JOIN steps USING(attemptId)
-      WHERE tasks.status='running' AND steps.status='running' AND step='integration' AND workerId=?`).get(workerId);
-    if (task) return this.activeStep(task.id, 'integration', workerId);
+    const task = this.#db.query<{ id: string }, [Step, string]>(`SELECT id FROM tasks JOIN steps USING(attemptId)
+      WHERE tasks.status='running' AND steps.status='running' AND step=? AND workerId=?`).get(role, workerId);
+    if (task) return this.activeStep(task.id, role, workerId);
   }
 
   activeStep(id: string, role: Step, workerId: string) {

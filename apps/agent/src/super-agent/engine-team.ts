@@ -120,25 +120,29 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
             budget.reportMicros(0);
           } else {
             requireValid(service && rate);
+            // Approval can outlive another role's admission. Recheck the
+            // exact running step and the whole team at both boundaries.
+            const beforeDispatch = () => {
+              current();
+              requireValid(store.workerStep(role, attemptId)?.environment === id);
+            };
             output = await service.ledger.run({ ...request, goal: body, rate }, id, role,
               async intent => {
                 const signature = await service.authorize(intent);
-                // Recheck the grant before persisting an uncertain call, and
-                // again at dispatch in case the environment changed meanwhile.
-                current();
+                beforeDispatch();
                 return signature;
               }, approval => {
-                current();
+                beforeDispatch();
                 return service.invoke(body, approval, rate, signal);
               }, attempt => service.receipt(attempt));
           }
           current();
           if (role === 'integration') {
-            const active = store.integrationStep(attemptId);
+            const active = store.workerStep('integration', attemptId);
             requireValid(active && validOutput(output) && !/[\ud800-\udfff]/u.test(output));
             if (api.actions) requireValid(await api.actions.request(attemptId, output, signal));
             current();
-            requireValid(store.integrationStep(attemptId)?.attemptId === active.attemptId);
+            requireValid(store.workerStep('integration', attemptId)?.attemptId === active.attemptId);
             publish(active.attemptId, output);
           }
           return output;

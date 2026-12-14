@@ -257,9 +257,12 @@ suitable only for tests.
   or creating a ledger now rejects malformed or noncanonical keys before
   claiming its witness. Preserve the original keys and ledger for review
   if an older registration fails this check. Never reset the witness.
-  The agent rechecks the worker grant after authorization and immediately
-  before dispatch. Drift observed on return from authorization stops the
-  call before an uncertain charge is recorded. This check relies on the
+  The agent rechecks the running step and all three worker grants after
+  authorization and immediately before dispatch, including local roles
+  on a mixed team. Drift observed on return from authorization stops the
+  call before an uncertain charge is recorded. If a change is detected
+  after the intent is recorded, dispatch stops and the ledger retains
+  the entry for reconciliation. This check relies on the
   host's account and isolation probe. It cannot authenticate a provider
   or enforce limits inside the provider's billing system.
   The host supplies a versioned tariff in integer microdollars per million
