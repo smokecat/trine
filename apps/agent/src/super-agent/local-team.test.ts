@@ -221,6 +221,28 @@ linux('checker restart preserves its key and refuses both live and stale sockets
   expect(lstatSync(key).ino).toBe(original.ino);
 }, 20000);
 
+// Hold the real signed response in the tests checker process. The review
+// checker can finish independently, leaving exactly one durable verdict.
+const interruptions = ['independent crash', 'independent pause', 'independent cancel', 'independent restart'];
+const holdResponse = `
+import { ServerResponse } from 'node:http';
+import { existsSync, writeFileSync } from 'node:fs';
+const end = ServerResponse.prototype.end;
+ServerResponse.prototype.end = function (...args) {
+  if (this.statusCode === 200 && JSON.parse(args[0]).passed) {
+    writeFileSync(import.meta.dir + '/signed', '');
+    const deadline = Date.now() + 15000;
+    while (!existsSync(import.meta.dir + '/release')) {
+      if (Date.now() >= deadline) throw Error('Response was never released');
+      Bun.sleepSync(10);
+    }
+  }
+  const result = end.apply(this, args);
+  writeFileSync(import.meta.dir + '/responded', '');
+  return result;
+};
+`;
+
 async function independent(f: Awaited<ReturnType<typeof fixture>>, scenario: string) {
   const admin = join(f.path, '..');
   const cli = join(import.meta.dir, 'team-checker.ts');
@@ -245,7 +267,9 @@ async function independent(f: Awaited<ReturnType<typeof fixture>>, scenario: str
   expect(readFileSync(f.path).includes('secretKey')).toBe(false);
   const pin = readFileSync(join(f.home, 'offline-team', 'base', 'project'), 'utf8');
   const processes: ReturnType<typeof Bun.spawn>[] = [];
+  const release = () => writeFileSync(join(admin, 'release'), '');
   async function stop() {
+    if (interruptions.includes(scenario)) release();
     for (const proc of processes.splice(0)) {
       if (proc.exitCode === null) proc.kill();
       await proc.exited;
@@ -259,13 +283,34 @@ async function independent(f: Awaited<ReturnType<typeof fixture>>, scenario: str
         rmSync(key);
         init(role);
       }
-      const proc = Bun.spawn([process.execPath, cli, 'serve', role, key, join(admin, role + '.sock'),
+      const hold = role === 'tests' && interruptions.includes(scenario);
+      const preload = join(admin, 'hold.ts');
+      if (hold) writeFileSync(preload, holdResponse);
+      const proc = Bun.spawn([process.execPath, ...(hold ? ['--preload', preload] : []), cli, 'serve', role, key, join(admin, role + '.sock'),
         pin, f.config[role]], { stdout: 'pipe', stderr: 'inherit', timeout: 125000 });
       processes.push(proc);
       const data = await proc.stdout.getReader().read();
       expect(new TextDecoder().decode(data.value).trim()).toBe('ready');
     }
-    return stop;
+    return {
+      stop,
+      signed: join(admin, 'signed'),
+      async crashTests() {
+        const tests = processes[1];
+        if (!tests) throw Error('Missing tests checker');
+        tests.kill('SIGKILL');
+        await tests.exited;
+        expect(tests.signalCode).toBe('SIGKILL');
+      },
+      async respond() {
+        release();
+        const deadline = Date.now() + 5000;
+        while (!existsSync(join(admin, 'responded'))) {
+          if (Date.now() >= deadline) throw Error('Checker did not attempt a late reply');
+          await Bun.sleep(20);
+        }
+      },
+    };
   } catch (error) {
     await stop();
     throw error;
@@ -284,7 +329,7 @@ const rejectedStreams = {
 for (const scenario of [
   'delivery', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
   'independent delivery', 'independent wrong key', 'independent unavailable',
-  ...Object.keys(rejectedStreams),
+  ...interruptions, ...Object.keys(rejectedStreams),
 ])
   runtime(
     'offline team ' + scenario + ' via the CLI factory',
@@ -305,7 +350,8 @@ for (const scenario of [
           readFileSync(f.config.provider, 'utf8').replace('result.encode()', 'b"wrong"'),
         );
       }
-      const stop = scenario.startsWith('independent') ? await independent(f, scenario) : undefined;
+      const checkers = scenario.startsWith('independent') ? await independent(f, scenario) : undefined;
+      const stop = checkers?.stop;
       if (!stop) f.init(f.inspect());
       let api = f.connect();
       const sender = { deviceId: 'phone', signPubKey: 'sign', boxPubKey: 'box', pairedAt: 1 };
@@ -383,16 +429,76 @@ for (const scenario of [
           const ready = await until('verifying');
           const target = { taskId: id, expectedRevision: 1, taskRevision: ready.taskRevision };
           send({ ...target, type: 'task.request' });
+          if (scenario === 'independent pause') {
+            const pending = task();
+            const denied = { type: 'task.decide', ...target, ticket: pending.approval!.ticket } as const;
+            send({ ...denied, allow: false, taskRevision: pending.taskRevision });
+            expect(task().approval).toBeUndefined();
+            expect(task().reason).toBe('denied');
+            send({ ...target, type: 'task.request', taskRevision: task().taskRevision });
+            expect(() => send({ ...denied, allow: true, taskRevision: task().taskRevision })).toThrow();
+          }
           const pending = task();
+          const ticket = pending.approval!.ticket;
           send({
             ...target,
             type: 'task.decide',
             allow: true,
             taskRevision: pending.taskRevision,
-            ticket: pending.approval!.ticket,
+            ticket,
           });
+          return ticket;
         }
-        await approve();
+        const ticket = await approve();
+        if (checkers && interruptions.includes(scenario)) {
+          using archive = new Database(join(f.home, 'offline-team', 'checks.sqlite'), { readonly: true });
+          const rows = () => archive.query('SELECT attempt, role, passed FROM verdicts').all();
+          const deadline = Date.now() + 12000;
+          while (!existsSync(checkers.signed) || !rows().length) {
+            if (Date.now() >= deadline) throw Error('Missing signed response or review');
+            await Bun.sleep(20);
+          }
+          const partial = rows();
+          expect(partial).toEqual([{ attempt: expect.any(String), role: 'review', passed: 1 }]);
+          const checking = task();
+          expect(checking.status).toBe('checking');
+          expect(checking.approval).toBeUndefined();
+          const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: task().taskRevision });
+          const crash = scenario === 'independent crash';
+          const restart = scenario === 'independent restart';
+          const cancel = scenario === 'independent cancel';
+          if (crash) {
+            await checkers.crashTests();
+            await until('waiting');
+          } else if (restart) {
+            api.close();
+            api = f.connect();
+            session = open();
+          } else {
+            send({ type: cancel ? 'task.cancel' : 'task.pause', ...target() });
+          }
+          const interrupted = task();
+          expect(interrupted.status).toBe(cancel ? 'cancelled' : 'waiting');
+          expect(interrupted.reason).toBe(crash ? 'verification_failed' : restart ? 'interrupted' : cancel ? null : 'paused');
+          expect(interrupted.evidence.independent).toBe(false);
+          const view = task(interrupted.taskRevision);
+          if (crash) {
+            expect(view.fileReport).toMatchObject({
+              review: { verdict: 'passed' }, tests: { verdict: 'unverified' },
+            });
+          } else expect(view.fileReport).toBeNull();
+          if (!crash) await checkers.respond();
+          await checkers.stop();
+          expect(rows()).toEqual(partial);
+          expect(task(interrupted.taskRevision)).toEqual(view);
+          api.close();
+          api = f.connect();
+          session = open();
+          expect(task(interrupted.taskRevision)).toEqual(view);
+          expect(() => send({ type: 'task.decide', ...target(), ticket, allow: true })).toThrow();
+          expect(rows()).toEqual(partial);
+          return;
+        }
         if (stop && scenario !== 'independent delivery') {
           expect((await until('waiting')).reason).toBe('verification_failed');
           return;

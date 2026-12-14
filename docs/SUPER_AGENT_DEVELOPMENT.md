@@ -144,7 +144,27 @@ rebuilds the fixed export, runs its own isolated suite, and signs its
 verdict with the snapshot digest. The agent verifies both signatures
 before delivery and again on restart without contacting the checkers.
 A missing, busy or mismatched checker prevents delivery. No local signing
-fallback is available. Drain checks before stopping a service with SIGTERM.
+fallback is available.
+
+#### Interrupting a check
+
+Deny a pending verification request to invalidate its ticket. Once
+approved, the ticket is consumed. Pause or cancel the task to prevent
+delivery while checks are running. Neither action can recall candidate
+text already sent to a checker. A late response cannot complete the
+interrupted attempt.
+
+If a checker exits before replying, the task waits with
+`verification_failed`. The report can show one verified pass alongside
+an unverified role. A missing signature does not establish a failed test.
+If the agent restarts during verification, the task waits with
+`interrupted`. Paused, cancelled and interrupted attempts have no current
+file report. A single archived signature cannot authorize delivery or
+replace approval for another attempt.
+
+#### Taking a checker offline
+
+Drain checks before stopping a service with SIGTERM.
 To suspend new connections immediately, remove group access to that
 role's socket directory (0700). This survives checker restarts. Existing
 connections can still finish. Stop the checker and verify process exit
