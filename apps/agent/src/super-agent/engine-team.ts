@@ -110,7 +110,7 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
           const body = JSON.stringify({ role, goal, artifacts });
           const current = () => {
             signal.throwIfAborted();
-            requireValid(inspect() && store.admissions.bind(worker)?.valid(projectId, revision, role, id));
+            requireValid(store.admissions.bind(worker)?.valid(projectId, revision, role, id));
           };
           requireValid(validOutput(body));
           current();
@@ -121,7 +121,13 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
           } else {
             requireValid(service && rate);
             output = await service.ledger.run({ ...request, goal: body, rate }, id, role,
-              intent => service.authorize(intent), approval => {
+              async intent => {
+                const signature = await service.authorize(intent);
+                // Recheck the grant before persisting an uncertain call, and
+                // again at dispatch in case the environment changed meanwhile.
+                current();
+                return signature;
+              }, approval => {
                 current();
                 return service.invoke(body, approval, rate, signal);
               }, attempt => service.receipt(attempt));

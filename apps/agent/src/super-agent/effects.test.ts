@@ -8,6 +8,20 @@ import { createHash, randomUUID } from 'node:crypto';
 import { generateSignKeyPair, signDetached, sodiumReady } from '@trine/core/crypto';
 import { approvalMessage, Effects, settlementMessage, type Authorization } from './effects.ts';
 
+test('reject invalid authorization and meter keys before claiming a witness', async () => {
+  await sodiumReady();
+  using db = new Database(':memory:');
+  using slots = new Database(':memory:');
+  const witness = openWitness(slots, provisionWitness(slots));
+  const owner = generateSignKeyPair().publicKey, meter = generateSignKeyPair().publicKey;
+  for (const [a, b] of [[owner, owner], ['invalid', meter], [owner, 'invalid'], [owner, meter + '=']] as const) {
+    expect(() => Effects.open(db, witness, a, b, true)).toThrow();
+    expect(witness.current()).toBeNull();
+    expect(db.query('SELECT 1 FROM sqlite_schema').get()).toBeNull();
+  }
+  expect(Effects.open(db, witness, owner, meter, true).list()).toEqual([]);
+});
+
 for (const mode of ['success','lost','overrun','wrong-key','changed','denied','expired','abort','uncertain']) {
   test('single-use approval and independent settlement: ' + mode, async () => {
     await sodiumReady();

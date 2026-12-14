@@ -253,6 +253,15 @@ suitable only for tests.
   state directory or an unrestricted home.
 - A metered route requires a total task ceiling, separate owner and meter
   keys, and a trusted adapter enforcing the input and output token limits.
+  Use distinct Ed25519 public keys encoded as unpadded base64url. Opening
+  or creating a ledger now rejects malformed or noncanonical keys before
+  claiming its witness. Preserve the original keys and ledger for review
+  if an older registration fails this check. Never reset the witness.
+  The agent rechecks the worker grant after authorization and immediately
+  before dispatch. Drift observed on return from authorization stops the
+  call before an uncertain charge is recorded. This check relies on the
+  host's account and isolation probe. It cannot authenticate a provider
+  or enforce limits inside the provider's billing system.
   The host supplies a versioned tariff in integer microdollars per million
   tokens. The agent reserves the upper bound, rounds the combined charge
   upward once per call, and checks the signed settlement against the

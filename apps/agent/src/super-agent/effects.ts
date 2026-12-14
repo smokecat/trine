@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
-import { verifyDetached } from '@trine/core/crypto';
+import { fromBase64, isValidSignPublicKey, toBase64, verifyDetached } from '@trine/core/crypto';
 import { z } from 'zod';
 import type { Witness } from './continuity.ts';
 import { amount, type CallBudget } from './metering.ts';
@@ -76,7 +76,8 @@ export class Effects {
 
   static open(db: Database, witness: Witness, owner: string, meter: string,
     create = false, now: () => number = Date.now) {
-    requireValid(owner && meter && owner !== meter);
+    requireValid(owner !== meter && [owner, meter].every(key =>
+      isValidSignPublicKey(key) && toBase64(fromBase64(key)) === key));
     const result = new Effects(db, witness, owner, meter, now);
     db.transaction(() => {
       if (create) {

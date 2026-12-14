@@ -25,7 +25,8 @@ test('pinned price versions, aggregate rounding and safe token ceilings', () => 
 });
 
 const integration = test.skipIf(process.env.TRINE_TEST_CGROUP !== '1');
-for (const scenario of ['local', 'mixed', 'paid', 'limit', 'denied', 'lost', 'mispriced'] as const)
+const drift = ['account drift', 'tools enabled', 'tariff drift'] as const;
+for (const scenario of ['local', 'mixed', 'paid', 'limit', 'denied', 'lost', 'mispriced', ...drift] as const)
 integration('paired development team with signed worker charges: ' + scenario, async () => {
   const mode = scenario === 'local' ? 'local' : 'metered';
   await sodiumReady();
@@ -90,6 +91,15 @@ integration('paired development team with signed worker charges: ' + scenario, a
       ledger, async authorize(intent) {
         approvals.push(intent.role);
         if (scenario === 'denied' && role === 'integration') throw Error('Declined');
+        if (role === 'integration') {
+          const original = routes.integration.observe;
+          if (scenario === 'account drift') routes.integration.observe = () => ({ ...original(), account: 'other' });
+          if (scenario === 'tools enabled') routes.integration.observe = () => ({ ...original(), toolsDisabled: false });
+          if (scenario === 'tariff drift') {
+            const execution = routes.integration.execution;
+            if ('metered' in execution) execution.metered.rate = { ...execution.metered.rate, version: 'r2' };
+          }
+        }
         return signDetached(approvalMessage(intent), owner.secretKey);
       },
       async invoke(body, approval, rate) {
@@ -174,6 +184,17 @@ integration('paired development team with signed worker charges: ' + scenario, a
         await Bun.sleep(40);
       }
     };
+    if (drift.some(name => name === scenario)) {
+      await until(() => a.task(id)?.status === 'waiting');
+      expect(approvals).toHaveLength(3);
+      expect(grants.size).toBe(2);
+      expect(ledger.list()).toHaveLength(2);
+      for (const grant of ledger.list()) expect(ledger.inspect(grant.attempt).status).toBe('settled');
+      expect(a.task(id)!.evidence.candidate).toBe(false);
+      expect(api.actions!.list()).toHaveLength(0);
+      expect(path).toBe('');
+      return;
+    }
     if (['limit', 'denied', 'lost', 'mispriced'].includes(scenario)) {
       await until(() => a.task(id)?.status === 'waiting');
       const blocked = a.task(id)!;
