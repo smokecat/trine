@@ -1407,6 +1407,6 @@ test('CLI 回显跟随排队并沿用 Codex clientUserMessageId', async () => {
     expect(h.of('user.message').map(e => e.origin)).toEqual([undefined]);
     await h.finish();
     expect(h.of('user.message')[1]).toMatchObject({ origin: 'cli', clientMsgId: cliId });
-    expect(h.callsOf('turn/start')[1]).toMatchObject({ params: { clientUserMessageId: cliId } });
+    expect(h.callsOf('turn/start')[1]).toMatchObject({ params: { clientUserMessageId: cliId, input: [{ type: 'text', text: 'x' }] } });
   } finally { h.engine.dispose(); }
 });

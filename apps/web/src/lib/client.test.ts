@@ -1411,3 +1411,16 @@ test('cold pages commit below the saved cursor and resume without replaying delt
   socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 101 });
   expect(h.client.timeline('mbp', 's').entries.map(e => e.seq)).toEqual([5, 10, 101]);
 });
+
+test('CLI origin survives a Trine timeline save and client reload', async () => {
+  const h = await connected();
+  h.sockets.last.emitMessage(h.a2c({
+    type: 'user.message', sessionId: 'gem', messageId: 'cli-1', clientMsgId: 'cli-1', text: 'same', origin: 'cli',
+  }, 1));
+  await h.clock.advance(3000);
+  await flushMicrotasks(10);
+  h.client.stop();
+  const next = await makeClient(h.kv, h.docs, new FakeClock(), new FakeSocketFactory());
+  expect(next.timeline('mbp', 'gem').entries[0]).toMatchObject({ kind: 'user', text: 'same', origin: 'cli' });
+  next.stop();
+});

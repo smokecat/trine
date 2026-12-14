@@ -2495,6 +2495,7 @@ test('CLI 消息的转录 uuid 与回显一致', async () => {
   await waitFor(() => events.some(e => e.type === 'run.done'));
   expect(events.find(e => e.type === 'user.message')).toMatchObject({ origin: 'cli', uuid: cliId });
   expect(calls[0]?.userMessages[0]?.uuid).toBe(cliId);
+  expect(calls[0]?.userMessages[0]?.message.content).toBe('test');
   expect(calls[0]?.userMessages[0]?.origin).toEqual({ kind: 'unclassified' });
   await session.close();
 });

@@ -433,6 +433,11 @@ that this project is suitable for high-assurance environments.
 
 `TRINE_SESSION_CONTROL=on` lets processes with access to the agent's local control socket create sessions and submit prompts. This includes tools invoked by a model under the same OS account. Prompts can trigger paid calls and tool execution with the target session's permissions. The full-access flag confirms intent but cannot authenticate a human. Leave this option disabled (the default) if those processes are untrusted. The CLI badge identifies the submission path only.
 
+Origin metadata stays out of prompt text. The local origin index stores engine,
+session and message IDs. Trine retains CLI badges on saved timeline events.
+Gemini native replay lacks stable user message IDs, so it cannot restore these
+badges on its own. An absent badge does not establish human authorship.
+
 ### Optional Claude titles
 
 Before enabling `TRINE_AUTO_TITLE=on`, review the [agent configuration](apps/agent/README.md).
@@ -441,8 +446,3 @@ secrets, to a separately configured HTTPS provider. This paid request is outside
 relay encryption and SDK session totals. Generated names can appear in local
 session metadata, paired clients and lock-screen notifications. Protect the
 dedicated API key like other service credentials.
-
-Gemini CLI submissions include a visible random ID and length in the prompt and
-native history. The local origin index also holds a digest of the ID and text.
-Protect it from offline guessing. Replayed, edited or missing markers may prevent
-attribution. A copied marker with identical text cannot authenticate its author.

@@ -29,7 +29,11 @@ trine-agent session send --id SESSION --text '补充测试'
 
 新建默认使用 Claude 和 default 权限，支持 `--model` 和 `--permission-mode`。Codex 默认使用 workspace，plan 对应 read-only，不支持 acceptEdits。新建或向完全访问会话发送时须显式加 `--allow-bypass-permissions`。两条命令均可用 UTF-8 普通文件代替行内文本，上限 32 KiB，去掉末尾空白。行内文本可能进入 shell 历史和进程列表。
 
-成功输出 JSON，含 sessionId、clientMsgId 和 queued。忙碌时消息排队，空闲时交给引擎，回执不代表模型已完成。连接中断时先检查会话，重复提交可能再次计费。网页在实时消息和历史中显示 CLI。agent 的 cli-origins.sqlite 持久保存引擎、会话与消息 ID，Gemini 另存加上随机 ID 的正文摘要，不含正文。清除此索引会使历史失去标记，原生转录不受影响。
+成功输出 JSON，含 sessionId、clientMsgId 和 queued。忙碌时消息排队，空闲时交给引擎，回执不代表模型已完成。连接中断时先检查会话，重复提交可能再次计费。
+
+Gemini 使用 `--engine gemini`，通过本机命令新建时默认询问权限。三种引擎都在消息出队后显示 CLI 标记，Trine 已保存的时间线重新加载后保留标记。来源信息不会写入提示词。agent 的 `cli-origins.sqlite` 仅记录引擎、会话和消息 ID，不保存正文或正文摘要。
+
+从原生历史重新加载时，Claude 和 Codex 可以通过稳定 ID 与本机索引核对来源。Gemini 的 ACP 回放可能合并相邻消息，缺少稳定的消息 ID。若只有这份历史，Trine 省略 CLI 标记，不按正文或位置猜测。没有标记不能证明消息由人手动输入。
 
 ### 可选的 Claude 主题名（#13）
 
@@ -44,8 +48,3 @@ trine-agent session send --id SESSION --text '补充测试'
 沿用原标题，不重试或补历史。额外调用不计入 Claude SDK 会话费用。
 正式标题和手动名优先。结果和尝试标记保存在 sessions.json，不写转录。
 移除开关并重启可停止生成，保留已有结果。旧版写入标记文件时可能丢弃新增字段。
-
-Gemini 使用 `--engine gemini`，新建默认询问权限。ACP 缺少稳定的用户消息 ID，
-因此仅 CLI 输入会在正文前加上可见的 `[trine-cli:随机ID:长度]` 行。模型和原生历史都能看到，
-可能影响斜杠命令的解释。Trine 在截断或分页前核对本机索引并拆分合并的用户消息。
-标记重复、正文改变、索引缺失时不推断来源。请勿将标记复制到普通输入。

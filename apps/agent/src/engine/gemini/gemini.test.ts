@@ -784,9 +784,10 @@ test('Gemini labels CLI echo only when dequeued and forwards the prepared text t
   const session = newSession(h, { resume: true, engineMode: 'default' });
   session.send('first', 'normal');
   const cliId = crypto.randomUUID();
-  session.send(cliId, 'plain', { content: 'tagged', cliId, attachments: [] });
+  const text = '/compact\n  保留缩进';
+  session.send(cliId, text, { content: text, cliId, attachments: [] });
   expect(h.events.filter(e => e.type === 'user.message')).toHaveLength(1);
   await waitFor(() => h.events.filter(e => e.type === 'run.done').length === 2, 'two turns');
-  expect(h.events.filter(e => e.type === 'user.message').at(-1)).toMatchObject({ origin: 'cli', text: 'plain' });
-  expect(h.main.calls.filter(c => c.method === 'session/prompt').at(-1)?.params).toMatchObject({ prompt: [{ text: 'tagged' }] });
+  expect(h.events.filter(e => e.type === 'user.message').at(-1)).toMatchObject({ origin: 'cli', text });
+  expect(h.main.calls.filter(c => c.method === 'session/prompt').at(-1)?.params).toMatchObject({ prompt: [{ type: 'text', text }] });
 });

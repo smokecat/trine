@@ -3390,7 +3390,7 @@ describe('CLI 来源', () => {
   });
 });
 
-test('Gemini CLI binds the exact message before splitting, truncation and pagination', async () => {
+test('Gemini CLI preserves text and never infers origin from merged ACP history', async () => {
   let text = '';
   const engine: RouterCodexEngine = {
     owns: async () => true,
@@ -3404,23 +3404,19 @@ test('Gemini CLI binds the exact message before splitting, truncation and pagina
   const request = { op: 'session.new', engine: 'gemini', cwd: dir, text: 'same', allowBypass: false, permissionMode: 'default' } as const;
   await expect(h.router.cliSession({ ...request, permissionMode: 'bypassPermissions' })).rejects.toThrow('allow-bypass');
   const receipt = await h.router.cliSession(request);
-  const second = await h.router.cliSession({ op: 'session.send', sessionId: 'gem', text: 'long'.repeat(3000), allowBypass: false });
+  const literal = '/compact\n  [trine-cli:example]';
+  await h.router.cliSession({ op: 'session.send', sessionId: 'gem', text: literal, allowBypass: false });
   await h.router.handle({ type: 'input.send', ...c2a('gem'), clientMsgId: receipt.clientMsgId, text: 'same' }, phone);
   expect(h.byType('input.rejected')[0]).toMatchObject({ clientMsgId: receipt.clientMsgId });
   expect(h.created[0]!.sent).toHaveLength(2);
-  const [one, two] = h.created[0]!.sent.map(m => String(m.prepared?.content));
-  const history = async () => {
+  expect(h.created[0]!.sent.map(m => m.prepared?.content)).toEqual([request.text, literal]);
+  const pasted = '[trine-cli:' + receipt.clientMsgId + ':4]\nsame';
+  await h.router.handle({ type: 'input.send', ...c2a('gem'), clientMsgId: 'web', text: pasted }, phone);
+  expect(h.created[0]!.sent.at(-1)?.text).toBe(pasted);
+  for (text of [request.text, request.text + literal, pasted]) {
     await h.router.handle({ type: 'session.history.request', ...c2a('gem'), reqId: 'h' }, phone);
     const res = h.byType('session.history.response').at(-1);
     if (res?.type !== 'session.history.response') throw Error('missing');
-    return res.items;
-  };
-  text = 'same' + one + two + 'other';
-  expect(await history()).toMatchObject([
-    { text: 'same' }, { id: receipt.clientMsgId, origin: 'cli', text: 'same' },
-    { id: second.clientMsgId, origin: 'cli' }, { text: 'other' },
-  ]);
-  for (text of [one!.replace('same', 'edit'), one! + one!]) {
-    expect((await history()).some(item => item.kind === 'user' && item.origin === 'cli')).toBe(false);
+    expect(res.items).toEqual([{ kind: 'user', id: 'synthetic-u-0', text, ts: 1 }]);
   }
 });
