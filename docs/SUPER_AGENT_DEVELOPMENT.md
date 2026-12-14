@@ -2,8 +2,116 @@
 
 This branch provides an opt-in agent integration for a fixed development task.
 It has no default project, engine, account, command, receipt signer or tariff.
-The standard agent entry point and the separate text pilot retain their
-existing behavior. An upgrade creates no tasks or provider requests.
+An upgrade creates no tasks or provider requests. The standard agent can
+open one registered offline team. The paid text pilot remains separate.
+
+## Offline CLI registration
+
+This is a development mode for a trusted Linux host. All paired devices can
+enable it and initiate work. Use a dedicated test identity. A registration
+pins one Git project and one fixed workflow. A deterministic local planner
+forwards the goal to Codex app-server and agy ACP in parallel. Claude Code
+receives the goal and both results. The fixed planner ignores topic history
+and project references. No checkout is mounted. The single output is a
+private text candidate. It is never applied, merged or deployed.
+
+The host needs a user systemd manager, cgroup v2, bubblewrap, Python 3,
+the executable `native-turn.py` alongside the agent sources, and three
+self-contained native binaries. Each process gets a fresh isolated home
+and loopback network. No cloud credential or ordinary CLI session is used.
+Supply your own trusted offline provider and two different verification
+programs. No production model, remote provider URL or model weights ship
+with this mode. Local compute and storage are consumed without a provider
+billing integration.
+
+### Operator inputs
+
+Use canonical absolute paths. Keep the agent home, registration directory
+and Git project disjoint. Use a private registration directory (0700),
+outside ordinary backups. Keep the manifest, provider, profile and both
+verification programs private (0600, single link, at most 64 KiB each).
+Protect all inputs against replacement. Use a main checkout with a loose
+branch ref or detached HEAD, one local origin, author name and email, and
+signing key. See [workspace registration](#workspace-registration).
+
+The UTF-8 JSON manifest accepts only these fields.
+
+| Field | Required value |
+| --- | --- |
+| `format` | `offline-team-v1` |
+| `projectId`, `revision`, `label` | UUID, positive integer, non-secret display name up to 120 characters |
+| `directory`, `expiresAt` | Main checkout and a future Unix timestamp in milliseconds |
+| `profile` | Path to a non-secret local identity descriptor, used only for hashing |
+| `provider` | Path to a trusted Python program implementing the local protocol below |
+| `review`, `tests` | Paths to distinct Python verification programs |
+| `codex`, `agy`, `claude` | Each has exactly `binary` (executable path), `version` (operator label) and `model` (CLI identifier). Use `default` for agy |
+| `isolation` | `private-tool-free-no-descendants` |
+| `transfer` | `goal-to-both-and-results-to-integration` |
+
+Only attest isolation after qualifying these exact tools and the provider.
+The labels are operator declarations. Registration pins binary bytes and
+checks file identity and timestamps during use. It cannot certify which
+model an adapter serves. Do not allow tool responses, native subagents or
+outbound access. Each binary must be at most 1 GiB. An ordinary account
+login cannot substitute for the offline provider.
+
+### Provider and checks
+
+The worker runs Python in isolated mode with the provider file, role and
+model as arguments. The provider must bind to an ephemeral IPv4 loopback
+port inside that namespace, print the decimal port and flush. Serve Responses
+SSE under `/v1` for `implementation`, Gemini streaming for `samples` and
+Anthropic Messages for `integration`. Support the client's ancillary requests
+without counting them as results. On a successful text completion, print
+and flush the lowercase SHA-256 of the exact UTF-8 answer followed by LF.
+Reserve stdout for these two lines. The worker compares the digest to the
+native response, then stops the provider. A missing or different digest
+prevents delivery. This is a check within one trust domain.
+
+Each turn has 45 seconds and 8192 UTF-16 code units for each input and
+output. The integration input must fit both artifacts and the goal together.
+The task has five minutes including approval and at most six calls across
+planning, execution and checks. A spent budget can require a new task.
+Only two workers may run concurrently for this environment.
+
+After explicit approval the two isolated checkers receive the suite input
+described below. The baseline contains a `project` marker and the candidate
+adds `candidate.txt`. The commit fields identify the registration and
+attempt digest for this private export. They carry no Git provenance. Have
+each checker inspect the candidate independently and emit exactly
+`pass` or `fail` plus LF. Never execute untrusted output as the verifier.
+The agent signs their results with distinct local keys held together in
+the registration database. Independent key custody remains unverified.
+
+### Enable, stop and recover
+
+With the intended agent stopped, inspect the exact files from the repository
+root. Use a new registration filename and an existing dedicated agent home.
+
+```sh
+bun apps/agent/src/super-agent/team-operator.ts inspect "$AGENT_HOME" "$REGISTRATION" "$MANIFEST"
+bun apps/agent/src/super-agent/team-operator.ts init "$AGENT_HOME" "$REGISTRATION" "$MANIFEST" "$REVIEWED_DIGEST"
+```
+
+Review the operator inputs and transfer policy before supplying the digest
+from inspection. Initialization refuses a pre-existing registration or
+offline-team directory. It creates the independent witness and signing keys,
+plus an evidence database and baseline in `offline-team` under the agent home.
+Startup reads the registered configuration. Editing the original manifest
+has no effect. Set `TRINE_SUPER_TEAM` to the registration filename for this
+agent only. Leave `TRINE_SUPER_PILOT` unset. Setting both or failing
+validation disables the optional module and leaves ordinary sessions usable.
+The workspace starts disabled. Enable it in machine settings. Its saved
+setting survives restart. Use matching Web and agent builds.
+
+Disable in Web, drain outstanding work and omit the variable to roll back.
+Keep the entire plaintext offline-team directory including its epoch,
+task store, checks and per-attempt exports. Protect the registration database
+separately. No automatic pruning or key rotation is provided. A changed
+checkout, driver, binary, provider or verification program, an expired
+registration or a lost witness requires operator review. Reconcile any
+pending work offline. Keep the old state intact and use a fresh dedicated
+test identity for a new registration. Never reset a witness to recover work.
 
 ## Machine integration
 

@@ -124,8 +124,20 @@ A shared user account or simultaneous rollback of all state defeats this boundar
 Use a trusted local terminal and host.
 
 The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is
-available through a trusted host registration. The standard CLI leaves it
-unregistered. Local execution runs in isolated Linux processes. A metered
+available through a trusted host registration. The CLI accepts an explicitly
+provisioned offline team on Linux. All paired devices may enable it, submit
+goals, see shared topics and approve checks. Never register it for a machine
+with untrusted pairings. The operator approves the exact project and the
+transfer of goals and preparation results between the three roles. There is
+no default provider. No provider credentials or project checkout are mounted.
+The host must protect the pinned executables, Python sources, Git metadata
+and runtime against concurrent changes and independently qualify isolation.
+The provider shares a private network namespace with its worker and confirms
+the returned bytes. That local confirmation cannot prove model identity,
+tool safety, correctness or billing. The two check keys share an operator
+database and trust domain. A compromised operator can forge both verdicts.
+Preserve this database independently of the agent's offline-team directory.
+Local execution runs in isolated Linux processes. A metered
 adapter needs its own enforced limits, authorization and settlement service.
 Machine registration and live provider qualification remain separate.
 It adds no network calls or model charges on upgrade. Its separate SQLite

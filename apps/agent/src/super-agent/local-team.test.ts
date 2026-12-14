@@ -1,0 +1,263 @@
+import { afterEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { sodiumReady } from '@trine/core/crypto';
+import type { SuperCommand } from '@trine/core';
+import { registerTeam } from './local-team.ts';
+import { superAgentFactory } from './startup.ts';
+
+const roots: string[] = [];
+afterEach(() => {
+  for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
+});
+const linux = test.skipIf(process.platform !== 'linux');
+const runtime = test.skipIf(process.env.TRINE_TEST_CGROUP !== '1');
+const fakeCLI = `#!/usr/bin/python3 -I
+import json,sys
+def send(**v): print(json.dumps(v), flush=True)
+if sys.argv[0].endswith("claude"):
+    req=json.load(sys.stdin)
+    assert req["artifacts"]=={"implementation":"def export(x): return x + 1","samples":"41"}
+    send(type="result",subtype="success",is_error=False,num_turns=1,result="def export(x): return x + 1\\nassert export(41)==42")
+    sys.exit()
+for line in sys.stdin:
+    q=json.loads(line)
+    if "id" not in q: continue
+    method=q["method"]
+    if method=="session/prompt":
+        send(method="session/update",params={"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"41"}}})
+    send(id=q["id"],result={"thread":{"id":"t"},"turn":{"id":"u"},"sessionId":"s","stopReason":"end_turn"})
+    if method=="turn/start":
+        send(method="item/completed",params={"threadId":"t","turnId":"u","item":{"type":"agentMessage","text":"def export(x): return x + 1"}})
+        send(method="turn/completed",params={"threadId":"t","turn":{"id":"u","status":"completed"}})
+`;
+
+async function fixture() {
+  await sodiumReady();
+  const root = mkdtempSync(join(tmpdir(), 'team-'));
+  roots.push(root);
+  const dir = (name: string) => {
+    const path = join(root, name);
+    mkdirSync(path, { mode: 0o700 });
+    return path;
+  };
+  const home = dir('agent'),
+    directory = dir('project'),
+    admin = dir('admin');
+  const path = join(admin, 'registration');
+  const file = (name: string, body: string, mode = 0o600) => {
+    const target = join(admin, name);
+    writeFileSync(target, body, { mode });
+    return target;
+  };
+  function git(...args: string[]) {
+    const proc = Bun.spawnSync(['/usr/bin/git', ...args], {
+      cwd: directory,
+      env: { HOME: root, GIT_CONFIG_NOSYSTEM: '1', PATH: '/usr/bin' },
+    });
+    expect(proc.exitCode).toBe(0);
+  }
+  git('init', '-b', 'main', '--template=');
+  git('config', 'user.name', 'Fixture');
+  git('config', 'user.email', 'fixture@example.invalid');
+  git('config', 'user.signingkey', 'fixture');
+  git('remote', 'add', 'origin', 'git@example.invalid:fixture/test.git');
+  git('commit', '--allow-empty', '-m', 'base');
+  const bins = {
+    codex: file('codex', fakeCLI, 0o700),
+    agy: file('agy', fakeCLI, 0o700),
+    claude: file('claude', fakeCLI, 0o700),
+  };
+  const provider = file(
+    'provider.py',
+    `import hashlib,sys,time
+print(8000,flush=True)
+result={"implementation":"def export(x): return x + 1","samples":"41","integration":"def export(x): return x + 1\\nassert export(41)==42"}[sys.argv[1]]
+print(hashlib.sha256(result.encode()).hexdigest(),flush=True)
+time.sleep(40)`,
+  );
+  const read =
+    'import json,base64,sys; files=json.load(sys.stdin)["delivery"]["after"]; data=base64.b64decode(files[0]["base64"]); ';
+  const config = {
+    format: 'offline-team-v1',
+    projectId: randomUUID(),
+    revision: 1,
+    label: 'Demo',
+    expiresAt: Date.now() + 240000,
+    directory,
+    profile: file('profile', 'local'),
+    provider,
+    review: file('review', read + 'assert files[0]["path"]=="candidate.txt"; print("pass")'),
+    tests: file(
+      'tests',
+      read + 'assert data.strip()==b"def export(x): return x + 1\\nassert export(41)==42"; print("pass")',
+    ),
+    codex: { binary: bins.codex, version: 'fixture', model: 'gpt-5.4' },
+    agy: { binary: bins.agy, version: 'fixture', model: 'default' },
+    claude: { binary: bins.claude, version: 'fixture', model: 'claude-sonnet-4-6' },
+    isolation: 'private-tool-free-no-descendants',
+    transfer: 'goal-to-both-and-results-to-integration',
+  };
+  const manifest = file('manifest', JSON.stringify(config));
+  const inspect = () => registerTeam(home, path, manifest);
+  const init = (pin: string) => registerTeam(home, path, manifest, pin);
+  const connect = () => superAgentFactory(home, { TRINE_SUPER_TEAM: path })!(() => 1);
+  return { config, manifest, path, home, inspect, init, connect, git };
+}
+
+linux('offline registration requires explicit approval, refuses drift and never replaces a witness', async () => {
+  const f = await fixture();
+  expect(superAgentFactory(f.home, {})).toBeUndefined();
+  expect(() => superAgentFactory(f.home, { TRINE_SUPER_TEAM: f.path, TRINE_SUPER_PILOT: f.path })!(() => 1)).toThrow();
+  expect(f.connect).toThrow();
+  const pin = f.inspect();
+  expect(existsSync(f.path)).toBe(false);
+  writeFileSync(f.config.profile, 'changed');
+  expect(() => f.init(pin)).toThrow();
+  writeFileSync(f.config.profile, 'local');
+  f.init(pin);
+  expect(() => f.init(pin)).toThrow();
+  const api = f.connect();
+  expect(api.capability()).toMatchObject({ enabled: false, development: 'local' });
+  api.close();
+  chmodSync(f.path, 0o644);
+  expect(f.connect).toThrow();
+  chmodSync(f.path, 0o600);
+  const script = readFileSync(f.config.tests);
+  writeFileSync(f.config.tests, 'print("pass")');
+  expect(f.connect).toThrow();
+  writeFileSync(f.config.tests, script);
+  f.git('commit', '--allow-empty', '-m', 'new');
+  expect(f.connect).toThrow();
+  rmSync(f.path);
+  expect(f.connect).toThrow();
+  expect(f.inspect).toThrow();
+});
+
+linux('reject unregistered fields, expired approval and storage inside the project', async () => {
+  const f = await fixture();
+  for (const patch of [
+    { url: 'https://example.invalid' },
+    { expiresAt: 1 },
+    { directory: f.home },
+    { isolation: 'unverified' },
+  ]) {
+    writeFileSync(f.manifest, JSON.stringify({ ...f.config, ...patch }));
+    expect(f.inspect).toThrow();
+  }
+});
+
+for (const scenario of ['delivery', 'provider mismatch', 'engine changed', 'detached witness'] as const)
+  runtime(
+    'offline team ' + scenario + ' via the CLI factory',
+    async () => {
+      const f = await fixture();
+      if (scenario === 'provider mismatch') {
+        writeFileSync(
+          f.config.provider,
+          readFileSync(f.config.provider, 'utf8').replace('result.encode()', 'b"wrong"'),
+        );
+      }
+      f.init(f.inspect());
+      let api = f.connect();
+      const sender = { deviceId: 'phone', signPubKey: 'sign', boxPubKey: 'box', pairedAt: 1 };
+      const head = { dir: 'c2a', seq: 1, ts: Date.now(), reqId: randomUUID() } as const;
+      function open() {
+        const reply = api.handle({ ...head, type: 'super.open.request', version: 1, development: 'local' }, sender);
+        if (reply?.type !== 'super.open.response') throw Error('Failed to open');
+        return reply;
+      }
+      let session = open();
+      function send(action: SuperCommand['action']) {
+        const res = api.handle(
+          {
+            ...head,
+            type: 'super.command.request',
+            token: session.token,
+            command: { commandId: randomUUID(), expiresAt: Date.now() + 60000, action },
+          },
+          sender,
+        );
+        if (res?.type !== 'super.command.response' || !res.result.ok) throw Error('Rejected ' + action.type);
+        return res.result.id;
+      }
+      try {
+        send({ type: 'configure', enabled: true, expectedRevision: 0 });
+        session = open();
+        expect(session.projects?.[0]?.label).toBe('Demo');
+        const conversationId = send({ type: 'conversation.create', title: 'Build' });
+        if (scenario === 'detached witness') {
+          rmSync(f.path);
+          expect(() => send({ type: 'conversation.create', title: 'Unavailable' })).toThrow();
+          return;
+        }
+        if (scenario === 'engine changed') writeFileSync(f.config.codex.binary, 'changed');
+        const id = send({
+          type: 'task.create',
+          conversationId,
+          goal: 'Extend, do not merge',
+          expectedRevision: 1,
+          projectId: f.config.projectId,
+          environmentRevision: 1,
+          requireController: true,
+        });
+        function task(fileReport?: number) {
+          const r = api.handle(
+            {
+              ...head,
+              type: 'super.read.request',
+              token: session.token,
+              epoch: session.epoch,
+              query: { type: 'task', id, limit: 10, fileReport },
+            },
+            sender,
+          );
+          if (r?.type !== 'super.read.response' || r.view.type !== 'task') throw Error('Missing task');
+          return r.view;
+        }
+        const until = async (status: string) => {
+          const end = Date.now() + 100000;
+          for (;;) {
+            const view = task();
+            if (view.status === status) return view;
+            if (view.status === 'waiting' || Date.now() > end) throw Error(JSON.stringify([view.reason, view.steps]));
+            await Bun.sleep(100);
+          }
+        };
+        if (scenario !== 'delivery') {
+          const failed = await until('waiting');
+          expect(failed.evidence.candidate).toBe(false);
+          expect(failed.reason).toBe(scenario === 'engine changed' ? 'environment_changed' : 'execution_failed');
+          return;
+        }
+        const ready = await until('verifying');
+        const target = { taskId: id, expectedRevision: 1, taskRevision: ready.taskRevision };
+        send({ ...target, type: 'task.request' });
+        const pending = task();
+        send({
+          ...target,
+          type: 'task.decide',
+          allow: true,
+          taskRevision: pending.taskRevision,
+          ticket: pending.approval!.ticket,
+        });
+        const done = await until('delivered');
+        expect(done.steps?.map((s) => s.status)).toEqual(['succeeded', 'succeeded', 'succeeded']);
+        api.close();
+        api = f.connect();
+        session = open();
+        expect(task(done.taskRevision).fileReport).toMatchObject({
+          review: { verdict: 'passed' },
+          tests: { verdict: 'passed' },
+        });
+        expect(existsSync(join(f.config.directory, 'candidate.txt'))).toBe(false);
+        send({ type: 'configure', enabled: false, expectedRevision: 1 });
+        expect(open().enabled).toBe(false);
+      } finally {
+        api.close();
+      }
+    },
+    135000,
+  );

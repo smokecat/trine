@@ -254,6 +254,14 @@ the agent first shuts down the child process of the least recently active idle s
 transcript stays and it resumes on the next message); archiving a session also releases its idle child
 process. The web list marks such sessions as 驻留 and shows `子进程 n/max` for the machine.
 
+**Optional Super Agent modes.** A Linux operator can register an
+[offline development team](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
+with `TRINE_SUPER_TEAM`. It uses three isolated native CLI processes and a
+machine-supplied local provider. All paired devices share this workspace.
+The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
+`TRINE_SUPER_PILOT` and separate approval for paid requests. Both variables
+default to unset. Setting both disables the optional module.
+
 **Agent startup and recovery.** A new identity creates a private `state.json`
 before connecting. Existing installations keep their valid v1 files, including
 session permissions, model settings, rewind points and replay cursors. With an

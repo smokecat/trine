@@ -23,7 +23,7 @@ import { AuthClientError } from '@trine/core/net';
 import { readInvitation } from './enrollment-input.ts';
 import { createInterface } from 'node:readline/promises';
 import { AgentApp } from './app/app.ts';
-import { pilotApi } from './super-agent/pilot.ts';
+import { superAgentFactory } from './super-agent/startup.ts';
 import { installProcessGuards } from './app/process-guards.ts';
 import { ConfigError, loadAgentConfig, parseSubcommand, USAGE } from './app/config.ts';
 import { acquireInstanceLock, InstanceLockError } from './app/instance-lock.ts';
@@ -93,9 +93,9 @@ async function main(): Promise<void> {
   }
   process.on('exit', () => lock.release());
 
-  const pilot = process.env.TRINE_SUPER_PILOT;
+  const createSuperAgent = superAgentFactory(config.home, process.env);
   const app = await AgentApp.create(config, { log,
-    ...(pilot ? { createSuperAgent: connection => pilotApi(config.home, pilot, connection) } : {}),
+    ...(createSuperAgent ? { createSuperAgent } : {}),
     ...(config.enroll ? { getInvitation: readInvitation } : {}) });
   log(
     `${color.bold('trine-agent')} machine=${app.node.machineId} name=${app.node.identity.name} ` +
