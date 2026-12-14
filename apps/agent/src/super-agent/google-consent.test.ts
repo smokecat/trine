@@ -47,7 +47,7 @@ for (const mode of ['calendar', 'inbox', 'extra', 'denied', 'existing']) {
       if (mode === 'calendar' || mode === 'inbox') {
         await result;
         expect(statSync(output).mode & 0o777).toBe(0o600);
-        expect(JSON.parse(readFileSync(output, 'utf8'))).toEqual({ ...client, refresh_token: 'fixture' });
+        expect(JSON.parse(readFileSync(output, 'utf8'))).toEqual({ ...client, refresh_token: 'fixture', ...(mail && { inbox: true }) });
       } else {
         await expect(result).rejects.toThrow();
         if (mode === 'existing') expect(readFileSync(output, 'utf8')).toBe('original');

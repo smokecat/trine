@@ -63,7 +63,7 @@ export async function authorizeGoogle(client: string, output: string, mail: bool
   const grant = granted.safeParse(await response.json());
   if (!grant.success || grant.data.scope.split(' ').sort().join(' ') !== scopes.sort().join(' '))
     throw Error('Incomplete or excessive permissions');
-  writeFileSync(output, JSON.stringify({ client_id, client_secret, refresh_token: grant.data.refresh_token }),
+  writeFileSync(output, JSON.stringify({ client_id, client_secret, refresh_token: grant.data.refresh_token, ...(mail && { inbox: true }) }),
     { mode: 0o600, flag: 'wx' });
 }
 

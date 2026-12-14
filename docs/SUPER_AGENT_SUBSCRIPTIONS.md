@@ -111,9 +111,13 @@ To use a separate Google authorization, supply a private file named by
 appending `.google.json` to the registration path, alongside the operator
 database. Use a private directory (0700) and a regular file (0600) owned
 by the operator. Keep the file outside the agent home and backups. It must
-contain exactly three string fields, `client_id`, `client_secret` and
+contain three required string fields, `client_id`, `client_secret` and
 `refresh_token`, from a dedicated, already authorized desktop OAuth client.
-Never copy coding CLI credentials into this file. The operator obtains
+Add the boolean field `"inbox": true` only for a grant with Gmail metadata
+consent. The helper records this choice when run with `--inbox`.
+Three-field grants remain calendar-only. If an older grant also has Gmail
+permissions, collection stops until a fresh registration pins the intended
+permissions. Never copy coding CLI credentials into this file. The operator obtains
 consent separately. Use only these Google OAuth scopes.
 
 - `https://www.googleapis.com/auth/calendar.events.owned.readonly` for the primary calendar

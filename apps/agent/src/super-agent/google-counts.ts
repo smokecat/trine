@@ -4,7 +4,7 @@ import { dirname } from 'node:path';
 import { z } from 'zod';
 
 const field = z.string().min(1).max(8192).regex(/^[!-~]+$/);
-const grantSchema = z.strictObject({ client_id: field, client_secret: field, refresh_token: field });
+const grantSchema = z.strictObject({ client_id: field, client_secret: field, refresh_token: field, inbox: z.literal(true).optional() });
 export const calendarScope = 'https://www.googleapis.com/auth/calendar.events.owned.readonly';
 export const inboxScope = 'https://www.googleapis.com/auth/gmail.metadata';
 const tokenSchema = z.object({ access_token: field, token_type: z.literal('Bearer'), scope: z.string() });
@@ -50,14 +50,16 @@ export async function googleCounts(file: string, pin: string, signal: AbortSigna
   const at = now();
   const start = Math.floor((at + 28800000) / 86400000) * 86400000 - 28800000;
   const options = { signal, redirect: 'error', credentials: 'omit' } as const;
+  // The local consent choice is pinned with the grant, never sent as a token parameter.
+  const { inbox, ...credentials } = grant;
   const response = await request('https://oauth2.googleapis.com/token', {
-    ...options, method: 'POST', body: new URLSearchParams({ ...grant, grant_type: 'refresh_token' }),
+    ...options, method: 'POST', body: new URLSearchParams({ ...credentials, grant_type: 'refresh_token' }),
   });
   if (!response.ok) throw Error('Authorization unavailable');
   const auth = tokenSchema.safeParse(await response.json());
   if (!auth.success) throw Error('Invalid token response');
   const scopes = new Set(auth.data.scope.split(' '));
-  if (!scopes.has(calendarScope) || scopes.size !== (scopes.has(inboxScope) ? 2 : 1))
+  if (!scopes.has(calendarScope) || scopes.has(inboxScope) !== !!inbox || scopes.size !== (inbox ? 2 : 1))
     throw Error('Unexpected Google permissions');
   const headers = { authorization: 'Bearer ' + auth.data.access_token };
   async function get(url: string) {
@@ -80,7 +82,7 @@ export async function googleCounts(file: string, pin: string, signal: AbortSigna
     seen.add(page.nextPageToken);
     query.set('pageToken', page.nextPageToken);
   }
-  const unread = scopes.has(inboxScope)
+  const unread = inbox
     ? inboxSchema.parse(await get('https://gmail.googleapis.com/gmail/v1/users/me/labels/INBOX?fields=messagesUnread')).messagesUnread
     : undefined;
   if (pinGoogleGrant(file) !== pin) throw Error('Changed Google grant');
