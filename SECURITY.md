@@ -133,7 +133,10 @@ no default provider. No provider credentials or project checkout are mounted.
 The host must protect the pinned executables, Python sources, Git metadata
 and runtime against concurrent changes and independently qualify isolation.
 The provider shares a private network namespace with its worker and confirms
-the returned bytes. That local confirmation cannot prove model identity,
+the returned bytes. The offline driver buffers a bounded generation and
+rejects tool events before forwarding the text stream to the CLI. This
+depends on trusted programs using that driver in the shared namespace.
+Local confirmation cannot prove model identity,
 tool safety, correctness or billing. The two check keys share an operator
 database and trust domain. A compromised operator can forge both verdicts.
 Preserve this database independently of the agent's offline-team directory.

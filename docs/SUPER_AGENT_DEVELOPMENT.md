@@ -61,8 +61,24 @@ The worker runs Python in isolated mode with the provider file, role and
 model as arguments. The provider must bind to an ephemeral IPv4 loopback
 port inside that namespace, print the decimal port and flush. Serve Responses
 SSE under `/v1` for `implementation`, Gemini streaming for `samples` and
-Anthropic Messages for `integration`. Support the client's ancillary requests
-without counting them as results. On a successful text completion, print
+Anthropic Messages for `integration`. The driver proxies one generation per
+worker to the registered local program. It handles Anthropic token counts
+separately and rejects agy's Flash Lite auxiliary request locally. Incoming
+HTTP bodies and provider responses are each limited to 1 MiB. The driver
+forwards the request body with JSON content type, without client credentials.
+
+Return at most 8192 SSE events with one JSON data line per event, optionally
+preceded by its event name. The driver buffers the entire response before
+releasing it to the CLI. Use text deltas and a completed assistant message
+for Responses, one text candidate ending in STOP for Gemini, and text blocks
+ending in end_turn and message_stop for Messages. The Responses and Messages
+model labels must match the registered model. Unknown event types, tool
+blocks, incomplete finishes or a second generation fail the turn. The
+extracted text must match the CLI output exactly. Only this restricted
+protocol is supported. Changing the pinned driver invalidates previous
+registrations. Follow the fresh registration procedure below.
+
+On a successful text completion, print
 and flush the lowercase SHA-256 of the exact UTF-8 answer followed by LF.
 Reserve stdout for these two lines. The worker compares the digest to the
 native response, then stops the provider. A missing or different digest

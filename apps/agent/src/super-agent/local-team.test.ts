@@ -15,7 +15,15 @@ afterEach(() => {
 const linux = test.skipIf(process.platform !== 'linux');
 const runtime = test.skipIf(process.env.TRINE_TEST_CGROUP !== '1');
 const fakeCLI = `#!/usr/bin/python3 -I
-import json,sys
+import json,os,sys,urllib.request
+if "ANTHROPIC_BASE_URL" in os.environ:
+    url=os.environ["ANTHROPIC_BASE_URL"]+"/v1/messages"
+elif "GOOGLE_GEMINI_BASE_URL" in os.environ:
+    url=os.environ["GOOGLE_GEMINI_BASE_URL"]+"/v1beta/models/fixture:streamGenerateContent"
+else:
+    url=next(a for a in sys.argv if "base_url" in a).split('base_url="')[1].split('"')[0]+"/responses"
+with urllib.request.urlopen(url,b"{}") as response:
+    assert response.read()
 def send(**v): print(json.dumps(v), flush=True)
 if sys.argv[0].endswith("claude"):
     req=json.load(sys.stdin)
@@ -72,11 +80,33 @@ async function fixture() {
   };
   const provider = file(
     'provider.py',
-    `import hashlib,sys,time
-print(8000,flush=True)
-result={"implementation":"def export(x): return x + 1","samples":"41","integration":"def export(x): return x + 1\\nassert export(41)==42"}[sys.argv[1]]
-print(hashlib.sha256(result.encode()).hexdigest(),flush=True)
-time.sleep(40)`,
+    `import hashlib,json,sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+role=sys.argv[1]
+result={"implementation":"def export(x): return x + 1","samples":"41","integration":"def export(x): return x + 1\\nassert export(41)==42"}[role]
+events={
+    "implementation":[
+        dict(type="response.output_text.delta",delta=result),
+        dict(type="response.completed",response=dict(model="gpt-5.4",status="completed",output=[
+            dict(type="message",role="assistant",content=[dict(type="output_text",text=result)])]))],
+    "samples":[dict(candidates=[dict(finishReason="STOP",content=dict(role="model",parts=[dict(text=result)]))])],
+    "integration":[
+        dict(type="message_start",message=dict(model="claude-sonnet-4-6",content=[])),
+        dict(type="content_block_delta",delta=dict(type="text_delta",text=result)),
+        dict(type="message_delta",delta=dict(stop_reason="end_turn")),
+        dict(type="message_stop")],
+}[role]
+class Reply(BaseHTTPRequestHandler):
+    def do_POST(self):
+        self.rfile.read(int(self.headers["Content-Length"]))
+        self.send_response(200)
+        self.end_headers()
+        for event in events:
+            self.wfile.write(("data: "+json.dumps(event)+"\\n\\n").encode())
+        print(hashlib.sha256(result.encode()).hexdigest(),flush=True)
+with HTTPServer(("127.0.0.1",0), Reply) as server:
+    print(server.server_port,flush=True)
+    server.serve_forever()`,
   );
   const read =
     'import json,base64,sys; files=json.load(sys.stdin)["delivery"]["after"]; data=base64.b64decode(files[0]["base64"]); ';
@@ -149,11 +179,32 @@ linux('reject unregistered fields, expired approval and storage inside the proje
   }
 });
 
-for (const scenario of ['delivery', 'provider mismatch', 'engine changed', 'detached witness'] as const)
+// Keep the expected answer and its digest intact in each rejected stream.
+const rejectedStreams = {
+  'codex tool': 'if role=="implementation": events.insert(-1,dict(type="response.output_item.added",item=dict(type="function_call")))',
+  'agy tool': 'if role=="samples": events[0]["candidates"][0]["content"]["parts"].append(dict(functionCall=dict(name="fixture")))',
+  'claude tool': 'if role=="integration": events.insert(-2,dict(type="content_block_start",content_block=dict(type="tool_use")))',
+  'wrong model': 'if role=="implementation": events[-1]["response"]["model"]="other"',
+  'truncated stream': 'if role=="integration": events.pop()',
+  'oversized response': 'if role=="samples": events[0]["padding"]="x"*1048576',
+};
+for (const scenario of [
+  'delivery', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
+  ...Object.keys(rejectedStreams),
+])
   runtime(
     'offline team ' + scenario + ' via the CLI factory',
     async () => {
       const f = await fixture();
+      if (Object.hasOwn(rejectedStreams, scenario)) {
+        const change = rejectedStreams[scenario as keyof typeof rejectedStreams];
+        const provider = readFileSync(f.config.provider, 'utf8');
+        writeFileSync(f.config.provider, provider.replace('class Reply', change + '\nclass Reply'));
+      }
+      if (scenario === 'repeat generation') {
+        const cli = fakeCLI.replace('def send', 'with urllib.request.urlopen(url,b"{}") as response: response.read()\ndef send');
+        writeFileSync(f.config.codex.binary, cli);
+      }
       if (scenario === 'provider mismatch') {
         writeFileSync(
           f.config.provider,
