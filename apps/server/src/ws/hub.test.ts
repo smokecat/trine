@@ -2329,3 +2329,27 @@ test('paged client replay yields after 32 frames and resumes from the committed 
   expect(page(32)?.more).toBeUndefined();
   expect(client.ws.ofType('relay').map(f => f.seq)).toEqual([33, 34, 35]);
 });
+
+test('paged slow replay yields on drain and byte limits across a 24 MiB stream', () => {
+  const agent = connectAgent();
+  const ciphertext = 'x'.repeat(512 * 1024);
+  for (let seq = 1; seq <= 48; seq++) hub.handleRaw(agent, a2cRelay({ seq, ciphertext }));
+  const connection = connectClient();
+  const ws = connection.ws;
+  let sinceSeq = 0;
+  const delivered: number[] = [];
+  for (let i = 0; i < 50; i++) {
+    ws.clear();
+    if (i % 3 === 0) ws.fault = { type: 'relay', result: -1 };
+    hub.handleFrame(connection, { type: 'sync.request', machineId: 'mbp', sessionId: 's1', sinceSeq, paged: true });
+    hub.onDrain(ws);
+    const frames = ws.ofType('relay');
+    expect(frames.length).toBeLessThanOrEqual(i % 3 === 0 ? 1 : 2);
+    delivered.push(...frames.map(f => f.seq));
+    const done = ws.ofType('sync.done')[0]!;
+    if (!done.more) break;
+    expect(done.upTo).toBeGreaterThan(sinceSeq);
+    sinceSeq = done.upTo;
+  }
+  expect(delivered).toEqual(Array.from({ length: 48 }, (_, i) => i + 1));
+});
