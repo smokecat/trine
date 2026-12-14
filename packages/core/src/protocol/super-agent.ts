@@ -22,7 +22,10 @@ export const SuperCommandSchema = z.strictObject({
   action: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('configure'), enabled: z.boolean(), expectedRevision: revision }),
     z.strictObject({ type: z.literal('conversation.archive'), conversationId: id, expectedRevision: revision }),
-    z.strictObject({ type: z.literal('conversation.create'), title: text.max(120) }),
+    z.strictObject({ type: z.literal('conversation.create'), title: text.max(120), brief: id.optional() }),
+    z.strictObject({ type: z.literal('brief.configure'), enabled: z.boolean(), revision, expectedRevision: revision }),
+    z.strictObject({ type: z.literal('brief.cancel'), id, expectedRevision: revision }),
+    z.strictObject({ type: z.literal('task.takeover'), ...target, release: z.boolean() }),
     z.strictObject({ type: z.literal('message.correct'), ...source, text }),
     z.strictObject({ type: z.literal('message.withdraw'), ...source }),
     z.strictObject({ type: z.literal('message.append'), conversationId: id, text,
@@ -65,7 +68,7 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
@@ -108,7 +111,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
       last: z.strictObject({ model, version: model.optional(), tier, used: revision, budget: revision,
         reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan', 'summary']) }).optional(),
     }).optional(),
-    checksAvailable: z.boolean(),
+    ownership: z.enum(['mine','other','free','draining']).optional(), checksAvailable: z.boolean(),
     steps: z.array(z.strictObject({
       step: z.enum(['implementation', 'samples', 'integration']),
       status: z.enum(['running', 'succeeded', 'failed', 'interrupted']),

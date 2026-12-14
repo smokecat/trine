@@ -1,3 +1,4 @@
+import { BriefingPanel } from './BriefingPanel.tsx';
 import { suggestProject } from '../../lib/super-agent.ts';
 import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
 import { TaskControls } from './TaskControls.tsx';
@@ -64,7 +65,7 @@ const reasonLabel = {
   answered: '主控已在原话题回答，未执行任务',
   needs_clarification: '计划未确认，请查看原话题并核对要求和主控档位',
   denied: '已拒绝验收', paused: '已请求暂停', revised: '要求已修订', verification_failed: '验收未通过',
-  disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化', execution_failed: '执行失败',
+  disabled: '已停用', interrupted: '执行中断', environment_changed: '环境已变化，请核对项目和账号后新建任务', execution_failed: '执行失败',
   executor_unavailable: '本机没有通过验证的执行器',
 };
 
@@ -98,6 +99,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const [drafts, setDrafts] = useState(page.drafts);
   const [model, setModel] = useState('');
   const [project, setProject] = useState('');
+  const [references, setReferences] = useState(false);
   const selected = useRef(page.selected);
   const run = useRef<Run>(() => {});
 
@@ -157,7 +159,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           page.generation = workspace.generation;
           pages?.set(machineId, page);
         }
-        if (selected.current !== next.selected) { setProject(''); setModel(''); }
+        if (selected.current !== next.selected) { setReferences(false); setProject(''); setModel(''); }
         page.selected = selected.current = next.selected;
         setState(next);
         setError('');
@@ -223,6 +225,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           run.current(id, { type: 'configure', expectedRevision: state.revision, enabled: !state.enabled });
         }} />}
       {state?.enabled && <>
+        {state.briefing && <BriefingPanel rule={state.briefing} busy={busy} expectedRevision={state.revision}
+          send={action => run.current(id, action)} />}
         <form className="flex gap-2" onSubmit={e => {
           e.preventDefault();
           if (title.trim()) run.current(id, { type: 'conversation.create', title: title.trim() });
@@ -240,11 +244,13 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             onClick={() => { if (window.confirm('归档当前话题？话题会从列表隐藏，关联任务仍可从其他话题查看。'))
               run.current(id, { type: 'conversation.archive', conversationId: id, expectedRevision: state.revision }); }}>
             归档话题</Button>}
+          {state.messages.some(m => m.context) && <label className="text-sm"><input type="checkbox" checked={references}
+            onChange={e => setReferences(e.target.checked)} /> 仅查看本话题的项目记忆及来源版本</label>}
           <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
             className="bg-surface-2 max-h-72 shrink-0 overflow-auto rounded-xl p-3 text-sm">
             {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
-            {state.messages.map(m => <div className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
-              {m.context && <span className="text-text-2">[主控参考 · {state.projects.find(p => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v{m.context.environmentRevision}] </span>}
+            {state.messages.filter(m => !references || m.context).map(m => <div className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
+              {m.context && <span className="text-text-2">[主控参考 · {state.projects.find(p => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v{m.context.environmentRevision} · 来源 #{m.cursor} r{m.context.sourceRevision}] </span>}
               {m.reply && <span className="text-text-2">[主控{m.reply.type === 'answer' ? '回答' : '提问'} · {
                 state.tasks.find(t => t.id === m.reply?.taskId)?.goal.slice(0, 48) ?? '关联任务'}] </span>}
               {m.text}

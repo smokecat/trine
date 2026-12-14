@@ -28,6 +28,10 @@ export class SuperApi {
       new LiveActions(() => store, access, device => this.authority(device));
   }
 
+  signalBriefing(source: 'calendar' | 'todos', event: string, at: number) {
+    return this.store.briefing?.signal(source, event, at);
+  }
+
   authority(device: string) {
     const opened = this.#opened.get(device);
     if (opened?.session && this.connection(opened.sender) === opened.generation &&
@@ -59,6 +63,8 @@ export class SuperApi {
         version: 1, enabled: this.store.settings().enabled,
         ...(this.development && { development: this.development }),
         ...(this.actions && { liveActions: true as const }),
+        ...(this.store.briefing && { briefing: true as const }),
+        ...(this.development && { ownership: true as const }),
         plannerUsage: true, totalUsage: true, fileReport: true,
       } as const;
     } catch {
@@ -93,6 +99,7 @@ export class SuperApi {
         const settings = this.store.settings();
         const liveActions = settings.enabled && session ? this.actions!.list() : undefined;
         const response = {
+          ...(settings.enabled && event.briefing && this.store.briefing && { briefing: this.store.briefing.view() }),
           ...(liveActions && { liveActions }),
           type: 'super.open.response', reqId, version: 1, token, ...settings, ...this.store.watermark(),
           ...(settings.enabled ? { projects: this.#summaries() } : {}),
@@ -126,7 +133,7 @@ export class SuperApi {
         if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };
         const head = this.store.watermark();
         if (event.epoch !== head.epoch) return { type: 'super.error', reqId, reason: 'reopen' };
-        const view = this.store.read(event.query);
+        const view = this.store.read(event.query, deviceId);
         if (this.development && view?.type === 'task' && view.controller?.totalUsage)
           view.controller.totalUsage.synthetic = false;
         if (!view) return { type: 'super.error', reqId, reason: 'unavailable' };
@@ -139,7 +146,7 @@ export class SuperApi {
       const action = event.command.action;
       if (action.type === 'task.retry' && this.actions?.ledger.uncertain().some(row => row.task === action.taskId))
         return { type: 'super.error', reqId, reason: 'unavailable' };
-      if (event.command.action.type === 'conversation.archive' && !this.development)
+      if ((action.type === 'conversation.archive' || action.type === 'task.takeover') && !this.development)
         return { type: 'super.error', reqId, reason: 'unavailable' };
       const result = this.store.apply(deviceId, event.command, id =>
         this.#catalog().environments.find(project => project.projectId === id), this.executors);

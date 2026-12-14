@@ -3513,3 +3513,31 @@ for (const mode of ['approve', 'deny', 'pause', 'disconnect', 'unpair', 'new bro
     expect(api.actions!.list()).toEqual([]);
   });
 }
+
+test('takeover fences retries until the owning device returns control', () => {
+  const { id } = setup();
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+  accepted(command({ type: 'task.pause', ...target() }));
+  accepted(command({ type: 'task.takeover', ...target(), release: false }));
+  expect(store.apply(device, command({ type: 'task.retry', ...target() })).ok).toBe(false);
+  const release = command({ type: 'task.takeover', ...target(), release: true });
+  expect(store.apply('another', release).ok).toBe(false);
+  accepted(release);
+  accepted(command({ type: 'task.retry', ...target() }));
+});
+
+test('brief references are ordinary unindexed messages, never dispatches', async () => {
+  accepted(enable());
+  const read = async () => ({ version: '1', text: 'external' });
+  const runner = store.installBriefing({ calendar: read, todos: read, async summarize() { return 'fake'; } });
+  accepted(command({ type: 'brief.configure', revision: 0, expectedRevision: 1, enabled: true }));
+  now += 3600000;
+  await runner.tick();
+  const brief = runner.view().history[0]!.id;
+  const id = accepted(command({ type: 'conversation.create', title: 'Brief', brief }));
+  expect(store.linked(id)).toEqual([]);
+  const view = store.read({ type: 'messages', id, after: 0, limit: 10 });
+  if (view?.type !== 'messages') throw Error();
+  expect(view.messages[0]?.text).toContain(brief);
+  expect(view.messages[0]?.context).toBeUndefined();
+});

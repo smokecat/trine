@@ -11,6 +11,7 @@ type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
 
 export interface SuperSnapshot {
+  briefing?: Open['briefing'];
   liveActions?: Open['liveActions'];
   enabled: boolean;
   revision: number;
@@ -110,6 +111,7 @@ export class SuperWorkspace {
     const { token, epoch } = open;
     if (query.type === 'task') {
       const caps = this.client.machine(this.machineId)?.info?.superAgent;
+      if (caps?.ownership) query = { ...query, ownership: true };
       if (caps?.plannerUsage) query = { ...query, plannerUsage: true };
       if (caps?.totalUsage) query = { ...query, totalUsage: true };
     }
@@ -156,7 +158,7 @@ export class SuperWorkspace {
       this.#liveSession = undefined;
     }
     const liveSession = caps?.liveActions && !paidText ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
@@ -165,7 +167,7 @@ export class SuperWorkspace {
       target = undefined;
     }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。
@@ -201,7 +203,7 @@ export class SuperWorkspace {
       const task = this.#tasks.get(taskId)!;
       snapshot.tasks.push(task);
       // Archive and file changes need not advance the event cursor.
-      if (task.fileReport !== undefined) this.#tasks.delete(taskId);
+      if (task.ownership === 'draining' || task.fileReport !== undefined) this.#tasks.delete(taskId);
     }
     const messages = this.#messages.get(id) ?? [];
     const latest = this.#latestMessage.get(id) ?? 0;

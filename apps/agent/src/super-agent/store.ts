@@ -1,3 +1,4 @@
+import { Briefing, type BriefSources } from './briefing.ts';
 import { ReadBlocked } from './live-actions.ts';
 import type { RoleReport } from './check-archive.ts';
 import { inventory, pinQuota, type ExportQuota } from './export-inventory.ts';
@@ -245,6 +246,7 @@ export class SuperStore {
           ALTER TABLE task_history ADD COLUMN binding TEXT;
           PRAGMA user_version=15;
         `);
+        db.exec('CREATE TABLE IF NOT EXISTS takeovers(task TEXT PRIMARY KEY REFERENCES tasks, device TEXT NOT NULL)');
         if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -332,7 +334,24 @@ export class SuperStore {
     });
   }
 
+  briefing?: Briefing;
+  #timer?: ReturnType<typeof setInterval>;
+  installBriefing(sources: BriefSources) {
+    if (this.briefing) throw Error('Already configured');
+    const runner = this.briefing = new Briefing(this.#db, this.now, sources, () => {
+      if (this.#closed || !this.settings().enabled) return false;
+      this.#continuity?.check();
+      return true;
+    });
+    const wake = () => void runner.tick().catch(() => {});
+    this.#timer = setInterval(wake, 30000);
+    this.#timer.unref();
+    wake();
+    return runner;
+  }
+
   #stop() {
+    this.briefing?.stop();
     this.#prepared.clear();
     const active = [...this.#running.values()];
 
@@ -341,6 +360,7 @@ export class SuperStore {
 
   close() {
     this.#closed = true;
+    clearInterval(this.#timer);
     this.#cancelAlarm?.();
     this.#db.close();
     this.#stop();
@@ -459,12 +479,20 @@ export class SuperStore {
       let id: string = randomUUID();
       let context: Environment | undefined;
       switch (action.type) {
+        case 'brief.configure':
+        case 'brief.cancel':
+          if (action.expectedRevision !== settings.revision || !this.briefing ||
+              !(action.type === 'brief.cancel' ? this.briefing.cancel(action.id) :
+                this.briefing.configure(action.revision, action.enabled))) return { ok: false, reason: 'conflict' };
+          id = 'settings';
+          break;
         case 'configure':
           if (action.expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
           db.run('UPDATE settings SET enabled=?, revision=revision+1', [Number(action.enabled)]);
           if (!action.enabled) this.#suspend('disabled');
           id = 'settings';
           break;
+        case 'task.takeover':
         case 'task.pause':
         case 'task.cancel':
         case 'task.retry':
@@ -476,6 +504,19 @@ export class SuperStore {
           const conflict = { ok: false, reason: 'conflict' } as const;
           if (!task || action.expectedRevision !== settings.revision || action.taskRevision !== task.taskRevision ||
               task.status === 'cancelled') return conflict;
+          const owner = this.#owner(id);
+          if (action.type === 'task.takeover') {
+            if (this.#running.has(id) || task.status !== 'waiting') return conflict;
+            if (action.release) {
+              if (owner !== device) return conflict;
+              db.run('DELETE FROM takeovers WHERE task=?', [id]);
+            } else {
+              if (owner || task.reason === 'read_unknown') return conflict;
+              db.run('INSERT INTO takeovers VALUES (?,?)', [id,device]);
+            }
+            break;
+          }
+          if (owner) return conflict;
           if (action.type === 'task.request' || action.type === 'task.decide') {
             if (task.status !== 'verifying' || !task.output || !task.attemptId) return conflict;
             const candidate = this.#candidate(task);
@@ -593,7 +634,15 @@ export class SuperStore {
             return { ok: false, reason: 'conflict' };
           break;
         case 'conversation.create':
-          db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
+          if (action.brief) {
+            const period = this.briefing?.view().history.find(row => row.id === action.brief && row.status === 'ready');
+            if (!period) return { ok: false, reason: 'conflict' };
+            db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
+            const cursor = this.#record('message.append', id);
+            db.run('INSERT INTO messages VALUES (?,?,?)', [cursor,id,
+              ['晨报 · ' + period.id + ' · ' + new Date(period.at).toISOString(),period.summary,
+                '日历（外部资料）',period.calendar,'待办（外部资料）',period.todos].join('\n')]);
+          } else db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
           break;
         case 'message.append':
         case 'task.create':
@@ -646,7 +695,8 @@ export class SuperStore {
           db.run('INSERT OR IGNORE INTO links VALUES (?,?)', [action.conversationId, id]);
           break;
       }
-      const cursor = this.#record(action.type, id);
+      const cursor = this.#record(action.type === 'task.takeover' ? 'task.pause' :
+        action.type === 'brief.configure' || action.type === 'brief.cancel' ? 'configure' : action.type, id);
       if (action.type === 'message.append') {
         db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);
         if (context) {
@@ -980,7 +1030,11 @@ export class SuperStore {
   }
 
   // 关联按 UUID 翻页。收到创建或关联事件后从第一页刷新，避免漏掉排序靠前的新关联。
-  read(query: SuperQuery): SuperView | undefined {
+  #owner(id: string) {
+    return this.#db.query<{device:string}, [string]>('SELECT device FROM takeovers WHERE task=?').get(id)?.device;
+  }
+
+  read(query: SuperQuery, device?: string): SuperView | undefined {
     const { id, limit } = query;
     const db = this.#db;
     if (query.type === 'task') {
@@ -1006,6 +1060,8 @@ export class SuperStore {
           scope: files.scope, review: pairedRole(files.review), tests: pairedRole(files.tests),
         } : null }),
         ...this.#summary(id, query.plannerUsage, query.totalUsage),
+        ...(query.ownership && { ownership: this.#running.has(task.id) ? 'draining' as const :
+          !this.#owner(task.id) ? 'free' as const : this.#owner(task.id) === device ? 'mine' as const : 'other' as const }),
         checksAvailable: this.#checks.has(task.fingerprint),
         ...(task.implementation ? { steps: db.query<{
           step: Step; status: 'running' | 'succeeded' | 'failed' | 'interrupted';

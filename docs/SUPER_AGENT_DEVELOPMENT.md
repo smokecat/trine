@@ -147,3 +147,31 @@ The host still qualifies tool and descendant isolation and owns account
 authentication. A matching file digest alone cannot prove either property.
 A unique project display name in a draft suggests a visible binding.
 Check the version before creating a task. Existing tasks retain their binding.
+
+## Weekday briefing and manual control
+
+A development host can supply `DevelopmentProject.briefing`. No sources are
+installed by default. Provide two trusted read-only adapters returning a
+version and up to 1024 characters of display text, and an isolated local
+tool-free summarizer with no billable calls. Adapters must honor cancellation.
+Use `api.signalBriefing` only after authenticating local calendar or todo
+events. The five-minute event window accepts opaque identifiers, never a
+remote instruction. Related pending events share one refresh.
+
+Subscribe in the machine panel. A 30-second local check covers weekdays
+at 09:00 Singapore time, recovering just the latest slot within 12 hours.
+A lease fences late results. Failures preserve available data and retry
+after one and two minutes. Pausing prevents new periods. Cancel an active
+period separately to discard its result. A successful unchanged read is
+silent. The panel shows the latest eight periods, with in-app status and
+an option to reference a finished period in a new topic. The copy has
+no planner authority. All paired devices can read this material. History
+and deduplication keys remain in the machine database.
+
+Pause and wait for the executor to exit before taking control. Only the
+claiming device can return the task. Return leaves work stopped until
+explicit retry, which rechecks the environment. This lock covers scheduler
+commands for one task. It grants no shell access or file lock. Return
+control before unpairing or downgrading. Review, correct or withdraw
+project references using the topic filter. Scope stays within the original
+topic and project version. Disable rules before removing the adapters.

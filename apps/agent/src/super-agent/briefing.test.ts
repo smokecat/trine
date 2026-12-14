@@ -1,0 +1,76 @@
+import { test, expect } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { Briefing } from './briefing.ts';
+
+function setup() {
+  const db = new Database(':memory:');
+  let now = Date.parse('2026-12-14T00:00Z');
+  let missing = false, calls = 0;
+  const adapters = {
+    async calendar() { if (missing) throw Error(); return { version: 'a', text: 'send files' }; },
+    async todos() { return { version: 'b', text: 'check tests' }; },
+    async summarize() { calls++; return 'summary'; },
+  };
+  const open = () => new Briefing(db, () => now, adapters, () => true);
+  const rule = open();
+  rule.configure(0, true);
+  return { rule, open, db, calls: () => calls, advance(hours: number) { now += hours * 3600000; },
+    missing(value: boolean) { missing = value; } };
+}
+
+test('missed weekdays coalesce, concurrent claims deduplicate, unchanged inputs stay silent and pause persists', async () => {
+  const f = setup();
+  f.advance(26);
+  await Promise.all([f.rule.tick(), f.rule.tick()]);
+  const history = f.rule.view().history;
+  expect(history).toHaveLength(1);
+  expect(history[0]?.at).toBe(Date.parse('2026-12-15T01:00Z'));
+  expect(f.calls()).toBe(1);
+  f.advance(24);
+  await f.open().tick();
+  expect(f.rule.view().history[0]?.status).toBe('silent');
+  expect(f.calls()).toBe(1);
+  expect(f.rule.configure(1, false)).toBe(true);
+  f.advance(24);
+  await f.open().tick();
+  expect(f.rule.view().history).toHaveLength(2);
+  f.db.close();
+});
+
+test('missing data remains visible until retry, trusted events cannot provide instructions', async () => {
+  const f = setup();
+  f.missing(true);
+  f.advance(2);
+  await f.rule.tick();
+  expect(f.rule.view().history[0]).toMatchObject({ status: 'partial', todos: 'check tests', calendar: null });
+  f.advance(1);
+  f.missing(false);
+  await f.open().tick();
+  expect(f.rule.view().history[0]?.status).toBe('ready');
+  expect(f.rule.signal('calendar', 'event1', Date.parse('2026-12-14T03:00Z'))).toBeTruthy();
+  await f.rule.tick();
+  expect(f.rule.signal('calendar', 'event1', Date.parse('2026-12-14T03:00Z'))).toBe(f.rule.view().history[0]?.id);
+  expect(f.calls()).toBe(1);
+  f.db.close();
+});
+
+test('burst events coalesce and an expired claim cannot overwrite its successor', async () => {
+  const f = setup();
+  const first = f.rule.signal('todos', 'a', Date.parse('2026-12-14T00:00Z'));
+  expect(f.rule.signal('todos', 'b', Date.parse('2026-12-14T00:00Z'))).toBe(first);
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const stale = new Briefing(f.db, () => Date.parse('2026-12-14T00:00Z'), {
+    async todos() { await blocked; return { version: 'old', text: 'old' }; },
+    async calendar() { return { version: 'old', text: 'old' }; },
+    async summarize() { throw Error(); },
+  }, () => true);
+  const pending = stale.tick();
+  f.advance(0.1);
+  await f.open().tick();
+  release();
+  await pending;
+  expect(f.rule.view().history).toHaveLength(1);
+  expect(f.rule.view().history[0]).toMatchObject({ id: first, status: 'ready', summary: 'summary' });
+  f.db.close();
+});

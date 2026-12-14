@@ -47,6 +47,10 @@ export function TaskControls({ task, revision, busy, send, toggleReport, develop
     revise: ['修订要求', '将请求中止当前工作并使旧候选、审批和验收失效。保存后需手动重新执行。'],
   };
   if (status === 'cancelled') return null;
+  if (task.ownership === 'other') return <p>其他设备已接管，等待归还。</p>;
+  if (task.ownership === 'mine') return <Button disabled={busy} onClick={() =>
+    send({ type: 'task.takeover', ...target, release: true })}>归还控制权（保持等待）</Button>;
+  if (status === 'waiting' && task.ownership === 'draining') return <p>等待执行器退出后可接管。</p>;
   return <>
     {task.steps && task.steps.length > 0 && <ol className="text-text-2 flex flex-wrap gap-3">
       {task.steps.map(item => <li key={item.step}>{stepLabel[item.step]} · {stepState[item.status]}</li>)}
@@ -73,6 +77,9 @@ export function TaskControls({ task, revision, busy, send, toggleReport, develop
         {approval ? '审批过期，重新申请' : '申请独立验收'}
       </Button>)}
     <div className="flex flex-wrap gap-2">
+      {task.ownership === 'free' && status === 'waiting' && task.reason !== 'read_unknown' &&
+        <Button disabled={busy} variant="outline" onClick={() =>
+          send({ type: 'task.takeover', ...target, release: false })}>接管任务</Button>}
       {status !== 'delivered' && task.reason !== 'deadline_exceeded' && task.reason !== 'read_unknown' && <Button disabled={busy} size="sm" variant="outline"
         onClick={() => setDialog(status === 'waiting' ? 'retry' : 'pause')}>
         {status === 'waiting' ? '重新执行' : '暂停任务'}

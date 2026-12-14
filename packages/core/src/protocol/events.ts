@@ -113,7 +113,7 @@ const superRequests = [
     ticket: ActionPreviewSchema.shape.ticket, challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
@@ -126,6 +126,15 @@ const superResponses = [
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
     ...superResponse, type: z.literal('super.open.response'), liveActions: z.array(ActionPreviewSchema).max(32).optional(), version: z.literal(1),
+    briefing: z.strictObject({
+      enabled: z.boolean(), revision: superCursor, next: superCursor.nullable(),
+      history: z.array(z.strictObject({
+        id: z.uuid(), at: superCursor, retry: superCursor.nullable(),
+        status: z.enum(['pending','reading','partial','silent','ready','cancelled']),
+        calendar: z.string().max(1024).nullable(), todos: z.string().max(1024).nullable(),
+        summary: z.string().max(1024).nullable(),
+      })).max(8),
+    }).optional(),
     projects: SuperProjectsSchema.optional(),
     token: z.uuid(), enabled: z.boolean(), revision: superCursor, epoch: z.uuid(), cursor: superCursor,
   }),
