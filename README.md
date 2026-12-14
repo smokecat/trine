@@ -259,8 +259,12 @@ process. The web list marks such sessions as 驻留 and shows `子进程 n/max` 
 with `TRINE_SUPER_TEAM`. It uses three isolated native CLI processes and a
 machine-supplied local provider. All paired devices share this workspace.
 The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
-`TRINE_SUPER_PILOT` and separate approval for paid requests. Both variables
-default to unset. Setting both disables the optional module.
+`TRINE_SUPER_PILOT` and separate approval for paid requests. The
+[subscription workspace](docs/SUPER_AGENT_SUBSCRIPTIONS.md) uses
+`TRINE_SUPER_SUBSCRIPTIONS` and requires a trusted host for online work.
+The optional briefing can read one public GitHub repository and Google
+counts. All three variables default to unset. Setting more than one
+disables the optional module.
 
 **Agent startup and recovery.** A new identity creates a private `state.json`
 before connecting. Existing installations keep their valid v1 files, including

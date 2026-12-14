@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
 import { checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { dailySources, repository } from './daily-sources.ts';
+import { pinGoogleGrant } from './google-counts.ts';
 import { MobileApproval } from './mobile-approval.ts';
 import { SuperApi } from './api.ts';
 import { SuperStore } from './store.ts';
@@ -25,9 +26,10 @@ const configSchema = z.strictObject({
   model: z.union([modelName, z.literal(subscriptionModel)]),
   accounts: accountsSchema.optional(),
   dailyRepo: repository.optional(),
+  googlePin: fingerprint.optional(),
   mobileApproval: z.literal(true).optional(),
   home: z.string(),
-}).refine(c => (c.model === subscriptionModel) === !!c.accounts && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
+}).refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.googlePin || !!c.dailyRepo) && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
 
 // The legacy pilot keeps its original digest. A subscription approval also
 // commits to the owner, witness slot, agent home and all three account pins.
@@ -51,16 +53,18 @@ export function initializePilot(path: string, home: string, device: string, mode
   register(path, home, device, modelName.parse(model));
 }
 
-export function initializeSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string) {
-  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo));
+export function initializeSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string, google?: true) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), undefined, google);
 }
 
-export function initializeMobileSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string) {
-  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), true);
+export function initializeMobileSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string, google?: true) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), true, google);
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true) {
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true) {
   privatePath(dirname(path), true);
+  if (google && !dailyRepo) throw Error('Missing briefing repository');
+  const googlePin = google ? pinGoogleGrant(path + '.google.json') : undefined;
   const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
   const owners = book.recipients.filter((r) => r.deviceId === device);
   if (
@@ -78,7 +82,7 @@ function register(path: string, home: string, device: string, model: string, acc
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin }),
     ]);
   } finally {
     db.close();
@@ -214,7 +218,25 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     );
     try {
       if (config.dailyRepo) {
-        store.installBriefing(dailySources(config.dailyRepo, () => {
+        store.installBriefing(dailySources(config.dailyRepo, async signal => {
+          if (config.googlePin) {
+            signal.throwIfAborted();
+            const child = Bun.spawn([process.execPath, join(import.meta.dir, 'google-counts.ts'),
+              path + '.google.json', config.googlePin], {
+              env: {}, stdin: 'ignore', stdout: 'pipe', stderr: 'ignore', cwd: import.meta.dir,
+            });
+            const stop = () => child.kill();
+            signal.addEventListener('abort', stop, { once: true });
+            try {
+              const raw = await new Response(child.stdout).text();
+              if (await child.exited !== 0 || raw.length > 1024) throw Error('Collector unavailable');
+              signal.throwIfAborted();
+              return JSON.parse(raw);
+            } finally {
+              signal.removeEventListener('abort', stop);
+              if (child.exitCode === null) child.kill();
+            }
+          }
           const file = path + '.daily.json';
           privatePath(file, false);
           if (lstatSync(file).size > 1024) throw Error('Invalid daily snapshot');

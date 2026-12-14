@@ -80,13 +80,13 @@ GitHub sees the public repository name and source IP. The request uses
 no account credentials and follows no redirects. Only item numbers,
 types and an update digest contribute to the report.
 
-A trusted local collector must atomically replace a private file named
+By default a trusted local collector must atomically replace a private file named
 by appending `.daily.json` to the registration path. It must be owned by
 the agent user, accessible only to that user and at most 1024 bytes.
 Supply a JSON object with `at` (Unix milliseconds at collection), `events`
 (today's Google Calendar event count in Singapore time) and optionally
 `unread` (Gmail inbox unread count). Never include credentials or message
-content. This release does not install or authenticate a Google collector.
+content.
 A missing, invalid, future, previous-day or over-one-hour-old snapshot
 produces a partial report. Partial reports retry after one and two minutes.
 Pausing cancels outstanding reads and retries. Subscribe again to start
@@ -96,6 +96,54 @@ The agent assembles the report locally without model calls and retains
 plaintext report history in the task store. The paired workspace shows
 the latest eight periods. It can copy a ready report into a new topic.
 Review any subsequent sharing through the usual task approval flow.
+
+### Optional on-demand Google collector
+
+To use a separate Google authorization, supply a private file named by
+appending `.google.json` to the registration path, alongside the operator
+database. Use a private directory (0700) and a regular file (0600) owned
+by the operator. Keep the file outside the agent home and backups. It must
+contain exactly three string fields, `client_id`, `client_secret` and
+`refresh_token`, from a dedicated, already authorized desktop OAuth client.
+Never copy coding CLI credentials into this file. The operator obtains
+consent separately. Use only these Google OAuth scopes.
+
+- `https://www.googleapis.com/auth/calendar.events.owned.readonly` for the primary calendar
+- Optionally `https://www.googleapis.com/auth/gmail.metadata` for the inbox unread count
+
+To generate that grant from an existing Google desktop OAuth client,
+put its downloaded JSON in a private directory with mode 0600 on the file.
+From the source tree in a trusted terminal run
+
+```sh
+bun apps/agent/src/super-agent/google-consent.ts CLIENT_JSON REGISTRATION_FILE
+```
+
+Add `--inbox` only if you also want Gmail counts. The helper displays
+a Google consent link and a random loopback port. Use a browser on the
+same machine or forward that exact loopback port over a trusted SSH
+connection before opening the link. Select the intended account and
+check the permissions. The callback expires after three minutes and
+the helper refuses to overwrite an existing grant. It does not change
+the agent registration or enable collection. Revoke the grant at
+Google when retiring the collector.
+
+Pass the public repository as the fifth argument and `true` as the sixth
+to either subscription initializer. This pins the file digest at registration
+and replaces the snapshot reader for this registration. Replacing the
+file, receiving a token without an explicit matching scope set, a failed
+page or an unavailable authorized source makes the Google portion
+unavailable. No fallback to cached data or another account occurs.
+Use a fresh registration when changing the grant. Older agents reject
+registrations with this option.
+
+When a subscribed report is due, the agent launches a short-lived Bun
+process that refreshes the grant with Google, requests only event statuses
+for the Singapore day and, if authorized, the INBOX unread count. It
+counts confirmed and tentative occurrences across at most ten pages.
+The process returns only counts and collection time. Pausing the rule
+cancels active collection. The operator and agent run under the same
+OS identity, so local account access remains a trust boundary.
 
 ## Approval on a paired device
 

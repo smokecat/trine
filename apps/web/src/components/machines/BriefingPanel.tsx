@@ -16,7 +16,7 @@ export function BriefingPanel({ subscription, rule, busy, send, expectedRevision
       <span role="status">{latest && latest.status !== 'silent' && ' · ' + labels[latest.status]}</span>
     </summary>
     <p>周一至周五 09:00（Asia/Singapore）及本机来源事件。只读个人日历和待办，资料在本机综合，仅配对端可见。漏跑只补最近 12 小时内的一期，无变化时静默。</p>
-    {subscription && <p>订阅后，机器会向 GitHub 查询登记的公开仓库，读取最近更新的 10 个开放议题或拉取请求。Google 日历日程数和可选的 Gmail 未读数来自本机快照，缺失或过期会标为读取失败。</p>}
+    {subscription && <p>订阅后，机器会向 GitHub 查询登记的公开仓库，读取最近更新的 10 个开放议题或拉取请求。根据本机登记，晨报会读取本机快照，或向 Google 查询主日历日程数和可选的 Gmail 收件箱未读数。缺失或过期会标为读取失败。</p>}
     {rule.next && <p>下次定时 {time(rule.next)}</p>}
     <Button disabled={busy} variant="outline" onClick={() => {
       if (rule.enabled || window.confirm('允许本机定期读取日历和待办并向配对设备展示晨报？'))
