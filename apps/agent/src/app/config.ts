@@ -104,7 +104,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
       trine-agent ext <list | add DIR | remove ID | reload [ID] | validate DIR | test ID OP [...]> [--home DIR]
       trine-agent restart [--now] [--note TEXT] [--continue PROMPT] [--session ID] [--home DIR]
       trine-agent restart cancel [--home DIR]
-      trine-agent session new --cwd DIR (--prompt TEXT | --text-file FILE) [--engine claude|codex] [--model MODEL] [--permission-mode MODE]
+      trine-agent session new --cwd DIR (--prompt TEXT | --text-file FILE) [--engine claude|codex|gemini] [--model MODEL] [--permission-mode MODE]
       trine-agent session send --id SESSION (--text TEXT | --text-file FILE)
       完全访问需加 --allow-bypass-permissions。仅限启用 TRINE_SESSION_CONTROL=on 的 agent。
 

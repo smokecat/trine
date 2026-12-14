@@ -12,7 +12,7 @@ export const sessionSend = z.object({
 }).strict();
 export const sessionNew = z.object({
   op: z.literal('session.new'), cwd: z.string().min(1).max(4096), text,
-  engine: z.enum(['claude', 'codex']), permissionMode: PermissionModeSchema,
+  engine: z.enum(['claude', 'codex', 'gemini']), permissionMode: PermissionModeSchema,
   allowBypass: z.boolean(), model: id.optional(),
 }).strict();
 export type SessionRequest = z.infer<typeof sessionSend> | z.infer<typeof sessionNew>;

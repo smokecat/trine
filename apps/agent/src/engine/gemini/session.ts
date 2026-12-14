@@ -203,7 +203,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   readonly #heartbeat: Heartbeat;
   readonly #pending = new Map<string, PendingApproval>();
   readonly #inFlightTools = new Map<string, number>();
-  readonly #attachments = new Map<string, NonNullable<PreparedInput['attachments']>>();
+  readonly #attachments = new Map<string, { attachments: NonNullable<PreparedInput['attachments']>; cli: boolean }>();
 
   readonly permissions = {
     snapshot: (): readonly PendingPermissionSnapshot[] =>
@@ -356,7 +356,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       this.#emit({ type: 'input.queued', clientMsgId });
       return { duplicate: true };
     }
-    this.#attachments.set(clientMsgId, prepared?.attachments ?? []);
+    this.#attachments.set(clientMsgId, { attachments: prepared?.attachments ?? [], cli: !!prepared?.cliId });
     if (this.#running) this.#emit({ type: 'input.queued', clientMsgId });
     else void this.#runNext();
     return { duplicate: false };
@@ -382,11 +382,13 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#messageId = undefined;
     this.#messageText = '';
     this.#promptSent = false;
-    const attachments = this.#attachments.get(next.clientMsgId) ?? [];
+    const prepared = this.#attachments.get(next.clientMsgId);
+    const attachments = prepared?.attachments ?? [];
     this.#attachments.delete(next.clientMsgId);
     if (!next.text.trim().startsWith('/')) this.#firstPrompt ??= toSingleLine(next.text);
     this.#emit({
       type: 'user.message',
+      ...(prepared?.cli ? { origin: 'cli' as const } : {}),
       messageId: next.clientMsgId,
       clientMsgId: next.clientMsgId,
       text: next.text,

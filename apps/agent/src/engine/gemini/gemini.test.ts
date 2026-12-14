@@ -778,3 +778,14 @@ describe('GeminiEngine / GeminiSession（agy acp）', () => {
     expect(h2.main.notifications.map((n) => n.method)).toEqual(['session/cancel']);
   });
 });
+
+test('Gemini labels CLI echo only when dequeued and forwards the prepared text to ACP', async () => {
+  const h = harness({ 'session/prompt': () => ({ stopReason: 'end_turn' }) });
+  const session = newSession(h, { resume: true, engineMode: 'default' });
+  session.send('first', 'normal');
+  session.send('second', 'plain', { content: 'tagged', cliId: 'second', attachments: [] });
+  expect(h.events.filter(e => e.type === 'user.message')).toHaveLength(1);
+  await waitFor(() => h.events.filter(e => e.type === 'run.done').length === 2, 'two turns');
+  expect(h.events.filter(e => e.type === 'user.message').at(-1)).toMatchObject({ origin: 'cli', text: 'plain' });
+  expect(h.main.calls.filter(c => c.method === 'session/prompt').at(-1)?.params).toMatchObject({ prompt: [{ text: 'tagged' }] });
+});

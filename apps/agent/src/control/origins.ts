@@ -1,3 +1,4 @@
+import { restoreGeminiOrigins } from './gemini-origin.ts';
 import { Database } from 'bun:sqlite';
 import { existsSync } from 'node:fs';
 import { join } from 'node:path';
@@ -29,6 +30,9 @@ export class CliOrigins {
     const db = new Database(this.path, { readonly: true });
     try {
       const lookup = db.query('SELECT 1 FROM origins WHERE engine=? AND session=? AND id=?');
+      if (engine === 'gemini') {
+        return restoreGeminiOrigins(items, receipt => !!lookup.get(engine, session, receipt));
+      }
       return items.map(item => item.kind === 'user' && lookup.get(engine, session, item.id)
         ? { ...item, origin: 'cli' as const } : item);
     } finally { db.close(); }

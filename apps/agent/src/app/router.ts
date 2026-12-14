@@ -109,6 +109,9 @@ import type {
   SlashCommand,
 } from '@trine/core';
 import { CLAUDE_ENGINE_ID } from '@trine/core';
+import { GEMINI_ENGINE_ID } from '../engine/gemini/ids.ts';
+import { modeFromLegacy as geminiMode, isGeminiMode } from '../engine/gemini/modes.ts';
+import { GEMINI_CLI_PREFIX, geminiPrompt, geminiReceipt } from '../control/gemini-origin.ts';
 import { CODEX_DEFAULT_MODEL, CODEX_ENGINE_ID } from '../engine/codex/ids.ts';
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
@@ -122,6 +125,7 @@ import type { EventEmitter } from '../bridge/emitter.ts';
 import {
   cutAtRewind,
   paginateHistory,
+  truncateText,
   toHistoryItems,
   toSubagentHistoryItems,
   transcriptImages,
@@ -741,6 +745,10 @@ export class Router {
         const key = `${sessionId}\n${event.clientMsgId}`;
         const prepared = this.#prepared.get(key);
         this.#prepared.delete(key);
+        if (this.#deps.manager.metaOf(sessionId)?.engine === GEMINI_ENGINE_ID && event.text.includes(GEMINI_CLI_PREFIX)) {
+          this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: '请移除本机 CLI 来源标记' });
+          return;
+        }
         // Codex 将客户端 ID 原样写进历史。重启后内存去重表已空，不能允许复用 CLI ID。
         if (this.#deps.cliOrigins && this.#deps.manager.metaOf(sessionId)?.engine === CODEX_ENGINE_ID) {
           try {
@@ -980,7 +988,7 @@ export class Router {
     if (this.#deps.cliOrigins) {
       try {
         const engine = this.#deps.state.sessionParams(sessionId)?.engine ?? this.#deps.manager.metaOf(sessionId)?.engine ?? CLAUDE_ENGINE_ID;
-        page.items = this.#deps.cliOrigins.mark(engine, sessionId, page.items);
+        if (engine !== GEMINI_ENGINE_ID) page.items = this.#deps.cliOrigins.mark(engine, sessionId, page.items);
       } catch { this.#log('[cli] 消息来源索引不可读'); }
     }
     this.#deps.emitter.emit(
@@ -1001,7 +1009,13 @@ export class Router {
     if (entry !== undefined) {
       // 还没发过消息的 thread 没落盘，没有历史可读
       if (this.#deps.state.sessionParams(sessionId)?.started === false) return [];
-      return entry.engine.history(sessionId);
+      let history = await entry.engine.history(sessionId);
+      if (entry.id !== GEMINI_ENGINE_ID) return history;
+      if (this.#deps.cliOrigins) {
+        try { history = this.#deps.cliOrigins.mark(entry.id, sessionId, history); }
+        catch { this.#log('[cli] 消息来源索引不可读'); }
+      }
+      return history.map(item => item.kind === 'tool' ? item : { ...item, text: truncateText(item.text) });
     }
     const live = this.#deps.manager.get(sessionId);
     const pending =
@@ -2091,6 +2105,10 @@ export class Router {
         return this.#createSession(request.cwd, request.model ?? this.#deps.defaultModel, request.permissionMode);
       const entry = this.#engines.get(request.engine);
       if (!entry) throw new Error('此引擎不可用');
+      if (request.engine === GEMINI_ENGINE_ID) {
+        if (request.text.includes(GEMINI_CLI_PREFIX)) throw new Error('请移除本机 CLI 来源标记');
+        return this.#createEngineSession(entry, request.cwd, request.model ?? entry.defaultModel, geminiMode(request.permissionMode), undefined);
+      }
       if (request.permissionMode === 'acceptEdits') throw new Error('Codex 不支持 acceptEdits');
       return this.#createEngineSession(entry, request.cwd, request.model ?? entry.defaultModel, modeFromLegacy(request.permissionMode), undefined);
     });
@@ -2110,7 +2128,8 @@ export class Router {
     if (this.#deps.flags.isDeleted(sessionId)) throw new Error('会话已删除');
     if (cli) {
       const known = this.#deps.state.sessionParams(sessionId);
-      if (known?.engine && known.engine !== CLAUDE_ENGINE_ID && known.engine !== CODEX_ENGINE_ID)
+      if (known?.engine && known.engine !== CLAUDE_ENGINE_ID && known.engine !== CODEX_ENGINE_ID &&
+          (known.engine !== GEMINI_ENGINE_ID || !isGeminiMode(known.engineMode)))
         throw new Error('无法确认该引擎的 CLI 消息来源');
       if (!cli.allowBypass && (known?.permissionMode === 'bypassPermissions' || known?.engineMode === 'full'))
         throw new Error('完全访问需要 --allow-bypass-permissions');
@@ -2124,13 +2143,17 @@ export class Router {
       const params = this.#deps.state.sessionParams(sessionId);
       const engine = meta?.engine ?? params?.engine ?? CLAUDE_ENGINE_ID;
       if (!meta || !params || (params.engine ?? CLAUDE_ENGINE_ID) !== engine ||
-          (engine !== CLAUDE_ENGINE_ID && engine !== CODEX_ENGINE_ID))
+          (engine !== CLAUDE_ENGINE_ID && engine !== CODEX_ENGINE_ID && engine !== GEMINI_ENGINE_ID) ||
+          (engine === GEMINI_ENGINE_ID && (!isGeminiMode(meta.engineMode) || meta.engineMode !== params.engineMode)))
         throw new Error('无法确认该引擎的 CLI 消息来源');
       if ((!cli.allowBypass || (cli.op === 'session.new' && cli.permissionMode !== 'bypassPermissions')) && (session.permissionMode === 'bypassPermissions' || params.permissionMode === 'bypassPermissions'
         || meta.engineMode === 'full' || (engine === CODEX_ENGINE_ID && !meta.engineMode)))
         throw new Error('完全访问需要 --allow-bypass-permissions');
-      this.#deps.cliOrigins!.record(engine, sessionId, clientMsgId);
-      session.send(clientMsgId, text, { content: text, attachments: [], cliId: clientMsgId });
+      const gemini = engine === GEMINI_ENGINE_ID;
+      if (gemini && text.includes(GEMINI_CLI_PREFIX)) throw new Error('请移除本机 CLI 来源标记');
+      this.#deps.cliOrigins!.record(engine, sessionId, gemini ? geminiReceipt(clientMsgId, text) : clientMsgId);
+      const content = gemini ? geminiPrompt(clientMsgId, text) : text;
+      session.send(clientMsgId, text, { content, attachments: [], cliId: clientMsgId });
     } else session.send(clientMsgId, text);
     this.#deps.state.updateSession(sessionId, { started: true });
     if (this.#deps.flags.pendingTitle(sessionId) !== undefined) await this.#mutations.flushPendingTitle(sessionId);

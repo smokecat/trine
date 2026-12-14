@@ -441,3 +441,8 @@ secrets, to a separately configured HTTPS provider. This paid request is outside
 relay encryption and SDK session totals. Generated names can appear in local
 session metadata, paired clients and lock-screen notifications. Protect the
 dedicated API key like other service credentials.
+
+Gemini CLI submissions include a visible random ID and length in the prompt and
+native history. The local origin index also holds a digest of the ID and text.
+Protect it from offline guessing. Replayed, edited or missing markers may prevent
+attribution. A copied marker with identical text cannot authenticate its author.
