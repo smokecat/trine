@@ -22,11 +22,12 @@ const day = (at: number) => new Date(at + 8 * 3600000).toISOString().slice(0, 10
 
 // A separate trusted collector supplies counts only. No Google credentials,
 // subjects, descriptions or calendar titles enter the agent.
-export function dailySources(repo: string, readSnapshot: (signal: AbortSignal) => unknown,
+export function dailySources(repo: string, readSnapshot: ((signal: AbortSignal) => unknown) | undefined,
   request: typeof fetch = fetch, now = Date.now): BriefSources {
   const project = repository.parse(repo);
   return {
     async calendar(signal) {
+      if (!readSnapshot) return { version: 'disabled', text: 'Google 来源未启用' };
       const data = snapshot.parse(await readSnapshot(signal));
       const time = now();
       if (data.at > time || time - data.at > 3600000 || day(data.at) !== day(time))

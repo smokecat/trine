@@ -28,8 +28,11 @@ const configSchema = z.strictObject({
   dailyRepo: repository.optional(),
   googlePin: fingerprint.optional(),
   mobileApproval: z.literal(true).optional(),
+  reviewed: z.literal(true).optional(),
+  githubOnly: z.literal(true).optional(),
   home: z.string(),
-}).refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.googlePin || !!c.dailyRepo) && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
+}).refine(c => (!c.reviewed || !!c.mobileApproval) && (!c.githubOnly || (!!c.dailyRepo && !c.googlePin)))
+  .refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.googlePin || !!c.dailyRepo) && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
 
 // The legacy pilot keeps its original digest. A subscription approval also
 // commits to the owner, witness slot, agent home and all three account pins.
@@ -57,11 +60,14 @@ export function initializeSubscriptions(path: string, home: string, device: stri
   register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), undefined, google);
 }
 
-export function initializeMobileSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string, google?: true) {
-  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), true, google);
+type MobileOptions = { reviewed?: true; githubOnly?: true };
+export function initializeMobileSubscriptions(path: string, home: string, device: string, accounts: Accounts, dailyRepo?: string, google?: true, options?: MobileOptions) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), true, google, options);
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true) {
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions) {
+  const { reviewed, githubOnly } = z.strictObject({ reviewed: z.literal(true).optional(), githubOnly: z.literal(true).optional() }).parse(options ?? {});
+  if (githubOnly && (!dailyRepo || google)) throw Error('Invalid GitHub-only registration');
   privatePath(dirname(path), true);
   if (google && !dailyRepo) throw Error('Missing briefing repository');
   const googlePin = google ? pinGoogleGrant(path + '.google.json') : undefined;
@@ -82,7 +88,7 @@ function register(path: string, home: string, device: string, model: string, acc
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly }),
     ]);
   } finally {
     db.close();
@@ -220,7 +226,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     );
     try {
       if (config.dailyRepo) {
-        store.installBriefing(dailySources(config.dailyRepo, async signal => {
+        store.installBriefing(dailySources(config.dailyRepo, config.githubOnly ? undefined : async signal => {
           if (config.googlePin) {
             signal.throwIfAborted();
             const child = Bun.spawn([process.execPath, join(import.meta.dir, 'google-counts.ts'),
@@ -376,14 +382,17 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
       await mode.host.refresh(signal);
       signal.throwIfAborted();
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
-      checkAccounts(mode.host, accounts);
+      checkAccounts(mode.host, accounts, config.reviewed);
     }
     if (accounts) {
       await refresh(beforeDispatch);
       if (getTurn(db, id)?.state !== 'waiting' || Date.now() >= expires) throw Error('Approval obsolete');
     }
+    const risk = config.reviewed ? {
+      warning: '逐次确认模式：额度或超额设置可能未知，CLI 可能自动重试并产生额外费用。仅在接受这些风险时批准。',
+    } : undefined;
     const preview = accounts
-      ? { id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
+      ? { ...risk, id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
       : { id, model: config.model, max_tokens: 1024, prompt };
     const allowed = await confirm(display(preview), beforeDispatch);
     if (!allowed) {
@@ -435,7 +444,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         const active = () => process.env.TRINE_RECOVERY_HOLD === undefined &&
           getTurn(db, id)?.state === 'sending';
         const result = await collaborate(mode.host, accounts, prompt, signal, active, async body => {
-          const allow = await confirm(display({ id, accounts, recipient: 'Anthropic', body }), signal);
+          const allow = await confirm(display({ ...risk, id, accounts, recipient: 'Anthropic', body }), signal);
           signal.throwIfAborted();
           if (!allow) return false;
           await refresh(signal);
@@ -450,7 +459,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
           if (!db.run("UPDATE turns SET state='sending' WHERE id=? AND state='released'", [id]).changes)
             throw Error('Handoff expired');
           return true;
-        });
+        }, config.reviewed);
         if (result === undefined) {
           if (!db.run("UPDATE turns SET state='declined' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Turn stopped');

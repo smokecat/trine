@@ -34,3 +34,12 @@ test('reject invalid projects, stale or malformed snapshots and missing GitHub d
   const fail = (async () => new Response(null, { status: 503 })) as unknown as typeof fetch;
   await expect(dailySources('example/app', () => null, fail).todos(signal)).rejects.toThrow();
 });
+
+test('explicit GitHub-only sources do not present missing Google data as zero', async () => {
+  const request = (async () => Response.json([])) as unknown as typeof fetch;
+  const sources = dailySources('example/app', undefined, request);
+  const calendar = await sources.calendar(signal);
+  const todos = await sources.todos(signal);
+  const summary = await sources.summarize({ calendar: calendar.text, todos: todos.text }, 'fast', signal);
+  expect(summary).toBe('Google 来源未启用。GitHub example/app · 无开放项。');
+});

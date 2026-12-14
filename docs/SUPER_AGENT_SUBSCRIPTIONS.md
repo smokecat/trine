@@ -41,7 +41,7 @@ each task. No API key is requested. Only one turn may be outstanding.
    from first dispatch, including the second confirmation. Each provider
    receives at most one invocation from Trine per turn.
 
-The operator must check the provider, signed-in identity, current quota,
+Under the default strict policy, the operator must check the provider, signed-in identity, current quota,
 tool restrictions and absence of API fallback on every call. Enforce these
 checks at the actual invocation, disable retries and prevent inherited
 credentials, tools, hooks and unrelated session data from entering the
@@ -57,7 +57,7 @@ without these guarantees cannot dispatch after upgrade. Recheck atomically
 inside `invoke`. A failed refresh after the first approval cancels the
 unsent turn. A failure after preparation leaves the turn for operator review.
 
-Requests consume subscription allowance. Trine relies on the host to
+Requests consume subscription allowance. Strict mode relies on the host to
 exclude additional charges. There is no monetary cap or verified usage
 receipt here. Missing usage stays unknown. Cancelling a task cannot retract
 data already sent. Closing a browser does not prove the pairing disconnected.
@@ -193,3 +193,30 @@ fail to produce a complete report. Unchanged periods and intermediate
 retries stay silent. The notice contains only the status, with no report
 text or source data. Reopen the workspace after reconnecting and check
 history for missed updates. No OS notification or external message is sent.
+
+### Optional reviewed dispatch and GitHub-only reports
+
+For a new mobile registration, the seventh argument to
+`initializeMobileSubscriptions` accepts two independent options.
+Omission preserves existing behavior. Neither option is available to
+remote callers. Older agents reject these registrations. Drain before
+rollback and keep the registration, witness and current task store.
+
+- `{ reviewed: true }` permits an explicitly unknown quota or overage
+  setting and native retries (including unknown retry behavior). Both
+  previews show the worst-case risk, even when current readings look
+  favorable. Approving may incur extra charges. Decline if this is
+  unacceptable. Trine never retries a dispatch. The host must still
+  refresh before preview and after each decision, enforce the policy
+  at invocation, and reject exhausted quota, enabled overage, identity
+  drift, tool execution and API fallback. Missing fields fail closed.
+  The terminal and existing registrations retain the strict policy.
+- `{ githubOnly: true }` requires a public repository as argument five
+  and an omitted Google flag (pass `undefined` as argument six).
+  Reports explicitly mark Google disabled. No Google grant or snapshot
+  is read. The agent still retries GitHub failures and suppresses
+  unchanged reports. An outage in a configured Google source remains
+  a partial report, with no automatic switch to GitHub-only mode.
+
+Both modes still require a trusted embedded host for mobile registration.
+No CLI login or credential is provisioned by these options.

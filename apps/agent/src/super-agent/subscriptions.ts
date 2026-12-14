@@ -24,12 +24,16 @@ export interface SubscriptionHost {
   invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal): Promise<string>;
 }
 
-export function checkAccounts(host: SubscriptionHost, accounts: Accounts) {
+// Only new paired-device registrations may accept uncertain native CLI behavior.
+// The preview covers the worst case even if evidence changes while awaiting approval.
+export function checkAccounts(host: SubscriptionHost, accounts: Accounts, reviewed = false) {
   for (const provider of Object.values(providers)) {
     const view = host.inspect(provider);
+    const quotaOK = view.quota === 'available' || (reviewed && view.quota === 'unknown');
+    const retryOK = view.retries === false || (reviewed && (view.retries === true || view.retries === 'unknown'));
+    const billingOK = view.overage === false || (reviewed && view.overage === 'unknown');
     if (view.fingerprint !== accounts[provider] || view.auth !== 'subscription' ||
-        view.quota !== 'available' || view.tools !== false || view.apiFallback !== false ||
-        view.overage !== false || view.retries !== false)
+        view.tools !== false || view.apiFallback !== false || !quotaOK || !retryOK || !billingOK)
       throw Error('Subscription unavailable');
   }
 }
@@ -43,7 +47,7 @@ export function preparation(prompt: string) {
 
 export async function collaborate(
   host: SubscriptionHost, accounts: Accounts, prompt: string, signal: AbortSignal,
-  active: () => boolean, handoff: (body: string) => Promise<boolean>,
+  active: () => boolean, handoff: (body: string) => Promise<boolean>, reviewed = false,
 ) {
   const inputs = preparation(prompt);
   let declined = false;
@@ -54,7 +58,7 @@ export async function collaborate(
       const verify = () => {
         stop.throwIfAborted();
         if (!active()) throw Error('Subscription turn expired');
-        checkAccounts(host, accounts);
+        checkAccounts(host, accounts, reviewed);
       };
       verify();
       let body: string;

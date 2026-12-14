@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
 import { superAgentFactory } from './startup.ts';
-import type { SubscriptionHost } from './subscriptions.ts';
+import { checkAccounts, type SubscriptionHost } from './subscriptions.ts';
 import { approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
@@ -14,14 +14,14 @@ afterEach(() => {
 });
 
 const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
-function fixture(subscription = false, repo?: string, host?: SubscriptionHost) {
+function fixture(subscription = false, repo?: string, host?: SubscriptionHost, reviewed?: true) {
   const root = mkdtempSync(join(tmpdir(), 'pilot-'));
   const home = join(root, 'home');
   mkdirSync(home, { mode: 0o700 });
   const path = join(root, 'witness');
   const sender = { deviceId: 'device', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
   writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
-  if (host) initializeMobileSubscriptions(path, home, sender.deviceId, accounts, repo);
+  if (host) initializeMobileSubscriptions(path, home, sender.deviceId, accounts, repo, undefined, { reviewed });
   else if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts, repo);
   else initializePilot(path, home, sender.deviceId, 'claude-fixture');
   let generation = 1;
@@ -336,14 +336,18 @@ test('only explicit subscription registration offers daily sources to the pinned
   expect(f.open().briefing).toMatchObject({ enabled: false, revision: 2 });
 });
 
-function mobileTurn() {
+function mobileTurn(reviewed?: true) {
   const calls: string[] = [];
   const host: SubscriptionHost = {
     async refresh(signal) { signal.throwIfAborted(); },
     inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false, overage: false, retries: false }),
     async invoke(provider) { calls.push(provider); return provider; },
   };
-  const f = fixture(true, undefined, host);
+  if (reviewed) {
+    const inspect = host.inspect;
+    host.inspect = provider => ({ ...inspect(provider), retries: true, quota: 'unknown', overage: 'unknown' });
+  }
+  const f = fixture(true, undefined, host, reviewed);
   f.create();
   async function pending() {
     for (let i = 0; i < 50; i++) {
@@ -432,6 +436,35 @@ test('mobile disconnect cancels an outstanding account refresh before dispatch',
   f.disconnect();
   await Bun.sleep(250);
   expect(aborted).toBeTrue();
+  expect(f.calls).toEqual([]);
+  expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'cancelled' });
+});
+
+test('reviewed registration warns on both approvals and never retries at the Trine layer', async () => {
+  const f = mobileTurn(true);
+  expect(() => checkAccounts(f.host, accounts)).toThrow();
+  for (const stage of ['prepare', 'share'] as const) {
+    const view = await f.pending();
+    expect(view.stage).toBe(stage);
+    expect(JSON.parse(view.preview).warning).toContain('额外费用');
+    expect(f.decision(view.ticket, f.challenge(view.ticket))).toMatchObject({ accepted: true });
+  }
+  await Bun.sleep(350);
+  expect(f.calls).toEqual(['codex', 'gemini', 'claude']);
+  expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'done' });
+});
+
+test('reviewed registration still blocks unsafe settings and post-preview quota loss', async () => {
+  const f = mobileTurn(true);
+  const first = await f.pending();
+  const inspect = f.host.inspect;
+  for (const change of [{ auth: 'api' }, { tools: true }, { apiFallback: true }, { overage: true },
+    { fingerprint: '0'.repeat(64) }, { retries: undefined }, { quota: 'exhausted' }] as const) {
+    f.host.inspect = provider => ({ ...inspect(provider), ...change }) as ReturnType<typeof inspect>;
+    expect(() => checkAccounts(f.host, accounts, true)).toThrow();
+  }
+  expect(f.decision(first.ticket, f.challenge(first.ticket))).toMatchObject({ accepted: true });
+  await Bun.sleep(250);
   expect(f.calls).toEqual([]);
   expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'cancelled' });
 });
