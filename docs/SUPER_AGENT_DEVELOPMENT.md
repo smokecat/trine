@@ -121,7 +121,9 @@ Record only the printed public key in that role's manifest entry.
 Choose different public keys and socket paths. Use an absolute canonical
 socket path up to 107 bytes in a checker-owned directory (0750) whose
 group includes the agent. The checker creates a 0660 socket, so use
-the appropriate group for that process. Restrict access to the agent
+a separate group per role and verify the socket inherits that group.
+Give the agent access to both groups and each checker only its own.
+Restrict access to the agent
 and checker, including write access to ancestor directories. Anyone
 with socket access can submit candidates for evaluation.
 
@@ -143,7 +145,21 @@ verdict with the snapshot digest. The agent verifies both signatures
 before delivery and again on restart without contacting the checkers.
 A missing, busy or mismatched checker prevents delivery. No local signing
 fallback is available. Drain checks before stopping a service with SIGTERM.
-Changing keys or endpoints requires fresh registration. Existing local
+To suspend new connections immediately, remove group access to that
+role's socket directory (0700). This survives checker restarts. Existing
+connections can still finish. Stop the checker and verify process exit
+before treating it as offline. Removing a user from a group also requires
+restarting processes that retain the old group membership.
+
+For recovery, keep the original key and program. After an abrupt exit,
+a stale socket can prevent startup. Only after confirming the old process
+has exited and no supervisor can restart it, verify the registered path
+is a socket owned by that checker in its protected directory. Remove only
+that stale socket as the checker user. Never remove a live socket, replace
+an unexpected file or rerun key initialization. Start the checker, verify
+the socket owner, group and mode, and restore directory access (0750)
+when authorized. Changing keys or endpoints requires fresh registration.
+Existing local
 registrations keep their original signatures and storage.
 
 ### Enable, stop and recover

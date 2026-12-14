@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateSignKeyPair, sodiumReady } from '@trine/core/crypto';
@@ -181,6 +181,45 @@ linux('reject unregistered fields, expired approval and storage inside the proje
     expect(f.inspect).toThrow();
   }
 });
+
+linux('checker restart preserves its key and refuses both live and stale sockets', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'checker-'));
+  roots.push(root);
+  const key = join(root, 'key'), socket = join(root, 'socket'), program = join(root, 'program');
+  writeFileSync(program, 'print("pass")', { mode: 0o600 });
+  const cli = [process.execPath, join(import.meta.dir, 'team-checker.ts')];
+  const init = [...cli, 'init', 'review', key];
+  const serve = [...cli, 'serve', 'review', key, socket, 'a'.repeat(64), program];
+  const run = (args: string[]) => Bun.spawnSync(args, { timeout: 3000 }).exitCode;
+  expect(run(init)).toBe(0);
+  const original = lstatSync(key);
+  expect(original.mode & 0o777).toBe(0o600);
+  expect(run(init)).toBe(1);
+  const cycle = async (signal: 'SIGKILL' | 'SIGTERM') => {
+    const proc = Bun.spawn(serve, { stdout: 'pipe', timeout: 5000 });
+    try {
+      const data = await proc.stdout.getReader().read();
+      expect(new TextDecoder().decode(data.value).trim()).toBe('ready');
+      const endpoint = lstatSync(socket);
+      expect(endpoint.isSocket()).toBe(true);
+      expect(endpoint.mode & 0o777).toBe(0o660);
+      expect(run(serve)).toBe(1);
+      expect(lstatSync(socket).ino).toBe(endpoint.ino);
+    } finally {
+      proc.kill(signal);
+      await proc.exited;
+    }
+  };
+  await cycle('SIGKILL');
+  const stale = lstatSync(socket);
+  expect(stale.isSocket()).toBe(true);
+  expect(run(serve)).toBe(1);
+  expect(lstatSync(socket).ino).toBe(stale.ino);
+  rmSync(socket);
+  await cycle('SIGTERM');
+  expect(existsSync(socket)).toBe(false);
+  expect(lstatSync(key).ino).toBe(original.ino);
+}, 20000);
 
 async function independent(f: Awaited<ReturnType<typeof fixture>>, scenario: string) {
   const admin = join(f.path, '..');
