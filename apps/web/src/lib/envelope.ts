@@ -70,6 +70,7 @@ export interface InboundOptions {
 export const DEFAULT_REGRESSION = { minDrops: 20, minGap: 1_000 };
 
 interface SyncState {
+  committed: number;
   mode: SyncMode;
   stash: Map<number, AgentToClientEvent>;
 }
@@ -93,8 +94,8 @@ export class Inbound {
   }
 
   /** 发出 sync.request 的同时调用：该 scope 进入暂存 */
-  beginSync(machineId: string, scope: string, mode: SyncMode): void {
-    this.#syncing.set(scopeKey(machineId, scope || undefined), { mode, stash: new Map() });
+  beginSync(machineId: string, scope: string, mode: SyncMode, committed = 0): void {
+    this.#syncing.set(scopeKey(machineId, scope || undefined), { mode, committed, stash: new Map() });
   }
 
   discardSync(machineId: string, scope: string): void {
@@ -151,7 +152,7 @@ export class Inbound {
     }
     const sync = this.#syncing.get(key);
     if (sync !== undefined) {
-      if (sync.stash.has(frame.seq)) return;
+      if (frame.seq <= sync.committed || sync.stash.has(frame.seq)) return;
       sync.stash.set(frame.seq, event);
       // relay 串行响应同步。只有队首流的新帧才算进展，其他流可能一直有 live。
       if (sync === this.#syncing.values().next().value &&
@@ -163,20 +164,28 @@ export class Inbound {
     this.#deliver(frame.machineId, scope, frame.seq, event, false);
   }
 
-  /** Commit only the proven prefix. Never turn a partial cold restore into a warm timeline. */
+  canPause(machineId: string, scope: string): boolean {
+    const sync = this.#syncing.get(scopeKey(machineId, scope || undefined));
+    if (!sync) return false;
+    const cursor = this.options.cursor.get(machineId, scope);
+    for (const seq of sync.stash.keys()) if (seq > cursor) return false;
+    return true;
+  }
+
+  /** Commit only a validated prefix. Keep newer live frames for subsequent pages. */
   onPage(frame: SyncDoneFrame): boolean {
     const key = scopeKey(frame.machineId, frame.sessionId);
     const sync = this.#syncing.get(key);
     if (!sync || !sync.stash.has(frame.upTo)) return false;
     const scope = frame.sessionId ?? '';
-    if (sync.mode === 'normal' || frame.upTo >= this.options.cursor.get(frame.machineId, scope)) {
-      for (const [seq, event] of [...sync.stash].sort(([a], [b]) => a - b)) {
-        if (seq > frame.upTo) break;
-        sync.stash.delete(seq);
-        this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill');
-      }
-      sync.mode = 'normal';
+    for (const [seq, event] of [...sync.stash].sort(([a], [b]) => a - b)) {
+      if (seq > frame.upTo) break;
+      sync.stash.delete(seq);
+      this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill');
     }
+    if (this.#syncing.get(key) !== sync) return false;
+    sync.committed = frame.upTo;
+    if (frame.upTo >= this.options.cursor.get(frame.machineId, scope)) sync.mode = 'normal';
     // The next request joins the tail behind already queued scopes.
     const head = sync === this.#syncing.values().next().value;
     this.#syncing.delete(key);

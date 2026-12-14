@@ -1387,3 +1387,27 @@ test('closing a cold session cancels at a page boundary without leaving partial 
   h.client.openSession('mbp', 's');
   expect(socket.sentFrames.at(-1)).toMatchObject({ sinceSeq: 0, sessionId: 's' });
 });
+
+test('cold pages commit below the saved cursor and resume without replaying deltas', async () => {
+  const h = await connected({ inCursors: { s: 100 }, sessions: { s: { lastActivityAt: 1 } } });
+  const socket = h.sockets.last;
+  const frame = (seq: number) => h.a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, seq);
+  const done = (upTo: number) => socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo, more: true });
+  h.client.openSession('mbp', 's');
+  socket.emitMessage(frame(5));
+  done(5);
+  expect(h.client.timeline('mbp', 's').lastAppliedSeq).toBe(5);
+  h.client.closeSession('mbp', 's');
+  socket.emitMessage(frame(10));
+  done(10);
+  h.client.openSession('mbp', 's');
+  expect(socket.sentFrames.at(-1)).toMatchObject({ sinceSeq: 5 });
+  socket.emitMessage(frame(5));
+  socket.emitMessage(frame(10));
+  socket.emitMessage(frame(101));
+  h.client.closeSession('mbp', 's');
+  done(10);
+  expect(socket.sentFrames.at(-1)).toMatchObject({ sinceSeq: 10 });
+  socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 101 });
+  expect(h.client.timeline('mbp', 's').entries.map(e => e.seq)).toEqual([5, 10, 101]);
+});

@@ -330,7 +330,7 @@ export class TrineClient {
   readonly #machineWaiters: { resolve: (machineId: string) => void }[] = [];
   // 断线时只丢暂存，保留请求参数。期间新增本地消息不应把回填变成增量。
   readonly #deferredBackfills = new Map<string, string>();
-  readonly #unfinished = new Map<string, { machineId: string; scope: string; sinceSeq: number; mode: SyncMode; cancel?: boolean; page?: number }>();
+  readonly #unfinished = new Map<string, { machineId: string; scope: string; sinceSeq: number; mode: SyncMode; cancel?: boolean }>();
   readonly #restartSync = new Set<string>();
   #hidden = false;
   #syncTimer: unknown = null;
@@ -717,8 +717,7 @@ export class TrineClient {
     const previous = this.#unfinished.get(key);
     if (previous) ({ sinceSeq, mode } = previous);
     else this.#unfinished.set(key, { machineId, scope, sinceSeq, mode });
-    if (previous) delete previous.page;
-    this.#inbound.beginSync(machineId, scope, mode);
+    this.#inbound.beginSync(machineId, scope, mode, mode === 'backfill' ? sinceSeq : 0);
     if (this.#inbound.syncingCount === 1) this.#armSyncTimer();
     this.#syncing[key] = mode;
     this.#emitSync();
@@ -761,19 +760,23 @@ export class TrineClient {
         }
         const request = this.#unfinished.get(key);
         if (frame.more && request) {
-          if (request.cancel && request.mode === 'backfill' && !this.#openSessions.has(key)) {
+          if (request.cancel && request.mode === 'backfill' && !this.#openSessions.has(key) &&
+              this.#inbound.canPause(frame.machineId, scope)) {
             this.#inbound.discardSync(frame.machineId, scope);
             this.#deferredBackfills.set(key, frame.machineId);
+            delete this.#syncing[key];
+            this.#emitSync();
+            if (!this.#inbound.syncingCount) this.#sweepParked();
+            return;
           } else {
-            if (frame.upTo <= (request.page ?? request.sinceSeq) || !this.#inbound.onPage(frame)) {
+            if (frame.upTo <= request.sinceSeq || !this.#inbound.onPage(frame)) {
               this.#connection?.syncFailed();
               return;
             }
             if (!this.#unfinished.has(key)) return;
-            request.page = frame.upTo;
+            request.sinceSeq = frame.upTo;
             if (frame.upTo >= (this.#machinePeer(frame.machineId)?.inCursors[scope] ?? 0)) {
               request.mode = 'normal';
-              request.sinceSeq = frame.upTo;
               this.#syncing[key] = 'normal';
             }
             if (!this.#connection?.send({
@@ -1665,7 +1668,8 @@ export class TrineClient {
     if (!wasOpen && this.#connection?.isOpen && !this.#inbound.isSyncing(machineId, sessionId)) {
       const cursor = mp.inCursors[sessionId] ?? 0;
       const hasEntries = (this.#timelines.get(key)?.entries.length ?? 0) > 0;
-      if (cursor === 0 && !hasEntries) this.#requestSync(machineId, sessionId, 0, 'normal');
+      if (this.#deferredBackfills.has(key)) this.#requestSync(machineId, sessionId, 0, 'backfill');
+      else if (cursor === 0 && !hasEntries) this.#requestSync(machineId, sessionId, 0, 'normal');
       else if (cursor > 0 && !hasEntries) this.#requestSync(machineId, sessionId, 0, 'backfill');
     }
     return true;
