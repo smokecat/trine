@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import type { Database } from 'bun:sqlite';
 import { fromBase64, isValidSignPublicKey, toBase64, verifyDetached } from '@trine/core/crypto';
 import { compile, type Method, type Program, type Results, type Role } from './check-program.ts';
@@ -14,7 +15,13 @@ export interface RoleReport {
   items: { id: string; status: Outcome }[];
 }
 
-export function checkMessage(context: CheckContext, role: Role, method: Method, passed: boolean, results: Results) {
+export function checkMessage(context: CheckContext, role: Role, method: Method, passed: boolean, results: Results, delivery?: Delivery) {
+  if (method.version.startsWith('detached-python-v1-')) {
+    if (!delivery) throw Error('Missing signed delivery');
+    const snapshot = createHash('sha256').update(JSON.stringify(delivery)).digest('hex');
+    return JSON.stringify(['trine-check-v3', context.attempt, context.candidate, context.binding,
+      role, method, passed, results, snapshot]);
+  }
   return JSON.stringify(['trine-check-v2', context.attempt, context.candidate, context.binding,
     role, method, passed, results]);
 }
@@ -64,7 +71,7 @@ export class CheckArchive {
     const { passed, signature } = verdict;
     const results = this.evaluate(role, delivery);
     if (typeof passed !== 'boolean' || (passed && results.some(([, ok]) => !ok)) ||
-        !verifyDetached(checkMessage(context, role, method, passed, results), signature, method.signer))
+        !verifyDetached(checkMessage(context, role, method, passed, results, delivery), signature, method.signer))
       throw Error('Invalid verdict');
     if (this.db.run('INSERT INTO verdicts VALUES(?,?,?,?,?,?,?)',
       [context.attempt, role, context.binding, context.candidate, JSON.stringify({ method, results }),
@@ -85,7 +92,7 @@ export class CheckArchive {
       if (!row || (row.passed !== 0 && row.passed !== 1)) return;
       const passed = row.passed === 1;
       if (passed && results.some(([, ok]) => !ok)) return;
-      if (verifyDetached(checkMessage(context, role, method, passed, results), row.signature, method.signer))
+      if (verifyDetached(checkMessage(context, role, method, passed, results, delivery), row.signature, method.signer))
         return { passed, results };
     } catch { return; }
   }

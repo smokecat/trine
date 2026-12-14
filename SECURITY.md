@@ -137,8 +137,14 @@ the returned bytes. The offline driver buffers a bounded generation and
 rejects tool events before forwarding the text stream to the CLI. This
 depends on trusted programs using that driver in the shared namespace.
 Local confirmation cannot prove model identity,
-tool safety, correctness or billing. The two check keys share an operator
-database and trust domain. A compromised operator can forge both verdicts.
+tool safety, correctness or billing. In default local mode both check keys share
+one operator database and trust domain. A compromised operator can forge
+both verdicts. Optional detached checkers keep private keys in separate
+processes and pin both public keys, socket paths and owner UIDs. Each
+checker signs only its own suite result and reconstructed file snapshot.
+Protect socket directories and run distinct OS accounts for custody
+separation. A shared account can read both keys. The checkers trust the
+agent for approval context and cannot establish that a human approved it.
 Preserve this database independently of the agent's offline-team directory.
 Local execution runs in isolated Linux processes. A metered
 adapter needs its own enforced limits, authorization and settlement service.

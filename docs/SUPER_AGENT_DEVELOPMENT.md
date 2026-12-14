@@ -44,6 +44,7 @@ The UTF-8 JSON manifest accepts only these fields.
 | `profile` | Path to a non-secret local identity descriptor, used only for hashing |
 | `provider` | Path to a trusted Python program implementing the local protocol below |
 | `review`, `tests` | Paths to distinct Python verification programs |
+| `checkers` (optional) | Both `review` and `tests` endpoints, each with a numeric Linux `uid`, absolute Unix `socket` path and Ed25519 `publicKey` |
 | `codex`, `agy`, `claude` | Each has exactly `binary` (executable path), `version` (operator label) and `model` (CLI identifier). Use `default` for agy |
 | `isolation` | `private-tool-free-no-descendants` |
 | `transfer` | `goal-to-both-and-results-to-integration` |
@@ -96,8 +97,54 @@ adds `candidate.txt`. The commit fields identify the registration and
 attempt digest for this private export. They carry no Git provenance. Have
 each checker inspect the candidate independently and emit exactly
 `pass` or `fail` plus LF. Never execute untrusted output as the verifier.
-The agent signs their results with distinct local keys held together in
-the registration database. Independent key custody remains unverified.
+Omitting `checkers` preserves the original local mode. The agent signs
+both results with keys held together in the registration database.
+
+### Separate checker processes
+
+To keep signing keys out of the agent, use a new registration with
+`checkers`. Run each checker on the same Linux host under its own
+account with a private copy of the approved program and trusted runtime.
+Each needs access to its own user service manager and bubblewrap. Use
+separate private key directories (0700). Keep key files outside the
+project, agent storage, worker mounts and shared backups. Running both
+as the agent user only tests the transport.
+
+Before registration, run the following once per checker. Set `ROLE` to
+`review` or `tests`, and `KEY` to an unused absolute filename.
+
+```sh
+bun apps/agent/src/super-agent/team-checker.ts init "$ROLE" "$KEY"
+```
+
+Record only the printed public key in that role's manifest entry.
+Choose different public keys and socket paths. Use an absolute canonical
+socket path up to 107 bytes in a checker-owned directory (0750) whose
+group includes the agent. The checker creates a 0660 socket, so use
+the appropriate group for that process. Restrict access to the agent
+and checker, including write access to ancestor directories. Anyone
+with socket access can submit candidates for evaluation.
+
+Follow the registration procedure below. Independently verify the team
+pin from `offline-team/base/project` against the approved setup. This is
+the baseline identifier, distinct from the registration approval digest.
+For each role, set `PROGRAM` to its checker-owned copy (0600, same bytes
+as registered), then start the foreground service under that identity.
+
+```sh
+bun apps/agent/src/super-agent/team-checker.ts serve "$ROLE" "$KEY" "$SOCKET" "$TEAM_PIN" "$PROGRAM"
+```
+
+Wait for `ready`. The service refuses to replace an existing socket.
+After approval the agent sends each endpoint the candidate text, role,
+attempt ID, team pin, suite versions and binding digests. The checker
+rebuilds the fixed export, runs its own isolated suite, and signs its
+verdict with the snapshot digest. The agent verifies both signatures
+before delivery and again on restart without contacting the checkers.
+A missing, busy or mismatched checker prevents delivery. No local signing
+fallback is available. Drain checks before stopping a service with SIGTERM.
+Changing keys or endpoints requires fresh registration. Existing local
+registrations keep their original signatures and storage.
 
 ### Enable, stop and recover
 
@@ -111,7 +158,7 @@ bun apps/agent/src/super-agent/team-operator.ts init "$AGENT_HOME" "$REGISTRATIO
 
 Review the operator inputs and transfer policy before supplying the digest
 from inspection. Initialization refuses a pre-existing registration or
-offline-team directory. It creates the independent witness and signing keys,
+offline-team directory. It creates the independent witness and any local signing keys,
 plus an evidence database and baseline in `offline-team` under the agent home.
 Startup reads the registered configuration. Editing the original manifest
 has no effect. Set `TRINE_SUPER_TEAM` to the registration filename for this

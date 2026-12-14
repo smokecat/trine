@@ -15,6 +15,7 @@ import { z } from 'zod';
 import { generateSignKeyPair, signDetached, verifyDetached } from '@trine/core/crypto';
 import { isWithin } from '../files/access.ts';
 import type { SuperApi } from './api.ts';
+import { detachedChecker, detachedProgram, endpoints } from './detached-check.ts';
 import { CheckArchive } from './check-archive.ts';
 import { developmentApi, type Route } from './engine-team.ts';
 import { fingerprint } from './environment.ts';
@@ -44,6 +45,7 @@ const registration = z.strictObject({
   claude: engine,
   isolation: z.literal('private-tool-free-no-descendants'),
   transfer: z.literal('goal-to-both-and-results-to-integration'),
+  checkers: endpoints.optional(),
 });
 const key = z.strictObject({ publicKey: z.string(), secretKey: z.string() });
 const stored = z.strictObject({
@@ -51,8 +53,8 @@ const stored = z.strictObject({
   slot: z.uuid(),
   pin: digest,
   config: registration,
-  review: key,
-  tests: key,
+  review: key.optional(),
+  tests: key.optional(),
 });
 type Config = z.infer<typeof registration>;
 const hash = (data: string) => createHash('sha256').update(data).digest('hex');
@@ -192,7 +194,13 @@ function database(path: string) {
 function programs(team: ReturnType<typeof prepare>, record: z.infer<typeof stored>) {
   const source = JSON.stringify([['project', 'unchanged', 'project']]);
   const program = (role: 'review' | 'tests') => {
-    const { publicKey, secretKey } = record[role];
+    if (record.config.checkers) {
+      check(!record.review && !record.tests);
+      return detachedProgram(team[role], record.config.checkers[role].publicKey);
+    }
+    const local = record[role];
+    check(local);
+    const { publicKey, secretKey } = local;
     check(verifyDetached(record.pin, signDetached(record.pin, secretKey), publicKey));
     return {
       signer: publicKey,
@@ -225,8 +233,7 @@ export function registerTeam(home: string, path: string, manifest: string, appro
     slot: provisionWitness(db),
     config,
     pin: team.pin,
-    review: generateSignKeyPair(),
-    tests: generateSignKeyPair(),
+    ...(config.checkers ? {} : { review: generateSignKeyPair(), tests: generateSignKeyPair() }),
   };
   const evidence = join(root, 'checks.sqlite');
   writeFileSync(evidence, '', { mode: 0o600, flag: 'wx' });
@@ -289,21 +296,22 @@ export function localTeamApi(home: string, path: string, connection: Constructor
     const archive = new CheckArchive(evidence, programs(team, record));
     const suite = (role: 'review' | 'tests') => ({
       program: team[role],
-      sign: async (message: string) => signDetached(message, record[role].secretKey),
+      sign: async (message: string) => signDetached(message, record[role]!.secretKey),
     });
     const candidate = (attempt: string) => join(root, z.uuid().parse(attempt));
-    const checks = suiteChecks(
-      archive,
-      (attempt) => ({
-        base,
-        candidate: candidate(attempt),
-        baseCommit: pin,
-        candidateCommit: hash(attempt),
-        reviewVersion: archive.methods.review.version,
-        testsVersion: archive.methods.tests.version,
-      }),
-      { review: suite('review'), tests: suite('tests') },
-    );
+    const delivery = (attempt: string) => ({
+      base,
+      candidate: candidate(attempt),
+      baseCommit: pin,
+      candidateCommit: hash(attempt),
+      reviewVersion: archive.methods.review.version,
+      testsVersion: archive.methods.tests.version,
+    });
+    const checks = config.checkers ? {
+      archive, delivery, maxMicros: { review: 0, tests: 0 },
+      review: detachedChecker('review', config.checkers.review),
+      tests: detachedChecker('tests', config.checkers.tests),
+    } : suiteChecks(archive, delivery, { review: suite('review'), tests: suite('tests') });
     const allow = (r: { projectId: string; environmentRevision: number; bytes: number }) =>
       r.projectId === config.projectId && r.environmentRevision === config.revision && r.bytes <= 32768;
     const api = developmentApi(

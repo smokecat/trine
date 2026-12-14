@@ -1,10 +1,13 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { sodiumReady } from '@trine/core/crypto';
+import { generateSignKeyPair, sodiumReady } from '@trine/core/crypto';
 import type { SuperCommand } from '@trine/core';
+import { CheckArchive } from './check-archive.ts';
+import { detachedProgram, evaluateDetached } from './detached-check.ts';
 import { registerTeam } from './local-team.ts';
 import { superAgentFactory } from './startup.ts';
 
@@ -179,6 +182,57 @@ linux('reject unregistered fields, expired approval and storage inside the proje
   }
 });
 
+async function independent(f: Awaited<ReturnType<typeof fixture>>, scenario: string) {
+  const admin = join(f.path, '..');
+  const cli = join(import.meta.dir, 'team-checker.ts');
+  const init = (role: string) => {
+    const key = join(admin, role + '.key');
+    const proc = Bun.spawnSync([process.execPath, cli, 'init', role, key]);
+    expect(proc.exitCode).toBe(0);
+    return { uid: process.getuid!(), publicKey: proc.stdout.toString().trim(), socket: join(admin, role + '.sock') };
+  };
+  const review = init('review'), tests = init('tests');
+  const write = (checkers: unknown) => writeFileSync(f.manifest, JSON.stringify({ ...f.config, checkers }));
+  write({ review, tests: { ...tests, publicKey: review.publicKey } });
+  expect(f.inspect).toThrow();
+  write({ review, tests: { ...tests, socket: review.socket } });
+  expect(f.inspect).toThrow();
+  write({ review, tests });
+  const inspected = f.inspect();
+  write({ review, tests: { ...tests, socket: tests.socket + '.moved' } });
+  expect(() => f.init(inspected)).toThrow();
+  write({ review, tests });
+  f.init(inspected);
+  expect(readFileSync(f.path).includes('secretKey')).toBe(false);
+  const pin = readFileSync(join(f.home, 'offline-team', 'base', 'project'), 'utf8');
+  const processes: ReturnType<typeof Bun.spawn>[] = [];
+  async function stop() {
+    for (const proc of processes.splice(0)) {
+      if (proc.exitCode === null) proc.kill();
+      await proc.exited;
+    }
+  }
+  try {
+    for (const role of ['review', 'tests'] as const) {
+      if (role === 'tests' && scenario === 'independent unavailable') continue;
+      const key = join(admin, role + '.key');
+      if (role === 'tests' && scenario === 'independent wrong key') {
+        rmSync(key);
+        init(role);
+      }
+      const proc = Bun.spawn([process.execPath, cli, 'serve', role, key, join(admin, role + '.sock'),
+        pin, f.config[role]], { stdout: 'pipe', stderr: 'inherit', timeout: 125000 });
+      processes.push(proc);
+      const data = await proc.stdout.getReader().read();
+      expect(new TextDecoder().decode(data.value).trim()).toBe('ready');
+    }
+    return stop;
+  } catch (error) {
+    await stop();
+    throw error;
+  }
+}
+
 // Keep the expected answer and its digest intact in each rejected stream.
 const rejectedStreams = {
   'codex tool': 'if role=="implementation": events.insert(-1,dict(type="response.output_item.added",item=dict(type="function_call")))',
@@ -190,6 +244,7 @@ const rejectedStreams = {
 };
 for (const scenario of [
   'delivery', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
+  'independent delivery', 'independent wrong key', 'independent unavailable',
   ...Object.keys(rejectedStreams),
 ])
   runtime(
@@ -211,7 +266,8 @@ for (const scenario of [
           readFileSync(f.config.provider, 'utf8').replace('result.encode()', 'b"wrong"'),
         );
       }
-      f.init(f.inspect());
+      const stop = scenario.startsWith('independent') ? await independent(f, scenario) : undefined;
+      if (!stop) f.init(f.inspect());
       let api = f.connect();
       const sender = { deviceId: 'phone', signPubKey: 'sign', boxPubKey: 'box', pairedAt: 1 };
       const head = { dir: 'c2a', seq: 1, ts: Date.now(), reqId: randomUUID() } as const;
@@ -245,7 +301,7 @@ for (const scenario of [
           return;
         }
         if (scenario === 'engine changed') writeFileSync(f.config.codex.binary, 'changed');
-        const id = send({
+        const createTask = () => send({
           type: 'task.create',
           conversationId,
           goal: 'Extend, do not merge',
@@ -254,6 +310,7 @@ for (const scenario of [
           environmentRevision: 1,
           requireController: true,
         });
+        let id = createTask();
         function task(fileReport?: number) {
           const r = api.handle(
             {
@@ -277,28 +334,53 @@ for (const scenario of [
             await Bun.sleep(100);
           }
         };
-        if (scenario !== 'delivery') {
+        if (!stop && scenario !== 'delivery') {
           const failed = await until('waiting');
           expect(failed.evidence.candidate).toBe(false);
           expect(failed.reason).toBe(scenario === 'engine changed' ? 'environment_changed' : 'execution_failed');
           return;
         }
-        const ready = await until('verifying');
-        const target = { taskId: id, expectedRevision: 1, taskRevision: ready.taskRevision };
-        send({ ...target, type: 'task.request' });
-        const pending = task();
-        send({
-          ...target,
-          type: 'task.decide',
-          allow: true,
-          taskRevision: pending.taskRevision,
-          ticket: pending.approval!.ticket,
-        });
+        async function approve() {
+          const ready = await until('verifying');
+          const target = { taskId: id, expectedRevision: 1, taskRevision: ready.taskRevision };
+          send({ ...target, type: 'task.request' });
+          const pending = task();
+          send({
+            ...target,
+            type: 'task.decide',
+            allow: true,
+            taskRevision: pending.taskRevision,
+            ticket: pending.approval!.ticket,
+          });
+        }
+        await approve();
+        if (stop && scenario !== 'independent delivery') {
+          expect((await until('waiting')).reason).toBe('verification_failed');
+          return;
+        }
         const done = await until('delivered');
+        const firstId = id;
+        if (stop) {
+          id = createTask();
+          await approve();
+          await until('delivered');
+        }
+        await stop?.();
         expect(done.steps?.map((s) => s.status)).toEqual(['succeeded', 'succeeded', 'succeeded']);
         api.close();
+        if (stop) {
+          // Identical inputs and outputs, distinct tasks and approvals.
+          using archive = new Database(join(f.home, 'offline-team', 'checks.sqlite'));
+          expect(archive.run(`UPDATE verdicts SET signature=(
+            SELECT signature FROM verdicts WHERE role='review' ORDER BY rowid LIMIT 1)
+            WHERE rowid=(SELECT max(rowid) FROM verdicts WHERE role='review')`).changes).toBe(1);
+        }
         api = f.connect();
         session = open();
+        if (stop) {
+          expect(task()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+          id = firstId;
+        }
         expect(task(done.taskRevision).fileReport).toMatchObject({
           review: { verdict: 'passed' },
           tests: { verdict: 'passed' },
@@ -307,8 +389,43 @@ for (const scenario of [
         send({ type: 'configure', enabled: false, expectedRevision: 1 });
         expect(open().enabled).toBe(false);
       } finally {
+        await stop?.();
         api.close();
       }
     },
     135000,
   );
+
+runtime('detached checker binds the snapshot even with a reused context and refuses caller verdicts', async () => {
+  await sodiumReady();
+  using db = new Database(':memory:');
+  const review = generateSignKeyPair(), tests = generateSignKeyPair();
+  const program = 'print("pass")';
+  const archive = new CheckArchive(db, {
+    review: detachedProgram(program, review.publicKey),
+    tests: detachedProgram('print("fail")', tests.publicKey),
+  }, true);
+  const hash = (s: string) => createHash('sha256').update(s).digest('hex');
+  const pin = hash('team');
+  const context = { attempt: randomUUID(), candidate: hash('candidate'), binding: hash('approval') };
+  const reviewVersion = archive.methods.review.version, testsVersion = archive.methods.tests.version;
+  const input = { context, pin, role: 'review', reviewVersion, testsVersion, text: 'original' };
+  const run = (data: unknown) => evaluateDetached('review', pin, program, review, data, new AbortController().signal);
+  for (const patch of [{ role: 'tests' }, { pin: hash('other') }, { reviewVersion: testsVersion },
+    { passed: true }, { program: 'print("pass")' }]) {
+    await expect(run({ ...input, ...patch })).rejects.toThrow();
+  }
+  const verdict = await run(input);
+  const file = (path: string, text: string) => ({
+    path, mode: 0o600, sha256: hash(text), base64: Buffer.from(text).toString('base64'),
+  });
+  const marker = file('project', pin);
+  const snapshot = (text: string) => ({
+    baseCommit: pin, candidateCommit: hash(context.attempt), reviewVersion, testsVersion,
+    before: [marker], after: [file('candidate.txt', text), marker],
+  });
+  expect(() => archive.record(context, 'review', snapshot('replacement'), verdict)).toThrow();
+  expect(() => archive.record(context, 'tests', snapshot(input.text), verdict)).toThrow();
+  expect(archive.record(context, 'review', snapshot(input.text), verdict)).toBe(true);
+  expect(() => archive.record(context, 'review', snapshot(input.text), verdict)).toThrow();
+}, 15000);
