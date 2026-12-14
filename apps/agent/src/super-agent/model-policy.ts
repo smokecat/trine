@@ -109,6 +109,10 @@ export class ModelPolicy {
       CREATE TABLE IF NOT EXISTS model_routes(experiment TEXT PRIMARY KEY,adopted INTEGER DEFAULT 0,blocked INTEGER DEFAULT 0);
       CREATE TABLE IF NOT EXISTS model_audit(revision INTEGER PRIMARY KEY,experiment TEXT,reason TEXT,at INTEGER);
       CREATE TABLE IF NOT EXISTS model_links(task TEXT PRIMARY KEY,link TEXT UNIQUE,week INTEGER);
+      CREATE TABLE IF NOT EXISTS model_adoption_links(link TEXT PRIMARY KEY,revision INTEGER NOT NULL);
+      CREATE TRIGGER IF NOT EXISTS unlink_adoption AFTER DELETE ON model_links BEGIN
+        DELETE FROM model_adoption_links WHERE link=OLD.link;
+      END;
       CREATE TABLE IF NOT EXISTS model_samples(experiment TEXT,link TEXT PRIMARY KEY,arm INTEGER,week INTEGER,passed INTEGER,micros INTEGER,latency INTEGER);
       CREATE TABLE IF NOT EXISTS model_counts(day INTEGER, tier TEXT, reason TEXT, calls INTEGER,used INTEGER,expanded INTEGER,
         PRIMARY KEY(day,tier,reason));
@@ -137,6 +141,13 @@ export class ModelPolicy {
     return this.db
       .query<{ adopted: number; blocked: number }, [string]>('SELECT * FROM model_routes WHERE experiment=?')
       .get(this.#key)!;
+  }
+  // An old assignment can still inform comparison, but cannot count
+  // towards the three failures of a later adoption.
+  private adoptionRevision() {
+    return this.db.query<{ revision: number }, [string]>(
+      "SELECT revision FROM model_audit WHERE experiment=? AND reason IN ('adopt','auto_adopt') ORDER BY revision DESC LIMIT 1",
+    ).get(this.#key)?.revision ?? 0;
   }
   private available(m: Model) {
     try {
@@ -319,7 +330,10 @@ export class ModelPolicy {
     if (analytics && comparable) {
       try {
         this.prune();
-        this.db.run('INSERT INTO model_links VALUES(?,?,?)', [task, randomUUID(), Math.floor(this.now() / week)]);
+        const link = randomUUID();
+        this.db.run('INSERT INTO model_links VALUES(?,?,?)', [task, link, Math.floor(this.now() / week)]);
+        if (adopted && selected === candidate)
+          this.db.run('INSERT INTO model_adoption_links VALUES(?,?)', [link, this.adoptionRevision()]);
       } catch {
         this.#lost++;
       }
@@ -417,10 +431,11 @@ export class ModelPolicy {
         const { adopted } = this.route();
         if (adopted && model === this.config.candidate && !result.passed) {
           const recent = this.db
-            .query<{ passed: number }, [string]>(
-              'SELECT passed FROM model_samples WHERE experiment=? AND arm=1 ORDER BY rowid DESC LIMIT 3',
+            .query<{ passed: number }, [string, number]>(
+              `SELECT s.passed FROM model_samples s JOIN model_adoption_links a ON a.link=s.link
+               WHERE s.experiment=? AND s.arm=1 AND a.revision=? ORDER BY s.rowid DESC LIMIT 3`,
             )
-            .all(this.#key);
+            .all(this.#key, this.adoptionRevision());
           if (recent.length === 3 && recent.every((row) => !row.passed)) {
             this.db.run('UPDATE model_settings SET frozen=1');
             this.switchTo(false, 'regression');
@@ -435,7 +450,7 @@ export class ModelPolicy {
           result.passed &&
           this.view().recommended
         )
-          this.switchTo(true, 'automatic');
+          this.switchTo(true, 'auto_adopt');
         return true;
       })
       .immediate();

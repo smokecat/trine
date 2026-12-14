@@ -238,7 +238,11 @@ Recheck permissions before returning to an earlier registration.
   predeclared comparison. Observational samples still have selection bias.
   No claim of statistical certainty across repeated looks is warranted.
 - Three consecutive confirmed candidate failures after adoption trigger
-  rollback and freeze. Call `quarantine()` immediately on severe incidents.
+  rollback and freeze. Only tasks assigned during the current adoption
+  count towards this streak. Earlier feedback still informs comparisons.
+  Upgrading adds a local link table without backfilling old assignments.
+  Disabling analysis removes these links and resets the streak.
+  Call `quarantine()` immediately on severe incidents.
   Quarantine blocks that candidate even on previously pinned tasks.
   Rollback leaves tasks waiting if baseline evidence has expired.
 - Analysis records daily call counts, byte totals, tier, reason and expansions.

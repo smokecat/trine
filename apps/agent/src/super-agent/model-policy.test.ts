@@ -189,7 +189,12 @@ test('paired synthetic workloads compare fixed fast, fixed deep and automatic pl
     }
     rows.push({ mode: pin ?? 'auto', calls, escalations, bytes, interventions, passed, falseClaims, first });
   }
-  console.log(JSON.stringify(rows));
+  expect(rows.map(({ calls, escalations, bytes, interventions, first }) =>
+    [calls, escalations, bytes, interventions, first])).toEqual([
+    [2, 0, 163, 3, [10, 10]],
+    [4, 0, 320, 0, [40, 40, 40, 40]],
+    [5, 1, 428, 0, [10, 20, 40, 50]],
+  ]);
   expect(rows.map((r) => r.passed)).toEqual([1, 4, 4]);
   expect(rows.map((r) => r.falseClaims)).toEqual([0, 0, 0]);
 });
@@ -258,5 +263,56 @@ test('three confirmed regressions freeze new assignments, stale versions cannot 
   expect(p.resolve('after', policy, 'safe', false)?.defaultModel).toBe('base');
   policy.models[0]!.version = 'v2';
   expect(p.resolve('after', policy, 'safe', false)).toBeUndefined();
+  db.close();
+});
+
+test('manual adoption starts a fresh regression window across reopen and late feedback', () => {
+  const { p, db, change, advance, open } = setup();
+  change('enable');
+  const score = (task: string, model: string, passed: boolean) =>
+    open().outcome(task, model, { source: 'normal', passed, micros: 1, latency: 1 });
+  for (let i = 0; i < 32; i++) {
+    if (i === 16) advance();
+    for (const model of ['base', 'new']) {
+      p.bind(model + i, 'safe', model);
+      expect(score(model + i, model, model === 'new' && i < 30)).toBe(true);
+    }
+  }
+  p.bind('late', 'safe', 'new');
+  expect(change('adopt')).toBe(true);
+  expect(score('late', 'new', false)).toBe(true);
+  for (let i = 0; i < 3; i++) {
+    expect(p.view().adopted).toBe(true);
+    p.bind('current' + i, 'safe');
+    expect(score('current' + i, 'new', false)).toBe(true);
+  }
+  expect(p.view()).toMatchObject({ adopted: false, frozen: true });
+  db.close();
+});
+
+test('optional statistics omit free text, tolerate lost writes and cannot reuse cleared feedback', () => {
+  const { p, db, config, change, open } = setup();
+  config.lowRisk = () => true;
+  const goal = 'synthetic private prompt';
+  const tables = ['model_links', 'model_adoption_links', 'model_samples', 'model_counts'];
+  const stats = () => tables.flatMap(table => db.query('SELECT * FROM ' + table).all());
+  p.bind('disabled', goal);
+  p.record('fast', 'initial', 12, 100);
+  expect(stats()).toEqual([]);
+  change('enable');
+  p.bind('enabled', goal);
+  p.bind('unfinished', goal);
+  const result = { source: 'normal' as const, passed: true, micros: 1, latency: 1 };
+  expect(p.outcome('enabled', 'base', result)).toBe(true);
+  p.record('fast', 'initial', 12, 100);
+  expect(JSON.stringify(stats())).not.toContain(goal);
+  db.exec("CREATE TRIGGER lose BEFORE INSERT ON model_counts BEGIN SELECT RAISE(ABORT,'lost'); END");
+  p.record('deep', 'requested', 12, 100);
+  expect(p.view().lost).toBe(1);
+  expect(change('clear')).toBe(true);
+  expect(stats()).toEqual([]);
+  change('enable');
+  expect(open().outcome('unfinished', 'base', result)).toBe(false);
+  expect(p.view()).toMatchObject({ baselineSamples: 0, candidateSamples: 0, recommended: false });
   db.close();
 });
