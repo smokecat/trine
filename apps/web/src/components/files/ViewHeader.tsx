@@ -36,7 +36,7 @@ export function ViewHeader({
   const Description: Slot = chrome?.Description ?? 'div';
   const onClose = chrome?.onClose;
   return (
-    <div className="border-border flex shrink-0 flex-wrap items-start gap-x-2 gap-y-1 border-b px-3 pt-[max(0.75rem,env(safe-area-inset-top))] pb-2">
+    <div className="border-border flex shrink-0 flex-wrap items-start gap-x-2 gap-y-1 border-b px-3 pt-3 pb-2">
       {onBack !== undefined && (
         <Button size="icon-sm" variant="ghost" aria-label={backTitle} title={backTitle} onClick={onBack} data-testid="file-panel-up">
           <ArrowLeftIcon />
