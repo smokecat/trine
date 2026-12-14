@@ -113,7 +113,7 @@ const superRequests = [
     ticket: ActionPreviewSchema.shape.ticket, challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),

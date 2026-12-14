@@ -199,7 +199,7 @@ offline-team directory. It creates the independent witness and any local signing
 plus an evidence database and baseline in `offline-team` under the agent home.
 Startup reads the registered configuration. Editing the original manifest
 has no effect. Set `TRINE_SUPER_TEAM` to the registration filename for this
-agent only. Leave `TRINE_SUPER_PILOT` unset. Setting both or failing
+agent only. Leave `TRINE_SUPER_PILOT` and `TRINE_SUPER_SUBSCRIPTIONS` unset. Combining modes or failing
 validation disables the optional module and leaves ordinary sessions usable.
 The workspace starts disabled. Enable it in machine settings. Its saved
 setting survives restart. Use matching Web and agent builds.
@@ -501,11 +501,11 @@ evidence of real provider quality, latency, prices or savings.
 
 ## Release and rollback checks
 
-For an ordinary update, inventory both registration variables before stopping
+For an ordinary update, inventory all three registration variables before stopping
 the agent. Preserve the existing home, device identities, cursors, preferences
-and any intentional text pilot. An unregistered agent needs neither variable.
+and any intentional text pilot. An unregistered agent needs no registration variables.
 An existing pilot can incur charges when used. Keep it out of offline tests.
-Never set both variables or point a pilot at team state.
+Register only one mode. Keep each mode’s state and witness separate.
 
 After a quiet stop, retain a consistent protected backup of each store and
 its sidecars, including approval records, exports and ledgers. Keep independent

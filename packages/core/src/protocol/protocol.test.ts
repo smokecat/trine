@@ -1433,6 +1433,8 @@ describe('multi-engine 字段', () => {
 test('Super Agent requests bind to machine scope, direction and supported version', () => {
   const open = { type: 'super.open.request', version: 1, ts, seq: 1, dir: 'c2a', reqId: 'open' };
   expect(ClientToAgentEventSchema.safeParse(open).success).toBe(true);
+  expect(ClientToAgentEventSchema.safeParse({ ...open, subscriptionText: true }).success).toBe(true);
+  expect(ClientToAgentEventSchema.safeParse({ ...open, subscriptionText: false }).success).toBe(false);
   for (const patch of [{ sessionId: 's' }, { dir: 'a2c' }, { version: 2 }, { reqId: 'x'.repeat(129) }]) {
     expect(E2eEventSchema.safeParse({ ...open, ...patch }).success).toBe(false);
   }

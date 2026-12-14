@@ -2,6 +2,8 @@
 
 This optional mode lets one paired device create a task and receive a Claude text answer in the original topic. Ordinary sessions and relay v6 keep their existing settings. The pilot cannot edit files, invoke tools, launch other agents, merge a change or retry a paid call. Use it only on a trusted single-owner machine.
 
+Keep `TRINE_SUPER_TEAM` and `TRINE_SUPER_SUBSCRIPTIONS` unset. The [subscription integration](SUPER_AGENT_SUBSCRIPTIONS.md) requires separate provisioning.
+
 ## Prepare the machine
 
 Use matching Web and agent builds. Pair the owner first. Choose a new private directory outside the agent home and its backups. Its owner must be the agent user and its mode must be 0700. Use canonical absolute paths. The operator file must be new. Existing prototype databases cannot be converted by this command.

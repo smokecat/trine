@@ -4,32 +4,41 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
-import { approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
+import { superAgentFactory } from './startup.ts';
+import type { SubscriptionHost } from './subscriptions.ts';
+import { approveSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
   for (const clean of cleanups.splice(0)) clean();
 });
 
-function fixture() {
+const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
+function fixture(subscription = false) {
   const root = mkdtempSync(join(tmpdir(), 'pilot-'));
   const home = join(root, 'home');
   mkdirSync(home, { mode: 0o700 });
   const path = join(root, 'witness');
   const sender = { deviceId: 'device', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
   writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
-  initializePilot(path, home, sender.deviceId, 'claude-fixture');
+  if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts);
+  else initializePilot(path, home, sender.deviceId, 'claude-fixture');
   let generation = 1;
-  const connect = () => pilotApi(home, path, () => generation);
+  if (subscription) expect(() => pilotApi(home, path, () => generation)).toThrow();
+  const connect = () => subscription
+    ? superAgentFactory(home, { TRINE_SUPER_SUBSCRIPTIONS: path })!(() => generation)
+    : pilotApi(home, path, () => generation);
   let api = connect();
   cleanups.push(() => {
     api.close();
     rmSync(root, { recursive: true, force: true });
   });
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
-  const hello = { ...base, type: 'super.open.request', version: 1, paidText: true } as const;
-  expect(api.capability()).toEqual({ enabled: false, version: 1, paidText: true });
-  expect(api.handle({ ...hello, paidText: undefined }, sender)?.type).toBe('super.error');
+  const mode = subscription ? { subscriptionText: true } as const : { paidText: true } as const;
+  const hello = { ...base, type: 'super.open.request', version: 1, ...mode } as const;
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode });
+  expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
+  expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
   expect(api.handle(hello, { ...sender, pairedAt: 2 })).toBeUndefined();
   function open() {
     const response = api.handle(hello, sender);
@@ -199,4 +208,114 @@ test('disconnect after dispatch aborts the provider and keeps the uncertainty ac
   expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'unknown' });
   expect(calls).toBe(1);
   expect(JSON.stringify(f.messages())).not.toContain(ok.answer);
+});
+
+function subscriptions() {
+  const f = fixture(true);
+  const calls: string[] = [];
+  const host: SubscriptionHost = {
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+    async invoke(provider, fingerprint, body) {
+      expect(fingerprint).toBe(accounts[provider]);
+      expect(body).toContain('解释 synthetic');
+      calls.push(provider);
+      if (provider === 'claude') expect(JSON.parse(body).artifacts).toEqual({ implementation: 'codex', samples: 'gemini' });
+      return provider;
+    },
+  };
+  f.create();
+  return { ...f, host, calls };
+}
+
+test('subscription approvals bind both destinations and the exact handoff, never the API sender', async () => {
+  const f = subscriptions();
+  await expect(approveTurn(f.path, yes, async () => ok)).rejects.toThrow('Wrong approval mode');
+  const previews: string[] = [];
+  const approve = () => approveSubscriptions(f.path, async p => { previews.push(p); return true; }, f.host);
+  const results = await Promise.allSettled([approve(), approve()]);
+  expect(results.filter(r => r.status === 'fulfilled')).toHaveLength(1);
+  expect(f.calls).toEqual(['codex','gemini','claude']);
+  expect(previews[0]).toContain('OpenAI');
+  expect(previews[0]).toContain('Google');
+  expect(previews.at(-1)).toContain('Anthropic');
+  expect(JSON.parse(JSON.parse(previews.at(-1)!).body).artifacts.samples).toBe('gemini');
+  await Bun.sleep(250);
+  expect(JSON.stringify(f.messages())).toContain('claude');
+  expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'done', usage: null });
+});
+
+for (const failure of ['quota','apiFallback','tools','auth','fingerprint'] as const) {
+  test('subscription blocks before any invocation on invalid ' + failure, async () => {
+    const f = subscriptions();
+    const inspect = f.host.inspect;
+    const invalid = { quota: 'exhausted', auth: 'api', apiFallback: true, tools: true, fingerprint: '0'.repeat(64) };
+    f.host.inspect = provider => ({ ...inspect(provider), [failure]: invalid[failure] });
+    await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow();
+    expect(f.calls).toEqual([]);
+  });
+}
+
+for (const stop of ['deny','decline','disconnect','drift','witness'] as const) {
+  test('subscription dispatch stops on ' + stop, async () => {
+    const f = subscriptions();
+    const result = approveSubscriptions(f.path, async preview => {
+      if (!preview.includes('Anthropic')) return stop !== 'deny';
+      if (stop === 'disconnect') f.disconnect();
+      if (stop === 'drift') {
+        const inspect = f.host.inspect;
+        f.host.inspect = provider => ({ ...inspect(provider), fingerprint: '4'.repeat(64) });
+      }
+      if (stop === 'witness') {
+        const { db } = openPilotFile(f.path);
+        db.run('UPDATE witnesses SET head=NULL');
+        db.close();
+      }
+      return stop !== 'decline';
+    }, f.host);
+    if (stop === 'deny' || stop === 'decline') expect(await result).toBeFalse();
+    else await expect(result).rejects.toThrow();
+    expect(f.calls).toEqual(stop === 'deny' ? [] : ['codex', 'gemini']);
+    expect(reviewTurns(f.path)[0]).toMatchObject({ state: stop === 'deny' ? 'denied' : stop === 'decline' ? 'declined' : 'unknown' });
+  });
+}
+
+test('subscription disconnect aborts both preparations and blocks replays after restart', async () => {
+  const f = subscriptions();
+  const stopped: string[] = [];
+  f.host.invoke = async (p, _, __, signal) => {
+    f.calls.push(p);
+    if (f.calls.length === 2) f.disconnect();
+    await new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true }));
+    stopped.push(p);
+    return 'late';
+  };
+  await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow();
+  expect(stopped.sort()).toEqual(['codex', 'gemini']);
+  f.restart();
+  f.create();
+  await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow();
+  expect(reviewTurns(f.path)).toHaveLength(1);
+  expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'unknown' });
+  expect(f.calls).toHaveLength(2);
+});
+
+test('subscription and paid modes reject each other and mixed registrations', async () => {
+  const f = fixture();
+  const { host } = subscriptions();
+  await expect(approveSubscriptions(f.path, yes, host)).rejects.toThrow('Wrong approval mode');
+  for (const key of ['TRINE_SUPER_TEAM','TRINE_SUPER_PILOT']) {
+    const factory = superAgentFactory('unused', { TRINE_SUPER_SUBSCRIPTIONS: f.path, [key]: f.path });
+    expect(() => factory!(() => 1)).toThrow('Conflicting');
+  }
+});
+
+test('changing registration after task creation cannot redirect a subscription approval', async () => {
+  const f = subscriptions();
+  const { db, config } = openPilotFile(f.path);
+  db.run('UPDATE config SET value=?', [JSON.stringify({ ...config, accounts: { ...accounts, claude: '9'.repeat(64) } })]);
+  db.close();
+  const inspect = f.host.inspect;
+  f.host.inspect = p => p === 'claude' ? { ...inspect(p), fingerprint: '9'.repeat(64) } : inspect(p);
+  await expect(approveSubscriptions(f.path, yes, f.host)).rejects.toThrow('No pending turn');
+  expect(f.calls).toEqual([]);
 });

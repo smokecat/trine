@@ -4,6 +4,7 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
+import { checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { SuperApi } from './api.ts';
 import { SuperStore } from './store.ts';
 import type { Policy } from './controller.ts';
@@ -12,12 +13,23 @@ import { openWitness, provisionWitness } from './witness-store.ts';
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const identity = (r: Recipient) => hash(JSON.stringify([r.deviceId, r.boxPubKey, r.signPubKey, r.pairedAt]));
 const modelName = z.string().regex(/^claude-[a-z0-9.-]{1,40}$/);
+const fingerprint = z.string().regex(/^[a-f0-9]{64}$/);
+const accountsSchema = z.strictObject({ codex: fingerprint, gemini: fingerprint, claude: fingerprint });
+export type Accounts = z.infer<typeof accountsSchema>;
+const subscriptionModel = 'subscriptions-v1';
 const configSchema = z.strictObject({
   slot: z.uuid(),
   owner: z.string().regex(/^[a-f0-9]{64}$/),
-  model: modelName,
+  model: z.union([modelName, z.literal(subscriptionModel)]),
+  accounts: accountsSchema.optional(),
   home: z.string(),
-});
+}).refine(c => (c.model === subscriptionModel) === !!c.accounts);
+
+// The legacy pilot keeps its original digest. A subscription approval also
+// commits to the owner, witness slot, agent home and all three account pins.
+function turnDigest(config: z.infer<typeof configSchema>, prompt: string) {
+  return hash(config.accounts ? JSON.stringify([config, prompt]) : prompt);
+}
 
 function privatePath(path: string, directory: boolean) {
   const stat = lstatSync(path);
@@ -32,6 +44,14 @@ function privatePath(path: string, directory: boolean) {
 
 // This file lives outside the agent backup. Never automatically provision on startup.
 export function initializePilot(path: string, home: string, device: string, model: string) {
+  register(path, home, device, modelName.parse(model));
+}
+
+export function initializeSubscriptions(path: string, home: string, device: string, accounts: Accounts) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts));
+}
+
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts) {
   privatePath(dirname(path), true);
   const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
   const owners = book.recipients.filter((r) => r.deviceId === device);
@@ -42,7 +62,6 @@ export function initializePilot(path: string, home: string, device: string, mode
     dirname(path).startsWith(home + '/')
   )
     throw Error('Invalid pilot configuration');
-  modelName.parse(model);
   writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
   const db = new Database(path);
   try {
@@ -51,7 +70,7 @@ export function initializePilot(path: string, home: string, device: string, mode
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts }),
     ]);
   } finally {
     db.close();
@@ -81,28 +100,28 @@ type Turn = {
   state: string;
   answer: string | null;
 };
-const active = "state IN ('waiting','approved','ready','sending','unknown')";
+const active = "state IN ('waiting','approved','ready','sending','handoff','released','unknown')";
 const getTurn = (db: Database, id: string) =>
   db.query<Turn, [string]>('SELECT * FROM turns WHERE id=?').get(id);
 
 function cancel(db: Database, id: string) {
   db.run(
-    `UPDATE turns SET state=CASE WHEN state='sending' THEN 'unknown' ELSE 'cancelled' END,
-    prompt=NULL WHERE id=? AND state IN ('waiting','approved','ready','sending')`,
+    `UPDATE turns SET state=CASE WHEN state IN ('sending','handoff','released') THEN 'unknown' ELSE 'cancelled' END,
+    prompt=NULL WHERE id=? AND state IN ('waiting','approved','ready','sending','handoff','released')`,
     [id],
   );
 }
 
-export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1]) {
+export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false) {
   const { db, config } = openPilotFile(path);
   try {
-    if (home !== config.home) throw Error('Wrong pilot home');
+    if (subscriptions !== !!config.accounts || home !== config.home) throw Error('Wrong pilot home');
     const witness = openWitness(db, config.slot);
     const project = {
       projectId: config.slot,
       revision: 1,
       fingerprint: hash(JSON.stringify(config)),
-      label: 'Claude 文本 · 逐次本机批准 · 按量付费',
+      label: subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费',
     };
     let closed = false;
     let live: (() => boolean) | undefined;
@@ -113,7 +132,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       maxTotalCalls: 1,
       maxInput: 16384,
       maxConcurrent: 1,
-      timeoutMs: 180000,
+      timeoutMs: subscriptions ? 300000 : 180000,
       models: [
         {
           id: config.model,
@@ -127,7 +146,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             const expires = Date.now() + 120000;
             db.transaction(() => {
               if (db.query('SELECT 1 FROM turns WHERE ' + active).get()) throw Error('Review outstanding turn');
-              db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, hash(body), body, expires]);
+              db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, turnDigest(config, body), body, expires]);
             }).immediate();
             current = id;
             const stop = () => {
@@ -146,9 +165,12 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                   // Check freshness again before releasing the one-use permission.
                   store.checkContinuity();
                   db.run("UPDATE turns SET state='ready' WHERE id=? AND state='approved'", [id]);
+                } else if (subscriptions && turn.state === 'handoff') {
+                  store.checkContinuity();
+                  db.run("UPDATE turns SET state='released' WHERE id=? AND state='handoff'", [id]);
                 } else if (
-                  !['waiting', 'ready', 'sending'].includes(turn.state) ||
-                  (turn.state !== 'sending' && Date.now() >= expires)
+                  !['sending', 'released'].includes(turn.state) &&
+                  (!['waiting', 'ready'].includes(turn.state) || Date.now() >= expires)
                 )
                   break;
                 await Bun.sleep(100);
@@ -184,11 +206,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     class Pilot extends SuperApi {
       override capability() {
         const info = super.capability();
-        return info && ({ version: 1, enabled: info.enabled, paidText: true } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
-          (event.type === 'super.open.request' && !event.paidText) ||
+          (event.type === 'super.open.request' && (subscriptions ? !event.subscriptionText || event.paidText : !event.paidText || event.subscriptionText)) ||
           (event.type === 'super.read.request' && event.query.type === 'task' && event.query.fileReport !== undefined) ||
           (event.type === 'super.command.request' &&
             ['task.retry', 'task.revise'].includes(event.command.action.type))
@@ -262,18 +284,40 @@ export function claudeText(key: string, request: typeof fetch = fetch): Send {
   };
 }
 
-export async function approveTurn(path: string, confirm: (preview: string) => Promise<boolean>, send: Send) {
+type Confirm = (preview: string, signal: AbortSignal) => Promise<boolean>;
+
+export function approveTurn(path: string, confirm: (preview: string) => Promise<boolean>, send: Send) {
+  return approve(path, confirm, { send });
+}
+
+export function approveSubscriptions(path: string, confirm: Confirm, host: SubscriptionHost) {
+  return approve(path, confirm, { host });
+}
+
+function display(value: unknown) {
+  return JSON.stringify(value).replace(
+    /[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
+    (c) => '\\u' + c.charCodeAt(0).toString(16),
+  );
+}
+
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
+    const { accounts } = config;
+    if (!!accounts !== ('host' in mode)) throw Error('Wrong approval mode');
+    if (accounts && 'host' in mode) {
+      if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
+      checkAccounts(mode.host, accounts);
+    }
     const turn = db.query<Turn, []>("SELECT * FROM turns WHERE state='waiting'").get();
-    if (!turn || turn.expires <= Date.now() || hash(turn.prompt) !== turn.digest)
+    if (!turn || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
       throw Error('No pending turn');
     const { id, prompt, digest, expires } = turn;
-    const preview = JSON.stringify({ id, model: config.model, max_tokens: 1024, prompt }).replace(
-      /[\u007f-\u009f\u2028-\u202e\u2066-\u2069]/g,
-      (c) => '\\u' + c.charCodeAt(0).toString(16),
-    );
-    const allowed = await confirm(preview);
+    const preview = accounts
+      ? { id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
+      : { id, model: config.model, max_tokens: 1024, prompt };
+    const allowed = await confirm(display(preview), AbortSignal.timeout(Math.max(0, expires - Date.now())));
     if (!allowed) {
       db.run("UPDATE turns SET state='denied',prompt=NULL WHERE id=? AND state='waiting'", [id]);
       return false;
@@ -300,20 +344,48 @@ export async function approveTurn(path: string, confirm: (preview: string) => Pr
     const controller = new AbortController();
     const monitor = setInterval(() => {
       try {
-        if (getTurn(db, id)?.state === 'sending') return;
+        const state = getTurn(db, id)?.state;
+        if (state === 'sending' || state === 'handoff' || state === 'released') return;
       } catch {}
       controller.abort();
     }, 100);
     try {
-      const { answer, usage } = await send(
-        config.model,
-        prompt,
-        AbortSignal.any([controller.signal, AbortSignal.timeout(45000)]),
-      );
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(accounts ? 165000 : 45000)]);
+      let answer: string;
+      let usage: Usage | null = null;
+      if ('host' in mode && accounts) {
+        const active = () => process.env.TRINE_RECOVERY_HOLD === undefined &&
+          getTurn(db, id)?.state === 'sending';
+        const result = await collaborate(mode.host, accounts, prompt, signal, active, async body => {
+          const allow = await confirm(display({ id, accounts, recipient: 'Anthropic', body }), signal);
+          signal.throwIfAborted();
+          if (!allow) return false;
+          // Recheck the live pairing and store witness in the agent process.
+          if (!db.run("UPDATE turns SET state='handoff' WHERE id=? AND state='sending'", [id]).changes)
+            throw Error('Handoff cancelled');
+          while (getTurn(db, id)?.state === 'handoff') {
+            signal.throwIfAborted();
+            await Bun.sleep(50);
+          }
+          signal.throwIfAborted();
+          if (!db.run("UPDATE turns SET state='sending' WHERE id=? AND state='released'", [id]).changes)
+            throw Error('Handoff expired');
+          return true;
+        });
+        if (result === undefined) {
+          if (!db.run("UPDATE turns SET state='declined' WHERE id=? AND state='sending'", [id]).changes)
+            throw Error('Turn stopped');
+          return false;
+        }
+        answer = result;
+      } else if ('send' in mode) {
+        ({ answer, usage } = await mode.send(config.model, prompt, signal));
+      } else throw Error('Wrong mode');
+      signal.throwIfAborted();
       if (
         !db.run("UPDATE turns SET state='done',answer=?,usage=? WHERE id=? AND state='sending'", [
           answer,
-          JSON.stringify(usage),
+          usage && JSON.stringify(usage),
           id,
         ]).changes
       )
@@ -321,7 +393,7 @@ export async function approveTurn(path: string, confirm: (preview: string) => Pr
       return true;
     } finally {
       clearInterval(monitor);
-      db.run("UPDATE turns SET state='unknown' WHERE id=? AND state='sending'", [id]);
+      db.run("UPDATE turns SET state='unknown' WHERE id=? AND state IN ('sending','handoff','released')", [id]);
     }
   } finally {
     db.close();

@@ -1405,21 +1405,24 @@ describe('web lib · 扩展（ext.*）', () => {
 });
 
 describe('Super Agent · Web', () => {
-  test('paid text uses encrypted task routing and a separate local approval', async () => {
+  for (const subscription of [false, true]) test((subscription ? 'subscription' : 'paid') +
+    ' text uses encrypted task routing and a separate local approval', async () => {
     const { SuperWorkspace } = await import('./super-agent.ts');
-    const { initializePilot, pilotApi, approveTurn } = await import('@trine/agent/src/super-agent/pilot.ts');
+    const { initializePilot, initializeSubscriptions, pilotApi, approveTurn, approveSubscriptions } = await import('@trine/agent/src/super-agent/pilot.ts');
     await pair();
     const owner = agent.app.node.recipients.list()[0]!;
     await agent.stop();
     const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-operator-')));
     const path = join(dir, 'pilot.sqlite');
     try {
-      initializePilot(path, realpathSync(home), owner.deviceId, 'claude-fixture');
+      const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
+      if (subscription) initializeSubscriptions(path, realpathSync(home), owner.deviceId, accounts);
+      else initializePilot(path, realpathSync(home), owner.deviceId, 'claude-fixture');
       agent = await startEchoAgent({
         home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
-        createSuperAgent: connection => pilotApi(realpathSync(home), path, connection),
+        createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, subscription),
       });
-      await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.paidText, 'paid text capability');
+      await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.[subscription ? 'subscriptionText' : 'paidText'], 'text capability');
       const workspace = new SuperWorkspace(client, 'mbp');
       const initial = await workspace.refresh();
       await workspace.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
@@ -1429,7 +1432,22 @@ describe('Super Agent · Web', () => {
       await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
         expectedRevision: enabled.revision, environmentRevision: project.revision, goal: 'Synthetic prompt' });
       let calls = 0;
-      expect(await approveTurn(path, async preview => preview.includes('Synthetic prompt'), async () => {
+      if (subscription) {
+        const approvals: string[] = [];
+        expect(await approveSubscriptions(path, async preview => {
+          approvals.push(preview);
+          return preview.includes('Synthetic prompt');
+        }, {
+          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'available', tools: false, apiFallback: false }),
+          async invoke(p, _, body) {
+            calls++;
+            if (p !== 'claude') return 'Synthetic ' + p;
+            expect(JSON.parse(body).artifacts).toEqual({ implementation: 'Synthetic codex', samples: 'Synthetic gemini' });
+            return 'Synthetic answer';
+          },
+        })).toBeTrue();
+        expect(approvals).toHaveLength(2);
+      } else expect(await approveTurn(path, async preview => preview.includes('Synthetic prompt'), async () => {
         calls++;
         return { answer: 'Synthetic answer', usage: { input_tokens: 8, output_tokens: 2 } };
       })).toBeTrue();
@@ -1437,7 +1455,7 @@ describe('Super Agent · Web', () => {
       const snapshot = await workspace.refresh(conversationId);
       expect(snapshot.messages[0]?.text).toBe('Synthetic answer');
       expect(snapshot.tasks[0]?.reason).toBe('answered');
-      expect(calls).toBe(1);
+      expect(calls).toBe(subscription ? 3 : 1);
       workspace.close();
     } finally {
       await agent.stop();

@@ -192,14 +192,19 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
 
   if (!online) return <p className="text-text-2 text-sm">离线，重新连接后自动同步。</p>;
   const caps = client.machine(machineId)?.info?.superAgent;
-  const paid = caps?.paidText;
+  const subscription = caps?.subscriptionText;
+  const paid = caps?.paidText || subscription;
   const id = state?.selected;
   const draft = id ? drafts[id] ?? '' : '';
   const suggested = !paid && !project && state ? suggestProject(state.projects, draft) : undefined;
   const target = suggested ?? state?.projects.find(p => p.projectId + '/' + p.revision === project);
   return (
     <>
-      {paid && <p className="text-text-2 text-sm">
+      {subscription && <p className="text-text-2 text-sm">
+        仅指定设备可用。创建任务后 2 分钟内在本机批准，任务和上下文才会发送给 OpenAI（Codex）和 Google（Gemini）。
+        再次批准后，Anthropic（Claude）会收到原文和两份回答。仅返回文字，使用现有订阅，超额可能收费。
+      </p>}
+      {caps?.paidText && <p className="text-text-2 text-sm">
         仅指定配对设备可用。创建任务后 2 分钟内在本机批准，才会将任务和相关上下文发给 Anthropic。
         每项最多请求一次，按量付费，无金额硬上限。仅返回文字，取消后仍可能计费。
       </p>}
@@ -265,7 +270,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           {state.tasks.map(task => (
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
               <h3 className="font-medium break-words">{task.goal}</h3>
-              {task.controller && <p className="text-text-2 break-words">
+              {subscription && <p className="text-text-2">每项最多三个引擎各调用一次，交接需单独批准。</p>}
+              {!subscription && task.controller && <p className="text-text-2 break-words">
                 {paid ? '文本请求' : '主控'}{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · {paid ? '已预留' : '已调用'} {task.controller.calls} 次
                 {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
                 {task.controller.maxConcurrent !== undefined && <> · 创建时并发上限 {task.controller.maxConcurrent}</>}

@@ -125,6 +125,13 @@ and replies during handoff, plus a durable turn log and a continuity witness.
 A shared user account or simultaneous rollback of all state defeats this boundary.
 Use a trusted local terminal and host.
 
+[Subscription text collaboration](docs/SUPER_AGENT_SUBSCRIPTIONS.md)
+pins a single pairing and three account fingerprints. A local operator must
+approve the task context for OpenAI and Google, then separately approve
+forwarding the context and both results to Anthropic. The trusted host
+enforces identity, quota, tool isolation and subscription-only invocation.
+Unverified usage and potential overage charges remain operator risks.
+
 The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is
 available through a trusted host registration. The CLI accepts an explicitly
 provisioned offline team on Linux. All paired devices may enable it, submit

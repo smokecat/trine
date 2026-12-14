@@ -155,15 +155,17 @@ export class SuperWorkspace {
   async refresh(selected?: string, target?: FileTarget): Promise<SuperSnapshot> {
     const caps = this.client.machine(this.machineId)?.info?.superAgent;
     const paidText = caps?.paidText;
-    if (!caps?.fileReport || paidText) target = undefined;
+    const subscriptionText = caps?.subscriptionText;
+    if (subscriptionText && (paidText || caps.development)) throw Error('文本模式冲突');
+    if (!caps?.fileReport || paidText || subscriptionText) target = undefined;
     if (this.#liveGeneration !== this.client.liveGeneration) {
       // Invalidate the old panel before awaiting the new connection's token.
       this.#clear();
       this.#liveGeneration = this.client.liveGeneration;
       this.#liveSession = undefined;
     }
-    const liveSession = caps?.liveActions && !paidText ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
+    const liveSession = caps?.liveActions && !paidText && !subscriptionText ? this.#liveSession ??= crypto.randomUUID() : undefined;
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||

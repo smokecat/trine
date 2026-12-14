@@ -27,7 +27,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || undefined, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
         case 'super.action.request':
@@ -182,6 +182,10 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     enabled = false;
     await render('files');
     expect(host.textContent).not.toContain('签名者否决');
+    await render('subscription');
+    expect(host.textContent).toContain('OpenAI（Codex）和 Google（Gemini）');
+    expect(host.textContent).toContain('Anthropic（Claude）');
+    expect(host.textContent).not.toContain('所有配对设备');
     await render('second');
     expect(host.textContent).not.toContain('second message');
     expect(host.textContent).toContain('启用 Super Agent');

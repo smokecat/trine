@@ -3,10 +3,10 @@ import { localTeamApi } from './local-team.ts';
 import { pilotApi } from './pilot.ts';
 
 export function superAgentFactory(home: string, env: NodeJS.ProcessEnv) {
-  const { TRINE_SUPER_TEAM: team, TRINE_SUPER_PILOT: pilot } = env;
-  if (!team && !pilot) return;
+  const { TRINE_SUPER_TEAM: team, TRINE_SUPER_PILOT: pilot, TRINE_SUPER_SUBSCRIPTIONS: subscriptions } = env;
+  if (!team && !pilot && !subscriptions) return;
   return (connection: ConstructorParameters<typeof SuperApi>[1]) => {
-    if (team && pilot) throw Error('Conflicting Super Agent registrations');
-    return team ? localTeamApi(home, team, connection) : pilotApi(home, pilot!, connection);
+    if ([team, pilot, subscriptions].filter(Boolean).length !== 1) throw Error('Conflicting Super Agent registrations');
+    return team ? localTeamApi(home, team, connection) : pilotApi(home, (subscriptions || pilot)!, connection, !!subscriptions);
   };
 }
