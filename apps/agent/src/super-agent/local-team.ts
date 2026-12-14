@@ -2,6 +2,8 @@ import { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
+  constants,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -46,6 +48,10 @@ const registration = z.strictObject({
   isolation: z.literal('private-tool-free-no-descendants'),
   transfer: z.literal('goal-to-both-and-results-to-integration'),
   checkers: endpoints.optional(),
+  sourceFile: z.strictObject({
+    path: z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}\.(?:py|ts|js|go|rs)$/),
+    sha256: digest,
+  }).optional(),
 });
 const key = z.strictObject({ publicKey: z.string(), secretKey: z.string() });
 const stored = z.strictObject({
@@ -124,8 +130,29 @@ function executable(path: string) {
   return { sha: h.digest('hex'), validate: () => check(identity() === before) };
 }
 
+// Read only a single operator-selected file. Never expose the checkout or
+// ask Git to resolve attributes, hooks, filters or untracked paths.
+function readTarget(directory: string, target: NonNullable<Config['sourceFile']>) {
+  const path = join(directory, target.path);
+  check(realpathSync.native(path) === path);
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const stat = fstatSync(fd);
+    check(stat.isFile() && stat.nlink === 1 && stat.uid === process.getuid?.() &&
+      !(stat.mode & 0o022) && stat.size > 0 && stat.size <= 4096);
+    const bytes = Buffer.alloc(stat.size + 1);
+    check(readSync(fd, bytes) === stat.size);
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes.subarray(0, stat.size));
+    check(!text.includes('\0') && hash(text) === target.sha256);
+    return { path: target.path, text };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 function prepare(config: Config) {
-  check(config.expiresAt > Date.now());
+  check(config.expiresAt > Date.now() && !(config.sourceFile && config.checkers));
+  const target = config.sourceFile && readTarget(config.directory, config.sourceFile);
   const review = source(config.review),
     tests = source(config.tests);
   check(review.trim() && tests.trim() && review !== tests);
@@ -161,6 +188,7 @@ function prepare(config: Config) {
       execution: { local: { ...spec.local, mounts: [...spec.local.mounts, [binary, '/tools/' + engine]] } },
       observe() {
         exe.validate();
+        if (config.sourceFile) readTarget(directory, config.sourceFile);
         return trusted.observe();
       },
     };
@@ -171,6 +199,7 @@ function prepare(config: Config) {
     c = route('integration');
   return {
     pin: hash(JSON.stringify([a.pin, b.pin, c.pin])),
+    target,
     review,
     tests,
     routes: { implementation: a.value, samples: b.value, integration: c.value },
@@ -226,6 +255,7 @@ export function registerTeam(home: string, path: string, manifest: string, appro
   mkdirSync(root, { mode: 0o700 });
   mkdirSync(join(root, 'base'), { mode: 0o700 });
   writeFileSync(join(root, 'base', 'project'), team.pin, { mode: 0o600, flag: 'wx' });
+  if (team.target) writeFileSync(join(root, 'base', team.target.path), team.target.text, { mode: 0o600, flag: 'wx' });
   writeFileSync(path, '', { mode: 0o600, flag: 'wx' });
   using db = database(path);
   const record = {
@@ -299,14 +329,20 @@ export function localTeamApi(home: string, path: string, connection: Constructor
       sign: async (message: string) => signDetached(message, record[role]!.secretKey),
     });
     const candidate = (attempt: string) => join(root, z.uuid().parse(attempt));
-    const delivery = (attempt: string) => ({
-      base,
-      candidate: candidate(attempt),
-      baseCommit: pin,
-      candidateCommit: hash(attempt),
-      reviewVersion: archive.methods.review.version,
-      testsVersion: archive.methods.tests.version,
-    });
+    const delivery = (attempt: string) => {
+      if (config.sourceFile) {
+        readTarget(config.directory, config.sourceFile);
+        readTarget(base, config.sourceFile);
+      }
+      return {
+        base,
+        candidate: candidate(attempt),
+        baseCommit: pin,
+        candidateCommit: hash(attempt),
+        reviewVersion: archive.methods.review.version,
+        testsVersion: archive.methods.tests.version,
+      };
+    };
     const checks = config.checkers ? {
       archive, delivery, maxMicros: { review: 0, tests: 0 },
       review: detachedChecker('review', config.checkers.review),
@@ -319,6 +355,7 @@ export function localTeamApi(home: string, path: string, connection: Constructor
       connection,
       {
         label: config.label,
+        localSource: team.target,
         routes: team.routes,
         checks,
         allowGoal: allow,
@@ -344,10 +381,11 @@ export function localTeamApi(home: string, path: string, connection: Constructor
         },
         publish(attempt, output) {
           secure(root, true);
+          if (team.target) check(output !== team.target.text && !output.includes('\0'));
           const dir = candidate(attempt);
           mkdirSync(dir, { mode: 0o700 });
           writeFileSync(join(dir, 'project'), pin, { flag: 'wx', mode: 0o600 });
-          writeFileSync(join(dir, 'candidate.txt'), output, { flag: 'wx', mode: 0o600 });
+          writeFileSync(join(dir, team.target?.path ?? 'candidate.txt'), output, { flag: 'wx', mode: 0o600 });
         },
       },
       witness,

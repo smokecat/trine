@@ -12,8 +12,9 @@ enable it and initiate work. Use a dedicated test identity. A registration
 pins one Git project and one fixed workflow. A deterministic local planner
 forwards the goal to Codex app-server and agy ACP in parallel. Claude Code
 receives the goal and both results. The fixed planner ignores topic history
-and project references. No checkout is mounted. The single output is a
-private text candidate. It is never applied, merged or deployed.
+and project references. No checkout is mounted. By default the single output is a
+private text candidate. A new registration may instead select a single
+source file for a private replacement candidate. It is never applied, merged or deployed.
 
 The host needs a user systemd manager, cgroup v2, bubblewrap, Python 3,
 the executable `native-turn.py` alongside the agent sources, and three
@@ -42,6 +43,7 @@ The UTF-8 JSON manifest accepts only these fields.
 | `projectId`, `revision`, `label` | UUID, positive integer, non-secret display name up to 120 characters |
 | `directory`, `expiresAt` | Main checkout and a future Unix timestamp in milliseconds |
 | `profile` | Path to a non-secret local identity descriptor, used only for hashing |
+| `sourceFile` (optional) | A project-root source filename in `path` and its lowercase hex `sha256`. Incompatible with `checkers`. |
 | `provider` | Path to a trusted Python program implementing the local protocol below |
 | `review`, `tests` | Paths to distinct Python verification programs |
 | `checkers` (optional) | Both `review` and `tests` endpoints, each with a numeric Linux `uid`, absolute Unix `socket` path and Ed25519 `publicKey` |
@@ -99,6 +101,29 @@ each checker inspect the candidate independently and emit exactly
 `pass` or `fail` plus LF. Never execute untrusted output as the verifier.
 Omitting `checkers` preserves the original local mode. The agent signs
 both results with keys held together in the registration database.
+
+### Single-file source candidates
+
+On a fresh offline registration, set `sourceFile` only for non-secret source
+you authorize all three workers and both local checking programs to read.
+Use an ASCII basename starting with a letter, digit or underscore and ending
+in `.py`, `.ts`, `.js`, `.go` or `.rs`. The file must be owned by the agent
+user, single-linked, nonempty UTF-8, at most 4096 bytes and unwritable by
+group and others. Symlinks and subdirectories are rejected. Pin the actual
+working copy bytes, including any local changes. Git tracking is not checked.
+
+The request JSON gains `source` with `path` and `text`. It counts against
+the existing input limit. Configure integration to return the complete
+replacement as plain text. The agent writes the original into the private
+baseline and the replacement under the same filename in the attempt
+directory, in place of `candidate.txt`. Both exports retain the project
+marker. Check the before and after entries by name in both programs.
+A change to the pinned source blocks further use. Create a fresh registration
+for a changed baseline. No patch is applied to the checkout.
+
+The source and replacement persist as plaintext in the private team state.
+Protect retained attempts and backups. Older agents reject this manifest.
+Existing registrations keep the default behavior.
 
 ### Separate checker processes
 

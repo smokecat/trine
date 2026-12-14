@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { createHash, randomUUID } from 'node:crypto';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, linkSync, lstatSync, readdirSync, symlinkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { generateSignKeyPair, sodiumReady } from '@trine/core/crypto';
@@ -45,7 +45,7 @@ for line in sys.stdin:
         send(method="turn/completed",params={"threadId":"t","turn":{"id":"u","status":"completed"}})
 `;
 
-async function fixture() {
+async function fixture(withSource = false) {
   await sodiumReady();
   const root = mkdtempSync(join(tmpdir(), 'team-'));
   roots.push(root);
@@ -79,7 +79,8 @@ async function fixture() {
   const bins = {
     codex: file('codex', fakeCLI, 0o700),
     agy: file('agy', fakeCLI, 0o700),
-    claude: file('claude', fakeCLI, 0o700),
+    claude: file('claude', withSource ? fakeCLI.replace('req=json.load(sys.stdin)',
+      'req=json.load(sys.stdin); assert req["source"]=={"path":"export.py","text":"def export(x): return x"}') : fakeCLI, 0o700),
   };
   const provider = file(
     'provider.py',
@@ -180,6 +181,35 @@ linux('reject unregistered fields, expired approval and storage inside the proje
     writeFileSync(f.manifest, JSON.stringify({ ...f.config, ...patch }));
     expect(f.inspect).toThrow();
   }
+});
+
+const original = 'def export(x): return x';
+const sourceFile = { path: 'export.py', sha256: createHash('sha256').update(original).digest('hex') };
+
+linux('source registration rejects path selection, changed bytes and links', async () => {
+  const f = await fixture();
+  const file = join(f.config.directory, sourceFile.path);
+  writeFileSync(file, original, { mode: 0o600 });
+  for (const path of ['../export.py', '.git', 'other.py', 'sub/export.py', 'candidate.txt']) {
+    writeFileSync(f.manifest, JSON.stringify({ ...f.config, sourceFile: { ...sourceFile, path } }));
+    expect(f.inspect).toThrow();
+  }
+  writeFileSync(f.manifest, JSON.stringify({ ...f.config, sourceFile }));
+  const pin = f.inspect();
+  writeFileSync(file, 'changed');
+  expect(() => f.init(pin)).toThrow();
+  writeFileSync(file, original);
+  const other = join(f.config.directory, 'other.py');
+  linkSync(file, other);
+  expect(f.inspect).toThrow();
+  rmSync(file);
+  symlinkSync(other, file);
+  expect(f.inspect).toThrow();
+  rmSync(file);
+  writeFileSync(file, original, { mode: 0o600 });
+  f.init(f.inspect());
+  writeFileSync(file, 'changed');
+  expect(f.connect).toThrow();
 });
 
 linux('checker restart preserves its key and refuses both live and stale sockets', async () => {
@@ -327,14 +357,27 @@ const rejectedStreams = {
   'oversized response': 'if role=="samples": events[0]["padding"]="x"*1048576',
 };
 for (const scenario of [
-  'delivery', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
+  'delivery', 'source delivery', 'source drift', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
   'independent delivery', 'independent wrong key', 'independent unavailable',
   ...interruptions, ...Object.keys(rejectedStreams),
 ])
   runtime(
     'offline team ' + scenario + ' via the CLI factory',
     async () => {
-      const f = await fixture();
+      const source = scenario.startsWith('source ');
+      const f = await fixture(source);
+      const target = join(f.config.directory, sourceFile.path);
+      if (source) {
+        writeFileSync(target, original, { mode: 0o600 });
+        f.git('add', sourceFile.path);
+        f.git('commit', '-m', 'source');
+        writeFileSync(f.manifest, JSON.stringify({ ...f.config, sourceFile }));
+        const read = 'import json,base64,sys,ast; d=json.load(sys.stdin)["delivery"]; ' +
+          'get=lambda k:base64.b64decode(next(f["base64"] for f in d[k] if f["path"]=="export.py")); ' +
+          'assert get("before")==b"def export(x): return x"; tree=ast.parse(get("after")); ';
+        writeFileSync(f.config.review, read + 'assert tree.body[0].name=="export"; print("pass")');
+        writeFileSync(f.config.tests, read + 'assert ast.unparse(tree.body[0].body[0])=="return x + 1"; print("pass")');
+      }
       if (Object.hasOwn(rejectedStreams, scenario)) {
         const change = rejectedStreams[scenario as keyof typeof rejectedStreams];
         const provider = readFileSync(f.config.provider, 'utf8');
@@ -419,7 +462,16 @@ for (const scenario of [
             await Bun.sleep(100);
           }
         };
-        if (!stop && scenario !== 'delivery') {
+        if (scenario === 'source drift') {
+          const ready = await until('verifying');
+          writeFileSync(target, 'changed');
+          const request = () => send({ type: 'task.request', taskId: id, expectedRevision: 1, taskRevision: ready.taskRevision });
+          expect(request).toThrow('Rejected task.request');
+          expect(task().approval).toBeUndefined();
+          expect(task().status).not.toBe('delivered');
+          return;
+        }
+        if (!stop && scenario !== 'delivery' && !source) {
           const failed = await until('waiting');
           expect(failed.evidence.candidate).toBe(false);
           expect(failed.reason).toBe(scenario === 'engine changed' ? 'environment_changed' : 'execution_failed');
@@ -504,6 +556,14 @@ for (const scenario of [
           return;
         }
         const done = await until('delivered');
+        if (source) {
+          const root = join(f.home, 'offline-team');
+          const dirs = readdirSync(root).filter(name => /^[a-f0-9-]{36}$/.test(name));
+          expect(dirs).toHaveLength(1);
+          expect(readFileSync(target, 'utf8')).toBe(original);
+          expect(readFileSync(join(root, dirs[0]!, sourceFile.path), 'utf8')).toContain('return x + 1');
+          f.git('diff', '--exit-code', 'HEAD');
+        }
         const firstId = id;
         if (stop) {
           id = createTask();

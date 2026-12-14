@@ -32,6 +32,7 @@ export interface Route {
 
 export interface DevelopmentProject {
   label: string;
+  localSource?: Readonly<{ path: string; text: string }>;
   routes: Record<Step, Route>;
   policy: Policy;
   checks: Required<Pick<Checks, 'review' | 'tests' | 'archive' | 'delivery'>> & Checks;
@@ -58,12 +59,17 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
     project.checks.review !== project.checks.tests && typeof project.allowGoal === 'function' &&
     typeof project.allowHandoff === 'function');
   const roles = ['implementation', 'samples', 'integration'] as const;
+  const source = project.localSource && Object.freeze({ ...project.localSource });
   const snapshot = (role: Step) => {
     const route = project.routes[role];
     const proof = route.observe();
     const execution = route.execution;
     const config = 'local' in execution ? ['local', execution.local.command, execution.local.mounts] :
       ['metered', execution.metered.rate];
+    if (source) {
+      requireValid('local' in execution && !('metered' in execution));
+      config.push(hash(JSON.stringify(source)));
+    }
     return { ...proof, configuration: hash(JSON.stringify([proof.configuration, config])) };
   };
   const pins = roles.map(role => snapshot(role));
@@ -107,7 +113,7 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
         async run(request) {
           const { attemptId, step, signal, budget, goal, artifacts } = request;
           requireValid(step === role && !!artifacts === (role === 'integration') && budget?.maxMicros === maxMicros);
-          const body = JSON.stringify({ role, goal, artifacts });
+          const body = JSON.stringify({ role, goal, artifacts, source });
           const current = () => {
             signal.throwIfAborted();
             requireValid(store.admissions.bind(worker)?.valid(projectId, revision, role, id));
