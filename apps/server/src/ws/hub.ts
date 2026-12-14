@@ -468,6 +468,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     let sent = 0;
     // sync.done 的 upTo：实际发出的最大 seq（多子流时取各子流里的最大值）
     let upTo = frame.sinceSeq;
+    let more = false;
     let connectionLost = false;
     for (const peer of peers) {
       if (connectionLost) break;
@@ -475,6 +476,7 @@ export class RelayHub<T extends Sendable = Sendable> {
       sent += result.sent;
       upTo = Math.max(upTo, result.cursor);
       connectionLost = result.connectionLost;
+      more = result.more === true;
     }
 
     this.deps.store.setCursor(
@@ -501,9 +503,11 @@ export class RelayHub<T extends Sendable = Sendable> {
         machineId: frame.machineId,
         ...(frame.sessionId !== undefined ? { sessionId: frame.sessionId } : {}),
         upTo,
+        ...(more ? { more: true as const } : {}),
       }),
     );
 
+    if (more) return { kind: 'resent', count: sent };
     // 补发完顺带把该机器当前的排队数与在线状态同步给 client
     if (conn.role === 'client') {
       this.sendMachineStatus(conn, frame.machineId);
@@ -529,7 +533,9 @@ export class RelayHub<T extends Sendable = Sendable> {
     frame: Extract<TransportFrame, { type: 'sync.request' }>,
     dir: FrameDir,
     peer: string | undefined,
-  ): { sent: number; cursor: number; connectionLost: boolean } {
+  ): { sent: number; cursor: number; connectionLost: boolean; more?: boolean } {
+    const paged = dir === 'a2c' && frame.paged;
+    let bytes = 0;
     let sent = 0;
     let cursor = frame.sinceSeq;
     let lastSent = cursor;
@@ -538,8 +544,13 @@ export class RelayHub<T extends Sendable = Sendable> {
     const deviceId = conn.deviceId;
     const store = this.deps.store;
     for (;;) {
+      // A page may end exactly at the tail. The final empty round trip is harmless.
+      if (paged && (sent >= 32 || bytes >= 1024 * 1024 || (sent > 0 && writer.paused))) {
+        return { sent, cursor: lastSent, connectionLost: false, more: true };
+      }
       if (dir === 'a2c' && writer.paused) {
-        const seqs = store.clientReplaySeqs(machineId, sessionId, deviceId, cursor);
+        const pending = store.clientReplaySeqs(machineId, sessionId, deviceId, cursor);
+        const seqs = paged ? pending.subarray(0, 1) : pending;
         if (!seqs.length) return { sent, cursor: lastSent, connectionLost: false };
         const queued = writer.deferReplay(seqs, (seq) => {
           const stored = store.getFrame(machineId, sessionId, 'a2c', seq, deviceId);
@@ -572,12 +583,14 @@ export class RelayHub<T extends Sendable = Sendable> {
             continue;
           }
         }
-        const ok = this.send(conn, encodeReplay(stored));
+        const encoded = encodeReplay(stored);
+        bytes += encoded.length;
+        const ok = this.send(conn, encoded);
         // 连接断了，后面的发出去也是白发
         if (!ok) return { sent, cursor: lastSent, connectionLost: true };
         sent++;
         lastSent = cursor = stored.seq;
-        if (dir === 'a2c' && writer.paused) break;
+        if (dir === 'a2c' && (writer.paused || (paged && (sent >= 32 || bytes >= 1024 * 1024)))) break;
       }
     }
   }

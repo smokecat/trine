@@ -159,6 +159,7 @@ export const SyncRequestSchema = z.object({
    * `NO_SEQ_RECEIVED`（0）= 一帧都没收到，请从头补发（见 SeqSchema 注释）。
    */
   sinceSeq: SeqSchema,
+  paged: z.literal(true).optional(),
   /**
    * 只补这台 client 发出的 c2a 子流（仅 agent 发；client 带上会被拒）。
    *
@@ -203,6 +204,7 @@ export const SyncDoneSchema = z.object({
   sessionId: z.string().min(1).optional(),
   /** 本次补发发出的最大 seq；无帧可补时等于请求的 sinceSeq */
   upTo: SeqSchema,
+  more: z.literal(true).optional(),
 });
 
 // ---------------------------------------------------------------------------

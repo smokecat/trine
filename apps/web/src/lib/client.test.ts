@@ -134,7 +134,7 @@ describe('client · 同步范围', () => {
     expect(h.client.timeline('mbp', 'emptyTl').entries).toHaveLength(1);
     // 用户打开一个游标 0 无时间线的会话 → 立刻 sinceSeq 0 同步
     h.client.openSession('mbp', 'never');
-    expect(h.sockets.last.sentFrames.at(-1)).toEqual({ type: 'sync.request', machineId: 'mbp', sessionId: 'never', sinceSeq: 0 });
+    expect(h.sockets.last.sentFrames.at(-1)).toEqual({ type: 'sync.request', paged: true, machineId: 'mbp', sessionId: 'never', sinceSeq: 0 });
   });
 });
 
@@ -497,7 +497,7 @@ describe('client · B2 旧 QR 无 machineId 的回落', () => {
     expect(client.peer?.machines['mbp']?.agentBoxPubKey).toBe(agent.publicKey);
     expect(client.machines().map((m) => m.machineId)).toEqual(['mbp']);
     // 补上机器级同步请求
-    expect(sockets.last.sentFrames.filter((f) => f.type === 'sync.request')).toEqual([{ type: 'sync.request', machineId: 'mbp', sinceSeq: 0 }]);
+    expect(sockets.last.sentFrames.filter((f) => f.type === 'sync.request')).toEqual([{ type: 'sync.request', paged: true, machineId: 'mbp', sinceSeq: 0 }]);
     // 超时路径
     const c2 = await makeClient(new MemoryKv(), new MemoryDocStore(), clock, sockets);
     const p2 = c2.completePairing({ serverUrl: 'http://localhost:5173', agentBoxPubKey: agent.publicKey, token: { token: 't', expiresAt: 9e15 } }, { machineWaitMs: 500 });
@@ -1357,3 +1357,33 @@ for (const boundary of ['timeout', 'disconnect', 'receipt'] as const) {
     h.client.stop();
   });
 }
+
+test('paged replay holds newer live events across page boundaries', async () => {
+  const h = await connected();
+  const socket = h.sockets.last;
+  h.client.openSession('mbp', 's');
+  const frame = (seq: number) => h.a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, seq);
+  socket.emitMessage(frame(9));
+  socket.emitMessage(frame(3));
+  socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 3, more: true });
+  expect(h.client.timeline('mbp', 's').entries.map(e => e.seq)).toEqual([3]);
+  expect(socket.sentFrames.at(-1)).toMatchObject({ sinceSeq: 3, paged: true });
+  socket.emitMessage(frame(7));
+  socket.emitMessage(frame(9));
+  socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 9 });
+  expect(h.client.timeline('mbp', 's').entries.map(e => e.seq)).toEqual([3, 7, 9]);
+});
+
+test('closing a cold session cancels at a page boundary without leaving partial history', async () => {
+  const h = await connected({ inCursors: { s: 10 }, sessions: { s: { lastActivityAt: 1 } } });
+  const socket = h.sockets.last;
+  h.client.openSession('mbp', 's');
+  socket.emitMessage(h.a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, 2));
+  h.client.closeSession('mbp', 's');
+  const before = socket.sentFrames.length;
+  socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 2, more: true });
+  expect(socket.sentFrames.length).toBe(before);
+  expect(h.client.timeline('mbp', 's').entries).toHaveLength(0);
+  h.client.openSession('mbp', 's');
+  expect(socket.sentFrames.at(-1)).toMatchObject({ sinceSeq: 0, sessionId: 's' });
+});

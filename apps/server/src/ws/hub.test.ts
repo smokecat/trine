@@ -2312,3 +2312,20 @@ test('Web Push uses authenticated client identity and probes only the recipient'
   expect(pushed).toHaveLength(1);
   expect(posts).toHaveLength(0);
 });
+
+test('paged client replay yields after 32 frames and resumes from the committed prefix', () => {
+  const agent = connectAgent();
+  const client = connectClient();
+  for (let seq = 1; seq <= 35; seq++) hub.handleRaw(agent, a2cRelay({ seq }));
+  const page = (sinceSeq: number) => {
+    client.ws.clear();
+    hub.handleRaw(client, encodeTransportFrame({
+      type: 'sync.request', machineId: 'mbp', sessionId: 's1', sinceSeq, paged: true,
+    }));
+    return client.ws.ofType('sync.done')[0];
+  };
+  expect(page(0)).toMatchObject({ more: true, upTo: 32 });
+  expect(client.ws.ofType('relay')).toHaveLength(32);
+  expect(page(32)?.more).toBeUndefined();
+  expect(client.ws.ofType('relay').map(f => f.seq)).toEqual([33, 34, 35]);
+});

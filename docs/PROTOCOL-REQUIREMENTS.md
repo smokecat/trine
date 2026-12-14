@@ -421,3 +421,11 @@ Delivery is best effort. Concurrent identical device/machine/session/hint events
 ### 本机命令的消息来源
 
 agent 在 `user.message` 与历史 user 项中可附加 `origin: "cli"`。缺失表示来源未标注。客户端不能通过 input.send 指定此字段。历史标记按引擎、会话和 Claude uuid 或 Codex clientUserMessageId 匹配。控制命令只走本机套接字，relay 不接受 session.new 或 session.send。
+
+### Web 分页补发（#4）
+
+Web 的 a2c 请求可带 `paged: true`。relay 每页最多 32 帧，累计编码长度达到
+1 MiB 或出现背压就停止追加（单帧可越过阈值）。`sync.done.more: true`
+表示本页边界，客户端从 upTo 继续，最后一页可能为空。高于边界的实时帧
+继续暂存。冷回填未追上原游标时保留整段暂存，关闭会话可在页边界放弃，
+再次打开从零开始。旧 relay 忽略请求扩展，旧 Web 和 agent 仍走整流补发。

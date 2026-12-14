@@ -163,6 +163,28 @@ export class Inbound {
     this.#deliver(frame.machineId, scope, frame.seq, event, false);
   }
 
+  /** Commit only the proven prefix. Never turn a partial cold restore into a warm timeline. */
+  onPage(frame: SyncDoneFrame): boolean {
+    const key = scopeKey(frame.machineId, frame.sessionId);
+    const sync = this.#syncing.get(key);
+    if (!sync || !sync.stash.has(frame.upTo)) return false;
+    const scope = frame.sessionId ?? '';
+    if (sync.mode === 'normal' || frame.upTo >= this.options.cursor.get(frame.machineId, scope)) {
+      for (const [seq, event] of [...sync.stash].sort(([a], [b]) => a - b)) {
+        if (seq > frame.upTo) break;
+        sync.stash.delete(seq);
+        this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill');
+      }
+      sync.mode = 'normal';
+    }
+    // The next request joins the tail behind already queued scopes.
+    const head = sync === this.#syncing.values().next().value;
+    this.#syncing.delete(key);
+    this.#syncing.set(key, sync);
+    if (head) this.options.onSyncProgress?.('headChanged');
+    return true;
+  }
+
   onSyncDone(frame: SyncDoneFrame): void {
     const key = scopeKey(frame.machineId, frame.sessionId);
     const sync = this.#syncing.get(key);
