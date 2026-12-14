@@ -21,7 +21,8 @@ changes proposed by maintainers as well as community contributions.
 
 Each ordinary session keeps its engine. Super Agent is a planned, opt-in
 exception for one owner coordinating separate tasks across engines on one
-machine. It must preserve ordinary session history and defaults. The [single-device text pilot](SUPER_AGENT_PILOT.md) requires explicit local registration and approval for each paid request. Multi-engine workers remain test-only. Switching engines mid-session,
+machine. It must preserve ordinary session history and defaults. The [single-device text pilot](SUPER_AGENT_PILOT.md) requires explicit local registration and approval for each paid request. The [offline development team](SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
+requires explicit machine registration. Online multi-engine dispatch remains unavailable. Switching engines mid-session,
 dispatching work across machines and executing third-party JavaScript in the
 paired browser remain outside scope. See [security](../SECURITY.md),
 [extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).

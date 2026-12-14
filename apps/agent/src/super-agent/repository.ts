@@ -14,7 +14,7 @@ export interface Repository {
 }
 
 const limit = 8192;
-function line(path: string) {
+export function line(path: string) {
   if (!lstatSync(path).isFile()) throw Error('Invalid Git metadata');
   const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {

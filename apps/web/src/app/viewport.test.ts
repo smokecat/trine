@@ -1,13 +1,18 @@
 import { expect, test } from 'bun:test';
+import '../lib/dom-test-env.ts';
 import { trackVisualViewport } from './viewport.ts';
+
+// dom-test-env retains Bun’s native EventTarget but installs DOM events.
+const target = () => document.createDocumentFragment();
+
 function fixture() {
   const values = new Map<string, string>();
   const root = { style: {
     setProperty: (key: string, value: string) => values.set(key, value),
     removeProperty: (key: string) => values.delete(key),
   } } as unknown as HTMLElement;
-  const viewport = Object.assign(new EventTarget(), { height: 800, offsetTop: 0, scale: 1 });
-  const win = Object.assign(new EventTarget(), { visualViewport: viewport, innerHeight: 800 });
+  const viewport = Object.assign(target(), { height: 800, offsetTop: 0, scale: 1 });
+  const win = Object.assign(target(), { visualViewport: viewport, innerHeight: 800 });
   return { values, root, viewport, win: win as unknown as Window };
 }
 test('keyboard resize and viewport pan keep the shell within visible bounds, then restore', () => {

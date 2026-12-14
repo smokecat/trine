@@ -1,6 +1,7 @@
 import { chmodSync, lstatSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { checkoutFiles, snapshot, type Delivery, type DeliverySource } from './delivery.ts';
+import { admitExport, attemptPattern, type ExportQuota, type ExportInventory } from './export-inventory.ts';
 import { verifyGit, type GitSource } from './git-delivery.ts';
 
 export interface GitExport extends Pick<DeliverySource, 'baseCommit' | 'candidateCommit' | 'reviewVersion' | 'testsVersion'> {
@@ -31,10 +32,10 @@ function writeTree(root: string, files: Delivery['before'], blobs: Map<string, B
 // Only the initial candidate transaction supplies a rollback registrar.
 // Readers never recreate missing evidence or adopt an existing attempt.
 export function exportSnapshot(source: GitExport, expected: string, home: string, attempt: string,
-  onCreate?: (cleanup: () => void) => void) {
+  onCreate?: (cleanup: () => void) => void, capacity?: { quota: ExportQuota; scan: () => ExportInventory }) {
   if (process.platform !== 'linux' || source.generate !== true || !source.git ||
       'base' in source || 'candidate' in source || 'commits' in source ||
-      !/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(attempt)) throw Error('Invalid export request');
+      !attemptPattern.test(attempt)) throw Error('Invalid export request');
   const parent = join(home, 'super-agent');
   privateDirectory(parent);
   const root = join(parent, 'export-' + attempt);
@@ -45,6 +46,7 @@ export function exportSnapshot(source: GitExport, expected: string, home: string
   if (onCreate) {
     const blobs = new Map<string, Buffer>();
     const trees = verifyGit(git, expected, metadata, [root], checkoutFiles, blobs);
+    if (capacity) admitExport(capacity.quota, capacity.scan(), trees, blobs);
     mkdirSync(root, { mode: 0o700 });
     onCreate(() => rmSync(root, { recursive: true, force: true }));
     writeTree(base, trees.before, blobs);

@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fingerprint, type Observation } from './environment.ts';
 import type { Step } from './development.ts';
 import type { IsolatedExecutor } from './store.ts';
@@ -15,6 +15,27 @@ export interface IsolationEvidence extends Observation {
   descendantsDisabled: boolean;
 }
 
+// Only trusted local policy sees this descriptor. No worker text or credentials.
+export type GoalDispatch = Readonly<{
+  taskId: string;
+  attemptId: string;
+  workerId: string;
+  role: Exclude<Step, 'integration'>;
+  projectId: string;
+  environmentRevision: number;
+  source: string;
+  destination: string;
+  goalSha256: string;
+  bytes: number;
+}>;
+
+// For a handoff the direction reverses and bytes measures the artifact.
+export type Handoff = GoalDispatch & Readonly<{ sha256: string }>;
+// Only for tool-free deterministic preparations. This projection is the
+// complete input the worker receives, including every mutable dependency.
+export type PureInput = (goal: string) => string;
+type AllowGoal = (request: GoalDispatch) => boolean;
+type AllowHandoff = (request: Handoff) => boolean;
 type Probe = (worker: IsolatedExecutor) => IsolationEvidence | undefined;
 
 function observe(worker: IsolatedExecutor, probe: Probe, now: number) {
@@ -26,7 +47,8 @@ function observe(worker: IsolatedExecutor, probe: Probe, now: number) {
   const digest = fingerprint(proof);
   if (!digest) return;
   const { projectId, revision, role, expiresAt } = proof;
-  return { projectId, revision, role, fingerprint: digest, expiresAt };
+  const boundary = createHash('sha256').update(JSON.stringify([proof.engine, proof.account])).digest('hex');
+  return { projectId, revision, role, fingerprint: digest, expiresAt, boundary };
 }
 
 // Each store starts empty. A failed probe permanently invalidates that grant,
@@ -34,6 +56,10 @@ function observe(worker: IsolatedExecutor, probe: Probe, now: number) {
 export class Admissions {
   readonly #grants = new WeakMap<IsolatedExecutor, {
     id: string;
+    boundary: string;
+    allowHandoff?: AllowHandoff;
+    allowGoal?: AllowGoal;
+    pureInput?: PureInput;
     expiresAt: number;
     valid(project: string, revision: number, role: Step, fingerprint: string): boolean;
   }>();
@@ -44,15 +70,17 @@ export class Admissions {
     this.#grants.delete(worker);
   }
 
-  admit(worker: IsolatedExecutor, probe: Probe): boolean {
+  admit(worker: IsolatedExecutor, probe: Probe, allowHandoff?: AllowHandoff, allowGoal?: AllowGoal, pureInput?: PureInput): boolean {
     this.revoke(worker);
     try {
       const issued = this.now();
       const initial = observe(worker, probe, issued);
-      if (!initial) return false;
+      if (!initial || (pureInput !== undefined && (initial.role === 'integration' || typeof pureInput !== 'function')) ||
+          (allowHandoff !== undefined && typeof allowHandoff !== 'function') ||
+          (allowGoal !== undefined && typeof allowGoal !== 'function')) return false;
       const run = worker.run;
       const grant = {
-        id: randomUUID(), expiresAt: initial.expiresAt,
+        id: randomUUID(), expiresAt: initial.expiresAt, boundary: initial.boundary, allowHandoff, allowGoal, pureInput,
         valid: (project: string, revision: number, role: Step, fingerprint: string) => {
           if (this.#grants.get(worker) !== grant) return false;
           try {

@@ -1,4 +1,7 @@
+import { freshActionStorage } from './action-storage.fixture.ts';
+import { SyntheticActions, actionReceiptMessage } from './synthetic-actions.ts';
 import { execFileSync } from 'node:child_process';
+import type { ExportQuota } from './export-inventory.ts';
 import { snapshot } from './delivery.ts';
 import type { Repository } from './repository.ts';
 import { fingerprint } from './environment.ts';
@@ -6,7 +9,7 @@ import type { Step } from './development.ts';
 import type { Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { afterEach, beforeEach, expect, test } from 'bun:test';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { chmodSync, existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -16,6 +19,7 @@ import { SuperStore, type IsolatedExecutor } from './store.ts';
 
 let repository: Repository | undefined;
 let home: string;
+let fixtureRoot: string;
 let store: SuperStore;
 let now: number;
 const env = { projectId: randomUUID(), revision: 1, fingerprint: '' };
@@ -57,7 +61,8 @@ function execute(id: string, executor?: IsolatedExecutor) {
 beforeEach(() => {
   now = 100;
   repository = undefined;
-  home = realpathSync(mkdtempSync(join(tmpdir(), 'synthetic-')));
+  fixtureRoot = realpathSync(mkdtempSync(join(tmpdir(), 'synthetic-')));
+  home = fixtureRoot;
   mkdirSync(join(home, 'work', 'repo'), { recursive: true });
   symlinkSync('repo', evidence().directory, 'dir');
   env.fingerprint = fingerprint(evidence())!;
@@ -65,7 +70,7 @@ beforeEach(() => {
 });
 afterEach(() => {
   store.close();
-  rmSync(home, { recursive: true, force: true });
+  rmSync(fixtureRoot, { recursive: true, force: true });
 });
 
 test('off by default, closed command shapes, stale settings and expired commands rejected', () => {
@@ -321,12 +326,14 @@ test('catalog drift between insertion and claim prevents launch', () => {
 });
 
 function workflow(review: Checks['review'] = async (_input: import('./checks.ts').Candidate) => true,
-                  tests: Checks['tests'] = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery'], archive?: Checks['archive']) {
+                  tests: Checks['tests'] = async (_input: import('./checks.ts').Candidate) => true, delivery?: Checks['delivery'], archive?: Checks['archive'],
+                  quota?: ExportQuota) {
   store.close();
   const checks = new Map([[env.fingerprint, { review, tests, delivery, archive }]]);
   const worker = fake(async () => 'candidate');
-  const reopen = () => { store.close(); store = new SuperStore(home, () => now, checks); admit(worker); };
-  store = new SuperStore(home, () => now, checks);
+  const open = () => new SuperStore(home, () => now, checks, undefined, undefined, undefined, quota);
+  const reopen = () => { store.close(); store = open(); admit(worker); };
+  store = open();
   const { id } = setup();
   const proof = admit(worker);
   const registry = new Map([[env.fingerprint, worker]]);
@@ -438,10 +445,12 @@ for (const boundary of ['disable', 'restart', 'drift']) {
   });
 }
 
-function development() {
+function development(overrides: Partial<Record<Step, Partial<ReturnType<typeof evidence>>>> = {},
+  integrated = Promise.resolve('integrated')) {
+  const proofFor = (role: Step) => ({ ...evidence(role), ...overrides[role] });
   accepted(enable());
   const conversationId = accepted(topic());
-  const project = { ...env, preparation: { implementation: fingerprint(evidence('implementation'))!, samples: fingerprint(evidence('samples'))! } };
+  const project = { ...env, preparation: { implementation: fingerprint(proofFor('implementation'))!, samples: fingerprint(proofFor('samples'))! } };
   const created = store.apply(device, command({
     type: 'task.create', expectedRevision: 1, conversationId, projectId: env.projectId, environmentRevision: 1, goal: 'Build',
   }), () => project);
@@ -453,14 +462,16 @@ function development() {
   const registry = new Map<string, IsolatedExecutor>();
   const proofs = new Map<Step, ReturnType<typeof evidence>>();
   for (const [role, result] of [
-    ['integration', Promise.resolve('integrated')], ['implementation', implementation.promise], ['samples', samples.promise],
+    ['integration', integrated], ['implementation', implementation.promise], ['samples', samples.promise],
   ] as const) {
     const fingerprint = role === 'integration' ? project.fingerprint : project.preparation[role];
     registry.set(fingerprint, {
       ...fake(input => { calls.push(input); return result; }),
       inspect: () => ({ ...env, fingerprint }),
     });
-    proofs.set(role, admit(registry.get(fingerprint)!, role));
+    const proof = proofFor(role);
+    if (!store.admissions.admit(registry.get(fingerprint)!, () => proof)) throw Error('Synthetic admission failed');
+    proofs.set(role, proof);
   }
   return { id, calls, registry, implementation, samples, project, proofs,
     start: () => store.execute(id, registry, () => project),
@@ -2471,6 +2482,7 @@ linuxExportTest('generated Git exports remain separate on retry and reject a cha
   expect(w.view().status).toBe('verifying');
   const next = root(store.task(w.id)!.attemptId!);
   expect(next).not.toBe(first);
+  expect(store.exportInventory()).toMatchObject({ attempts: 2, matched: 2, unmatched: 0 });
   expect(readFileSync(file, 'utf8')).toBe('changed');
   expect(readFileSync(join(next, 'candidate', 'src', 'item'), 'utf8')).toBe('new');
   expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
@@ -2495,42 +2507,1091 @@ test.skipIf(process.env.TRINE_TEST_CGROUP !== '1')('closing a store during an is
   expect(totalUsage(id)).toMatchObject({ settledMicros: 12, pendingCalls: 1, pendingMicros: 10 });
 }, 8000);
 
-for (const mode of ['pass', 'fail', 'forged', 'missing', 'changed', 'dropped']) {
+const hash = (text: string) => createHash('sha256').update(text).digest('hex');
+
+async function signedFixture(db: Database) {
+  const { CheckArchive, checkMessage } = await import('./check-archive.ts');
+  const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+  await sodiumReady();
+  const keys = { review: generateSignKeyPair(), tests: generateSignKeyPair() };
+  const code = {
+    review: JSON.stringify([['removed', 'absent', 'removed']]),
+    tests: JSON.stringify([['content', 'sha256', 'src/item', hash('new')], ['clean', 'absent', 'debug']]),
+  };
+  const programs = {
+    review: { version: 'review-1', implementation: hash(code.review), signer: keys.review.publicKey,
+      required: ['removed'], load: () => code.review },
+    tests: { version: 'test-1', implementation: hash(code.tests), signer: keys.tests.publicKey,
+      required: ['content', 'clean'], load: () => code.tests },
+  };
+  const archive = new CheckArchive(db, programs, true);
+  const { source, file } = exportFixture();
+  const run = (role: 'review' | 'tests', mode = 'pass'): Checks['review'] => async (c, budget) => {
+    budget?.reportMicros(1);
+    if (role === 'tests' && mode === 'missing') return true;
+    const results = archive.evaluate(role, c.delivery!);
+    const passed = mode === 'override' || (mode !== 'fail' && results.every(([, ok]) => ok));
+    const context = mode === 'attempt' ? { ...c.context!, attempt: randomUUID() } : c.context!;
+    const signed = mode === 'omit' ? results.slice(1) : mode === 'duplicate' ? [...results, ...results] : results;
+    const message = checkMessage(context, mode === 'role' ? 'review' : role, archive.methods[role], passed, signed);
+    if (mode === 'drift') code.tests += ' ';
+    if (mode === 'edit') writeFileSync(file, 'changed');
+    return { passed, signature: signDetached(message, keys[mode === 'forged' ? 'review' : role].secretKey) };
+  };
+  return { source, file, code, archive, run, programs, CheckArchive };
+}
+
+linuxExportTest('machine pins require exact program bytes, independent keys and complete instructions', async () => {
+  using db = new Database(':memory:');
+  const { programs, CheckArchive, code } = await signedFixture(db);
+  const check = (changes: Partial<typeof programs.tests>) =>
+    new CheckArchive(db, { ...programs, tests: { ...programs.tests, ...changes } });
+  expect(() => check({ signer: programs.review.signer })).toThrow();
+  expect(() => check({ required: [] })).toThrow();
+  expect(() => check({ required: ['content', 'content'] })).toThrow();
+  expect(() => check({ required: ['clean', 'content'] })).toThrow();
+  expect(() => check({ load: () => code.tests + ' ' })).toThrow();
+  for (const bad of ['[]', 'null', '["content"]', '[["content","absent","../file"]]',
+    '[["content","unknown","file"]]', '[["content","sha256","file"]]']) {
+    expect(() => check({ required: ['content'], load: () => bad, implementation: hash(bad) })).toThrow();
+  }
+});
+
+for (const mode of ['pass', 'fail', 'forged', 'missing', 'changed', 'dropped', 'attempt', 'role',
+  'omit', 'duplicate', 'drift', 'edit', 'override', 'mismatch', 'downgrade', 'replaced', 'version']) {
   linuxExportTest('signed check archive: ' + mode, async () => {
-    const { CheckArchive, checkMessage } = await import('./check-archive.ts');
-    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
-    await sodiumReady();
-    const { source } = exportFixture();
-    const db = new Database(join(home, 'checks.sqlite'));
+    const path = join(home, 'checks.sqlite');
+    using db = new Database(path);
+    const { source, file, code, archive, run, programs, CheckArchive } = await signedFixture(db);
+    if (mode === 'override' || mode === 'mismatch') writeFileSync(file, 'incorrect');
+    const checks: Checks = { review: run('review'), tests: run('tests', mode), delivery: () => source,
+      archive, maxMicros: { review: 2, tests: 2 } };
+    const { open } = priced(100, checks);
+    const { id } = setup();
+    const worker = { ...fake(async ({ budget }) => { budget!.reportMicros(2); return 'candidate'; }), maxMicros: 10 };
+    await execute(id, worker);
+    approve(id, worker);
+    await Bun.sleep(0);
+    expect(totalUsage(id)).toMatchObject({ settledMicros: 16, pendingCalls: 0 });
+    if (!['pass', 'changed', 'dropped', 'downgrade', 'replaced', 'version'].includes(mode)) {
+      expect(store.task(id)?.status).toBe('waiting');
+      if (mode === 'fail' || mode === 'mismatch')
+        expect(db.query("SELECT passed FROM verdicts WHERE role='tests'").values()).toEqual([[0]]);
+      return;
+    }
+    expect(store.task(id)?.status).toBe('delivered');
+    store.close();
+    db.close();
+    using reopened = new Database(path);
+    checks.archive = new CheckArchive(reopened, programs);
+    store = open();
+    expect(store.task(id)?.status).toBe('delivered');
+    if (mode === 'pass') return;
+    if (mode === 'changed') reopened.exec("UPDATE verdicts SET method='other' WHERE role='review'");
+    if (mode === 'dropped') reopened.exec("DELETE FROM verdicts WHERE role='tests'");
+    if (mode === 'replaced') code.review += ' ';
+    if (mode === 'version') source.testsVersion = 'test-2';
+    if (mode === 'downgrade') delete checks.archive;
+    else expect(store.read({ type: 'task', id, limit: 1 })).toBeUndefined();
+    store.close();
+    store = open();
+    expect(store.task(id)?.status).toBe('waiting');
+  });
+}
+
+linuxExportTest('unchanged requires a file on both sides with the same bytes and mode', async () => {
+  using db = new Database(':memory:');
+  const { programs, CheckArchive, source, file } = await signedFixture(db);
+  const code = JSON.stringify([['keep', 'unchanged', 'src/item']]);
+  const archive = new CheckArchive(db, { ...programs, review: { ...programs.review,
+    required: ['keep'], implementation: hash(code), load: () => code } });
+  const check = () => archive.evaluate('review', snapshot(source).delivery);
+  expect(check()).toEqual([['keep', false]]);
+  mkdirSync(join(source.base, 'src'));
+  const base = join(source.base, 'src/item');
+  writeFileSync(base, 'new');
+  chmodSync(base, 0o644);
+  chmodSync(file, 0o644);
+  expect(check()).toEqual([['keep', true]]);
+  chmodSync(file, 0o755);
+  expect(check()).toEqual([['keep', false]]);
+  chmodSync(file, 0o644);
+  writeFileSync(file, 'old');
+  expect(check()).toEqual([['keep', false]]);
+});
+
+linuxExportTest('program drift revokes the pending approval even if restored', async () => {
+  using db = new Database(':memory:');
+  const { archive, source, code, run } = await signedFixture(db);
+  const w = workflow(run('review'), run('tests'), () => source, archive);
+  await w.start();
+  const ticket = w.request();
+  const saved = code.review;
+  code.review = '[]';
+  w.send(command({ ...ticket, allow: true }));
+  code.review = saved;
+  expect(w.view().status).toBe('waiting');
+  expect(w.send(command({ ...ticket, allow: true })).ok).toBe(false);
+  expect(db.query('SELECT * FROM verdicts').all()).toEqual([]);
+});
+
+const exactQuota = { maxAttempts: 1, maxFiles: 2, maxBytes: 6 };
+
+linuxExportTest('export inventory includes unmatched partial trees without opening unrelated directories', () => {
+  const dir = join(home, 'super-agent');
+  const partial = join(dir, 'export-' + randomUUID());
+  mkdirSync(partial, { mode: 0o700 });
+  mkdirSync(join(partial, 'base'));
+  writeFileSync(join(partial, 'base', 'pending'), 'test');
+  symlinkSync(partial, join(dir, 'external'));
+  expect(store.exportInventory()).toEqual({ attempts: 1, matched: 0, unmatched: 1, entries: 3, files: 1, bytes: 4 });
+  changeEvidence('PRAGMA user_version=14');
+  expect(() => store.exportInventory()).toThrow('inventory unavailable');
+});
+
+for (const problem of ['name', 'private', 'symlink', 'hardlink', 'depth', 'budget']) {
+  linuxExportTest('unsafe inventory blocks new exports without touching existing data: ' + problem, async () => {
+    const { request, root } = generatedFixture();
+    const w = workflow(undefined, undefined, () => request, undefined, { maxAttempts: 10, maxFiles: 100, maxBytes: 100 });
+    const path = root(problem === 'name' ? 'bad' : randomUUID());
+    mkdirSync(path, { mode: 0o700 });
+    const keep = join(path, 'keep');
+    writeFileSync(keep, 'saved');
+    if (problem === 'private') chmodSync(path, 0o755);
+    if (problem === 'symlink') symlinkSync(keep, join(path, 'link'));
+    if (problem === 'hardlink') linkSync(keep, join(path, 'link'));
+    if (problem === 'depth') mkdirSync(join(path, 'dir/'.repeat(14)), { recursive: true });
+    if (problem === 'budget') for (let i = 0; i < 129; i++) writeFileSync(join(home, 'super-agent', 'extra' + i), '');
+    expect(() => store.exportInventory()).toThrow('inventory unavailable');
+    await w.start();
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+    expect(existsSync(root(store.task(w.id)!.attemptId!))).toBe(false);
+    expect(readFileSync(keep, 'utf8')).toBe('saved');
+  });
+}
+
+for (const key of ['maxFiles', 'maxBytes', 'maxAttempts'] as const) {
+  linuxExportTest('export quota counts each copy, including identical blobs: ' + key, async () => {
+    const { request, root, live, amend } = generatedFixture();
+    writeFileSync(live, 'old');
+    amend();
+    const quota = { ...exactQuota, [key]: exactQuota[key] - 1 };
+    const w = workflow(undefined, undefined, () => request, undefined, quota);
+    quota[key]++;
+    await w.start();
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'execution_failed' });
+    expect(existsSync(root(store.task(w.id)!.attemptId!))).toBe(false);
+    w.reopen();
+    expect(w.send(command({ type: 'task.retry', ...w.target() })).ok).toBe(true);
+    await Bun.sleep(0);
+    expect(w.view().status).toBe('verifying');
+    expect(store.exportInventory()).toEqual({ attempts: 1, matched: 1, unmatched: 0, files: 2, bytes: 6, entries: 6 });
+  });
+}
+
+linuxExportTest('export quota spans tasks and preserves delivered evidence when lowered', async () => {
+  const { request, root } = generatedFixture();
+  const quota = { ...exactQuota };
+  const w = workflow(undefined, undefined, () => request, undefined, quota);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  quota.maxBytes = 0;
+  w.reopen();
+  expect(w.view().status).toBe('delivered');
+  quota.maxBytes = 6;
+  w.reopen();
+  const next = accepted(command({ type: 'task.create', expectedRevision: 1, conversationId: accepted(topic()),
+    projectId: env.projectId, environmentRevision: 1, goal: 'Next' }));
+  await execute(next, w.worker);
+  expect(store.task(next)?.reason).toBe('execution_failed');
+  expect(existsSync(root(store.task(next)!.attemptId!))).toBe(false);
+  expect(w.view().status).toBe('delivered');
+});
+
+linuxExportTest('unmatched empty directories consume attempts even without a candidate', async () => {
+  const { request, root } = generatedFixture();
+  const w = workflow(undefined, undefined, () => request, undefined, exactQuota);
+  const path = root(randomUUID());
+  mkdirSync(path, { mode: 0o700 });
+  await w.start();
+  expect(w.view().reason).toBe('execution_failed');
+  expect(store.exportInventory()).toMatchObject({ attempts: 1, unmatched: 1, files: 0 });
+  expect(existsSync(path)).toBe(true);
+});
+
+for (const cut of ['root', 'base', 'candidate', 'before-commit', 'after-commit']) {
+  linuxExportTest('recover export inventory after process exit at ' + cut, () => {
+    const { request } = generatedFixture();
+    accepted(enable());
+    const conversationId = accepted(topic());
+    store.close();
+    const child = Bun.spawnSync([process.execPath, join(import.meta.dir, 'export-crash.fixture.ts')], {
+      stdin: Buffer.from(JSON.stringify({ home, cut, request, env, conversationId })),
+      env: { PATH: process.env.PATH, HOME: home }, timeout: 5000,
+    });
+    expect(child.exitCode, child.stderr.toString()).toBe(73);
+    const checks = { delivery: () => request, review: async () => true, tests: async () => true };
+    store = new SuperStore(home, () => now, new Map([[env.fingerprint, checks]]));
+    const committed = cut === 'after-commit';
+    const files = cut === 'root' ? 0 : cut === 'base' ? 1 : 2;
+    expect(store.exportInventory()).toEqual({ attempts: 1, matched: +committed, unmatched: +!committed,
+      entries: [1, 3, 6][files]!, files, bytes: files * 3 });
+    const db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
     try {
-      const keys = { review: generateSignKeyPair(), tests: generateSignKeyPair() };
-      const archive = new CheckArchive(db, {
-        review: { version: 'review-1', implementation: 'a'.repeat(64), signer: keys.review.publicKey },
-        tests: { version: 'test-1', implementation: 'b'.repeat(64), signer: keys.tests.publicKey },
-      }, true);
-      const run = (role: 'review'|'tests'): Checks['review'] => async c => {
-        if (role === 'tests' && mode === 'missing') return true;
-        const passed = role === 'review' || mode !== 'fail';
-        const key = mode === 'forged' ? keys.review : keys[role];
-        return { passed, signature: signDetached(checkMessage(c.context!,role,archive.methods[role],passed),key.secretKey) };
-      };
-      const w = workflow(run('review'),run('tests'),()=>source,archive);
-      await w.start();
-      expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
-      await Bun.sleep(0);
-      if (['fail','forged','missing'].includes(mode)) {
-        expect(w.view().status).toBe('waiting');
-        if (mode === 'fail') expect(db.query("SELECT passed FROM verdicts WHERE role='tests'").values()).toEqual([[0]]);
-        return;
-      }
-      w.reopen();
-      expect(w.view().status).toBe('delivered');
-      if (mode === 'pass') return;
-      if (mode === 'changed') db.exec("UPDATE verdicts SET method='other' WHERE role='review'");
-      else db.exec("DELETE FROM verdicts WHERE role='tests'");
-      expect(store.read({type:'task',id:w.id,limit:1})).toBeUndefined();
-      w.reopen();
-      expect(w.view().status).toBe('waiting');
+      expect(db.query<{ status: string; reason: string | null }, []>('SELECT status, reason FROM tasks').all()).toEqual([
+        committed ? { status: 'verifying', reason: null } : { status: 'waiting', reason: 'interrupted' },
+      ]);
     } finally { db.close(); }
   });
 }
+
+test('export quota rejects invalid machine limits before opening storage', () => {
+  for (const maxBytes of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+    expect(() => new SuperStore(home, () => now, undefined, undefined, undefined, undefined,
+      { ...exactQuota, maxBytes })).toThrow('Invalid export quota');
+  }
+});
+
+linuxExportTest('zero export quota leaves supplied Git evidence outside the inventory', async () => {
+  const { source } = gitFixture();
+  const w = workflow(undefined, undefined, () => source, undefined, { maxFiles: 0, maxAttempts: 0, maxBytes: 0 });
+  await w.start();
+  expect(w.view().status).toBe('verifying');
+  expect(store.exportInventory()).toMatchObject({ attempts: 0, files: 0, bytes: 0 });
+});
+
+for (const mode of ['pass', 'fail', 'mismatch', 'missing', 'forged']) {
+  linuxExportTest('local delivery report verifies each signed role across reopen: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const { source, file, archive, run } = await signedFixture(db);
+    if (mode === 'mismatch') writeFileSync(file, 'incorrect');
+    const w = workflow(run('review'), run('tests', mode), () => source, archive);
+    await w.start();
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+    const ticket = w.request();
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+    expect(w.send(command({ ...ticket, allow: true })).ok).toBe(true);
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+    await Bun.sleep(0);
+    const missing = mode === 'missing' || mode === 'forged';
+    const status = missing ? 'unverified' : mode === 'pass' ? 'passed' : 'failed';
+    const reason = missing ? 'evidence_unavailable' : mode === 'fail' ? 'checker_rejected' : 'item_failed';
+    const expected = {
+      scope: 'file-check-v1', attemptId: store.task(w.id)!.attemptId!, taskRevision: w.view().taskRevision,
+      status, review: { status: 'passed', items: [{ id: 'removed', status: 'passed' }] },
+      tests: { status, ...(mode === 'pass' ? {} : { reason }), items: [
+        { id: 'content', status: missing ? 'unverified' : mode === 'mismatch' ? 'failed' : 'passed' },
+        { id: 'clean', status: missing ? 'unverified' : 'passed' },
+      ] },
+    } satisfies NonNullable<ReturnType<SuperStore['deliveryReport']>>;
+    const rows = db.query('SELECT * FROM verdicts ORDER BY role').all();
+    const before = store.watermark();
+    const paired = store.read({ type: 'task', id: w.id, limit: 1, fileReport: expected.taskRevision });
+    expect(paired).toMatchObject({ fileReport: { scope: expected.scope,
+      review: { verdict: 'passed', items: ['passed'] },
+      tests: { verdict: missing ? 'unverified' : mode === 'pass' ? 'passed' : reason,
+        items: expected.tests.items.map(item => item.status) } } });
+    expect(store.deliveryReport(w.id)).toEqual(expected);
+    expect(store.watermark()).toEqual(before);
+    w.reopen();
+    expect(store.deliveryReport(w.id)).toEqual(expected);
+    expect(db.query('SELECT * FROM verdicts ORDER BY role').all()).toEqual(rows);
+    expect(w.view().status).toBe(mode === 'pass' ? 'delivered' : 'waiting');
+    expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'Next' })).ok).toBe(true);
+    expect(store.deliveryReport(w.id)).toBeUndefined();
+  });
+}
+
+for (const damage of ['missing', 'signature', 'substitution', 'negative', 'legacy', 'flags', 'binding', 'program', 'file']) {
+  linuxExportTest('local delivery report cannot certify damaged evidence: ' + damage, async () => {
+    using db = new Database(':memory:');
+    const { source, file, code, archive, run } = await signedFixture(db);
+    const w = workflow(run('review'), run('tests', damage === 'negative' ? 'fail' : 'pass'), () => source, archive);
+    await w.start();
+    expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+    await Bun.sleep(0);
+    if (damage === 'missing') db.exec("DELETE FROM verdicts WHERE role='tests'");
+    if (damage === 'signature' || damage === 'negative') db.exec("UPDATE verdicts SET signature='invalid' WHERE role='tests'");
+    if (damage === 'substitution') db.exec("UPDATE verdicts SET attempt='other' WHERE role='tests'");
+    if (damage === 'legacy') db.exec("UPDATE verdicts SET method='legacy' WHERE role='tests'");
+    if (damage === 'flags') changeEvidence('UPDATE reports SET tests=0');
+    if (damage === 'binding') changeEvidence("UPDATE reports SET binding='other'");
+    if (damage === 'program') code.tests += ' ';
+    if (damage === 'file') writeFileSync(file, 'replacement');
+    const result = store.deliveryReport(w.id);
+    if (['binding', 'program', 'file'].includes(damage)) expect(result).toBeUndefined();
+    else expect(result).toMatchObject({ status: 'unverified', review: { status: 'passed' },
+      tests: { status: 'unverified', reason: 'evidence_unavailable' } });
+    if (damage !== 'negative') {
+      expect(store.read({ type: 'task', id: w.id, limit: 1 })).toBeUndefined();
+      expect(store.read({ type: 'task', id: w.id, limit: 1, fileReport: store.task(w.id)!.taskRevision })).toBeUndefined();
+      w.reopen();
+      expect(w.view().status).toBe('waiting');
+      expect(store.deliveryReport(w.id)).toBeUndefined();
+    }
+  });
+}
+
+linuxExportTest('a signed rejection remains visible when the other role has no evidence', async () => {
+  using db = new Database(':memory:');
+  const { source, archive, run } = await signedFixture(db);
+  const w = workflow(run('review', 'fail'), run('tests', 'missing'), () => source, archive);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(store.deliveryReport(w.id)).toMatchObject({ status: 'failed',
+    review: { status: 'failed', reason: 'checker_rejected' }, tests: { status: 'unverified' } });
+  expect(w.view().status).toBe('waiting');
+});
+
+test('unsigned task results never substitute for signed delivery reports', async () => {
+  const w = workflow();
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view().status).toBe('delivered');
+  expect(store.deliveryReport(w.id)).toBeUndefined();
+});
+
+linuxExportTest('paired file checks require a matching revision and expose only ordered outcomes', async () => {
+  using db = new Database(':memory:');
+  const { source, archive, run } = await signedFixture(db);
+  const w = workflow(run('review', 'fail'), run('tests', 'missing'), () => source, archive);
+  await w.start();
+  expect(w.send(command({ ...w.request(), allow: true })).ok).toBe(true);
+  await Bun.sleep(0);
+  const legacy = { type: 'task', id: w.id, limit: 100 } as const;
+  const query = { ...legacy, fileReport: w.view().taskRevision };
+  const oldQuery = SuperQuerySchema.options[1].omit({ fileReport: true });
+  const oldView = SuperViewSchema.options[1].omit({ fileReport: true });
+  expect(oldQuery.safeParse(query).success).toBe(false);
+  expect(oldView.safeParse(store.read(legacy)).success).toBe(true);
+  expect(SuperQuerySchema.safeParse({ ...query, fileReport: true }).success).toBe(false);
+  expect(store.read({ ...query, fileReport: query.fileReport - 1 })).not.toHaveProperty('fileReport');
+  const { SuperApi } = await import('./api.ts');
+  const api = new SuperApi(store, () => 1);
+  expect(api.capability()?.fileReport).toBe(true);
+  function connect(deviceId: string, pairedAt = now) {
+    const sender = { deviceId, boxPubKey: deviceId, signPubKey: deviceId, pairedAt };
+    const base = { dir: 'c2a', ts: now, seq: 1, reqId: randomUUID() } as const;
+    const open = api.handle({ ...base, type: 'super.open.request', version: 1 }, sender);
+    if (open?.type !== 'super.open.response') throw Error('open');
+    return () => api.handle({ ...base, token: open.token, epoch: open.epoch,
+      type: 'super.read.request', query: SuperQuerySchema.parse(query) }, sender);
+  }
+  const first = connect(device);
+  const second = connect(randomUUID());
+  const reply = first();
+  if (reply?.type !== 'super.read.response') throw Error('read');
+  expect(second()).toMatchObject({ view: reply.view });
+  const view = SuperViewSchema.parse(reply.view);
+  if (view.type !== 'task') throw Error('task');
+  expect(oldView.safeParse(view).success).toBe(false);
+  expect(view.fileReport).toEqual({ scope: 'file-check-v1',
+    review: { verdict: 'checker_rejected', items: ['passed'] },
+    tests: { verdict: 'unverified', items: ['unverified', 'unverified'] } });
+  const role = { verdict: 'unverified', items: Array(128).fill('unverified') };
+  const full = { ...view, conversationIds: Array(100).fill(w.id), fileReport: { scope: 'file-check-v1', review: role, tests: role } };
+  expect(JSON.stringify(SuperViewSchema.parse(full)).length).toBeLessThan(10000);
+  for (const review of [{ ...role, id: 'private' }, { ...role, verdict: 'passed' },
+      { ...role, items: [...role.items, 'unverified'] }]) {
+    expect(SuperViewSchema.safeParse({ ...full, fileReport: { ...full.fileReport, review } }).success).toBe(false);
+  }
+  connect(device, now + 1);
+  expect(first()?.type).toBe('super.error');
+  expect(w.send(command({ type: 'task.revise', ...w.target(), goal: 'Next' })).ok).toBe(true);
+  expect(second()).not.toHaveProperty('view.fileReport');
+});
+
+for (const change of [{ engine: 'other-engine' }, { account: 'other-account' }]) {
+  test('cross-boundary preparation requires a machine handoff policy before launch: ' + Object.keys(change)[0], async () => {
+    const w = development({ samples: change });
+    w.implementation.resolve('patch');
+    w.samples.resolve('samples');
+    await w.start();
+    expect(w.calls).toHaveLength(0);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable' });
+  });
+}
+
+for (const mode of ['goal only', 'handoff only', 'deny', 'throw', 'revoke', 'changed', 'truthy', 'local']) {
+  test('goal dispatch blocks both workers before reservation: ' + mode, async () => {
+    priced(100, undefined, true);
+    const w = development(mode === 'local' ? {} : { implementation: { engine: 'other' }, samples: { account: 'other' } });
+    for (const worker of w.registry.values()) worker.maxMicros = 10;
+    const seen: string[] = [];
+    for (const role of ['implementation', 'samples'] as const) {
+      const worker = w.registry.get(w.project.preparation[role])!;
+      expect(store.admissions.admit(worker, () => w.proofs.get(role),
+        mode === 'goal only' ? undefined : () => true,
+        mode === 'handoff only' ? undefined : request => {
+          seen.push(request.role);
+          if (role === 'implementation') return true;
+          if (mode === 'throw') throw Error('private policy');
+          if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
+          if (mode === 'changed') changeEvidence("UPDATE tasks SET goal='changed'");
+          if (mode === 'truthy') return 1 as unknown as boolean;
+          return mode === 'revoke' || mode === 'changed';
+        })).toBe(true);
+    }
+    w.implementation.resolve('patch');
+    w.samples.resolve('samples');
+    await w.start();
+    expect(seen).toEqual(mode.endsWith('only') ? [] : ['implementation', 'samples']);
+    expect(w.calls).toHaveLength(0);
+    expect(charges(w.id)).toEqual([]);
+    expect(totalUsage(w.id)).toMatchObject({
+      pendingCalls: 0, pendingMicros: 0, settledMicros: mode.endsWith('only') ? 0 : 12,
+    });
+    expect(w.view()).toMatchObject({ status: 'waiting', steps: [] });
+    expect(JSON.stringify(w.view())).not.toContain('private policy');
+  });
+}
+
+test('goal dispatch binds the exact worker and rechecks a revised goal on every retry', async () => {
+  const w = development({ samples: { account: 'other' } });
+  const seen: import('./admission.ts').GoalDispatch[] = [];
+  const worker = w.registry.get(w.project.preparation.samples)!;
+  let allowed = 'Build';
+  store.admissions.admit(worker, () => w.proofs.get('samples'), () => true, request => {
+    seen.push(request);
+    return request.goalSha256 === hash(allowed);
+  });
+  w.implementation.resolve('patch');
+  w.samples.resolve('samples');
+  await w.start();
+  expect(seen[0]).toEqual({
+    taskId: w.id, attemptId: store.task(w.id)!.attemptId!, workerId: w.calls[1]!.attemptId,
+    role: 'samples', projectId: env.projectId, environmentRevision: env.revision,
+    source: env.fingerprint, destination: w.project.preparation.samples, goalSha256: hash('Build'), bytes: 5,
+  });
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const retry = () => store.apply(device, command({ type: 'task.retry', ...target() }), () => w.project, w.registry);
+  expect(store.apply(device, command({ type: 'task.revise', ...target(), goal: '改动' }), () => w.project, w.registry).ok).toBe(true);
+  expect(retry().ok).toBe(true);
+  await w.start();
+  expect(w.calls).toHaveLength(3);
+  expect(seen[1]).toMatchObject({ goalSha256: hash('改动'), bytes: 6 });
+  allowed = '改动';
+  expect(retry().ok).toBe(true);
+  await w.start();
+  expect(w.calls[4]).toMatchObject({ attemptId: seen[2]!.workerId, goal: allowed });
+  expect(seen.every(Object.isFrozen)).toBe(true);
+  expect(new Set(seen.map(r => r.attemptId)).size).toBe(3);
+  expect(new Set(seen.map(r => r.workerId)).size).toBe(3);
+});
+
+for (const mode of ['allow', 'deny', 'throw', 'revoke', 'wrong digest', 'invalid Unicode']) {
+  test('cross-engine handoff binds both outputs before reserving integration: ' + mode, async () => {
+    priced(100, undefined, true);
+    const w = development({ implementation: { engine: 'other' }, samples: { account: 'other' } });
+    const digest = (text: string) => createHash('sha256').update(text).digest('hex');
+    const received: import('./admission.ts').Handoff[] = [];
+    for (const role of ['implementation', 'samples'] as const) {
+      const worker = w.registry.get(w.project.preparation[role])!;
+      expect(store.admissions.admit(worker, () => w.proofs.get(role), request => {
+        received.push(request);
+        if (role === 'samples') {
+          if (mode === 'deny') return false;
+          if (mode === 'throw') throw Error('private policy');
+          if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
+        }
+        return request.sha256 === digest(role === 'samples' ? '示例' : 'private patch');
+      }, request => request.goalSha256 === digest('Build'))).toBe(true);
+    }
+    for (const worker of w.registry.values()) worker.maxMicros = 10;
+    const pending = w.start();
+    await Bun.sleep(0);
+    for (const call of w.calls) call.budget!.reportMicros(5);
+    w.implementation.resolve('private patch');
+    w.samples.resolve(mode === 'wrong digest' ? 'other' : mode === 'invalid Unicode' ? '\ud800' : '示例');
+    await pending;
+    expect(w.calls.map(c => c.step)).toEqual(mode === 'allow'
+      ? ['implementation', 'samples', 'integration'] : ['implementation', 'samples']);
+    expect(charges(w.id)).toHaveLength(mode === 'allow' ? 3 : 2);
+    if (mode === 'allow') {
+      expect(received).toEqual((['implementation', 'samples'] as const).map((role, i) => ({
+        taskId: w.id, attemptId: store.task(w.id)!.attemptId!, workerId: w.calls[i]!.attemptId,
+        role, projectId: env.projectId, environmentRevision: env.revision,
+        source: w.project.preparation[role], destination: env.fingerprint,
+        goalSha256: digest('Build'), sha256: digest(i ? '示例' : 'private patch'), bytes: i ? 6 : 13,
+      })));
+      expect(received.every(Object.isFrozen)).toBe(true);
+      expect(w.calls[2]!.artifacts).toEqual({ implementation: 'private patch', samples: '示例' });
+      expect(w.view()).toMatchObject({ status: 'verifying' });
+    } else expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    expect(JSON.stringify(w.view())).not.toContain('private');
+  });
+}
+
+for (const sql of [
+  "UPDATE steps SET workerId='other' WHERE step='implementation'",
+  "UPDATE steps SET status='failed' WHERE step='implementation'",
+  "DELETE FROM steps WHERE step='implementation'",
+  "UPDATE tasks SET goal='changed'",
+  "UPDATE teams SET samples='changed'",
+]) {
+  test('handoff rejects stale preparation records: ' + sql, async () => {
+    const w = development();
+    const pending = w.start();
+    w.implementation.resolve('private patch');
+    await Bun.sleep(0);
+    changeEvidence(sql);
+    w.samples.resolve('samples');
+    await pending;
+    expect(w.calls).toHaveLength(2);
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+  });
+}
+
+test('a returned integration cannot certify a preparation record replaced after handoff', async () => {
+  const integrated = Promise.withResolvers<string>();
+  const w = development({}, integrated.promise);
+  const pending = w.start();
+  w.implementation.resolve('patch');
+  w.samples.resolve('samples');
+  await Bun.sleep(0);
+  expect(w.calls).toHaveLength(3);
+  changeEvidence("UPDATE steps SET workerId='other' WHERE step='samples'");
+  integrated.resolve('stale');
+  await pending;
+  expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+  expect(store.task(w.id)?.output).toBeNull();
+});
+
+for (const event of ['INSERT', 'UPDATE']) {
+  test('skipped step ' + event + ' blocks handoff and leaves no running worker', async () => {
+    const w = development();
+    changeEvidence(`CREATE TRIGGER ignore_step BEFORE ${event} ON steps
+      WHEN NEW.step='implementation' AND NEW.status!='interrupted' BEGIN SELECT RAISE(IGNORE); END`);
+    w.implementation.resolve('patch');
+    w.samples.resolve('samples');
+    await w.start();
+    expect(w.calls).toHaveLength(event === 'INSERT' ? 0 : 2);
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    expect(JSON.stringify(w.view())).not.toContain('running');
+  });
+}
+
+async function teamCandidate(gate = Promise.resolve(true), checks?: Checks, witness?: import('./continuity.ts').Witness) {
+  store.close();
+  const open = () => new SuperStore(home, () => now, new Map([[env.fingerprint, checks ?? {
+    review: async () => true, tests: async () => gate,
+  }]]), undefined, undefined, witness);
+  store = open();
+  const w = development();
+  w.implementation.resolve('private patch');
+  w.samples.resolve('private samples');
+  await w.start();
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const send = (action: SuperCommand['action']) => store.apply(device, command(action), () => w.project, w.registry);
+  const request = () => send({ type: 'task.request', ...target() });
+  const approve = () => {
+    const view = w.view();
+    if (view?.type !== 'task' || !view.approval) throw Error('Missing approval');
+    return send({ type: 'task.decide', ...target(), ticket: view.approval.ticket, allow: true });
+  };
+  const reopen = () => { store.close(); store = open(); };
+  return { ...w, request, approve, reopen, send, target };
+}
+
+function savedDigest() {
+  using db = new Database(join(home, 'super-agent', 'state.sqlite'), { readonly: true });
+  return db.query<{ digest: string }, []>('SELECT digest FROM candidates').get()!.digest;
+}
+
+test('team candidate binds ordered preparation hashes and worker IDs without exposing them', async () => {
+  const w = await teamCandidate();
+  const digest = savedDigest();
+  const patch = hash('private patch');
+  const samples = hash('private samples');
+  expect(digest).toMatch(new RegExp('^team-v2:' + patch + ':' + samples + ':[a-f0-9]{64}$'));
+  for (const text of [patch, samples, 'private', ...w.calls.map(c => c.attemptId)])
+    expect(JSON.stringify(w.view())).not.toContain(text);
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'verifying' });
+  for (const role of ['implementation', 'samples', 'integration'] as const)
+    admit(w.registry.get(role === 'integration' ? env.fingerprint : w.project.preparation[role])!, role);
+  expect(w.request().ok).toBe(true);
+  expect(w.approve().ok).toBe(true);
+  await Bun.sleep(0);
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'delivered' });
+  expect(savedDigest()).toBe(digest);
+  changeEvidence("UPDATE steps SET workerId='replacement' WHERE step='integration'");
+  expect(w.view()).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+for (const [phase, sql] of Object.entries({
+  request: "UPDATE steps SET workerId='replacement' WHERE step='implementation'",
+  decision: "DELETE FROM steps WHERE step='samples'",
+  verification: "UPDATE steps SET status='failed' WHERE step='integration'",
+  swap: `UPDATE candidates SET digest=replace(digest,'${hash('private patch')}:${hash('private samples')}','${hash('private samples')}:${hash('private patch')}')`,
+  changed: `UPDATE candidates SET digest=replace(digest,'${hash('private patch')}','${hash('other patch')}')`,
+  extra: "INSERT INTO steps SELECT attemptId,'other','extra','succeeded' FROM tasks",
+  truncated: "UPDATE candidates SET digest=substr(digest,-64)",
+})) {
+  test('unchanged integration text cannot mask replaced team evidence: ' + phase, async () => {
+    const gate = Promise.withResolvers<boolean>();
+    const w = await teamCandidate(gate.promise);
+    if (phase === 'decision' || phase === 'verification') expect(w.request().ok).toBe(true);
+    if (phase === 'verification') expect(w.approve().ok).toBe(true);
+    changeEvidence(sql);
+    if (phase === 'verification') {
+      gate.resolve(true);
+      await Bun.sleep(0);
+    } else expect((phase === 'decision' ? w.approve() : w.request()).ok).toBe(false);
+    expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed', evidence: { candidate: false } });
+    w.reopen();
+    expect(w.view()).toMatchObject({ status: 'waiting' });
+  });
+}
+
+for (const phase of ['pending', 'delivered', 'downgrade']) {
+  test('legacy team digest compatibility: ' + phase, async () => {
+    const w = await teamCandidate();
+    if (phase !== 'pending') {
+      expect(w.request().ok).toBe(true);
+      expect(w.approve().ok).toBe(true);
+      await Bun.sleep(0);
+      expect(w.view()).toMatchObject({ status: 'delivered' });
+    }
+    const task = store.task(w.id)!;
+    const legacy = hash(JSON.stringify(['candidate-v1', task.id, task.attemptId, task.goal,
+      task.projectId, task.environmentRevision, task.fingerprint, task.implementation, task.samples, [], task.output]));
+    changeEvidence(`UPDATE candidates SET digest='${legacy}'` +
+      (phase === 'delivered' ? ', binding=(SELECT binding FROM reports)' : ''));
+    w.reopen();
+    if (phase === 'delivered') {
+      expect(w.view()).toMatchObject({ status: 'delivered', evidence: { independent: true } });
+      expect(savedDigest()).toBe(legacy);
+    } else {
+      expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed', evidence: { candidate: false } });
+    }
+  });
+}
+
+test('revision and retry cannot reuse a prior team record with the same integration result', async () => {
+  const w = await teamCandidate();
+  const prior = savedDigest();
+  expect(w.send({ type: 'task.revise', ...w.target(), goal: 'Revised' }).ok).toBe(true);
+  expect(w.send({ type: 'task.retry', ...w.target() }).ok).toBe(true);
+  await Bun.sleep(0);
+  expect(w.view()).toMatchObject({ status: 'verifying', goal: 'Revised' });
+  changeEvidence(`UPDATE candidates SET digest='${prior}' WHERE attemptId=(SELECT attemptId FROM tasks)`);
+  expect(w.request().ok).toBe(false);
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+linuxExportTest('witnessed team input binding survives restart and protects paired signed reports', async () => {
+  store.close();
+  home = join(home, 'witnessed');
+  mkdirSync(join(home, 'work', 'repo'), { recursive: true });
+  symlinkSync('repo', evidence().directory, 'dir');
+  env.fingerprint = fingerprint(evidence())!;
+  using db = new Database(':memory:');
+  const { source, archive, run } = await signedFixture(db);
+  let head: string | null = null;
+  const witness = {
+    current: () => head,
+    compareAndSwap(previous: string | null, next: string) {
+      if (previous !== head) return false;
+      head = next;
+      return true;
+    },
+  };
+  const w = await teamCandidate(undefined, {
+    delivery: () => source, archive, review: run('review'), tests: run('tests'),
+  }, witness);
+  expect(w.request().ok).toBe(true);
+  expect(w.approve().ok).toBe(true);
+  await Bun.sleep(0);
+  const before = head;
+  w.reopen();
+  expect(head).not.toBe(before);
+  const query = { type: 'task', id: w.id, limit: 1, fileReport: store.task(w.id)!.taskRevision } as const;
+  expect(store.read(query)).toMatchObject({ status: 'delivered', fileReport: { review: { verdict: 'passed' } } });
+  expect(db.query('SELECT DISTINCT candidate FROM verdicts').values()).toEqual([[savedDigest().slice(-64)]]);
+  changeEvidence("UPDATE steps SET workerId='other' WHERE step='samples'");
+  expect(store.read(query)).toBeUndefined();
+  expect(store.deliveryReport(w.id)).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+test('an approved team digest cannot be replaced by a recomputed digest for different inputs', async () => {
+  const w = await teamCandidate();
+  expect(w.request().ok).toBe(true);
+  expect(w.approve().ok).toBe(true);
+  await Bun.sleep(0);
+  const task = store.task(w.id)!;
+  const record = (patch: string) => {
+    const implementation = hash(patch);
+    const samples = hash('private samples');
+    const digest = hash(JSON.stringify(['candidate-v2', task.id, task.attemptId, task.goal,
+      task.projectId, task.environmentRevision, task.fingerprint, task.implementation, task.samples, [], task.output, [
+        ['implementation', w.calls[0]!.attemptId, implementation],
+        ['samples', w.calls[1]!.attemptId, samples],
+        ['integration', w.calls[2]!.attemptId, null],
+      ]]));
+    return `team-v2:${implementation}:${samples}:${digest}`;
+  };
+  expect(task.status).toBe('delivered');
+  expect(savedDigest()).toBe(record('private patch'));
+  changeEvidence(`UPDATE candidates SET digest='${record('different patch')}'`);
+  expect(w.view()).toBeUndefined();
+  w.reopen();
+  expect(w.view()).toMatchObject({ status: 'waiting', reason: 'verification_failed' });
+});
+
+function syntheticCommit(w: ReturnType<typeof development>, workerId: string) {
+  return () => {
+    const step = store.activeStep(w.id, 'implementation', workerId);
+    return step && { ...step, account: hash(w.proofs.get('implementation')!.account),
+      action: 'synthetic.commit' as const, target: hash('target'), resourceVersion: hash('base'),
+      permissions: hash('fixture'), change: hash('change') };
+  };
+}
+
+for (const mode of ['live', 'pause', 'disabled', 'finished', 'revoke', 'account', 'step', 'goal', 'project']) {
+  test('synthetic approval follows the active team step: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const w = development();
+    const pending = w.start();
+    const worker = w.calls[0]!;
+    const calls: string[] = [];
+    const actions = new SyntheticActions(db, freshActionStorage(), sender => sender === device ? 'paired' : undefined,
+      async scope => { calls.push(scope.workerId); return true; }, () => now);
+    const request = actions.request(syntheticCommit(w, worker.attemptId), worker.signal)!;
+    expect(request.scope).toMatchObject({ taskId: w.id, role: 'implementation', workerId: worker.attemptId,
+      environment: w.project.preparation.implementation });
+    expect(store.activeStep(w.id, 'samples', worker.attemptId)).toBeUndefined();
+    const target = { taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision };
+    expect(SuperCommandSchema.safeParse(command({ type: 'task.decide', ...target,
+      ticket: request.ticket, allow: true })).success).toBe(false);
+    expect(actions.decide(request.ticket, device, true)).toBe(true);
+    if (mode === 'pause') accepted(command({ type: 'task.pause', ...target }));
+    if (mode === 'disabled') accepted(command({ type: 'configure', expectedRevision: 1, enabled: false }));
+    if (mode === 'revoke') store.admissions.revoke(w.registry.get(w.project.preparation.implementation)!);
+    if (mode === 'account') w.proofs.get('implementation')!.account = 'different';
+    if (mode === 'project') w.project.revision++;
+    if (mode === 'step') changeEvidence("UPDATE steps SET workerId='other' WHERE step='implementation'");
+    if (mode === 'goal') changeEvidence("UPDATE tasks SET goal='changed'");
+    w.implementation.resolve('patch');
+    if (mode === 'finished') await Bun.sleep(0);
+    expect(await actions.run(request.ticket)).toBe(mode === 'live');
+    expect(calls).toEqual(mode === 'live' ? [worker.attemptId] : []);
+    w.samples.resolve('samples');
+    await pending;
+    expect(store.activeStep(w.id, 'implementation', worker.attemptId)).toBeUndefined();
+    expect(JSON.stringify(w.view())).not.toContain(request.ticket);
+  });
+}
+
+test('a candidate acceptance ticket cannot approve a synthetic action', async () => {
+  using db = new Database(':memory:');
+  const w = workflow();
+  await w.start();
+  const { ticket } = w.request();
+  const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => true);
+  expect(actions.decide(ticket, device, true)).toBe(false);
+  expect(await actions.run(ticket)).toBe(false);
+});
+
+for (const mode of ['approved', 'denied', 'unknown', 'signed', 'unsigned'] as const) {
+  test('synthetic implementation requires a completed action before handing off: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const w = development();
+    const worker = w.registry.get(w.project.preparation.implementation)!;
+    let calls = 0;
+    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+    await sodiumReady();
+    const signer = generateSignKeyPair();
+    const storage = freshActionStorage();
+    if (mode === 'signed' || mode === 'unsigned') storage.receiptKey = signer.publicKey;
+    const actions = new SyntheticActions(db, storage, () => 'paired', async (_, challenge) => {
+      calls++;
+      if (mode === 'signed') {
+        const result = '3'.repeat(64);
+        return { result, signature: signDetached(actionReceiptMessage(challenge!, result), signer.secretKey) };
+      }
+      return mode !== 'unknown';
+    }, () => now);
+    let ticket = '';
+    worker.run = async input => {
+      const request = actions.request(syntheticCommit(w, input.attemptId), input.signal)!;
+      ticket = request.ticket;
+      if (!await request.decision || !await actions.run(ticket)) throw Error('Action unavailable');
+      return 'patch';
+    };
+    expect(store.admissions.admit(worker, () => w.proofs.get('implementation'))).toBe(true);
+    const pending = w.start();
+    w.samples.resolve('samples');
+    await Bun.sleep(0);
+    expect(actions.status(ticket)).toBe('pending');
+    expect(calls).toBe(0);
+    expect(w.calls.map(c => c.step)).toEqual(['samples']);
+    expect(actions.decide(ticket, device, mode !== 'denied')).toBe(true);
+    await pending;
+    const completed = mode === 'approved' || mode === 'signed';
+    expect(actions.status(ticket)).toBe(completed ? 'completed' : mode === 'denied' ? 'denied' : 'unknown');
+    expect(calls).toBe(mode === 'denied' ? 0 : 1);
+    expect(w.calls.map(c => c.step)).toEqual(completed ? ['samples', 'integration'] : ['samples']);
+    expect(w.view()).toMatchObject({ status: completed ? 'verifying' : 'waiting' });
+  });
+}
+
+for (const mode of ['timeout', 'pause', 'disconnect', 'sibling failure']) {
+  test('approval wait releases team capacity after both workers exit: ' + mode, async () => {
+    using db = new Database(':memory:');
+    const { policy } = priced(undefined, undefined, true);
+    policy.maxConcurrent = 2;
+    const w = development();
+    const connection = new AbortController();
+    let fire!: () => void;
+    let calls = 0, wakes = 0;
+    const actions = new SyntheticActions(db, freshActionStorage(), () => 'paired', async () => { calls++; return true; },
+      () => now, (_, alarm) => { fire = alarm; return () => {}; });
+    const worker = w.registry.get(w.project.preparation.implementation)!;
+    const started = Promise.withResolvers<string>();
+    worker.run = async input => {
+      const request = actions.request(syntheticCommit(w, input.attemptId), input.signal, connection.signal)!;
+      started.resolve(request.ticket);
+      const approved = await request.decision;
+      wakes++;
+      if (!approved || !await actions.run(request.ticket)) throw Error('Action unavailable');
+      return 'patch';
+    };
+    expect(store.admissions.admit(worker, () => w.proofs.get('implementation'))).toBe(true);
+    const pending = w.start();
+    const ticket = await started.promise;
+    const target = (taskId: string) => ({ taskId, expectedRevision: 1, taskRevision: store.task(taskId)!.taskRevision });
+    if (mode === 'timeout') {
+      now += 60000;
+      fire();
+    }
+    if (mode === 'pause') accepted(command({ type: 'task.pause', ...target(w.id) }));
+    if (mode === 'disconnect') connection.abort();
+    if (mode === 'sibling failure') w.samples.reject(Error('synthetic'));
+    await Bun.sleep(0);
+    expect(wakes).toBe(1);
+    expect(actions.status(ticket)).toBe('revoked');
+    expect(actions.decide(ticket, device, true)).toBe(false);
+    const other = store.apply(device, command({
+      type: 'task.create', expectedRevision: 1, conversationId: accepted(topic()),
+      projectId: env.projectId, environmentRevision: 1, goal: 'Build',
+    }), () => w.project);
+    if (!other.ok) throw Error('missing task');
+    const executeOther = () => store.execute(other.id, w.registry, () => w.project);
+    if (mode !== 'sibling failure') {
+      // The sample worker is still running even though the approval wait ended.
+      await executeOther();
+      expect(store.task(other.id)?.reason).toBe('concurrency_limit');
+      w.samples.resolve('samples');
+    }
+    await pending;
+    expect(w.view()).toMatchObject({ status: 'waiting', evidence: { candidate: false } });
+    for (const role of ['implementation', 'samples'] as const) {
+      const next = w.registry.get(w.project.preparation[role])!;
+      next.run = async () => role;
+      expect(store.admissions.admit(next, () => w.proofs.get(role))).toBe(true);
+    }
+    if (mode !== 'sibling failure') accepted(command({ type: 'task.retry', ...target(other.id) }));
+    await executeOther();
+    expect(store.task(other.id)?.status).toBe('verifying');
+    fire();
+    expect(wakes).toBe(1);
+    expect(calls).toBe(0);
+  });
+}
+
+test('revisions reuse only unchanged pure inputs and reauthorize each handoff', async () => {
+  const w = development();
+  const samples = w.registry.get(w.project.preparation.samples)!;
+  let source = 'v1', transfers = 0;
+  const register = () => store.admissions.admit(samples, () => w.proofs.get('samples'),
+    () => { transfers++; return true; }, undefined, goal => source + '/' + goal.split(':')[0]);
+  expect(register()).toBe(true);
+  w.samples.resolve('data');
+  w.implementation.resolve('patch');
+  await w.start();
+  const target = () => ({ taskId: w.id, expectedRevision: 1, taskRevision: store.task(w.id)!.taskRevision });
+  const revise = async (goal: string) => {
+    accepted(command({ type: 'task.revise', ...target(), goal }));
+    accepted(command({ type: 'task.retry', ...target() }));
+    expect(await w.start()).toBe(true);
+    expect(w.view()).toMatchObject({ status: 'verifying' });
+  };
+  await revise('Build:new');
+  expect(w.calls.map(c => c.step)).toEqual(['implementation','samples','integration','implementation','integration']);
+  expect(w.calls.at(-1)?.artifacts?.samples).toBe('data');
+  await revise('Other:new');
+  source = 'v2';
+  await revise('Other:more');
+  expect(register()).toBe(true);
+  await revise('Other:again');
+  expect(w.calls.filter(c => c.step === 'samples').map(c => c.goal)).toEqual(['v1/Build','v1/Other','v2/Other','v2/Other']);
+  expect(transfers).toBe(5);
+});
+
+for (const mode of ['approve', 'deny', 'pause', 'disconnect', 'unpair', 'new browser', 'resource drift', 'lost signer']) {
+  test('live pre-release read checks the visible candidate and current pairing: ' + mode, async () => {
+    const { SuperApi } = await import('./api.ts');
+    const { sodiumReady, generateSignKeyPair, signDetached } = await import('@trine/core/crypto');
+    await sodiumReady();
+    using db = new Database(':memory:');
+    const signer = generateSignKeyPair();
+    const w = development();
+    let generation = 1, version = 'v1', reads = 0;
+    const phone = { deviceId: 'phone', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
+    const other = { ...phone, deviceId: 'other' };
+    const api = new SuperApi(store, () => generation, () => [], w.registry, {
+      db, storage: { ...freshActionStorage(), receiptKey: signer.publicKey },
+      observe: () => ({ account: 'team', target: 'preview', change: 'New field', impact: 'Read only', version }),
+      async read(scope, challenge) {
+        reads++;
+        const result = '4'.repeat(64);
+        const key = mode === 'lost signer' ? generateSignKeyPair() : signer;
+        return { result, signature: signDetached(actionReceiptMessage(challenge, result), key.secretKey) };
+      },
+    });
+    const worker = w.registry.get(w.project.fingerprint)!;
+    worker.run = async request => {
+      if (!await api.actions!.request(request.attemptId, 'candidate', request.signal)) throw Error('blocked');
+      return 'candidate';
+    };
+    admit(worker);
+    const pending = w.start();
+    w.samples.resolve('data');
+    w.implementation.resolve('code');
+    await Bun.sleep(0);
+    const head = { seq: 1, ts: now, reqId: 'live', dir: 'c2a' } as const;
+    const open = (sender = phone, liveSession?: string) => {
+      const event = api.handle({ ...head, type: 'super.open.request', version: 1, liveSession }, sender);
+      if (event?.type !== 'super.open.response') throw Error('missing open');
+      return event;
+    };
+    const legacy = open();
+    expect(legacy.liveActions).toBeUndefined();
+    const a = open(phone, randomUUID()), b = open(other, randomUUID());
+    const { ticket } = a.liveActions![0]!;
+    expect(b.liveActions).toEqual(a.liveActions);
+    const send = (token: string, sender = phone, challenge?: string) => api.handle({
+      ...head, type: 'super.action.request', token, ticket,
+      ...(challenge && { challenge, allow: mode !== 'deny' }),
+    }, sender);
+    expect(send(legacy.token)?.type).toBe('super.error');
+    const ready = send(a.token);
+    if (ready?.type !== 'super.action.response' || !ready.challenge) throw Error('missing challenge');
+    expect(send(b.token, other, ready.challenge)).toMatchObject({ accepted: false });
+    const second = send(b.token, other);
+    if (second?.type !== 'super.action.response' || !second.challenge) throw Error('missing challenge');
+    if (mode === 'pause') accepted(command({ type: 'task.pause', taskId: w.id, expectedRevision: 1,
+      taskRevision: store.task(w.id)!.taskRevision }));
+    if (mode === 'disconnect') generation++;
+    if (mode === 'unpair') api.forgetDevice(phone.deviceId);
+    if (mode === 'new browser') open(phone, randomUUID());
+    if (mode === 'resource drift') version = 'v2';
+    const reply = send(a.token, phone, ready.challenge);
+    if (['approve','deny','lost signer'].includes(mode)) {
+      expect(reply).toMatchObject({ accepted: true });
+      expect(send(b.token, other, second.challenge)?.type).toBe('super.error');
+    } else {
+      expect(reply?.type).toBe('super.error');
+      api.actions!.ledger.revoke(ticket);
+    }
+    expect(send(a.token, phone, ready.challenge)?.type).toBe('super.error');
+    await pending;
+    expect(reads).toBe(['approve','lost signer'].includes(mode) ? 1 : 0);
+    expect(w.view()).toMatchObject({ status: mode === 'approve' ? 'verifying' : 'waiting' });
+    if (mode === 'deny') expect(w.view()).toMatchObject({ reason: 'read_denied' });
+    if (mode === 'resource drift') expect(w.view()).toMatchObject({ reason: 'read_expired' });
+    if (mode === 'lost signer') expect(w.view()).toMatchObject({ reason: 'read_unknown' });
+    expect(api.actions!.list()).toEqual([]);
+  });
+}
+
+test('takeover fences retries until the owning device returns control', () => {
+  const { id } = setup();
+  const target = () => ({ taskId: id, expectedRevision: 1, taskRevision: store.task(id)!.taskRevision });
+  accepted(command({ type: 'task.pause', ...target() }));
+  accepted(command({ type: 'task.takeover', ...target(), release: false }));
+  expect(store.apply(device, command({ type: 'task.retry', ...target() })).ok).toBe(false);
+  const release = command({ type: 'task.takeover', ...target(), release: true });
+  expect(store.apply('another', release).ok).toBe(false);
+  accepted(release);
+  accepted(command({ type: 'task.retry', ...target() }));
+});
+
+test('brief references are ordinary unindexed messages, never dispatches', async () => {
+  accepted(enable());
+  const read = async () => ({ version: '1', text: 'external' });
+  const runner = store.installBriefing({ calendar: read, todos: read, async summarize() { return 'fake'; } });
+  accepted(command({ type: 'brief.configure', revision: 0, expectedRevision: 1, enabled: true }));
+  now += 3600000;
+  await runner.tick();
+  const brief = runner.view().history[0]!.id;
+  const id = accepted(command({ type: 'conversation.create', title: 'Brief', brief }));
+  expect(store.linked(id)).toEqual([]);
+  const view = store.read({ type: 'messages', id, after: 0, limit: 10 });
+  if (view?.type !== 'messages') throw Error();
+  expect(view.messages[0]?.text).toContain(brief);
+  expect(view.messages[0]?.context).toBeUndefined();
+});
+
+test('paired policy changes reach the frozen controller and only attributed calls contribute', async () => {
+  const { policies, create } = planned(async () => proposal);
+  const policy = policies.get(env.fingerprint)!;
+  policy.models = [...policy.models, { ...policy.models[0]!, id: 'beta' }];
+  store.installPolicy(env.fingerprint, { baseline: 'alpha', candidate: 'beta', scope: 'test', scene: 'planning',
+    lowRisk: () => true, observe: m => ({ compatible: true, version: m.version, observedAt: now }) });
+  const settings = store.modelPolicy!;
+  const change = command({ type: 'policy.change', option: 'enable', revision: 0, expectedRevision: 1 });
+  accepted(change);
+  accepted(change);
+  expect(settings.view().revision).toBe(1);
+  const task = accepted(command(create.action));
+  const result = { source: 'normal' as const, passed: true, latency: 1, micros: 0 };
+  expect(settings.outcome(task,'alpha',result)).toBe(false);
+  await execute(task,fake(async () => 'output'));
+  expect(settings.view().calls).toBe(1);
+  expect(settings.outcome(task,'beta',result)).toBe(false);
+  expect(settings.outcome(task,'alpha',result)).toBe(true);
+  expect(settings.view().baselineSamples).toBe(1);
+});
+
+test('a failed worker inspection cannot hide peer drift or revive old grants after recovery', async () => {
+  const w = development();
+  const integration = w.registry.get(w.project.fingerprint)!;
+  const peer = w.registry.get(w.project.preparation.samples)!;
+  const inspect = integration.inspect;
+  const proof = w.proofs.get('samples')!;
+  const account = proof.account;
+  integration.inspect = () => undefined;
+  proof.account = 'changed';
+  await w.start();
+  expect(store.task(w.id)).toMatchObject({ status: 'waiting', reason: 'environment_changed' });
+  integration.inspect = inspect;
+  proof.account = account;
+  w.implementation.resolve('implementation');
+  w.samples.resolve('samples');
+  async function next() {
+    const created = store.apply(device, command({
+      type: 'task.create', expectedRevision: 1, conversationId: accepted(topic()),
+      projectId: env.projectId, environmentRevision: 1, goal: 'Next',
+    }), () => w.project);
+    if (!created.ok) throw Error(created.reason);
+    await store.execute(created.id, w.registry, () => w.project);
+    return store.task(created.id);
+  }
+  expect(await next()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable' });
+  expect(store.admissions.bind(integration)).toBeUndefined();
+  admit(integration);
+  expect(await next()).toMatchObject({ status: 'waiting', reason: 'executor_unavailable' });
+  expect(w.calls).toHaveLength(0);
+  admit(peer, 'samples');
+  expect((await next())?.output).toBe('integrated');
+});

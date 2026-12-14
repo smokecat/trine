@@ -13,7 +13,8 @@ export function validOutput(value: unknown): value is string {
 // instructions, authority, or a substitute for verification.
 export async function develop(
   team: Team, goal: string, signal: AbortSignal,
-  begin: (step: Step) => { attemptId: string; budget?: CallBudget }, finish: (step: Step, success: boolean) => void,
+  begin: (step: Step, artifacts?: Artifacts) => { attemptId: string; budget?: CallBudget; input?: string; cached?: string },
+  finish: (step: Step, success: boolean, result?: string) => void,
 ) {
   const failed = new AbortController();
   const combined = AbortSignal.any([signal, failed.signal]);
@@ -21,12 +22,12 @@ export async function develop(
     combined.throwIfAborted();
     let attemptId: string | undefined;
     try {
-      const call = begin(step);
+      const { input, cached, ...call } = begin(step, artifacts);
       attemptId = call.attemptId;
-      const output = await team[step].run({ ...call, goal, signal: combined, step, artifacts });
+      const output = cached ?? await team[step].run({ ...call, goal: input ?? goal, signal: combined, step, artifacts });
       combined.throwIfAborted();
       if (!validOutput(output)) throw Error('Invalid step result');
-      finish(step, true);
+      finish(step, true, output);
       return output;
     } catch (err) {
       failed.abort();

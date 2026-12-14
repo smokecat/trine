@@ -16,18 +16,33 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const projectId = crypto.randomUUID();
   const taskId = crypto.randomUUID();
   let submitted: unknown;
+  let permits = 0;
+  const liveTicket = 'action:' + crypto.randomUUID();
+  const challenge = crypto.randomUUID();
   let enabled = true;
   let opens = 0;
+  let taskRevision = 4;
+  let fileReport = true;
   let release!: () => void;
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
+        case 'super.action.request':
+          expect(body).toMatchObject({ token, ticket: liveTicket });
+          if (!('allow' in body)) return { type: 'super.action.response', challenge };
+          expect(body).toMatchObject({ challenge, allow: true });
+          permits++;
+          return { type: 'super.action.response', accepted: true };
         case 'super.open.request':
+          if (machine === 'dev') expect(body).toMatchObject({ development: 'local', liveSession: expect.any(String) });
           opens++;
           return { type: 'super.open.response', token, epoch, enabled, revision: 3, cursor: 2,
+            ...(machine === 'dev' && { liveActions: permits ? [] : [{ ticket: liveTicket, taskId,
+              action: 'staging.read', candidate: '5'.repeat(64), expires: Date.now()+60000, account: 'Reader',
+              target: 'Preview', change: 'Schema', impact: 'One read' }] }),
             projects: [{ projectId, label: 'Demo', revision: 7, models: [{ id: 'alpha', tier: 'deep' }] }] };
         case 'super.command.request':
           submitted = body.command?.action;
@@ -39,17 +54,24 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           ] };
         case 'super.read.request': {
           if (machine === 'first') await delayed;
-          const { query } = body as { type: string; query: { type: string } };
+          const { query } = body as { type: string; query: { type: string; fileReport?: number } };
           if (machine === 'second') expect(query).not.toHaveProperty('plannerUsage');
           if (query.type === 'task' && machine.startsWith('meter')) expect(query).toHaveProperty('plannerUsage', true);
           if (query.type === 'task' && machine === 'total') {
             expect(query).toHaveProperty('totalUsage', true);
             expect(query).not.toHaveProperty('plannerUsage');
           } else expect(query).not.toHaveProperty('totalUsage');
+          const files = machine === 'files';
+          if (!files || !fileReport || query.type !== 'task') expect(query).not.toHaveProperty('fileReport');
           const pending = machine === 'meter-pending';
           if (query.type === 'task') return { type: 'super.read.response', epoch, view: {
             type: 'task', id: taskId, goal: 'Example', projectId, environmentRevision: 7,
             status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false, independent: false },
+            taskRevision,
+            ...(files && { reason: 'verification_failed', evidence: { candidate: true, independent: false, review: false, tests: false } }),
+            ...(query.fileReport === taskRevision && { fileReport: { scope: 'file-check-v1',
+              review: { verdict: 'checker_rejected', items: ['passed'] },
+              tests: { verdict: 'unverified', items: ['unverified'] } } }),
             conversationIds: [id],
             controller: { calls: 1, last: { tier: 'deep', model: 'alpha', reason: 'initial', used: 23, budget: 1000 },
               totalCalls: 3,
@@ -104,6 +126,12 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
       goal: 'New task', model: 'alpha', environmentRevision: 7, expectedRevision: 3 });
     await act(async () => release());
     expect(host.textContent).not.toContain('first message');
+    await render('dev');
+    expect(host.textContent).toContain('申请读取预发布资源');
+    expect(host.textContent).toContain('One read');
+    await act(async () => button('允许一次').click());
+    expect(permits).toBe(1);
+    expect(host.textContent).not.toContain('申请读取预发布资源');
     await render('second', false);
     expect(host.textContent).not.toContain('second message');
     await render('second');
@@ -128,7 +156,32 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.textContent).toContain('创建时上限 30 微美元');
     await render('second');
     expect(host.textContent).not.toContain('模拟任务总费用');
+    expect(host.textContent).not.toContain('查看文件检查报告');
+    await render('files');
+    const show = () => act(async () => button('查看文件检查报告').click());
+    expect(host.textContent).not.toContain('签名者否决');
+    await show();
+    expect(host.textContent).toContain('审查组 · 签名者否决');
+    expect(host.textContent).toContain('测试组 · 证据未验证');
+    expect(host.textContent).toContain('#1 未验证');
+    expect(host.textContent).not.toContain('测试未通过');
+    taskRevision++;
+    await act(async () => button('刷新').click());
+    expect(host.textContent).not.toContain('签名者否决');
+    await show();
+    fileReport = false;
+    await act(async () => button('刷新').click());
+    expect(host.textContent).not.toContain('签名者否决');
+    fileReport = true;
+    await render('files');
+    await show();
+    await render('files', false);
+    expect(host.textContent).not.toContain('签名者否决');
+    await render('files');
+    await show();
     enabled = false;
+    await render('files');
+    expect(host.textContent).not.toContain('签名者否决');
     await render('second');
     expect(host.textContent).not.toContain('second message');
     expect(host.textContent).toContain('启用 Super Agent');
@@ -209,4 +262,34 @@ test('standalone reading state follows machine, topic and settings generation ac
     act(() => root.unmount());
     host.remove();
   }
+});
+
+test('briefing and policy panels send revision-bound actions, never render source markup', async () => {
+  const { BriefingPanel } = await import('./BriefingPanel.tsx');
+  const { PolicyPanel } = await import('./PolicyPanel.tsx');
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const actions: unknown[] = [];
+  const send = (action: unknown) => { actions.push(action); };
+  const id = crypto.randomUUID();
+  await act(async () => root.render(<>
+    <BriefingPanel busy={false} expectedRevision={4} send={send} rule={{ enabled:true, revision:3,next:12345,
+      history:[{ id, at:123, status:'ready', retry:null,summary:'summary',calendar:'<img src="test">',todos:'todo' }] }} />
+    <PolicyPanel busy={false} expectedRevision={4} send={send} policy={{
+      revision:5,preset:'balanced',mode:'recommend',scene:'planning',analytics:false,frozen:false,
+      blocked:false,recommended:false,adopted:false,automaticAllowed:false,baseline:'a',candidate:'b',
+      baselineSamples:0,candidateSamples:0,calls:0,used:0,expanded:0,lost:0,models:[],
+    }} />
+  </>));
+  expect(host.querySelector('img')).toBeNull();
+  expect(host.textContent).toContain('<img');
+  for (const label of ['暂停后续晨报','引用本期新建话题','开启本机分析']) {
+    await act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === label)!.click());
+  }
+  expect(actions[0]).toEqual({ type:'brief.configure',revision:3,expectedRevision:4,enabled:false });
+  expect(actions[1]).toMatchObject({ type:'conversation.create',brief:id });
+  expect(actions[2]).toEqual({ type:'policy.change',revision:5,expectedRevision:4,option:'enable' });
+  await act(async () => root.unmount());
+  host.remove();
 });

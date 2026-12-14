@@ -21,7 +21,14 @@ export const SuperCommandSchema = z.strictObject({
   expiresAt: z.int().positive(),
   action: z.discriminatedUnion('type', [
     z.strictObject({ type: z.literal('configure'), enabled: z.boolean(), expectedRevision: revision }),
-    z.strictObject({ type: z.literal('conversation.create'), title: text.max(120) }),
+    z.strictObject({ type: z.literal('conversation.archive'), conversationId: id, expectedRevision: revision }),
+    z.strictObject({ type: z.literal('conversation.create'), title: text.max(120), brief: id.optional() }),
+    z.strictObject({ type: z.literal('policy.change'), revision, expectedRevision: revision,
+      option: z.enum(['manual','recommend','automatic','enable','disable','clear','freeze','resume','adopt','rollback',
+        'balanced','conservative','aggressive']) }),
+    z.strictObject({ type: z.literal('brief.configure'), enabled: z.boolean(), revision, expectedRevision: revision }),
+    z.strictObject({ type: z.literal('brief.cancel'), id, expectedRevision: revision }),
+    z.strictObject({ type: z.literal('task.takeover'), ...target, release: z.boolean() }),
     z.strictObject({ type: z.literal('message.correct'), ...source, text }),
     z.strictObject({ type: z.literal('message.withdraw'), ...source }),
     z.strictObject({ type: z.literal('message.append'), conversationId: id, text,
@@ -53,7 +60,7 @@ export type SuperResult = z.infer<typeof SuperResultSchema>;
 
 export const SuperChangeSchema = z.strictObject({
   cursor: revision,
-  kind: z.enum(['configure', 'conversation.create', 'message.append', 'message.correct', 'message.withdraw', 'message.invalidate', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
+  kind: z.enum(['configure', 'conversation.create', 'conversation.archive', 'message.append', 'message.correct', 'message.withdraw', 'message.invalidate', 'task.create', 'task.link', 'task.running', 'task.waiting', 'task.verifying',
     'task.pause', 'task.cancel', 'task.retry', 'task.revise', 'task.request', 'task.decide', 'task.delivered', 'task.step']),
   objectId: z.union([id, z.literal('settings')]),
   title: text.max(120).optional(),
@@ -64,13 +71,22 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
 
+const fileRole = z.strictObject({
+  verdict: z.enum(['passed', 'item_failed', 'checker_rejected', 'unverified']),
+  items: z.array(z.enum(['passed', 'failed', 'unverified'])).min(1).max(128),
+}).refine(({ verdict, items }) => {
+  if (verdict === 'unverified') return items.every(item => item === 'unverified');
+  if (items.includes('unverified')) return false;
+  return items.includes('failed') === (verdict === 'item_failed');
+});
+
 const usageTotals = {
-  synthetic: z.literal(true),
+  synthetic: z.boolean(),
   settledMicros: revision.nullable(), pendingMicros: revision.nullable(),
   pendingCalls: revision, unmeteredCalls: revision,
   initialLimitMicros: revision.nullable(),
@@ -83,6 +99,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
+    fileReport: z.strictObject({ scope: z.literal('file-check-v1'), review: fileRole, tests: fileRole }).nullable().optional(),
     controller: z.strictObject({
       totalUsage: z.strictObject(usageTotals).optional(),
       usage: z.strictObject({
@@ -97,7 +114,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
       last: z.strictObject({ model, version: model.optional(), tier, used: revision, budget: revision,
         reason: z.enum(['initial', 'pinned', 'requested', 'invalid_plan', 'summary']) }).optional(),
     }).optional(),
-    checksAvailable: z.boolean(),
+    ownership: z.enum(['mine','other','free','draining']).optional(), checksAvailable: z.boolean(),
     steps: z.array(z.strictObject({
       step: z.enum(['implementation', 'samples', 'integration']),
       status: z.enum(['running', 'succeeded', 'failed', 'interrupted']),
@@ -105,7 +122,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     previous: z.strictObject({ revision, review: z.boolean(), tests: z.boolean() }).optional(),
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
     status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
-    reason: z.enum(['disabled', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
+    reason: z.enum(['disabled', 'read_denied', 'read_expired', 'read_unknown', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
       'deadline_exceeded', 'concurrency_limit', 'budget_exhausted', 'model_unavailable', 'answered', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),
@@ -120,3 +137,11 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;
+
+const label = z.string().trim().min(1).max(120).regex(/^[^\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+$/u);
+export const ActionPreviewSchema = z.strictObject({
+  taskId: id, ticket: z.string().regex(/^action:[0-9a-f-]{36}$/), expires: revision,
+  action: z.enum(['synthetic.commit', 'staging.read']), account: label, target: label,
+  change: label, impact: label, candidate: z.hash('sha256'),
+});
+export type ActionPreview = z.infer<typeof ActionPreviewSchema>;

@@ -125,7 +125,32 @@ and replies during handoff, plus a durable turn log and a continuity witness.
 A shared user account or simultaneous rollback of all state defeats this boundary.
 Use a trusted local terminal and host.
 
-The multi-worker prototype remains test-only.
+The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is
+available through a trusted host registration. The CLI accepts an explicitly
+provisioned offline team on Linux. All paired devices may enable it, submit
+goals, see shared topics and approve checks. Never register it for a machine
+with untrusted pairings. The operator approves the exact project and the
+transfer of goals and preparation results between the three roles. There is
+no default provider. No provider credentials or project checkout are mounted.
+The host must protect the pinned executables, Python sources, Git metadata
+and runtime against concurrent changes and independently qualify isolation.
+The provider shares a private network namespace with its worker and confirms
+the returned bytes. The offline driver buffers a bounded generation and
+rejects tool events before forwarding the text stream to the CLI. This
+depends on trusted programs using that driver in the shared namespace.
+Local confirmation cannot prove model identity,
+tool safety, correctness or billing. In default local mode both check keys share
+one operator database and trust domain. A compromised operator can forge
+both verdicts. Optional detached checkers keep private keys in separate
+processes and pin both public keys, socket paths and owner UIDs. Each
+checker signs only its own suite result and reconstructed file snapshot.
+Protect socket directories and run distinct OS accounts for custody
+separation. A shared account can read both keys. The checkers trust the
+agent for approval context and cannot establish that a human approved it.
+Preserve this database independently of the agent's offline-team directory.
+Local execution runs in isolated Linux processes. A metered
+adapter needs its own enforced limits, authorization and settlement service.
+Machine registration and live provider qualification remain separate.
 It adds no network calls or model charges on upgrade. Its separate SQLite
 database contains plaintext topic titles, messages, goals and candidate outputs
 when enabled. Back up a consistent SQLite snapshot and the separate
@@ -148,7 +173,96 @@ instance. It must confirm identity, private history and process isolation,
 disabled tools and disabled native descendants. The agent checks the same
 project, environment revision, fingerprint, run function and expiry before
 dispatch and before accepting results. Revocation takes effect at the next
-check. It cannot undo work already started. Only synthetic probes exist.
+check. It cannot undo work already started. The bundled tests use synthetic probes.
+
+If a preparation worker and the integrator differ in engine ID or account
+ID, the worker admission must include two independent trusted local policies.
+Existing cross-boundary registrations with only a handoff policy must be
+renewed. The team cannot start if either policy is missing. Workers sharing
+both IDs retain their local defaults and still honor any configured policy.
+
+Before reserving either preparation call, the agent checks goal dispatch
+for the whole team. Each policy must explicitly approve its worker's task,
+attempt, worker ID, role, project, environment revision, source and destination
+fingerprints, and exact UTF-8 goal digest and byte count. The source is the
+task's integration identity. A denial stops both workers. Planning may already
+have incurred costs. Retries require a fresh decision.
+
+The separate handoff policy checks the reverse transfer before integration.
+It receives the same identifiers and goal digest, plus the intermediate text's
+digest and byte count. Both preparation records must still match when
+integration starts and returns. Denial prevents integration. Completed
+preparation can still incur charges.
+
+These checks rely on machine probes to distinguish providers and
+accounts. They do not inspect content, authorize real provider access or
+enforce network isolation.
+
+A separate test fixture simulates one local commit action during a running
+team step. It accepts only a synthetic callback and machine-supplied probes.
+Its 60-second tickets bind the task, plan, step and attempt, project and
+environment, account, change, target, resource version and permission scope.
+The first authenticated decision wins. The fixture checks the approving
+device's connection generation and live step again before invocation.
+The worker waits for a committed decision. Expiry, cancellation, fixture
+shutdown or loss of an injected approval channel wakes a pending worker
+and invalidates unused approval. A connection abort signal is optional
+in local tests. Without it, identity changes are detected on recheck.
+A timer cannot cancel an action already invoked. Capacity remains reserved
+until both parallel workers exit, including any ignoring cancellation.
+Candidate acceptance tickets cannot approve actions. Neither the paired
+protocol nor production executors expose this simulation.
+
+A dedicated single-writer test database records opaque identifiers, digests,
+timestamps and status. It commits an unknown outcome before invoking the
+callback. Only explicit success completes the record. Unknown outcomes
+block further simulated actions on that task, including after a retry.
+Completion blocks repeating the same target and change on the task.
+
+The simulation requires a dedicated witness slot in a separate storage
+domain. Creating a ledger requires an empty database and an unused slot.
+Existing unwitnessed test databases cannot be enrolled. Reopening checks
+the schema, ledger identity, writer and every ticket against the independent
+digest before revoking unused approvals and replacing the writer. The
+fixture scans the full ledger on each transaction. It advances the witness
+before committing changes locally and rechecks it before invocation.
+A mismatch or unavailable witness stops the writer and wakes waiting
+workers. A local commit failure after witness advancement requires manual
+investigation. Never reset the slot from the action database.
+
+This protects against rollback of the action database alone. Restoring
+both storage domains together defeats the check. Reopening a witnessed v1
+or v2 ledger verifies the original digest before adding any missing tables
+and advancing the same slot to v3. Older writers cannot reopen v3 ledgers.
+Creation or migration pins the optional receipt public key, including its
+absence. A subsequent open must match that choice. Pre-upgrade actions
+lack receipt challenges and cannot acquire receipts retroactively.
+
+Fixtures without a receipt key retain their boolean callback. With a receipt
+key, the ledger commits a fresh challenge alongside the unknown outcome.
+It binds the ticket, approved scope, controller, operation and receipt key.
+The callback receives that challenge. Completion requires a separate
+Ed25519 signature over the challenge, action, outcome and result digest.
+The receipt key must differ from the local review key. The fixture checks
+the live scope, approving identity, cancellation and deadline again when
+accepting the reply. Only live completion permits handoff.
+
+A valid signature for a stale invocation or a later submission can be
+recorded once as historical evidence. This leaves the outcome unknown
+and the task blocked. The witness covers the challenge, result digest,
+signature and historical flag. New evidence invalidates an outstanding
+review revision and preserves any recorded review.
+
+After a callback exits without a confirmed outcome, a local operator can
+record one signed decision to mark the ticket reviewed or stop follow-up.
+The machine must supply the review public key. The signature binds the
+ticket, inspection revision and decision. Reopening changes the writer
+and invalidates outstanding inspection revisions. A separate table retains
+the decision, revision, timestamp, public key and signature under the same
+witness. Either decision leaves the outcome unknown and the task blocked.
+The signature authenticates a synthetic signer's assertion. The fixture
+cannot establish whether an external system changed or isolate real tools.
+It does not migrate task storage or change the text pilot.
 
 The agent recomputes each role's fingerprint from the approved root, working
 directory, resolved directory identities, project, role, account identifier,
@@ -175,7 +289,12 @@ requests stop the unit. A manager deadline limits runtime after launcher loss.
 The runner cannot settle charges, authorize tools or prove account isolation.
 Its read-only mounts and command must come from trusted test setup. Run the
 optional integration tests with TRINE_TEST_CGROUP=1 on a compatible host.
-No production executor uses this runner.
+The same runner supports explicitly registered offline team roles and
+machine-pinned verification programs. A trusted host must restrict all mounts,
+enforce the registered identity and protect signer keys. Development-mode
+clients can approve a designated staging read for a candidate through the
+encrypted machine protocol. No paired device can supply a command or path.
+The trial commit action stays local to tests.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts
 and reserved call counts. An optional synthetic adapter can enforce an
@@ -230,7 +349,20 @@ and verdicts remain in the local database after revisions.
 The agent stores a SHA-256 digest of each synthetic candidate, its task,
 environment and reference versions. It binds both verdicts to that candidate,
 the approval ticket and the registered callback pair. Digests and bindings stay
-on the agent. By default, checks cover only the returned text. On Linux, trusted test
+on the agent.
+
+New team candidates also bind all three step attempt IDs and the ordered
+SHA-256 hashes of both preparation outputs. The store retains those hashes
+locally. Short or predictable inputs can be guessed from their hashes.
+The original intermediate text is not retained as a separate artifact.
+A matching digest cannot establish how the integrator used an input.
+The agent rechecks the successful step records against the candidate during
+approval, verification, delivered reads and recovery. Earlier team deliveries
+retain their original checks. Pending legacy team candidates require a retry.
+Older agents cannot validate the new team format. Keep a consistent backup
+before upgrading. The single-worker format is unchanged.
+
+By default, checks cover only the returned text. On Linux, trusted test
 setup can also supply two private export directories per attempt. Both checks
 receive the same immutable file contents, relative names, modes, commit IDs
 and check versions. Those contents remain local. The digest covers both
@@ -269,17 +401,54 @@ up to 2 MiB of file contents per attempt. They may contain sensitive project
 files. Checks receive only the in-memory snapshots. A retry gets a fresh
 directory. Reads and restarts never regenerate missing evidence. A failed
 write or rolled-back transaction removes only the newly created directory.
-A process crash can leave unreferenced files. There is no automatic
-retention limit or garbage collection yet. Keep this state private and
+A process crash can leave unreferenced files. Keep this state private and
 separate from any executor's accessible directories.
 
-Test setups can require a separate signed check archive. Two distinct
-checker keys and implementation digests bind method versions to the candidate.
-Each signed verdict includes the attempt, candidate digest, approval binding
-and role. Delivery and later reads require both passing signatures. Losing
-the archive invalidates delivery. Signatures cannot prove that the checker
-actually ran the intended program. No checker private keys are provisioned
-by default.
+Trusted Linux test setup can set cumulative limits on generated attempts,
+regular files and logical bytes when opening the store. By default there
+is no cumulative limit. With limits configured, each new export requires
+a bounded metadata scan under the store write lock. Unsafe or excessive
+trees and over-budget additions block creation. Both copies count even
+when their contents match. Logical bytes exclude filesystem overhead and
+cannot guarantee free space. Existing evidence remains readable under
+lower limits. Supplied snapshots and Git worktrees stay outside the reserved
+`export-` namespace. The machine-only inventory counts incomplete and
+unmatched directories too. An attempt ID match alone cannot establish
+origin or integrity. The schema 16 witness does not cover candidate rows.
+There is no automatic cleanup or inference that an unmatched tree is safe
+to delete.
+
+Test setups can require a separate signed check archive. Machine setup
+pins a distinct Ed25519 public key, method version, ordered list of required
+IDs and SHA-256 of a UTF-8 file check program per role. The built-in
+interpreter checks the exact program bytes against the pin before use.
+Programs can compare an exported file's digest, verify that its bytes and
+mode are unchanged, or check that a file is absent. They cannot run project
+code. Both signatures bind the attempt, candidate, approval, role, method,
+item results and verdict. The agent repeats these checks on delivery, reads
+and restart. Missing or changed evidence blocks delivery. Earlier signed
+candidates need a fresh attempt. No historical verdict is upgraded in place.
+
+The interpreter, program loaders, required items and key provisioning are
+trusted machine inputs. These checks cannot prove that separate people
+control the keys or that an external test suite ran. The archive contains
+item IDs and results. Keep IDs free of secrets and paths. No checker private
+keys are provisioned by default.
+
+The local delivery report rechecks both positive and negative signed
+verdicts for the current attempt. Missing or inconsistent evidence leaves
+the affected role unverified. A verified rejection can coexist with passing
+file items. The report cannot authorize delivery or restore an approval.
+Its scope is limited to file checks. It makes no claim about project tests,
+merges or releases.
+
+In test mode, a paired browser can request file checks for one task revision
+over the encrypted task channel. It receives each role's verdict and ordered
+item outcomes. Attempt and item IDs, file paths, programs, signatures and keys
+stay on the machine. The agent verifies the evidence. The browser cannot
+independently verify signatures. Opening a report and refreshing it can cause
+local file reads and signature checks without running models or project code.
+The paid text pilot does not offer these reports.
 
 Upgrading to schema 15 retires pending and delivered candidates
 without original digests. If a delivered candidate or its report becomes
@@ -301,7 +470,11 @@ Separate files on the same restored volume do not supply independent evidence.
 
 The optional local turn ledger requires a one-time signed owner intent and
 a separate meter signature bound to the attempt, environment, input, ceiling
-and output digest. Missing results remain unresolved. A signed manual review
+and output digest. New metered team approvals also pin the tariff and token
+limits. The ledger rechecks these limits, the calculated charge and any
+previously observed result digest on late settlement. Older approvals
+without a tariff retain their original ceiling-only price check.
+Missing results remain unresolved. A signed manual review
 can record follow-up without approving work or settling money. Late receipts
 reopen review. The ledger retains metadata and digests, which may reveal
 low-entropy inputs. Keep it private. The tests use synthetic keys and charges.

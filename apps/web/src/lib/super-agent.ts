@@ -8,7 +8,12 @@ type Open = Extract<AgentToClientEvent, { type: 'super.open.response' }>;
 type Task = Extract<SuperView, { type: 'task' }>;
 type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 
+export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
+
 export interface SuperSnapshot {
+  modelPolicy?: Open['modelPolicy'];
+  briefing?: Open['briefing'];
+  liveActions?: Open['liveActions'];
   enabled: boolean;
   revision: number;
   projects: SuperProject[];
@@ -22,6 +27,8 @@ export interface SuperSnapshot {
 export class SuperWorkspace {
   #closed = false;
   #opened?: Open;
+  #liveSession?: string;
+  #liveGeneration?: number;
   #cursor = 0;
   #topics = new Map<string, string>();
   #messages = new Map<string, Message[]>();
@@ -61,13 +68,27 @@ export class SuperWorkspace {
 
   async #send(body: WithoutRequestId<Body>) {
     this.#check();
+    const generation = this.client.liveGeneration;
     const reply = await this.client.request<Body>(this.machineId, body);
+    if (generation !== this.client.liveGeneration) throw Error('连接已变更，请刷新');
     this.#check();
     if (reply.type === 'super.error') {
       this.#clear();
       throw Error(reply.reason === 'disabled' ? '此机器已停用 Super Agent' : '请刷新以重新连接');
     }
     return reply;
+  }
+
+  async decide(ticket: string, allow: boolean) {
+    const open = this.#opened;
+    const current = () => this.#opened === open && this.client.liveGeneration === this.#liveGeneration &&
+      this.client.machine(this.machineId)?.info?.superAgent?.liveActions === true;
+    if (!open?.liveActions?.some(a => a.ticket === ticket) || !current()) throw Error('操作已失效，请刷新');
+    const body = { type: 'super.action.request', token: open.token, ticket } as const;
+    const ready = await this.#send(body);
+    if (!current() || ready.type !== 'super.action.response' || !ready.challenge) throw Error('审批连接已变更');
+    const reply = await this.#send({ ...body, challenge: ready.challenge, allow });
+    if (reply.type !== 'super.action.response' || !reply.accepted) throw Error('审批已过期或已处理，请刷新');
   }
 
   async command(action: SuperCommand['action']) {
@@ -93,19 +114,30 @@ export class SuperWorkspace {
     const { token, epoch } = open;
     if (query.type === 'task') {
       const caps = this.client.machine(this.machineId)?.info?.superAgent;
+      if (caps?.ownership) query = { ...query, ownership: true };
       if (caps?.plannerUsage) query = { ...query, plannerUsage: true };
       if (caps?.totalUsage) query = { ...query, totalUsage: true };
     }
     const reply = await this.#send({ type: 'super.read.request', token, epoch, query });
     if (reply.type !== 'super.read.response' || reply.epoch !== epoch ||
         reply.view.type !== query.type || reply.view.id !== query.id) throw Error('详情与请求不符');
+    if (reply.view.type === 'task' && reply.view.fileReport !== undefined &&
+        (query.type !== 'task' || query.fileReport !== reply.view.taskRevision)) throw Error('文件报告与请求不符');
     return reply.view;
   }
 
-  async #relations(open: Open, type: 'task' | 'conversation', id: string) {
+  async #relations(open: Open, type: 'task' | 'conversation', id: string, revision?: number) {
     const ids: string[] = [];
+    let first: Task | undefined;
     for (;;) {
-      const view = await this.#read(open, { type, id, afterId: ids.at(-1), limit: 100 });
+      const view = await this.#read(open, {
+        type, id, afterId: ids.at(-1), limit: 100,
+        ...(revision !== undefined && !first && { fileReport: revision }),
+      });
+      if (view.type === 'task') {
+        first ??= view;
+        if (first.taskRevision !== view.taskRevision) throw Error('任务已更新，请刷新');
+      }
       if (view.type === 'messages') throw Error('关联数据无效');
       const page = view.type === 'task' ? view.conversationIds : view.taskIds;
       for (const next of page) {
@@ -113,21 +145,34 @@ export class SuperWorkspace {
         ids.push(next);
       }
       if (page.length < 100) {
-        if (view.type === 'task') this.#tasks.set(id, { ...view, conversationIds: ids });
+        if (first) this.#tasks.set(id, { ...first, conversationIds: ids });
         else this.#links.set(id, ids);
         return;
       }
     }
   }
 
-  async refresh(selected?: string): Promise<SuperSnapshot> {
-    const paidText = this.client.machine(this.machineId)?.info?.superAgent?.paidText;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(paidText ? { paidText } : {}) });
+  async refresh(selected?: string, target?: FileTarget): Promise<SuperSnapshot> {
+    const caps = this.client.machine(this.machineId)?.info?.superAgent;
+    const paidText = caps?.paidText;
+    if (!caps?.fileReport || paidText) target = undefined;
+    if (this.#liveGeneration !== this.client.liveGeneration) {
+      // Invalidate the old panel before awaiting the new connection's token.
+      this.#clear();
+      this.#liveGeneration = this.client.liveGeneration;
+      this.#liveSession = undefined;
+    }
+    const liveSession = caps?.liveActions && !paidText ? this.#liveSession ??= crypto.randomUUID() : undefined;
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
-    if (!enabled || this.#opened?.epoch !== epoch || this.#cursor > open.cursor) this.#clear();
+    if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
+        this.#opened.revision !== revision || this.#cursor > open.cursor) {
+      this.#clear();
+      target = undefined;
+    }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。
@@ -141,6 +186,11 @@ export class SuperWorkspace {
       for (const { kind, objectId, title, cursor } of page.changes) {
         if (kind === 'message.correct' || kind === 'message.withdraw' || kind === 'message.invalidate') this.#messages.delete(objectId);
         if (kind === 'message.append') this.#latestMessage.set(objectId, cursor);
+        if (kind === 'conversation.archive') {
+          this.#topics.delete(objectId);
+          this.#messages.delete(objectId);
+          this.#links.delete(objectId);
+        }
         if (kind === 'conversation.create') this.#topics.set(objectId, title ?? objectId);
         if (kind === 'task.create' || kind === 'task.link') this.#links.clear();
         if (kind.startsWith('task.')) this.#tasks.delete(objectId);
@@ -153,8 +203,12 @@ export class SuperWorkspace {
     snapshot.selected = id;
     if (!this.#links.has(id)) await this.#relations(open, 'conversation', id);
     for (const taskId of this.#links.get(id)!) {
-      if (!this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId);
-      snapshot.tasks.push(this.#tasks.get(taskId)!);
+      const revision = target?.id === taskId ? target.taskRevision : undefined;
+      if (revision !== undefined || !this.#tasks.has(taskId) || (caps?.development && this.#tasks.get(taskId)?.status === 'delivered')) await this.#relations(open, 'task', taskId, revision);
+      const task = this.#tasks.get(taskId)!;
+      snapshot.tasks.push(task);
+      // Archive and file changes need not advance the event cursor.
+      if (task.ownership === 'draining' || task.fileReport !== undefined) this.#tasks.delete(taskId);
     }
     const messages = this.#messages.get(id) ?? [];
     const latest = this.#latestMessage.get(id) ?? 0;
@@ -171,4 +225,16 @@ export class SuperWorkspace {
     snapshot.messages = messages.slice();
     return snapshot;
   }
+}
+
+// A suggestion only. The command still carries an explicitly displayed revision.
+export function suggestProject(projects: SuperProject[], text: string) {
+  const normalized = text.normalize('NFKC').toLowerCase();
+  const matches = projects.filter(p => {
+    const key = p.label.normalize('NFKC').toLowerCase();
+    const index = normalized.indexOf(key);
+    return index >= 0 && !/[a-z0-9_-]/.test(normalized[index - 1] ?? '') &&
+      !/[a-z0-9_-]/.test(normalized[index + key.length] ?? '');
+  });
+  return matches.length === 1 ? matches[0] : undefined;
 }

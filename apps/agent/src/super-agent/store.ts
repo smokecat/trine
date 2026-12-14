@@ -1,3 +1,8 @@
+import { ModelPolicy, type Experiment } from './model-policy.ts';
+import { Briefing, type BriefSources } from './briefing.ts';
+import { ReadBlocked } from './live-actions.ts';
+import type { RoleReport } from './check-archive.ts';
+import { inventory, pinQuota, type ExportQuota } from './export-inventory.ts';
 import { exportSnapshot } from './git-export.ts';
 import { Continuity, type Witness } from './continuity.ts';
 import { snapshot, type Delivery } from './delivery.ts';
@@ -12,6 +17,12 @@ import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { openStorage } from './storage.ts';
 import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperQuery, type SuperView, type SuperResult as Result } from '@trine/core/protocol';
+
+function pairedRole(role: RoleReport) {
+  const verdict = role.reason === 'item_failed' || role.reason === 'checker_rejected'
+    ? role.reason : role.status === 'passed' ? 'passed' : 'unverified';
+  return { verdict, items: role.items.map(item => item.status) } as const;
+}
 
 export interface Environment {
   projectId: string;
@@ -29,6 +40,12 @@ export interface IsolatedExecutor {
   maxMicros?: number;
   run(request: { budget?: CallBudget; attemptId: string; goal: string; signal: AbortSignal; step?: Step; artifacts?: Artifacts }): Promise<string>;
 }
+
+// Only the final SHA-256 goes to checkers. The two ordered input hashes
+// live in the same SQLite value so they cannot be committed separately.
+type Preparation = Readonly<{ implementation: string; samples: string }>;
+type TeamProof = { hashes: Preparation; workers: ReadonlyMap<Step, string> };
+const teamDigest = /^team-v2:([a-f0-9]{64}):([a-f0-9]{64}):([a-f0-9]{64})$/;
 
 type CheckCharges = Record<'review' | 'tests', CallCharge>;
 type ResolveProject = (projectId: string) => Environment | undefined;
@@ -73,6 +90,7 @@ const schema = `
 export class SuperStore {
   readonly #db: Database;
   #continuity?: Continuity;
+  readonly #exportQuota?: ExportQuota;
 
   readonly #checks: ReadonlyMap<string, Checks & { instance: string }>;
 
@@ -82,12 +100,13 @@ export class SuperStore {
 
   constructor(private readonly home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
     private readonly policies: ReadonlyMap<string, Policy> = new Map(),
-    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness) {
+    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness, exportQuota?: ExportQuota) {
+    if (exportQuota !== undefined) this.#exportQuota = pinQuota(exportQuota);
     this.admissions = new Admissions(now);
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
-      [key, Object.freeze({ instance: randomUUID(), archive: pair.archive, delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
+      [key, Object.freeze({ instance: randomUUID(), archive: pair.archive, readEvidence: pair.readEvidence, delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
     const storage = openStorage(home);
     const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
@@ -228,6 +247,7 @@ export class SuperStore {
           ALTER TABLE task_history ADD COLUMN binding TEXT;
           PRAGMA user_version=15;
         `);
+        db.exec('CREATE TABLE IF NOT EXISTS takeovers(task TEXT PRIMARY KEY REFERENCES tasks, device TEXT NOT NULL)');
         if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -250,10 +270,36 @@ export class SuperStore {
     }
   }
 
+  // Machine-only probe for metered dispatch and staging reads. It exposes
+  // no invocation capability to the worker or the paired client.
+  readonly #teamProbes = new Map<string, (role: Step, workerId: string) => {
+    taskId: string; attemptId: string; workerId: string; role: Step; projectId: string;
+    environmentRevision: number; environment: string; plan: string;
+  } | undefined>();
+
+  workerStep(role: Step, workerId: string) {
+    if (this.#closed) return;
+    const task = this.#db.query<{ id: string }, [Step, string]>(`SELECT id FROM tasks JOIN steps USING(attemptId)
+      WHERE tasks.status='running' AND steps.status='running' AND step=? AND workerId=?`).get(role, workerId);
+    if (task) return this.activeStep(task.id, role, workerId);
+  }
+
+  activeStep(id: string, role: Step, workerId: string) {
+    if (this.#closed) return;
+    return this.#teamProbes.get(id)?.(role, workerId);
+  }
+
   readonly #running = new Map<string, AbortController>();
   #closed = false;
   readonly #summarizing = new Set<string>();
   readonly #slots = new Slots();
+  // Volatile and bounded. Each hit still requires a new attempt, admission,
+  // transfer policy decision, integration and independent verification.
+  readonly #prepared = new Map<string, { input: string; generation: string; output: string }>();
+  #forgetPrepared(id: string) {
+    this.#prepared.delete(id + '/implementation');
+    this.#prepared.delete(id + '/samples');
+  }
   #cancelAlarm?: () => void;
 
   #expire(id: string) {
@@ -289,7 +335,38 @@ export class SuperStore {
     });
   }
 
+  modelPolicy?: ModelPolicy;
+  installPolicy(fingerprint: string, config: Experiment) {
+    const policy = this.policies.get(fingerprint);
+    if (this.modelPolicy || !policy || this.policies.size !== 1) throw Error('Invalid planner registration');
+    this.modelPolicy = new ModelPolicy(this.#db, this.now, fingerprint, policy, config, (task,model) => {
+      this.#continuity?.check();
+      const row = this.task(task);
+      return !!row && row.fingerprint === fingerprint && config.lowRisk(row.goal) === true &&
+        !!this.#db.query(`SELECT 1 FROM controller_calls WHERE taskId=? AND model=? AND attemptId=?
+          AND reason!='summary'`).get(task,model,row.attemptId);
+    });
+  }
+
+  briefing?: Briefing;
+  #timer?: ReturnType<typeof setInterval>;
+  installBriefing(sources: BriefSources) {
+    if (this.briefing) throw Error('Already configured');
+    const runner = this.briefing = new Briefing(this.#db, this.now, sources, () => {
+      if (this.#closed || !this.settings().enabled) return false;
+      this.#continuity?.check();
+      return true;
+    });
+    const wake = () => void runner.tick().catch(() => {});
+    this.#timer = setInterval(wake, 30000);
+    this.#timer.unref();
+    wake();
+    return runner;
+  }
+
   #stop() {
+    this.briefing?.stop();
+    this.#prepared.clear();
     const active = [...this.#running.values()];
 
     for (const controller of active) controller.abort();
@@ -297,9 +374,25 @@ export class SuperStore {
 
   close() {
     this.#closed = true;
+    clearInterval(this.#timer);
     this.#cancelAlarm?.();
     this.#db.close();
     this.#stop();
+  }
+
+  #inventory() {
+    const version = this.#db.query('PRAGMA user_version').values()[0]?.[0];
+    if (version !== (this.#continuity ? 16 : 15)) throw Error('Unsupported Super Agent database');
+    const candidate = this.#db.query('SELECT 1 FROM candidates WHERE attemptId=?');
+    return inventory(this.home, attempt => !!candidate.get(attempt));
+  }
+
+  exportInventory() {
+    return this.#db.transaction(() => {
+      this.checkContinuity();
+      try { return this.#inventory(); }
+      catch { throw Error('Export inventory unavailable'); }
+    }).immediate();
   }
 
   checkContinuity() { this.#continuity?.check(); }
@@ -400,12 +493,25 @@ export class SuperStore {
       let id: string = randomUUID();
       let context: Environment | undefined;
       switch (action.type) {
+        case 'policy.change':
+          if (action.expectedRevision !== settings.revision || !this.modelPolicy?.change(action.revision,action.option))
+            return { ok: false, reason: 'conflict' };
+          id = 'settings';
+          break;
+        case 'brief.configure':
+        case 'brief.cancel':
+          if (action.expectedRevision !== settings.revision || !this.briefing ||
+              !(action.type === 'brief.cancel' ? this.briefing.cancel(action.id) :
+                this.briefing.configure(action.revision, action.enabled))) return { ok: false, reason: 'conflict' };
+          id = 'settings';
+          break;
         case 'configure':
           if (action.expectedRevision !== settings.revision) return { ok: false, reason: 'conflict' };
           db.run('UPDATE settings SET enabled=?, revision=revision+1', [Number(action.enabled)]);
           if (!action.enabled) this.#suspend('disabled');
           id = 'settings';
           break;
+        case 'task.takeover':
         case 'task.pause':
         case 'task.cancel':
         case 'task.retry':
@@ -417,6 +523,19 @@ export class SuperStore {
           const conflict = { ok: false, reason: 'conflict' } as const;
           if (!task || action.expectedRevision !== settings.revision || action.taskRevision !== task.taskRevision ||
               task.status === 'cancelled') return conflict;
+          const owner = this.#owner(id);
+          if (action.type === 'task.takeover') {
+            if (this.#running.has(id) || task.status !== 'waiting') return conflict;
+            if (action.release) {
+              if (owner !== device) return conflict;
+              db.run('DELETE FROM takeovers WHERE task=?', [id]);
+            } else {
+              if (owner || task.reason === 'read_unknown') return conflict;
+              db.run('INSERT INTO takeovers VALUES (?,?)', [id,device]);
+            }
+            break;
+          }
+          if (owner) return conflict;
           if (action.type === 'task.request' || action.type === 'task.decide') {
             if (task.status !== 'verifying' || !task.output || !task.attemptId) return conflict;
             const candidate = this.#candidate(task);
@@ -473,7 +592,10 @@ export class SuperStore {
                 db.run("UPDATE tasks SET status='waiting',reason=?,output=NULL WHERE id=?", [failure, id]);
                 break;
               }
-              db.run('UPDATE candidates SET binding=? WHERE attemptId=?', [seal, task.attemptId]);
+              // Keep the approved digest independent of the input record. In
+              // particular a new delivery cannot be downgraded to a v1 digest.
+              const binding = task.implementation ? `${candidate.digest}:${seal}` : seal;
+              db.run('UPDATE candidates SET binding=? WHERE attemptId=?', [binding, task.attemptId]);
               check = { task, delivery: candidate.delivery, digest: candidate.digest, seal, pair: checks, charges, validate };
               db.run('UPDATE reports SET ticket=NULL, expiresAt=NULL WHERE taskId=?', [id]);
               db.run("UPDATE tasks SET status='checking' WHERE id=?", [id]);
@@ -518,13 +640,34 @@ export class SuperStore {
           affected = this.#invalidate(source, sourceRevision);
           break;
         }
+        case 'conversation.archive':
+          id = action.conversationId;
+          if (action.expectedRevision !== settings.revision ||
+              !db.query('SELECT 1 FROM conversations WHERE id=?').get(id) ||
+              db.query("SELECT 1 FROM events WHERE kind='conversation.archive' AND objectId=?").get(id) ||
+              db.query(`SELECT 1 FROM links current JOIN tasks ON tasks.id=current.taskId
+                WHERE current.conversationId=? AND tasks.status NOT IN ('delivered','cancelled')
+                AND NOT EXISTS(SELECT 1 FROM links other WHERE other.taskId=current.taskId
+                  AND other.conversationId!=current.conversationId AND NOT EXISTS(
+                    SELECT 1 FROM events WHERE kind='conversation.archive' AND objectId=other.conversationId))`).get(id))
+            return { ok: false, reason: 'conflict' };
+          break;
         case 'conversation.create':
-          db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
+          if (action.brief) {
+            const period = this.briefing?.view().history.find(row => row.id === action.brief && row.status === 'ready');
+            if (!period) return { ok: false, reason: 'conflict' };
+            db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
+            const cursor = this.#record('message.append', id);
+            db.run('INSERT INTO messages VALUES (?,?,?)', [cursor,id,
+              ['晨报 · ' + period.id + ' · ' + new Date(period.at).toISOString(),period.summary,
+                '日历（外部资料）',period.calendar,'待办（外部资料）',period.todos].join('\n')]);
+          } else db.run('INSERT INTO conversations VALUES (?,?)', [id, action.title]);
           break;
         case 'message.append':
         case 'task.create':
         case 'task.link':
-          if (!db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId)) {
+          if (!db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId) ||
+              db.query("SELECT 1 FROM events WHERE kind='conversation.archive' AND objectId=?").get(action.conversationId)) {
             return { ok: false, reason: 'unavailable' };
           }
           if (action.type === 'message.append') {
@@ -558,6 +701,7 @@ export class SuperStore {
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
             if (models) {
               const policy = this.policies.get(env.fingerprint)!;
+              this.modelPolicy?.bind(id,action.goal,action.model);
               db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent,plannerLimit,totalLimit) VALUES (?,?,?,?,?,?,?,?,?)',
                 [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls,
                   policy.timeoutMs === undefined ? null : this.now() + policy.timeoutMs, policy.maxConcurrent ?? null,
@@ -571,7 +715,8 @@ export class SuperStore {
           db.run('INSERT OR IGNORE INTO links VALUES (?,?)', [action.conversationId, id]);
           break;
       }
-      const cursor = this.#record(action.type, id);
+      const cursor = this.#record(action.type === 'task.takeover' ? 'task.pause' :
+        action.type === 'policy.change' || action.type === 'brief.configure' || action.type === 'brief.cancel' ? 'configure' : action.type, id);
       if (action.type === 'message.append') {
         db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);
         if (context) {
@@ -586,7 +731,11 @@ export class SuperStore {
     }).immediate();
     if (result.ok && action.type === 'configure' && !action.enabled && !this.settings().enabled) this.#stop();
     // 仅首写成功后派发。回执重放、关联和重启均不启动执行器。
-    for (const { id } of affected) this.#running.get(id)?.abort();
+    for (const { id } of affected) {
+      this.#forgetPrepared(id);
+      this.#running.get(id)?.abort();
+    }
+    if (result.ok && action.type === 'task.cancel') this.#forgetPrepared(result.id);
     if (result.ok && stop) this.#running.get(result.id)?.abort();
     if (result.ok && check) {
       void this.#verify(check.task, check.digest, check.seal, check.pair, check.charges, check.validate, check.delivery).catch(() => {
@@ -672,6 +821,8 @@ export class SuperStore {
     if (!binding) return null;
     if (binding.deadline !== null && this.now() >= binding.deadline) return 'deadline_exceeded';
     const policy = this.policies.get(task.fingerprint);
+    if (!this.modelPolicy && this.#db.query("SELECT 1 FROM sqlite_schema WHERE name='model_choices'").get() &&
+        this.#db.query("SELECT 1 FROM model_choices WHERE task=?").get(task.id)) return 'model_unavailable';
     if (!policy || binding.catalog !== catalog(policy) || binding.callLimit === null) return 'model_unavailable';
     if (this.#remaining(task.id, binding.plannerLimit, policy.maxPlannerMicros) === -1) return 'budget_exhausted';
     let remaining = this.#remaining(task.id, binding.totalLimit, policy.maxTotalMicros, binding.extraCalls);
@@ -763,16 +914,45 @@ export class SuperStore {
       ...(last ? { last: { ...last, version: last.version ?? undefined } } : {}) } };
   }
 
-  #evidence(task: Task, output: string, onCreate?: (cleanup: () => void) => void) {
+  #evidence(task: Task, output: string, hashes?: Preparation, creating?: {
+    workers?: ReadonlyMap<Step, string>; cleanup(discard: () => void): void;
+  }) {
+    const onCreate = creating?.cleanup;
+    const team = task.implementation !== null || task.samples !== null;
+    const inputs: [Step, string, string | null][] = [];
+    if (hashes) {
+      if (!task.implementation || !task.samples) return;
+      const rows = this.#db.query<{ step: Step; workerId: string; status: string }, [string]>(
+        'SELECT step, workerId, status FROM steps WHERE attemptId=? LIMIT 4').all(task.attemptId!);
+      if (rows.length !== 3) return;
+      for (const role of ['implementation', 'samples', 'integration'] as const) {
+        const row = rows.find(item => item.step === role);
+        if (row?.status !== 'succeeded' || !row.workerId ||
+            (creating && creating.workers?.get(role) !== row.workerId)) return;
+        inputs.push([role, row.workerId, role === 'integration' ? null : hashes[role]]);
+      }
+    } else if (team && task.status !== 'delivered') {
+      // Legacy team deliveries retain their original verification scope.
+      // A pending candidate without its input hashes must be run again.
+      return;
+    }
     const checks = this.#checks.get(task.fingerprint);
     const observe = checks?.delivery;
     const methods = checks?.archive?.methods;
     let captured: ReturnType<typeof snapshot> | undefined;
+    let receipt: string | undefined;
     try {
+      if (checks?.readEvidence) {
+        const worker = inputs.find(([role]) => role === 'integration')?.[1];
+        receipt = worker && checks.readEvidence(task.id, worker, output);
+        if (!receipt || !/^[a-f0-9]{64}$/.test(receipt)) return;
+      }
+      checks?.archive?.validate();
       if (observe) {
         const source = observe(task.attemptId!);
         captured = 'generate' in source
-          ? exportSnapshot(source, task.fingerprint, this.home, task.attemptId!, onCreate)
+          ? exportSnapshot(source, task.fingerprint, this.home, task.attemptId!, onCreate,
+            onCreate && this.#exportQuota ? { quota: this.#exportQuota, scan: () => this.#inventory() } : undefined)
           : snapshot(source, task.fingerprint);
       }
     } catch {
@@ -785,30 +965,74 @@ export class SuperStore {
       'SELECT source, sourceRevision FROM plan_sources WHERE attemptId=? ORDER BY source, sourceRevision',
     ).values(task.attemptId);
     const digest = createHash('sha256').update(JSON.stringify([
-      'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
+      hashes ? 'candidate-v2' : 'candidate-v1', task.id, task.attemptId, task.goal, task.projectId, task.environmentRevision,
       task.fingerprint, task.implementation, task.samples, sources, output,
+      ...(hashes ? [inputs] : []),
       ...(captured ? [captured.delivery, captured.identities] : []),
       ...(methods ? [methods] : []),
+      ...(receipt ? ['staging.read', receipt] : []),
     ])).digest('hex');
-    return { digest, delivery: captured?.delivery };
+    const stored = hashes ? `team-v2:${hashes.implementation}:${hashes.samples}:${digest}` : digest;
+    return { digest, stored, delivery: captured?.delivery };
   }
 
   #candidate(task: Task) {
     if (!task.attemptId || !validOutput(task.output)) return;
     const row = this.#db.query<{ digest: string; binding: string | null }, [string, string]>(
       'SELECT digest, binding FROM candidates WHERE taskId=? AND attemptId=?').get(task.id, task.attemptId);
-    const evidence = this.#evidence(task, task.output);
-    if (row && evidence && row.digest === evidence.digest) return { ...row, delivery: evidence.delivery };
+    if (!row || typeof row.digest !== 'string') return;
+    const parts = teamDigest.exec(row.digest);
+    const hashes = parts ? { implementation: parts[1]!, samples: parts[2]! } : undefined;
+    const evidence = this.#evidence(task, task.output, hashes);
+    if (!evidence || row.digest !== evidence.stored) return;
+    let binding = row.binding;
+    if (binding !== null) {
+      if (typeof binding !== 'string') return;
+      if (hashes) {
+        const prefix = evidence.digest + ':';
+        if (!binding.startsWith(prefix)) return;
+        binding = binding.slice(prefix.length);
+      }
+      if (!/^[a-f0-9]{64}$/.test(binding)) return;
+    }
+    return { digest: evidence.digest, binding, delivery: evidence.delivery };
   }
 
   #deliveryIntact(task: Task, report = this.#report(task.id)) {
     const candidate = this.#candidate(task);
     const archive = this.#checks.get(task.fingerprint)?.archive;
-    return !!candidate?.binding && (!archive || archive.intact({
+    return !!candidate?.binding && (!archive || !!candidate.delivery && archive.intact({
       attempt: task.attemptId!, candidate: candidate.digest, binding: candidate.binding,
-    })) && report?.binding === candidate.binding &&
+    }, candidate.delivery)) && report?.binding === candidate.binding &&
       report.attemptId === task.attemptId && report.review === 1 && report.tests === 1 &&
       report.ticket === null && report.expiresAt === null;
+  }
+
+  // Local diagnostics for the current completed check only. Never recover
+  // authority from history, a pending ticket or the boolean report alone.
+  deliveryReport(id: string) {
+    return this.#db.transaction(() => {
+      this.checkContinuity();
+      const task = this.task(id);
+      return task && this.#fileReport(task);
+    }).immediate();
+  }
+
+  #fileReport(task: Task, report = this.#report(task.id)) {
+    if (!task?.attemptId || (task.status !== 'delivered' &&
+        !(task.status === 'waiting' && task.reason === 'verification_failed'))) return;
+    const archive = this.#checks.get(task.fingerprint)?.archive;
+    if (!archive || !report || report.attemptId !== task.attemptId || report.ticket !== null ||
+        report.expiresAt !== null || report.review === null || report.tests === null) return;
+    const candidate = this.#candidate(task);
+    if (!candidate?.delivery || !candidate.binding || candidate.binding !== report.binding) return;
+    const context = { attempt: task.attemptId, candidate: candidate.digest, binding: candidate.binding };
+    const review = archive.report(context, 'review', candidate.delivery, report.review);
+    const tests = archive.report(context, 'tests', candidate.delivery, report.tests);
+    const status = task.status === 'delivered' && review.status === 'passed' && tests.status === 'passed'
+      ? 'passed' : review.status === 'failed' || tests.status === 'failed' ? 'failed' : 'unverified';
+    return { scope: 'file-check-v1', taskRevision: task.taskRevision, attemptId: task.attemptId,
+      status, review, tests } as const;
   }
 
   #rejectEvidence(id: string) {
@@ -828,7 +1052,11 @@ export class SuperStore {
   }
 
   // 关联按 UUID 翻页。收到创建或关联事件后从第一页刷新，避免漏掉排序靠前的新关联。
-  read(query: SuperQuery): SuperView | undefined {
+  #owner(id: string) {
+    return this.#db.query<{device:string}, [string]>('SELECT device FROM takeovers WHERE task=?').get(id)?.device;
+  }
+
+  read(query: SuperQuery, device?: string): SuperView | undefined {
     const { id, limit } = query;
     const db = this.#db;
     if (query.type === 'task') {
@@ -836,7 +1064,10 @@ export class SuperStore {
       if (!task) return;
       const report = this.#report(id);
       // A live reader must not certify a damaged result until the next restart.
-      if (task.status === 'delivered' && !this.#deliveryIntact(task, report)) return;
+      const requested = query.fileReport === task.taskRevision;
+      const signed = requested && this.#checks.get(task.fingerprint)?.archive;
+      const files = signed ? this.#fileReport(task, report) : undefined;
+      if (task.status === 'delivered' && (signed ? files?.status !== 'passed' : !this.#deliveryIntact(task, report))) return;
       const previous = db.query<{ revision: number; review: number | null; tests: number | null }, [string]>(
         'SELECT revision, review, tests FROM task_history WHERE taskId=? AND review IS NOT NULL ORDER BY revision DESC LIMIT 1',
       ).get(id);
@@ -847,7 +1078,12 @@ export class SuperStore {
       return {
         type: 'task', id, goal, projectId, environmentRevision, status, reason,
         taskRevision: task.taskRevision,
+        ...(requested && { fileReport: files ? {
+          scope: files.scope, review: pairedRole(files.review), tests: pairedRole(files.tests),
+        } : null }),
         ...this.#summary(id, query.plannerUsage, query.totalUsage),
+        ...(query.ownership && { ownership: this.#running.has(task.id) ? 'draining' as const :
+          !this.#owner(task.id) ? 'free' as const : this.#owner(task.id) === device ? 'mine' as const : 'other' as const }),
         checksAvailable: this.#checks.has(task.fingerprint),
         ...(task.implementation ? { steps: db.query<{
           step: Step; status: 'running' | 'succeeded' | 'failed' | 'interrupted';
@@ -925,7 +1161,9 @@ export class SuperStore {
           this.#expire(id);
           return;
         }
-        const intact = !checks.archive || checks.archive.intact({ attempt: task.attemptId!, candidate: digest, binding: seal });
+        const intact = !checks.archive || !!delivery && checks.archive.intact({
+          attempt: task.attemptId!, candidate: digest, binding: seal,
+        }, delivery);
         const reason = failure ?? (review && tests && intact ? null : 'verification_failed');
         const candidate = this.#candidate(current);
         if (candidate?.digest !== digest || candidate.binding !== seal || (!failure && this.#db.run(
@@ -950,8 +1188,8 @@ export class SuperStore {
     if (task?.status !== 'queued') return false;
     const binding = this.#binding(id);
     const replyOnly = !!binding && this.policies.get(task.fingerprint)?.replyOnly === true;
-    const { executor, team, validate } = replyOnly
-      ? { executor: undefined, team: undefined, validate: () => checkEnvironment(task, resolve) }
+    const { executor, team, validate, handoff, allowGoals } = replyOnly
+      ? { executor: undefined, team: undefined, handoff: undefined, allowGoals: undefined, validate: () => checkEnvironment(task, resolve) }
       : bindWorkers(task, executors, resolve, this.admissions);
     const reason = validate() ?? this.#guard(task, { slots: 1 });
     const claim = this.#claim(id, reason);
@@ -959,6 +1197,7 @@ export class SuperStore {
     const controller = new AbortController();
     this.#running.set(id, controller);
     let output: string | undefined;
+    let proof: TeamProof | undefined;
     let pendingSegment: string | undefined;
     let blockedWorker: Task['reason'] = null;
     const active = { ...task, attemptId: claim.attemptId };
@@ -981,7 +1220,10 @@ export class SuperStore {
       try {
         if (binding) {
           this.#slots.hold(id, task.fingerprint, 1);
-          const policy = () => this.policies.get(task.fingerprint);
+          const policy = () => {
+            const current = this.policies.get(task.fingerprint);
+            return current && this.modelPolicy ? this.modelPolicy.resolve(id,current,claim.goal,!!binding.pin) : current;
+          };
           const scope = { topic: binding.topic, project: task.projectId, revision: task.environmentRevision,
             fingerprint: task.fingerprint };
           const memory = policy()?.memory === true;
@@ -1033,6 +1275,7 @@ export class SuperStore {
                 [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason, row.version,
                   charge?.inputTokens ?? null, charge?.reservedMicros ?? null]);
               this.#record('task.step', id);
+              this.modelPolicy?.record(row.tier,row.reason,row.used,row.budget);
               if (!charge) return true;
               return (output: number, cost: number) => this.#db.transaction(() => {
                 const settled = this.#db.run(`UPDATE controller_calls SET outputTokens=?,settledMicros=?
@@ -1066,26 +1309,106 @@ export class SuperStore {
             samples: new CallCharge('samples', team.samples.maxMicros),
             integration: new CallCharge('integration', team.integration.maxMicros),
           };
-          this.#db.transaction(() => guardWorker([charges.implementation, charges.samples])).immediate();
-          const begin = (step: Step) => this.#db.transaction(() => {
+          const workers = new Map<Step, string>();
+          const completed = this.#db.query<{ workerId: string }, [string, Step]>(
+            "SELECT workerId FROM steps WHERE attemptId=? AND step=? AND status='succeeded'");
+          const checkScope = () => {
+            const current = this.task(id);
+            if (current?.attemptId !== claim.attemptId || task.goal !== claim.goal || current.goal !== claim.goal || current.projectId !== task.projectId ||
+                current.environmentRevision !== task.environmentRevision || current.fingerprint !== task.fingerprint ||
+                current.implementation !== task.implementation || current.samples !== task.samples)
+              throw Error('Changed handoff scope');
+          };
+          for (const role of ['implementation', 'samples'] as const) workers.set(role, randomUUID());
+          checkScope();
+          guardWorker([]);
+          const inputs = new Map<Step, string>();
+          const cached = new Map<Step, string>();
+          const generation = (['implementation', 'samples', 'integration'] as const)
+            .map(role => this.admissions.bind(team[role])!.id).join('/');
+          for (const role of ['implementation', 'samples'] as const) {
+            const project = this.admissions.bind(team[role])!.pureInput;
+            if (!project) continue;
+            const input = project(claim.goal);
+            if (!validOutput(input) || /[\ud800-\udfff]/u.test(input)) throw Error('Invalid preparation input');
+            inputs.set(role, input);
+            const prior = this.#prepared.get(id + '/' + role);
+            if (prior?.generation === generation && prior.input === input) cached.set(role, prior.output);
+          }
+          if (!allowGoals?.(claim.attemptId, workers, inputs)) {
+            blockedWorker = 'executor_unavailable';
+            throw Error('Goal dispatch denied');
+          }
+          this.#db.transaction(() => {
+            checkScope();
+            guardWorker((['implementation', 'samples'] as const).filter(role => !cached.has(role)).map(role => charges[role]));
+          }).immediate();
+          const checkPreparation = () => {
+            checkScope();
+            for (const role of ['implementation', 'samples'] as const) {
+              const worker = workers.get(role);
+              if (!worker || completed.get(claim.attemptId, role)?.workerId !== worker)
+                throw Error('Missing preparation result');
+            }
+          };
+          const begin = (step: Step, artifacts?: Artifacts) => this.#db.transaction(() => {
             const call = charges[step];
+            if (step === 'integration') {
+              guardWorker([]);
+              checkPreparation();
+              const hashes = artifacts && handoff?.(claim.attemptId, workers, artifacts);
+              if (!hashes) {
+                blockedWorker = 'executor_unavailable';
+                throw Error('Handoff denied');
+              }
+              proof = { hashes, workers };
+              // Recheck all grants after the local decision, before reserving integration.
+              guardWorker([call]);
+            } else {
+              checkScope();
+              guardWorker([], 2 - cached.size);
+            }
             if (binding && call.maximum !== team[step].maxMicros) {
               blockedWorker = 'budget_exhausted';
               throw Error('Worker ceiling changed');
             }
-            if (step === 'integration') guardWorker([call]);
-            else guardWorker([], 2);
-            const workerId = randomUUID();
-            this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]);
+            const workerId = workers.get(step) ?? randomUUID();
+            if (this.#db.run("INSERT INTO steps VALUES (?,?,?,'running')", [claim.attemptId, step, workerId]).changes !== 1)
+              throw Error('Step not recorded');
+            workers.set(step, workerId);
             this.#record('task.step', id);
-            return { attemptId: workerId, ...(binding && call.budget ? { budget: call.budget } : {}) };
+            return { attemptId: workerId, input: inputs.get(step), cached: cached.get(step), ...(binding && call.budget ? { budget: call.budget } : {}) };
           }).immediate();
-          const finish = (step: Step, success: boolean) => this.#db.transaction(() => {
-            if (success) settle(charges[step], team[step]);
-            const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND status='running'",
-              [success ? 'succeeded' : 'failed', claim.attemptId, step]);
-            if (changed.changes) this.#record('task.step', id);
-          }).immediate();
+          const finish = (step: Step, success: boolean, result?: string) => {
+            this.#db.transaction(() => {
+              if (success && step === 'integration') checkPreparation();
+              if (success && !cached.has(step)) settle(charges[step], team[step]);
+              else if (success) guardWorker([]);
+              const changed = this.#db.run("UPDATE steps SET status=? WHERE attemptId=? AND step=? AND workerId=? AND status='running'",
+                [success ? 'succeeded' : 'failed', claim.attemptId, step, workers.get(step)!]);
+              if (success && changed.changes !== 1) throw Error('Step not completed');
+              if (changed.changes) this.#record('task.step', id);
+            }).immediate();
+            const input = inputs.get(step);
+            if (success && input && result && !cached.has(step)) {
+              this.#prepared.set(id + '/' + step, { generation, input, output: result });
+              if (this.#prepared.size > 128) this.#prepared.delete(this.#prepared.keys().next().value!);
+            }
+          };
+          // One fixed development plan per parent attempt. A retry or revision
+          // creates a new attempt even when the goal text remains unchanged.
+          const plan = createHash('sha256').update(JSON.stringify(['development-v1', claim.attemptId,
+            claim.goal, task.implementation, task.samples, task.fingerprint])).digest('hex');
+          this.#teamProbes.set(id, (role, workerId) => {
+            if (controller.signal.aborted || workers.get(role) !== workerId) return;
+            if (role === 'integration') checkPreparation();
+            else checkScope();
+            guardWorker([]);
+            if (!this.#db.query(`SELECT 1 FROM steps WHERE attemptId=? AND step=? AND workerId=?
+              AND status='running'`).get(claim.attemptId, role, workerId)) return;
+            return { taskId: id, attemptId: claim.attemptId, workerId, role, projectId: task.projectId,
+              environmentRevision: task.environmentRevision, environment: role === 'integration' ? task.fingerprint : task[role]!, plan };
+          });
           output = await develop(team, claim.goal, controller.signal, begin, finish);
         } else {
           const call = new CallCharge('execution', executor.maxMicros);
@@ -1100,13 +1423,15 @@ export class SuperStore {
             output = result;
           }
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof ReadBlocked) blockedWorker = error.reason;
         // 原生错误可能包含敏感信息，只保留失败类别。
       }
       if (controller.signal.aborted) return false;
       const failure = validate() ?? blockedWorker ?? this.#guard(task);
-      return this.#finish(id, claim.attemptId, failure, output);
+      return this.#finish(id, claim.attemptId, failure, output, proof);
     } finally {
+      this.#teamProbes.delete(id);
       if (pendingSegment) this.#summarizing.delete(pendingSegment);
       this.#slots.release(id);
       this.#running.delete(id);
@@ -1130,18 +1455,22 @@ export class SuperStore {
     }).immediate();
   }
 
-  #finish(id: string, attemptId: string, failure: Task['reason'], output?: string) {
+  #finish(id: string, attemptId: string, failure: Task['reason'], output?: string, proof?: TeamProof) {
     let discard: (() => void) | undefined;
     try {
       const saved = this.#db.transaction(() => {
         const task = this.task(id);
         if (task?.status !== 'running' || task.attemptId !== attemptId || !this.settings().enabled) return false;
-        const evidence = !failure && validOutput(output) ? this.#evidence(task, output, cleanup => { discard = cleanup; }) : undefined;
+        this.checkContinuity();
+        const evidence = !failure && validOutput(output) ? this.#evidence(task, output, proof?.hashes, {
+          workers: proof?.workers, cleanup: fn => { discard = fn; },
+        }) : undefined;
         const reason = failure ?? (!evidence ? 'execution_failed' : null);
         // 引擎结束不代表验收通过。无独立证据时永远不能标为 delivered。
         const status = reason ? 'waiting' : 'verifying';
+        if (reason) this.#db.run("UPDATE steps SET status='interrupted' WHERE attemptId=? AND status='running'", [attemptId]);
         if (evidence && this.#db.run('INSERT INTO candidates(attemptId,taskId,digest) VALUES (?,?,?)',
-          [attemptId, id, evidence.digest]).changes !== 1) throw Error('Candidate not saved');
+          [attemptId, id, evidence.stored]).changes !== 1) throw Error('Candidate not saved');
         if (this.#db.run('UPDATE tasks SET status=?, reason=?, output=? WHERE id=?',
           [status, reason, reason ? null : output!, id]).changes !== 1) throw Error('Task not saved');
         this.#record(reason ? 'task.waiting' : 'task.verifying', id);
@@ -1171,10 +1500,12 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
   const samples = task.samples && registry.get(task.samples);
   const team: Team | undefined = implementation && samples && executor
     ? { implementation, samples, integration: executor } : undefined;
-  const bind = (role: Step, fingerprint: string, worker?: IsolatedExecutor) =>
+  const bind = <S extends Step>(role: S, fingerprint: string, worker?: IsolatedExecutor) =>
     ({ role, fingerprint, worker, grant: admissions.bind(worker) });
-  const roles = [bind('integration', task.fingerprint, executor)];
-  if (team) roles.push(bind('implementation', task.implementation!, team.implementation), bind('samples', task.samples!, team.samples));
+  const integration = bind('integration', task.fingerprint, executor);
+  const preparation = team ? [bind('implementation', task.implementation!, team.implementation),
+    bind('samples', task.samples!, team.samples)] : [];
+  const roles = [integration, ...preparation];
   const generation = roles.map(role => role.grant?.id).join('/');
   const validUntil = Math.min(...roles.map(role => role.grant?.expiresAt ?? 0));
 
@@ -1182,10 +1513,18 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
     const failure = checkEnvironment(task, resolve);
     if (failure) return failure;
     if ((task.implementation || task.samples) && !team) return 'executor_unavailable';
+    let problem: Task['reason'] = null;
     for (const { fingerprint, worker, grant } of roles) {
-      if (!worker || !grant || registry.get(fingerprint) !== worker) return 'executor_unavailable';
-      const problem = inspectWorker(task, fingerprint, worker);
-      if (problem) return problem;
+      if (!worker || !grant || registry.get(fingerprint) !== worker) {
+        problem ??= 'executor_unavailable';
+        continue;
+      }
+      const failed = inspectWorker(task, fingerprint, worker);
+      if (failed) {
+        // An inspection may itself renew the grant. Only invalidate the captured one.
+        if (admissions.bind(worker) === grant) admissions.revoke(worker);
+        problem ??= failed;
+      }
     }
     // A shared root may have changed for multiple roles. Probe every grant
     // so that restoring the root cannot revive any observed stale admission.
@@ -1194,12 +1533,63 @@ function bindWorkers(task: Task, registry: ReadonlyMap<string, IsolatedExecutor>
       if (!grant?.valid(task.projectId, task.environmentRevision, role, fingerprint) ||
           registry.get(fingerprint) !== worker) available = false;
     }
-    return available ? null : 'executor_unavailable';
+    for (const { grant } of preparation) {
+      if (grant?.boundary !== integration.grant?.boundary && (!grant?.allowHandoff || !grant.allowGoal)) available = false;
+    }
+    return problem ?? (available ? null : 'executor_unavailable');
   }
   // Once a boundary fails, restoring the catalog cannot revive this attempt.
   let failure: Task['reason'] = null;
   const validate = () => failure ??= inspect();
-  return { executor, team, validate, generation, validUntil };
+  function allowGoals(attemptId: string, workers: ReadonlyMap<Step, string>, inputs: ReadonlyMap<Step, string>): boolean {
+    if (!integration.grant || /[\ud800-\udfff]/u.test(task.goal)) return false;
+    for (const { role, fingerprint, grant } of preparation) {
+      if (!grant) return false;
+      if (!grant.allowGoal) {
+        if (grant.boundary !== integration.grant.boundary) return false;
+        continue;
+      }
+      try {
+        const input = inputs.get(role) ?? task.goal;
+        const goalSha256 = createHash('sha256').update(input).digest('hex');
+        if (grant.allowGoal(Object.freeze({
+          taskId: task.id, attemptId, workerId: workers.get(role)!, role,
+          projectId: task.projectId, environmentRevision: task.environmentRevision,
+          source: task.fingerprint, destination: fingerprint, goalSha256, bytes: Buffer.byteLength(input),
+        })) !== true) return false;
+      } catch {
+        return false;
+      }
+    }
+    return true;
+  }
+  function handoff(attemptId: string, workers: ReadonlyMap<Step, string>, artifacts: Artifacts): Preparation | undefined {
+    const digest = (value: string) => createHash('sha256').update(value).digest('hex');
+    // Hash exactly the UTF-8 bytes approved for transfer, never replacement characters.
+    if (/[\ud800-\udfff]/u.test(artifacts.implementation) || /[\ud800-\udfff]/u.test(artifacts.samples)) return;
+    const hashes = { implementation: digest(artifacts.implementation), samples: digest(artifacts.samples) };
+    for (const { role, fingerprint, grant } of preparation) {
+      if (!grant || !integration.grant) return;
+      const value = artifacts[role];
+      if (!grant.allowHandoff) {
+        if (grant.boundary !== integration.grant.boundary) return;
+        continue;
+      }
+      if (/[\ud800-\udfff]/u.test(task.goal)) return;
+      try {
+        if (grant.allowHandoff(Object.freeze({
+          taskId: task.id, attemptId, workerId: workers.get(role)!, role,
+          projectId: task.projectId, environmentRevision: task.environmentRevision,
+          source: fingerprint, destination: task.fingerprint, goalSha256: digest(task.goal),
+          sha256: hashes[role], bytes: Buffer.byteLength(value),
+        })) !== true) return;
+      } catch {
+        return;
+      }
+    }
+    return hashes;
+  }
+  return { executor, team, validate, generation, validUntil, handoff, allowGoals };
 }
 
 function matches(task: Task, env: Environment) {

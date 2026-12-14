@@ -1,7 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
-import { defineConfig } from 'vite';
+import { defineConfig, type Plugin } from 'vite';
 
 /**
  * Vite 配置。
@@ -28,8 +28,29 @@ import { defineConfig } from 'vite';
  */
 const proxyTarget = process.env['TRINE_DEV_PROXY'] ?? 'http://127.0.0.1:8787';
 
+// Mermaid 的 ELK 布局器包含单文件 elkjs。仅允许独立按需加载的原厂代码
+// 使用 Vite 的 1500 kB 上限。混入业务代码或变为静态依赖时恢复常规预算。
+const chunkBudget: Plugin = {
+  name: 'trine:chunk-budget',
+  apply: 'build',
+  generateBundle(_, bundle) {
+    const files = Object.values(bundle);
+    for (const chunk of files) {
+      if (chunk.type !== 'chunk') continue;
+      const bytes = Buffer.byteLength(chunk.code);
+      if (bytes <= 800_000) continue;
+      const lazyElk = chunk.isDynamicEntry && !chunk.isEntry &&
+        chunk.moduleIds.length === 2 &&
+        chunk.moduleIds.some(id => id.endsWith('/node_modules/elkjs/lib/elk.bundled.js')) &&
+        chunk.moduleIds.some(id => /\/node_modules\/mermaid\/dist\/chunks\/mermaid\.core\/elk-[\w-]+\.mjs$/.test(id)) &&
+        !files.some(file => file.type === 'chunk' && file.imports.includes(chunk.fileName));
+      if (!lazyElk) this.warn(`${chunk.fileName} 超过 800 kB（${bytes} bytes）`);
+    }
+  },
+};
+
 export default defineConfig({
-  plugins: [react(), tailwindcss()],
+  plugins: [react(), tailwindcss(), chunkBudget],
   resolve: {
     // shadcn 约定的 `@/` 别名（与 tsconfig.json paths 对齐）
     alias: { '@': fileURLToPath(new URL('./src', import.meta.url)) },
@@ -78,16 +99,16 @@ export default defineConfig({
     exclude: ['libsodium', 'libsodium-wrappers'],
   },
   build: {
-    /**
-     * 500KB 是给「首屏必下」定的线，而这里超线的几块**全部是按需加载**的：
-     * libsodium（client 起来时才拉）、streamdown 核心、以及 shiki 的单个
-     * 语言定义（`emacs-lisp` / `cpp` / `wasm` 这些）。首屏实际必下的 JS
-     * 是 ~258KB gzip，见下方 codeSplitting 的说明；实际体积以当前构建报告为准。
-     *
-     * 提到 800KB 而不是关掉：真有东西掉进首屏并超过这个数时，仍然要报。
-     */
-    chunkSizeWarningLimit: 800,
+    // Vite 只支持统一上限。普通块的 800 kB 预算由 chunkBudget 检查。
+    chunkSizeWarningLimit: 1500,
     rolldownOptions: {
+      onLog(level, log, forward) {
+        // libsodium 的 ESM 产物在 Node 分支用 typeof module 保护 CommonJS 导出。
+        // 浏览器不走该分支。保留上游原始加密代码及其他所有诊断。
+        if (level === 'warn' && log.code === 'COMMONJS_VARIABLE_IN_ESM' &&
+            log.id?.endsWith('/node_modules/libsodium/dist/modules-esm/libsodium.mjs')) return;
+        forward(level, log);
+      },
       output: {
         /**
          * 手工分组，目的只有一个：**别让 libsodium 压在首屏的关键路径上**。
