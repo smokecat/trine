@@ -297,3 +297,56 @@ test('briefing and policy panels send revision-bound actions, never render sourc
   await act(async () => root.unmount());
   host.remove();
 });
+
+test('mobile previews render as inert text and require a separate decision at each stage', async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const original = window.confirm;
+  const epoch = crypto.randomUUID(), token = crypto.randomUUID();
+  const tickets = ['prepare', 'share'].map(stage => ({
+    ticket: 'subscription:' + crypto.randomUUID(), stage, preview: '<img src="invalid">' + stage,
+  }));
+  const decisions: boolean[] = [];
+  const challenge = crypto.randomUUID();
+  const client = {
+    connection: { status: 'open' }, liveGeneration: 1,
+    machine: () => ({ online: true, info: { superAgent: {
+      version: 1, enabled: true, subscriptionText: true, mobileApproval: true,
+    } } }),
+    async request(_: string, body: { type: string; challenge?: string; allow?: boolean }) {
+      if (body.type === 'super.open.request') {
+        expect(body).toMatchObject({ mobileApproval: true, liveSession: expect.any(String) });
+        return { type: 'super.open.response', token, epoch, enabled: true, revision: 1, cursor: 0,
+          mobileApproval: tickets[decisions.length] };
+      }
+      expect(body).toMatchObject({ type: 'super.action.request', ticket: tickets[decisions.length]!.ticket });
+      if (body.allow === undefined) return { type: 'super.action.response', challenge };
+      expect(body.challenge).toBe(challenge);
+      decisions.push(body.allow);
+      return { type: 'super.action.response', accepted: true };
+    },
+  } as unknown as TrineClient;
+  const click = async (text: string) => act(async () => {
+    Array.from(host.querySelectorAll('button')).find(b => b.textContent === text)!.click();
+  });
+  try {
+    await act(async () => root.render(<SuperAgentSection machineId="synthetic" client={client} online enabled />));
+    await click('查看话题');
+    expect(host.querySelector('pre')?.textContent).toBe(tickets[0]!.preview);
+    expect(host.querySelector('img')).toBeNull();
+    window.confirm = () => false;
+    await click('批准发送');
+    expect(decisions).toEqual([]);
+    window.confirm = () => true;
+    await click('批准发送');
+    expect(host.querySelector('pre')?.textContent).toBe(tickets[1]!.preview);
+    await click('拒绝');
+    expect(decisions).toEqual([true, false]);
+    expect(host.querySelector('pre')).toBeNull();
+  } finally {
+    window.confirm = original;
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});
