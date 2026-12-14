@@ -68,7 +68,9 @@ export class SuperWorkspace {
 
   async #send(body: WithoutRequestId<Body>) {
     this.#check();
+    const generation = this.client.liveGeneration;
     const reply = await this.client.request<Body>(this.machineId, body);
+    if (generation !== this.client.liveGeneration) throw Error('连接已变更，请刷新');
     this.#check();
     if (reply.type === 'super.error') {
       this.#clear();
@@ -155,6 +157,8 @@ export class SuperWorkspace {
     const paidText = caps?.paidText;
     if (!caps?.fileReport || paidText) target = undefined;
     if (this.#liveGeneration !== this.client.liveGeneration) {
+      // Invalidate the old panel before awaiting the new connection's token.
+      this.#clear();
       this.#liveGeneration = this.client.liveGeneration;
       this.#liveSession = undefined;
     }

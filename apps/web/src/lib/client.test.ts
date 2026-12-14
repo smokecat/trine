@@ -1101,6 +1101,45 @@ test('only the requested machine can settle a pending request', async () => {
   client.stop();
 });
 
+test('reconnect invalidates live approvals before negotiation and discards older open responses', async () => {
+  const { SuperWorkspace } = await import('./super-agent.ts');
+  const ticket = 'action:' + crypto.randomUUID();
+  const sessions: string[] = [];
+  let actions = 0;
+  let release!: () => void;
+  const blocked = new Promise<void>(resolve => { release = resolve; });
+  const client = {
+    liveGeneration: 1,
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, liveActions: true } } }),
+    connection: { status: 'open' },
+    request: async (_machine: string, body: { type: string; liveSession: string }) => {
+      if (body.type !== 'super.open.request') {
+        actions++;
+        return { type: 'super.action.response', challenge: crypto.randomUUID(), accepted: true };
+      }
+      sessions.push(body.liveSession);
+      const first = sessions.length === 1;
+      if (sessions.length === 2) await blocked;
+      return { type: 'super.open.response', cursor: 0, epoch: crypto.randomUUID(), token: crypto.randomUUID(),
+        revision: 1, enabled: true, liveActions: first ? [{ ticket }] : [] };
+    },
+  };
+  const workspace = new SuperWorkspace(client as unknown as TrineClient, 'synthetic');
+  await workspace.refresh();
+  client.liveGeneration++;
+  const pending = workspace.refresh();
+  await expect(workspace.decide(ticket, true)).rejects.toThrow('失效');
+  client.liveGeneration++;
+  await workspace.refresh();
+  const current = workspace.generation;
+  release();
+  await expect(pending).rejects.toThrow('连接');
+  expect(workspace.generation).toBe(current);
+  expect(new Set(sessions).size).toBe(3);
+  expect(actions).toBe(0);
+  workspace.close();
+});
+
 test('Super Agent detail watermark never advances the change index', async () => {
   const { SuperWorkspace } = await import('./super-agent.ts');
   const epoch = crypto.randomUUID();
@@ -1343,6 +1382,7 @@ for (const boundary of ['timeout', 'disconnect', 'receipt'] as const) {
   test(`Super Agent removes stale machine requests from retry buffers on ${boundary}`, async () => {
     const h = await connected();
     const socket = h.sockets.last;
+    const generation = h.client.liveGeneration;
     const reqId = 'bound';
     type Open = Extract<import('./outbox.ts').OutboundBody, { type: 'super.open.request' }>;
     const send = () => h.client.request<Open>('mbp', { type: 'super.open.request', version: 1, reqId });
@@ -1361,6 +1401,7 @@ for (const boundary of ['timeout', 'disconnect', 'receipt'] as const) {
       await h.clock.advance(1000);
       h.sockets.last.emitOpen();
     }
+    expect(h.client.liveGeneration).toBe(generation + Number(boundary === 'disconnect'));
     const live = h.sockets.last;
     const count = () => live.sentFrames.filter(f => f.type === 'relay').length;
     const before = count();

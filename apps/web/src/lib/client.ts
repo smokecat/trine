@@ -610,7 +610,11 @@ export class TrineClient {
       createSocket: this.deps.createSocket,
       clock: this.deps.clock,
       ...(this.deps.random === undefined ? {} : { random: this.deps.random }),
-      onOpen: () => this.#onOpen(),
+      onOpen: () => {
+        // Invalidate live approvals before any reconnect work or replay.
+        this.#liveGeneration++;
+        this.#onOpen();
+      },
       onFrame: (frame) => this.#onFrame(frame),
       onClose: () => { this.#endSuperRequests(); this.#resetSyncing(); },
       onStatus: (snapshot) => {
@@ -627,7 +631,6 @@ export class TrineClient {
   get liveGeneration() { return this.#liveGeneration; }
 
   #onOpen(): void {
-    this.#liveGeneration++;
     this.#resetSyncing();
     for (const machineId of Object.keys(this.#peer?.machines ?? {})) this.#syncMachine(machineId);
     // 未完成的流可能已不在活跃窗口内。
