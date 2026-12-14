@@ -43,6 +43,10 @@ import type { RateLimitPatch } from './usage.ts';
  * app 层的 SessionFlagsStore 实现它；bridge 层只认这个接口。
  */
 export interface SessionFlags {
+  autoTitle?(id: string): string | undefined;
+  reserveTitle?(id: string): Promise<boolean>;
+  saveTitle?(id: string, title: string): Promise<void>;
+  clearAutoTitle?(id: string): Promise<void>;
   archivedAt(sessionId: string): number | undefined;
   pinnedAt(sessionId: string): number | undefined;
   pendingTitle(sessionId: string): string | undefined;
@@ -53,6 +57,7 @@ export interface SessionFlags {
 
 /** resume 历史会话时种进 meta 的非运行时字段（来自 SDK 的会话信息） */
 export interface SessionSeed {
+  hasCustomTitle?: boolean;
   title?: string;
   firstPrompt?: string;
   gitBranch?: string;
@@ -68,6 +73,7 @@ export function titleFromInfo(info: SDKSessionInfo): string {
 export function seedFromInfo(info: SDKSessionInfo): SessionSeed {
   return {
     title: titleFromInfo(info),
+    ...(info.customTitle === undefined ? {} : { hasCustomTitle: true }),
     ...(info.firstPrompt === undefined ? {} : { firstPrompt: info.firstPrompt }),
     ...(info.gitBranch === undefined ? {} : { gitBranch: info.gitBranch }),
     ...(info.createdAt === undefined ? {} : { createdAt: info.createdAt }),
@@ -105,6 +111,7 @@ export interface ExternalSessions {
 }
 
 export interface SessionManagerOptions {
+  titleQueue?: import('./auto-title.ts').TitleQueue;
   emitter: EventEmitter;
   externalSessions?: ExternalSessions;
   /** 并发活跃会话上限（超出即拒绝新建，不静默排队） */
@@ -173,6 +180,7 @@ export interface SessionManagerOptions {
 
 /** 建会话所需参数 */
 export interface CreateSessionArgs {
+  onFirstSuccess?: (text: string) => void;
   sessionId: string;
   cwd: string;
   model: string;
@@ -253,6 +261,8 @@ export class SessionManager {
    * 转录里已有正式标题（SDK 的 customTitle：/rename 或 Claude Code 自动生成的 aiTitle）
    * 的 Claude 会话：轮末不再去查（见 #refreshTitle）
    */
+  readonly #titleQueue: SessionManagerOptions['titleQueue'];
+  readonly #titleJobs = new Map<string, symbol>();
   readonly #titled = new Set<string>();
   /** 轮末标题复查的定时器（每个会话至多一个） */
   readonly #titleTimers = new Map<string, ReturnType<typeof setTimeout>>();
@@ -276,6 +286,7 @@ export class SessionManager {
     this.#renameSession = options.renameSessionFn ?? renameSession;
     this.#deleteSession = options.deleteSessionFn ?? deleteSession;
     this.#flags = options.flags;
+    this.#titleQueue = options.titleQueue;
     this.#sessionLinks = options.sessionLinks;
     this.#rememberedParams = options.rememberedParams;
     this.#claudeExecutable = options.claudeExecutable;
@@ -341,6 +352,7 @@ export class SessionManager {
    * @throws {ConcurrencyLimitError} 需要新建但并发已满
    */
   acquire(args: {
+    newClaude?: boolean;
     sessionId: string;
     cwd: string;
     model: string;
@@ -399,6 +411,11 @@ export class SessionManager {
         this.#scheduleReap();
       },
       onMeta: (meta) => this.#onMeta(meta),
+      ...(args.newClaude && this.#titleQueue && !args.resume && !args.engine ? {
+        onFirstSuccess: (text: string) => {
+          if (this.#sessions.get(args.sessionId) === session) this.#scheduleTitle(args.sessionId, text);
+        },
+      } : {}),
       ...(this.#log === undefined ? {} : { log: this.#log }),
       ...(args.rewindPoint === undefined ? {} : { rewindPoint: args.rewindPoint }),
       onRewindApplied: () => this.#onRewindApplied?.(args.sessionId),
@@ -410,6 +427,7 @@ export class SessionManager {
     this.#sessions.set(args.sessionId, session);
     const previous = this.#meta.get(args.sessionId);
     const seed = args.seed;
+    if (seed?.hasCustomTitle) this.#titled.add(args.sessionId);
     const title = nonEmpty(seed?.title) ?? previous?.title ?? '';
     const firstPrompt = seed?.firstPrompt ?? previous?.firstPrompt;
     const gitBranch = seed?.gitBranch ?? previous?.gitBranch;
@@ -494,6 +512,7 @@ export class SessionManager {
   ): Promise<void> {
     const session = this.#sessions.get(sessionId);
     if (session === undefined) return;
+    this.#titleJobs.delete(sessionId);
     this.#sessions.delete(sessionId);
     await session.close(reason, drainTimeoutMs);
     if (!broadcast || this.#sessions.has(sessionId) || this.#flags?.isDeleted(sessionId) === true) return;
@@ -683,7 +702,9 @@ export class SessionManager {
     };
     const flags = this.#flags;
     if (flags === undefined) return rest;
-    const pending = options.hasCustomTitle === true ? undefined : flags.pendingTitle(meta.sessionId);
+    const auto = options.hasCustomTitle || this.#titled.has(meta.sessionId) || this.#isExternal(meta.sessionId) ||
+      (meta.engine && meta.engine !== CLAUDE_ENGINE_ID) ? undefined : flags.autoTitle?.(meta.sessionId);
+    const pending = options.hasCustomTitle === true ? undefined : flags.pendingTitle(meta.sessionId) ?? auto;
     const at = flags.archivedAt(meta.sessionId);
     const pinnedAt = flags.pinnedAt(meta.sessionId);
     return {
@@ -719,6 +740,7 @@ export class SessionManager {
     if (this.#sessions.has(sessionId)) {
       throw new Error(`会话 ${sessionId} 仍有活跃实例，不能 forget`);
     }
+    this.#titleJobs.delete(sessionId);
     this.#meta.delete(sessionId);
     this.#titled.delete(sessionId);
     this.#clearTitleTimer(sessionId);
@@ -791,6 +813,7 @@ export class SessionManager {
     const patch: Partial<SessionMeta> = {};
     if (info.customTitle !== undefined) {
       this.#titled.add(info.sessionId);
+      this.cancelAutoTitle(info.sessionId);
       if (cached.title !== info.customTitle) patch.title = info.customTitle;
     } else if (cached.title === '' && title !== '') {
       patch.title = title;
@@ -968,6 +991,40 @@ export class SessionManager {
     if (this.#titled.has(sessionId) || !this.#meta.has(sessionId) || this.#isExternal(sessionId)) return false;
     if (this.#flags?.isDeleted(sessionId) === true) return false;
     return this.#flags?.pendingTitle(sessionId) === undefined;
+  }
+
+  cancelAutoTitle(id: string): void {
+    this.#titleJobs.delete(id);
+    void this.#flags?.clearAutoTitle?.(id).catch(() => {});
+  }
+
+  #scheduleTitle(id: string, text: string): void {
+    const flags = this.#flags;
+    if (!flags?.reserveTitle || !flags.saveTitle || !this.#wantsTitle(id) || !text.trim()) return;
+    const token = Symbol();
+    this.#titleJobs.set(id, token);
+    const current = () => this.#titleJobs.get(id) === token && this.#wantsTitle(id);
+    const eligible = async () => {
+      if (!current()) return false;
+      const info = await this.#getSessionInfo(id);
+      if (!current() || info?.sessionId !== id) return false;
+      if (info.customTitle === undefined) return true;
+      this.#backfill(info);
+      const session = this.metaOf(id);
+      if (session) this.#emitter.emit({ type: 'session.updated', session }, null);
+      return false;
+    };
+    const timer = setTimeout(() => {
+      this.#titleQueue?.enqueue(text, async () =>
+        await eligible() && await flags.reserveTitle!(id) && current(), async title => {
+        if (!await eligible()) return;
+        await flags.saveTitle!(id, title);
+        if (!current()) return;
+        const session = this.metaOf(id);
+        if (session) this.#emitter.emit({ type: 'session.updated', session }, null);
+      });
+    }, this.#titleRetryMs);
+    timer.unref?.();
   }
 
   #clearTitleTimer(sessionId: string): void {

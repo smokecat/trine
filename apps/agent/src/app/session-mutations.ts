@@ -156,6 +156,7 @@ export class SessionMutations {
       // 已写进转录：旧的 pendingTitle 不能再盖在上面（decorate 里它优先）
       if (written) await flags.clearPendingTitle(sessionId).catch(() => {});
     }
+    manager.cancelAutoTitle(sessionId);
     manager.updateMeta(sessionId, { title });
     await this.#broadcastUpdated(sessionId);
     return OK;

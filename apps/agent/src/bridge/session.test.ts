@@ -2498,3 +2498,15 @@ test('CLI 消息的转录 uuid 与回显一致', async () => {
   expect(calls[0]?.userMessages[0]?.origin).toEqual({ kind: 'unclassified' });
   await session.close();
 });
+
+test('title seed comes only from the first successful user turn, without prepared content', async () => {
+  const seeds: string[] = [];
+  const { session, events } = makeSession([[resultMessage()], [resultMessage()]], {
+    onFirstSuccess: text => seeds.push(text),
+  });
+  session.send('one', 'plain', { content: 'extra context', attachments: [] });
+  session.send('two', 'later');
+  await waitFor(() => events.filter(e => e.type === 'run.done').length === 2);
+  expect(seeds).toEqual(['plain']);
+  await session.close();
+});

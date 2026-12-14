@@ -432,3 +432,12 @@ that this project is suitable for high-assurance environments.
 ### Local session commands
 
 `TRINE_SESSION_CONTROL=on` lets processes with access to the agent's local control socket create sessions and submit prompts. This includes tools invoked by a model under the same OS account. Prompts can trigger paid calls and tool execution with the target session's permissions. The full-access flag confirms intent but cannot authenticate a human. Leave this option disabled (the default) if those processes are untrusted. The CLI badge identifies the submission path only.
+
+### Optional Claude titles
+
+Before enabling `TRINE_AUTO_TITLE=on`, review the [agent configuration](apps/agent/README.md).
+The agent sends up to 1200 code points of the first user text, potentially including
+secrets, to a separately configured HTTPS provider. This paid request is outside
+relay encryption and SDK session totals. Generated names can appear in local
+session metadata, paired clients and lock-screen notifications. Protect the
+dedicated API key like other service credentials.

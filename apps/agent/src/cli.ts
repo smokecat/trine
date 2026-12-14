@@ -94,7 +94,12 @@ async function main(): Promise<void> {
   process.on('exit', () => lock.release());
 
   const pilot = process.env.TRINE_SUPER_PILOT;
+  const { titleProvider, TitleQueue } = await import('./bridge/auto-title.ts');
+  const provider = titleProvider(process.env, fetch);
+  // Child engines and tools inherit the environment.
+  delete process.env.TRINE_AUTO_TITLE_API_KEY;
   const app = await AgentApp.create(config, { log,
+    ...(provider ? { titleQueue: new TitleQueue(provider) } : {}),
     ...(pilot ? { createSuperAgent: connection => pilotApi(config.home, pilot, connection) } : {}),
     ...(config.enroll ? { getInvitation: readInvitation } : {}) });
   log(

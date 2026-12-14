@@ -32,6 +32,7 @@ interface FakeSession {
 }
 
 function makeHarness(options?: {
+  titleQueue?: SessionManagerOptions['titleQueue'];
   maxConcurrent?: number;
   idleTimeoutMs?: number;
   now?: () => number;
@@ -54,6 +55,7 @@ function makeHarness(options?: {
   const emitter = new EventEmitter({ sink: (out) => events.push(out), now });
 
   const manager = new SessionManager({
+    ...(options?.titleQueue ? { titleQueue: options.titleQueue } : {}),
     emitter,
     now,
     ...(options?.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }),
@@ -1127,4 +1129,59 @@ test('已绑定的实例不能被另一引擎复用', () => {
   expect(() => manager.acquire({ sessionId: 'same', ...base, engine: 'gemini' })).toThrow('已绑定其他引擎');
   expect(manager.get('same')).toBe(original.session);
   expect(created).toHaveLength(1);
+});
+
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SessionFlagsStore } from '../app/session-flags.ts';
+import { TitleQueue, titleProvider } from './auto-title.ts';
+
+test('自动标题只给显式新建的 Claude，重启保留，改名和删除使在途结果失效', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'trine-title-'));
+  try {
+    const path = join(dir, 'sessions.json');
+    const flags = await SessionFlagsStore.load(path);
+    const sessions = ['new', 'rename', 'deleted', 'resume'].map(sessionId => sdkInfo({ sessionId, firstPrompt: 'hello' }));
+    const calls: string[] = [];
+    const titleQueue = new TitleQueue(async text => {
+      calls.push(text);
+      if (text === 'rename') manager.cancelAutoTitle(text);
+      if (text === 'deleted') await flags.markDeleted(text, 100);
+      return 'Topic';
+    });
+    const { manager, created } = makeHarness({ flags, sessions, titleQueue, titleRetryMs: 1 });
+    for (const { sessionId } of sessions) {
+      manager.acquire({ ...base, sessionId, newClaude: true, resume: sessionId === 'resume' });
+      created.at(-1)!.args.onFirstSuccess?.(sessionId === 'new' ? '猫'.repeat(1400) : sessionId);
+    }
+    for (let i = 0; i < 100 && !flags.isDeleted('deleted'); i++) await Bun.sleep(5);
+    await flags.flush();
+    expect(calls).toEqual(['猫'.repeat(1200), 'rename', 'deleted']);
+    expect(manager.metaOf('new')?.title).toBe('Topic');
+    expect(flags.autoTitle('rename')).toBeUndefined();
+    expect(flags.autoTitle('deleted')).toBeUndefined();
+    const reloaded = await SessionFlagsStore.load(path);
+    const cold = makeHarness({ sessions, flags: reloaded, titleQueue }).manager;
+    expect((await cold.list()).find(s => s.sessionId === 'new')?.title).toBe('Topic');
+    expect(await reloaded.reserveTitle('new')).toBe(false);
+    sessions[0]!.customTitle = 'Native';
+    expect((await cold.list()).find(s => s.sessionId === 'new')?.title).toBe('Native');
+    expect(calls).toHaveLength(3);
+    await manager.closeAll();
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test('title provider never inherits auth, follows redirects or sends extra context', async () => {
+  const fake = (async (url: URL, options: RequestInit) => {
+    expect(url.href).toBe('https://example.invalid/v1/messages');
+    expect(options.redirect).toBe('error');
+    expect(JSON.parse(String(options.body)).messages).toEqual([{ role: 'user', content: 'question' }]);
+    return Response.json({ content: [{ type: 'text', text: 'Topic' }] });
+  }) as unknown as typeof fetch;
+  const env = { TRINE_AUTO_TITLE_MODEL: 'test', TRINE_AUTO_TITLE_BASE_URL: 'https://example.invalid', TRINE_AUTO_TITLE_API_KEY: 'synthetic' };
+  expect(titleProvider(env, fake)).toBeUndefined();
+  expect(titleProvider({ ...env, TRINE_AUTO_TITLE: 'on', TRINE_AUTO_TITLE_API_KEY: '' }, fake)).toBeUndefined();
+  const provider = titleProvider({ ...env, TRINE_AUTO_TITLE: 'on' }, fake)!;
+  expect(await provider('question', AbortSignal.timeout(1000))).toBe('Topic');
 });

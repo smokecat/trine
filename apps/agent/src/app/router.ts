@@ -1227,7 +1227,10 @@ export class Router {
     const deps: RewindDeps = {
       readMessages: (sid) => this.#readTranscript(sid),
       readOrigins: async (sid) => (await this.#readOrigins(sid))?.origins,
-      setPendingRewind: (sid, point) => this.#deps.state.setPendingRewind(sid, point),
+      setPendingRewind: (sid, point) => {
+        this.#deps.manager.cancelAutoTitle(sid);
+        this.#deps.state.setPendingRewind(sid, point);
+      },
     };
     const reply = (body: EventBody): void => {
       this.#deps.emitter.emit(body, sessionId, { to: sender.deviceId });
@@ -1850,7 +1853,7 @@ export class Router {
       started: false,
     };
     await this.#deps.manager.makeRoom();
-    this.#deps.manager.acquire({ sessionId, ...params });
+    this.#deps.manager.acquire({ sessionId, ...params, newClaude: true });
     this.#deps.state.rememberSession(sessionId, params);
     return sessionId;
   }

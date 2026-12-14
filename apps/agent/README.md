@@ -30,3 +30,17 @@ trine-agent session send --id SESSION --text '补充测试'
 新建默认使用 Claude 和 default 权限，支持 `--model` 和 `--permission-mode`。Codex 默认使用 workspace，plan 对应 read-only，不支持 acceptEdits。新建或向完全访问会话发送时须显式加 `--allow-bypass-permissions`。两条命令均可用 UTF-8 普通文件代替行内文本，上限 32 KiB，去掉末尾空白。行内文本可能进入 shell 历史和进程列表。
 
 成功输出 JSON，含 sessionId、clientMsgId 和 queued。忙碌时消息排队，空闲时交给引擎，回执不代表模型已完成。连接中断时先检查会话，重复提交可能再次计费。网页在实时消息和历史中显示 CLI。agent 的 cli-origins.sqlite 持久保存引擎、会话与消息 ID，不含正文。清除此索引会使历史失去标记，原生转录不受影响。
+
+### 可选的 Claude 主题名（#13）
+
+默认关闭。启用前请确认首条消息可以发给另一服务并接受额外费用。常驻 agent 同时设置
+`TRINE_AUTO_TITLE=on`、`TRINE_AUTO_TITLE_BASE_URL`（HTTPS 根地址，追加
+`/v1/messages`）、`TRINE_AUTO_TITLE_MODEL` 和 `TRINE_AUTO_TITLE_API_KEY`，
+重启生效。仅支持 Anthropic Messages 格式，不继承引擎凭据，缺项跳过。
+
+只对新建 Claude 会话的首次成功用户轮尝试一次，取首条输入前 1200 个 Unicode
+码点，不附加文件、工具输出或后续消息。命令行与扩展创建的会话也适用。
+单并发，最多 16 个待处理和执行中的任务，请求超时 8 秒。过载、失败或超时
+沿用原标题，不重试或补历史。额外调用不计入 Claude SDK 会话费用。
+正式标题和手动名优先。结果和尝试标记保存在 sessions.json，不写转录。
+移除开关并重启可停止生成，保留已有结果。旧版写入标记文件时可能丢弃新增字段。

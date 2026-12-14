@@ -179,6 +179,7 @@ const CONTEXT_USAGE_TIMEOUT_MS = 15_000;
 const MAX_SUBAGENT_PARENTS = 500;
 
 export interface ClaudeSessionOptions {
+  onFirstSuccess?: (text: string) => void;
   initialCostUsd?: number;
   onCost?: (total: number) => void;
   /** 会话 id：新建时由调用方生成 UUID，resume 时用历史 id */
@@ -296,6 +297,8 @@ export class ClaudeSession implements EngineSession {
   readonly #now: () => number;
   readonly #queryFn: typeof query;
   readonly #sleep: (ms: number) => Promise<void>;
+  #firstSuccess: ClaudeSessionOptions['onFirstSuccess'];
+  #firstInput: { id: string; text: string } | undefined;
   readonly #onIdle: (() => void) | undefined;
   readonly #onMeta: ((meta: SessionRuntimeMeta) => void) | undefined;
   readonly #log: (line: string) => void;
@@ -394,6 +397,7 @@ export class ClaudeSession implements EngineSession {
     this.#now = options.now ?? (() => Date.now());
     this.#queryFn = options.queryFn ?? query;
     this.#sleep = options.sleep ?? ((ms) => Bun.sleep(ms));
+    this.#firstSuccess = options.onFirstSuccess;
     this.#onIdle = options.onIdle;
     this.#onMeta = options.onMeta;
     this.#log = options.log ?? ((line) => console.error(line));
@@ -722,6 +726,9 @@ export class ClaudeSession implements EngineSession {
     const echo = this.#pendingEchoes.get(clientMsgId);
     if (echo === undefined) return;
     this.#pendingEchoes.delete(clientMsgId);
+    if (this.#firstSuccess) {
+      this.#firstInput ??= { id: clientMsgId, text: echo.text };
+    }
     this.#emit(echo);
   }
 
@@ -1498,6 +1505,13 @@ export class ClaudeSession implements EngineSession {
     // 用户轮（含零回复帧就到 result 的待定轮——归在途消息，不让它挂死）
     const inflight = this.#inflight;
     this.#inflight = undefined;
+    if (this.#firstSuccess && this.#firstInput) {
+      const input = this.#firstInput;
+      const notify = this.#firstSuccess;
+      this.#firstSuccess = undefined;
+      this.#firstInput = undefined;
+      if (message.subtype === 'success' && !message.is_error && input.id === inflight?.clientMsgId) notify(input.text);
+    }
     if (message.subtype !== 'success') {
       // 错误型 result：先按 subtype 定性（结构化信号比猜文本可靠，且
       // max_turns/超预算/结构化重试耗尽这三类重跑必然同样失败），

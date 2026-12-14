@@ -60,6 +60,7 @@ export const SessionFlagsFileSchema = z.object({
   deleted: TsMap,
   pendingTitle: z.record(z.string(), z.string()),
   pinned: TsMap.default({}),
+  autoTitles: z.record(z.string(), z.string().nullable()).optional(),
 });
 export type SessionFlagsFile = z.infer<typeof SessionFlagsFileSchema>;
 
@@ -128,6 +129,34 @@ export class SessionFlagsStore implements SessionFlags {
 
   archivedAt(sessionId: string): number | undefined {
     return own(this.#data.archived, sessionId);
+  }
+
+  autoTitle(id: string): string | undefined {
+    return own(this.#data.autoTitles ?? {}, id) ?? undefined;
+  }
+
+  async reserveTitle(id: string): Promise<boolean> {
+    const titles = this.#data.autoTitles ??= {};
+    if (Object.hasOwn(titles, id) || this.isDeleted(id)) return false;
+    put(titles, id, null);
+    await this.#persist();
+    return true;
+  }
+
+  async saveTitle(id: string, title: string): Promise<void> {
+    const titles = this.#data.autoTitles;
+    if (!titles || own(titles, id) !== null || this.isDeleted(id)) return;
+    put(titles, id, title);
+    await this.#persistOrRevert(() => {
+      if (own(titles, id) === title) put(titles, id, null);
+    });
+  }
+
+  async clearAutoTitle(id: string): Promise<void> {
+    if (this.#data.autoTitles && this.autoTitle(id) !== undefined) {
+      put(this.#data.autoTitles, id, null);
+      await this.#persist();
+    }
   }
 
   pendingTitle(sessionId: string): string | undefined {
@@ -244,6 +273,7 @@ export class SessionFlagsStore implements SessionFlags {
    * 置脏后下次写盘重试），调用方只 log。
    */
   markDeleted(sessionId: string, at: number): Promise<void> {
+    if (this.#data.autoTitles) delete this.#data.autoTitles[sessionId];
     delete this.#data.archived[sessionId];
     delete this.#data.pendingTitle[sessionId];
     delete this.#data.pinned[sessionId];

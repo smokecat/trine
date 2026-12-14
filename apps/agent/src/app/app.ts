@@ -109,6 +109,7 @@ function headlessProbeOption(deps: AgentAppDeps): { headlessProbe?: HeadlessProb
 }
 
 export interface AgentAppDeps {
+  titleQueue?: import('../bridge/auto-title.ts').TitleQueue;
   /** 仅测试注入。普通启动不打开独立库。 */
   createSuperAgent?: (connection: (sender: Recipient) => number | undefined) => SuperApi;
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
@@ -357,6 +358,7 @@ export class AgentApp {
       ...(gemini === undefined ? [] : [{ id: GEMINI_ENGINE_ID, engine: gemini }]),
     ];
     const manager = new SessionManager({
+      ...(deps.titleQueue ? { titleQueue: deps.titleQueue } : {}),
       emitter,
       now,
       ...(externalEngines.length === 0 ? {} : { externalSessions: combineExternalSessions(externalEngines, log) }),
