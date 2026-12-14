@@ -68,3 +68,12 @@ supplied checkpoint only. Never manufacture a baseline from suspect copies.
   Review history is retained. Every report stays held, including matching
   receipts and reviewed attempts. There is no replay, repair, approval,
   dispatch, downgrade or retry operation.
+
+### Invalid local state (#10)
+
+On invalid UTF-8, JSON, schema or cursor keys, the agent leaves the original in
+place and attempts an exclusive 0600 copy named `state.json.corrupt-<sha256>`.
+Repeated starts with the same bytes do not overwrite a copy. Keep these files
+private. A missing file, wrong machine or unsupported version also stops startup.
+A copy cannot prove which commands ran. Never restore permissions or replay
+cursors from transcripts or the preferences backup.

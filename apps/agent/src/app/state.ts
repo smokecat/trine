@@ -19,7 +19,7 @@
  * 磁盘打成瓶颈）；`flush()` 立即写（退出路径）；不 fsync。tmp+rename、0600——
  * 里面有 cwd 绝对路径，泄露面在 0600 下可接受（方案明写）。
  */
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { currentSnapshot, readJsonFile, readMatchingPreferences, snapshot } from './preferences.ts';
@@ -158,21 +158,33 @@ export class AgentState {
       const code = (err as NodeJS.ErrnoException).code;
       return blocked(code === 'ENOENT' ? '缺失（已有身份）' : `读取失败（${code}）`);
     }
+    // Keep the original in place. Repeated starts on identical bytes share one private copy.
+    async function corrupt(reason: string): Promise<never> {
+      const suffix = createHash('sha256').update(raw).digest('hex');
+      try {
+        await writeAtomic(options.path + '.corrupt-' + suffix, raw, true);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'EEXIST') {
+          options.log?.('[state] 无法保存损坏副本，原件仍在原位');
+        }
+      }
+      return blocked(reason);
+    }
     let value: unknown;
     try {
       value = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(raw));
     } catch {
-      return blocked('损坏');
+      return corrupt('损坏');
     }
     if (value && typeof value === 'object' && 'v' in value && value.v !== 1) {
       return blocked('版本不支持');
     }
     const parsed = AgentStateFileSchema.safeParse(value);
-    if (!parsed.success) return blocked('损坏');
+    if (!parsed.success) return corrupt('损坏');
     if (parsed.data.machineId !== options.machineId) return blocked('身份不符');
     // SeqCursors.restore 会静默跳过缺分隔符的键，留下不完整的重放防护。
     if (Object.keys(parsed.data.inCursors).some(key => key.indexOf('\0') < 1)) {
-      return blocked('入站游标损坏');
+      return corrupt('入站游标损坏');
     }
     const current = currentSnapshot(parsed.data, value);
     const state = new AgentState(options, parsed.data, current);
@@ -378,7 +390,7 @@ function emptyState(machineId: string): AgentStateFile {
 }
 
 /** tmp + rename + 0600，与 identity.ts 同一套手法 */
-async function writeAtomic(path: string, payload: string, exclusive = false): Promise<void> {
+async function writeAtomic(path: string, payload: string | Buffer, exclusive = false): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
   const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
   const file = await open(tmp, 'wx', FILE_MODE);

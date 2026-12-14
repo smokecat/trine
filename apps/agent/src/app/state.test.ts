@@ -117,7 +117,14 @@ describe('AgentState · 恢复', () => {
       }
       await expect(initialize()).rejects.toThrow('初始化');
       expect(await readFile(path, 'utf8')).toBe(raw);
-      expect((await readdir(dir)).sort()).toEqual(['state.json', 'state.json.bak']);
+      const files = (await readdir(dir)).sort();
+      if (reason.includes('损坏')) {
+        const copy = files.pop()!;
+        expect(copy).toMatch(/^state[.]json[.]corrupt-[a-f0-9]{64}$/);
+        expect(await readFile(join(dir, copy), 'utf8')).toBe(raw);
+        expect((await stat(join(dir, copy))).mode & 0o777).toBe(0o600);
+      }
+      expect(files).toEqual(['state.json', 'state.json.bak']);
     });
   }
 
