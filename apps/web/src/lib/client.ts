@@ -127,6 +127,7 @@ export interface ClientDeps {
 }
 
 export type ClientNotice =
+  | { kind: 'brief_report'; machineId: string; status: 'ready' | 'partial' }
   | { kind: 'cursor_regression'; machineId: string; scope: string }
   | { kind: 'scope_fatal'; machineId: string; scope: string; detail: string }
   | { kind: 'outbox_gave_up'; machineId: string; scope: string; detail: string }
@@ -914,6 +915,12 @@ export class TrineClient {
           this.#touchSession(machineId, event.session.sessionId, event.session.lastActivityAt);
           this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
           break;
+        case 'super.brief.notice': {
+          const caps = this.#machines.get(machineId)?.info?.superAgent;
+          if (caps?.enabled && caps.briefNotice && Math.abs(this.deps.clock.now() - event.ts) < 120000)
+            this.#emit('notice', { kind: 'brief_report', machineId, status: event.status });
+          break;
+        }
         case 'machine.info':
         case 'machine.stats':
         case 'cwd.list.response':

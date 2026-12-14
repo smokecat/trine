@@ -113,7 +113,7 @@ const superRequests = [
     ticket: z.union([ActionPreviewSchema.shape.ticket, z.string().regex(/^subscription:[0-9a-f-]{36}$/)]), challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), mobileApproval: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), briefNotice: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), mobileApproval: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
@@ -2080,6 +2080,8 @@ export const ErrorFatalSchema = z.object({
 /** agent → client 事件帧 */
 export const AgentToClientEventSchema = z.discriminatedUnion('type', [
   ...superResponses,
+  z.strictObject({ ...a2cBase, type: z.literal('super.brief.notice'), sessionId: z.never().optional(),
+    status: z.enum(['ready', 'partial']) }),
   AssistantDeltaSchema,
   AssistantDoneSchema,
   ThinkingStartSchema,

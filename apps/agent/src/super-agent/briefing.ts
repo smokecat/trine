@@ -33,6 +33,8 @@ async function bounded<T>(call: (signal: AbortSignal) => Promise<T>, parent: Abo
 
 export class Briefing {
   private active?: AbortController;
+  private activeId?: string;
+  onReport?: (status: 'ready' | 'partial') => void;
   constructor(private db: Database, private now: () => number, private sources: BriefSources,
     private available: () => boolean) {
     db.exec(`
@@ -63,7 +65,9 @@ export class Briefing {
     return !!this.db.run(`UPDATE brief_tasks SET status='cancelled',retry=NULL,lease=NULL
       WHERE id=? AND (status IN ('reading','pending') OR (status='partial' AND retry IS NOT NULL))`, [id]).changes;
   }
-  stop() { this.active?.abort(); }
+  stop(id?: string) {
+    if (id === undefined || id === this.activeId) this.active?.abort();
+  }
   // Only the trusted polling adapter supplies IDs. Ignore external bodies.
   signal(source: Source, event: string, at: number) {
     return this.db.transaction(() => {
@@ -98,6 +102,7 @@ export class Briefing {
     if (this.active || !this.available()) return;
     const job = this.db.transaction(() => this.claim()).immediate();
     if (!job) return;
+    this.activeId = job.id;
     const control = this.active = new AbortController();
     const read = async (key: Source) => {
       try {
@@ -123,14 +128,19 @@ export class Briefing {
         } catch { /* Keep source evidence on synthesis failure. */ }
       }
       if (control.signal.aborted) return;
-      this.db.transaction(() => {
+      const report = this.db.transaction(() => {
         if (!valid()) return;
         const status = silent ? 'silent' : summary ? 'ready' : 'partial';
         const retry = status === 'partial' && job.attempt < 3 ? this.now() + job.attempt * 60000 : null;
         this.db.run('UPDATE brief_tasks SET status=?,calendar=?,todos=?,summary=?,retry=?,lease=NULL WHERE lease=?',
           [status,a?.text ?? null,b?.text ?? null,summary,retry,job.lease]);
         if (summary) this.db.run('UPDATE brief_rule SET mark=?', [mark]);
+        if (status === 'ready' || (status === 'partial' && retry === null)) return status;
       }).immediate();
-    } finally { this.active = undefined; }
+      if (report) this.onReport?.(report);
+    } finally {
+      this.active = undefined;
+      this.activeId = undefined;
+    }
   }
 }

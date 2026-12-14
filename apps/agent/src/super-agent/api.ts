@@ -12,7 +12,7 @@ type Response = Extract<EventBody, { type: `super.${string}` }>;
 /** 只回请求设备。连接代次由传输层提供，入队后再次检查配对。 */
 export class SuperApi {
   readonly #opened = new Map<string, { token: string; generation: number; key: string;
-    session?: string; sender: Recipient; offered: Set<string>;
+    briefNotice: boolean; session?: string; sender: Recipient; offered: Set<string>;
     challenge?: { id: string; ticket: string; issued: number };
   }>();
   readonly actions?: LiveActions;
@@ -28,6 +28,17 @@ export class SuperApi {
   ) {
     if (access) this.actions = access instanceof LiveActions ? access :
       new LiveActions(() => store, access, device => this.authority(device));
+  }
+
+  onBriefNotice(send: (deviceId: string, status: 'ready' | 'partial') => void) {
+    if (!this.store.briefing) return;
+    this.store.briefing.onReport = status => {
+      if (!this.store.settings().enabled) return;
+      for (const [device, opened] of this.#opened) {
+        if (!opened.briefNotice || this.connection(opened.sender) !== opened.generation) continue;
+        try { send(device, status); } catch { /* History remains available after reconnect. */ }
+      }
+    };
   }
 
   get localPolicy() { return this.store.modelPolicy; }
@@ -68,7 +79,7 @@ export class SuperApi {
         ...(this.development && { development: this.development }),
         ...(this.actions && { liveActions: true as const }),
         ...(this.store.modelPolicy && { modelPolicy: true as const }),
-        ...(this.store.briefing && { briefing: true as const }),
+        ...(this.store.briefing && { briefing: true as const, briefNotice: true as const }),
         ...(this.development && { ownership: true as const }),
         plannerUsage: true, totalUsage: true, fileReport: true,
       } as const;
@@ -115,6 +126,7 @@ export class SuperApi {
           ...(settings.enabled ? { projects: this.#summaries() } : {}),
         } as const;
         this.#opened.set(deviceId, { generation, token, key, session, sender: { ...sender },
+          briefNotice: !!event.briefing && !!event.briefNotice,
           offered: new Set(mobileApproval ? [mobileApproval.ticket] : liveActions?.map(a => a.ticket)) });
         return response;
       }

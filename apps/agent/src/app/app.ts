@@ -483,6 +483,9 @@ export class AgentApp {
               current.pairedAt !== sender.pairedAt) return;
           return app.#connectionGeneration;
         });
+        superAgent.onBriefNotice((to, status) => {
+          emitter.emit({ type: 'super.brief.notice', status }, null, { to });
+        });
       } catch {
         log('[super-agent] 初始化失败，已停用');
       }

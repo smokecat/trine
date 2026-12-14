@@ -1568,9 +1568,13 @@ describe('Super Agent · Web', () => {
       const subscribe = { type: 'brief.configure', enabled: true, revision: 0, expectedRevision } as const;
       await a.command(subscribe);
       await expect(b.command(subscribe)).rejects.toThrow('其他设备已修改');
+      const reports: string[] = [];
+      client.on('notice', notice => { if (notice.kind === 'brief_report') reports.push(notice.status); });
       briefing.signal('calendar', 'meeting', now);
       await briefing.tick();
       const ready = await b.refresh();
+      await waitFor(() => reports.length > 0, 'encrypted report notice');
+      expect(reports).toEqual(['ready']);
       expect(ready.briefing?.history).toMatchObject([{ status: 'ready', summary: 'Morning update' }]);
       const brief = ready.briefing!.history[0]!.id;
       const topic = await b.command({ type: 'conversation.create', title: 'Morning', brief });

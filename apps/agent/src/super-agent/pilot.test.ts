@@ -37,7 +37,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost) {
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
   const mode = subscription ? { subscriptionText: true } as const : { paidText: true } as const;
   const hello = { ...base, type: 'super.open.request', version: 1, ...mode, ...(host && { mobileApproval: true as const, liveSession: randomUUID() }), ...(repo && { briefing: true as const }) } as const;
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(host && { mobileApproval: true }), ...(repo && { briefing: true }) });
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true }) });
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
   expect(api.handle(hello, { ...sender, pairedAt: 2 })).toBeUndefined();

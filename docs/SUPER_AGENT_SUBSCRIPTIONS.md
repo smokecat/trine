@@ -171,3 +171,13 @@ outstanding challenges. A closed tab alone does not guarantee cancellation.
 Protect the paired browser as carefully as the operator terminal. Anyone
 with control of it can authorize these requests. No approval allows
 executing generated code, applying patches or publishing changes.
+
+### In-app notifications
+
+Opening a compatible briefing workspace opts that connected device into
+encrypted status notices for the current agent connection. The app shows
+a toast after a changed report is committed or when all collection attempts
+fail to produce a complete report. Unchanged periods and intermediate
+retries stay silent. The notice contains only the status, with no report
+text or source data. Reopen the workspace after reconnecting and check
+history for missed updates. No OS notification or external message is sent.

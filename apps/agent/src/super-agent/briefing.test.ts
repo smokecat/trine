@@ -104,3 +104,29 @@ test('pausing during a read fences its completion and prevents synthesis', async
   expect(f.rule.view().history[0]?.status).toBe('cancelled');
   f.db.close();
 });
+
+test('announce changes and exhausted retries only after commit, with no repeated silent notices', async () => {
+  const f = setup();
+  const reports: string[] = [];
+  f.rule.onReport = status => {
+    expect(f.db.inTransaction).toBe(false);
+    expect(f.rule.view().history[0]?.status).toBe(status);
+    reports.push(status);
+  };
+  f.advance(2);
+  await f.rule.tick();
+  f.advance(24);
+  await f.rule.tick();
+  expect(reports).toEqual(['ready']);
+  f.missing(true);
+  f.advance(24);
+  await f.rule.tick();
+  f.advance(1);
+  await f.rule.tick();
+  expect(reports).toEqual(['ready']);
+  f.advance(1);
+  await f.rule.tick();
+  expect(reports).toEqual(['ready', 'partial']);
+  expect(f.rule.view().history[0]?.retry).toBeNull();
+  f.db.close();
+});

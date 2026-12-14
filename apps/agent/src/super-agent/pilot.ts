@@ -256,7 +256,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       protected override mobile = mobile;
       override capability() {
         const info = super.capability();
-        return info && ({ version: 1, enabled: info.enabled, ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
