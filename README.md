@@ -338,6 +338,12 @@ new line; tap the send button to send. With a physical keyboard, Settings → Se
 chooses between Enter to send (Shift+Enter for a new line, the default) and Cmd/Ctrl+Enter
 to send (Enter for a new line). Cmd/Ctrl+Enter sends in both modes.
 
+On reconnect, the browser requests machine updates for all paired machines first,
+then open sessions, then other cached timelines. A session with only a saved
+cursor can wait until opened or until new activity triggers a backfill.
+With paged replay, an interrupted sync resumes from its last committed page
+when the same page reconnects. Requests already sent keep their order.
+
 While the page is visible, the browser checks the relay when returning to the foreground,
 after a request times out and after a minute without a sync. It uses an incremental sync
 for one paired machine over the existing connection. The agent can be offline. No model

@@ -637,7 +637,7 @@ export class TrineClient {
   #onOpen(): void {
     this.push.onOpen?.();
     this.#resetSyncing();
-    for (const machineId of Object.keys(this.#peer?.machines ?? {})) this.#syncMachine(machineId);
+    this.#syncMachines(Object.keys(this.#peer?.machines ?? {}));
     // 未完成的流可能已不在活跃窗口内。
     for (const { machineId, scope, sinceSeq, mode } of this.#unfinished.values()) {
       if (!this.#inbound.isSyncing(machineId, scope)) this.#requestSync(machineId, scope, sinceSeq, mode);
@@ -668,29 +668,36 @@ export class TrineClient {
     }
   }
 
-  #syncMachine(machineId: string): void {
-    const mp = this.#machinePeer(machineId);
-    if (!mp || !this.#connection?.isOpen) return;
-    const now = this.deps.clock.now();
-    // 机器级一律同步：新配对设备只有靠 sinceSeq 0 才拿得到配对时补发的 machine.info
-    this.#requestSync(machineId, MACHINE_SCOPE, mp.inCursors[MACHINE_SCOPE] ?? 0, 'normal');
-    for (const [sessionId, meta] of Object.entries(mp.sessions)) {
-      if (this.#isRemoved(machineId, sessionId)) continue;
-      const key = timelineKey(machineId, sessionId);
-      const cursor = mp.inCursors[sessionId] ?? 0;
-      const hasEntries = (this.#timelines.get(key)?.entries.length ?? 0) > 0;
-      const open = this.#openSessions.has(key);
-      const active = meta.lastActivityAt >= now - this.#activeWindowMs;
-      if (!hasEntries && !open) {
-        if (active && cursor > 0) this.#deferredBackfills.set(key, machineId);
-        else this.#deferredBackfills.delete(key);
-        continue;
+  #syncMachines(machineIds: string[]): void {
+    // relay 串行响应。所有机器的控制流和已打开的会话先排队，避免被其他机器的缓存挡住。
+    for (const machineId of machineIds) {
+      const mp = this.#machinePeer(machineId);
+      if (mp) this.#requestSync(machineId, MACHINE_SCOPE, mp.inCursors[MACHINE_SCOPE] ?? 0, 'normal');
+    }
+    const background: [string, string, number][] = [];
+    const activeSince = this.deps.clock.now() - this.#activeWindowMs;
+    for (const machineId of machineIds) {
+      const mp = this.#machinePeer(machineId);
+      if (!mp) continue;
+      for (const [sessionId, meta] of Object.entries(mp.sessions)) {
+        if (this.#isRemoved(machineId, sessionId)) continue;
+        const key = timelineKey(machineId, sessionId);
+        const cursor = mp.inCursors[sessionId] ?? 0;
+        const hasEntries = (this.#timelines.get(key)?.entries.length ?? 0) > 0;
+        if (this.#openSessions.has(key)) {
+          const backfill = cursor > 0 && !hasEntries;
+          this.#requestSync(machineId, sessionId, backfill ? 0 : cursor, backfill ? 'backfill' : 'normal');
+        } else if (hasEntries) {
+          background.push([machineId, sessionId, cursor]);
+        } else if (meta.lastActivityAt >= activeSince && cursor > 0) {
+          this.#deferredBackfills.set(key, machineId);
+        } else {
+          this.#deferredBackfills.delete(key);
+        }
       }
-      if (cursor > 0 && !hasEntries) {
-        this.#requestSync(machineId, sessionId, 0, 'backfill');
-      } else {
-        this.#requestSync(machineId, sessionId, cursor, 'normal');
-      }
+    }
+    for (const [machineId, sessionId, cursor] of background) {
+      this.#requestSync(machineId, sessionId, cursor, 'normal');
     }
   }
 
@@ -1885,7 +1892,7 @@ export class TrineClient {
 
     // 配对完成即视为「要连」：无论此前是否 start 过，都确保接入并挂上 parked 过期检查
     this.#started = true;
-    if (this.#connection?.isOpen) this.#syncMachine(machineId);
+    if (this.#connection?.isOpen) this.#syncMachines([machineId]);
     else this.#connect();
     this.#armParkedExpiry();
     return machineId;

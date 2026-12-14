@@ -1424,3 +1424,36 @@ test('CLI origin survives a Trine timeline save and client reload', async () => 
   expect(next.timeline('mbp', 'gem').entries[0]).toMatchObject({ kind: 'user', text: 'same', origin: 'cli' });
   next.stop();
 });
+
+test('reconnect requests every machine and the open timeline before cached background sessions', async () => {
+  const kv = new MemoryKv();
+  const docs = new MemoryDocStore();
+  const clock = new FakeClock();
+  const sockets = new FakeSocketFactory();
+  const machine = (ids: string[]) => ({
+    agentBoxPubKey: agent.publicKey, pairedAt: 1, outSeq: {}, inCursors: {},
+    sessions: Object.fromEntries(ids.map(id => [id, { lastActivityAt: 1 }])),
+  });
+  kv.set(KV_PEER, JSON.stringify(peerWith({ first: machine(['a']), mbp: machine(['b', 'active']) })));
+  for (const key of ['first/a', 'mbp/b', 'mbp/active']) {
+    await saveTimeline(docs, key, {
+      ...emptyTimeline(), lastAppliedSeq: 5,
+      entries: [{ kind: 'run_state', id: 'run.state:5', state: 'idle', seq: 5, ts: 1 }],
+    });
+  }
+  const client = await makeClient(kv, docs, clock, sockets);
+  client.openSession('mbp', 'active');
+  client.start();
+  await flushMicrotasks(10);
+  sockets.last.emitOpen();
+  const requests = sockets.last.sentFrames.filter(f => f.type === 'sync.request');
+  expect(requests.map(f => [f.machineId, f.sessionId, f.sinceSeq])).toEqual([
+    ['first', undefined, 0], ['mbp', undefined, 0],
+    ['mbp', 'active', 5], ['first', 'a', 5], ['mbp', 'b', 5],
+  ]);
+  for (const request of requests.slice(0, 3)) {
+    sockets.last.emitMessage({ ...request, type: 'sync.done', upTo: request.sinceSeq });
+  }
+  expect(Object.keys(client.syncing)).toEqual(['first/a', 'mbp/b']);
+  client.stop();
+});
