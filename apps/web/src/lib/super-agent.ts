@@ -11,6 +11,7 @@ type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
 
 export interface SuperSnapshot {
+  modelPolicy?: Open['modelPolicy'];
   briefing?: Open['briefing'];
   liveActions?: Open['liveActions'];
   enabled: boolean;
@@ -158,7 +159,7 @@ export class SuperWorkspace {
       this.#liveSession = undefined;
     }
     const liveSession = caps?.liveActions && !paidText ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(paidText ? { paidText } : {}) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
@@ -167,7 +168,7 @@ export class SuperWorkspace {
       target = undefined;
     }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。

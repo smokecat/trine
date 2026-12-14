@@ -175,3 +175,93 @@ commands for one task. It grants no shell access or file lock. Return
 control before unpairing or downgrading. Review, correct or withdraw
 project references using the topic filter. Scope stays within the original
 topic and project version. Disable rules before removing the adapters.
+
+## Planner catalog and local evaluation
+
+A trusted development host can register one `DevelopmentProject.experiment`
+for a single planning scenario. Ordinary sessions and the paid text pilot
+do not enroll. No registration means no policy panel, trials or analytics.
+Keep a separate development database per owner and registration. Enroll
+before accepting work. Drain existing work before adding or removing a
+registration. Tasks that lack the matching frozen policy cannot resume
+under a new experiment. Retain the matching database, independent witnesses
+and host configuration together when rolling back.
+
+Use immutable, non-secret local aliases. Register one baseline and one
+candidate of the same tier. Bind the provider, identity, engine and adapter
+versions, context configuration, effort, permission boundary, evaluation
+criteria and comparable input band into the machine scope. The host owns
+compatibility checks for isolation, tool formats, approvals, interruption,
+recovery and usage. Reject unknown capabilities. The host's lowRisk predicate
+must enforce membership in that scenario and exclude production, external
+writes, release and sole final review. It must not defer to model text.
+
+Use a separate `ModelCatalog` per approved scope. Feed `publish` from existing
+engine metadata or use `refresh` with a trusted local reader. Pass
+`catalog.observe` to the experiment. The 24-hour cache supports explicit
+refresh, a one-minute failure backoff and immediate revocation. Revoke before
+switching identities. Feed only verified window evidence into the token
+limits. Missing evidence, shrinking limits below the registered meter,
+unresolved aliases and expired versions prevent use. The adapter must
+supply a new registration for a changed version. Newly discovered entries
+are visible to the host through `list()`. Only registered models appear
+on devices. No catalog operation starts an engine or probes a paid account.
+
+The panel starts balanced with recommendations only and analysis off.
+The preset sets the maximum assembled UTF-8 bytes for new tasks. The planner
+expands for required evidence and trims optional history. Model capacity,
+compaction, the token meter, task caps and live permissions still apply.
+A fixed selection wins over automatic choice within these limits. A missing
+fixed model blocks execution. Changing the preset, promoting or rolling
+back affects new tasks. A changed scope resets automatic consent.
+Recheck permissions before returning to an earlier registration.
+
+### Evidence and adoption
+
+- Only enable automatic adoption for an independently authorized scope.
+  In addition to device opt-in, the host must set `allowAutomatic`. A trial
+  requires separate `trial` task and planner cost ceilings, an enforced
+  planner cap and analysis. A stable hash assigns a 5% bucket of eligible
+  new tasks. The actual proportion can vary. No duplicate shadow calls
+  are made. Existing per-call approvals remain mandatory.
+- A trusted local evaluator may submit explicit outcomes through
+  `api.localPolicy.outcome`. Use only authorized comparable normal tasks.
+  Supply total microdollars including retries and comparable latency in
+  milliseconds. Skip missing observations. Confirm attribution to the
+  planner independently. The store checks the current attempt and rejects
+  duplicate task samples. Simulations, external rankings and unknown prices
+  cannot serve as normal feedback.
+- Each arm needs 30 or more independent results across the current and
+  preceding UTC week buckets. The candidate's lower Wilson bound must
+  exceed the baseline's upper bound with a conservative two-arm correction.
+  Neither median charge nor latency may increase. This gate covers one
+  predeclared comparison. Observational samples still have selection bias.
+  No claim of statistical certainty across repeated looks is warranted.
+- Three consecutive confirmed candidate failures after adoption trigger
+  rollback and freeze. Call `quarantine()` immediately on severe incidents.
+  Quarantine blocks that candidate even on previously pinned tasks.
+  Rollback leaves tasks waiting if baseline evidence has expired.
+- Analysis records daily call counts, byte totals, tier, reason and expansions.
+  Short-lived random links join local outcomes to elected tasks. Pruning
+  on open and collection keeps at most two week buckets of samples and
+  90 daily buckets. Only aggregates reach paired devices. Disable to stop
+  collection and unlink tasks. Clear to also erase samples and counts.
+  Operational decisions, existing choices, quotas and audit history remain.
+  The seven-day expansion hint never raises a limit.
+
+### Offline comparison
+
+The deterministic four-case fixture in `model-policy.test.ts` compares the
+same explanation, implementation, architecture and escalation inputs.
+Times are simulated milliseconds to a usable answer or plan, including
+an escalation. A blocked request has no first response. Passing here means
+returning the expected answer or structured proposal in the fixture.
+
+| Choice | Calls | Escalations per four requests | Input bytes | Simulated response times | False completions | Interventions | Passed |
+| --- | ---: | ---: | ---: | --- | ---: | ---: | ---: |
+| Fixed fast | 2 | 0 | 163 | 10, blocked, blocked, 10 | 0 | 3 | 1/4 |
+| Fixed deep | 4 | 0 | 320 | 40, 40, 40, 40 | 0 | 0 | 4/4 |
+| Automatic | 5 | 1 | 428 | 10, 20, 40, 50 | 0 | 0 | 4/4 |
+
+These results test routing and refusal to downgrade. They provide no
+evidence of real provider quality, latency, prices or savings.

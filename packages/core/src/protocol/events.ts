@@ -113,7 +113,7 @@ const superRequests = [
     ticket: ActionPreviewSchema.shape.ticket, challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
@@ -126,6 +126,19 @@ const superResponses = [
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
     ...superResponse, type: z.literal('super.open.response'), liveActions: z.array(ActionPreviewSchema).max(32).optional(), version: z.literal(1),
+    modelPolicy: z.strictObject({
+      revision: superCursor, preset: z.enum(['balanced','conservative','aggressive']),
+      trial: z.strictObject({ maxTasks: superCursor, maxPlannerMicros: superCursor }).optional(),
+      mode: z.enum(['manual','recommend','automatic']), scene: z.enum(['answer','planning','evidence']),
+      analytics: z.boolean(), frozen: z.boolean(), blocked: z.boolean(), recommended: z.boolean(),
+      adopted: z.boolean(), automaticAllowed: z.boolean(), baseline: z.string().max(48), candidate: z.string().max(48),
+      comparison: z.array(z.strictObject({ passed: superCursor, medianMicros: z.number().nonnegative(),
+        medianLatency: z.number().nonnegative() }).nullable()).length(2).optional(),
+      baselineSamples: superCursor, candidateSamples: superCursor, calls: superCursor, used: superCursor,
+      expanded: superCursor, lost: superCursor,
+      models: z.array(z.strictObject({ id: z.string().max(48), version: z.string().max(48),
+        tier: z.enum(['fast','standard','deep']), available: z.boolean(), ceiling: superCursor })).max(12),
+    }).optional(),
     briefing: z.strictObject({
       enabled: z.boolean(), revision: superCursor, next: superCursor.nullable(),
       history: z.array(z.strictObject({

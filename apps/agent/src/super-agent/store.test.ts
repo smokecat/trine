@@ -3541,3 +3541,24 @@ test('brief references are ordinary unindexed messages, never dispatches', async
   expect(view.messages[0]?.text).toContain(brief);
   expect(view.messages[0]?.context).toBeUndefined();
 });
+
+test('paired policy changes reach the frozen controller and only attributed calls contribute', async () => {
+  const { policies, create } = planned(async () => proposal);
+  const policy = policies.get(env.fingerprint)!;
+  policy.models = [...policy.models, { ...policy.models[0]!, id: 'beta' }];
+  store.installPolicy(env.fingerprint, { baseline: 'alpha', candidate: 'beta', scope: 'test', scene: 'planning',
+    lowRisk: () => true, observe: m => ({ compatible: true, version: m.version, observedAt: now }) });
+  const settings = store.modelPolicy!;
+  const change = command({ type: 'policy.change', option: 'enable', revision: 0, expectedRevision: 1 });
+  accepted(change);
+  accepted(change);
+  expect(settings.view().revision).toBe(1);
+  const task = accepted(command(create.action));
+  const result = { source: 'normal' as const, passed: true, latency: 1, micros: 0 };
+  expect(settings.outcome(task,'alpha',result)).toBe(false);
+  await execute(task,fake(async () => 'output'));
+  expect(settings.view().calls).toBe(1);
+  expect(settings.outcome(task,'beta',result)).toBe(false);
+  expect(settings.outcome(task,'alpha',result)).toBe(true);
+  expect(settings.view().baselineSamples).toBe(1);
+});

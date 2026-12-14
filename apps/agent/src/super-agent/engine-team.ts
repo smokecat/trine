@@ -56,6 +56,7 @@ export interface DevelopmentProject {
   pureInput?: Partial<Record<Role, PureInput>>;
   // Emit the private candidate export before the store snapshots it.
   publish(attempt: string, output: string): void;
+  experiment?: import('./model-policy.ts').Experiment;
   briefing?: import('./briefing.ts').BriefSources;
   access?: ReadAccess;
 }
@@ -161,6 +162,7 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
         role === 'integration' ? undefined : project.pureInput?.[role]));
       registry.set(id, worker);
     }
+    if (project.experiment) store.installPolicy(env.fingerprint, project.experiment);
     if (project.briefing) store.installBriefing(project.briefing);
     return api;
   } catch (error) {

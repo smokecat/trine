@@ -263,3 +263,33 @@ test('standalone reading state follows machine, topic and settings generation ac
     host.remove();
   }
 });
+
+test('briefing and policy panels send revision-bound actions, never render source markup', async () => {
+  const { BriefingPanel } = await import('./BriefingPanel.tsx');
+  const { PolicyPanel } = await import('./PolicyPanel.tsx');
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const actions: unknown[] = [];
+  const send = (action: unknown) => { actions.push(action); };
+  const id = crypto.randomUUID();
+  await act(async () => root.render(<>
+    <BriefingPanel busy={false} expectedRevision={4} send={send} rule={{ enabled:true, revision:3,next:12345,
+      history:[{ id, at:123, status:'ready', retry:null,summary:'summary',calendar:'<img src="test">',todos:'todo' }] }} />
+    <PolicyPanel busy={false} expectedRevision={4} send={send} policy={{
+      revision:5,preset:'balanced',mode:'recommend',scene:'planning',analytics:false,frozen:false,
+      blocked:false,recommended:false,adopted:false,automaticAllowed:false,baseline:'a',candidate:'b',
+      baselineSamples:0,candidateSamples:0,calls:0,used:0,expanded:0,lost:0,models:[],
+    }} />
+  </>));
+  expect(host.querySelector('img')).toBeNull();
+  expect(host.textContent).toContain('<img');
+  for (const label of ['暂停后续晨报','引用本期新建话题','开启本机分析']) {
+    await act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === label)!.click());
+  }
+  expect(actions[0]).toEqual({ type:'brief.configure',revision:3,expectedRevision:4,enabled:false });
+  expect(actions[1]).toMatchObject({ type:'conversation.create',brief:id });
+  expect(actions[2]).toEqual({ type:'policy.change',revision:5,expectedRevision:4,option:'enable' });
+  await act(async () => root.unmount());
+  host.remove();
+});

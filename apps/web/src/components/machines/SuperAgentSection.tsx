@@ -1,3 +1,4 @@
+import { PolicyPanel } from './PolicyPanel.tsx';
 import { BriefingPanel } from './BriefingPanel.tsx';
 import { suggestProject } from '../../lib/super-agent.ts';
 import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
@@ -225,6 +226,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           run.current(id, { type: 'configure', expectedRevision: state.revision, enabled: !state.enabled });
         }} />}
       {state?.enabled && <>
+        {state.modelPolicy && <PolicyPanel policy={state.modelPolicy} busy={busy} expectedRevision={state.revision}
+          send={action => run.current(id, action)} />}
         {state.briefing && <BriefingPanel rule={state.briefing} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
         <form className="flex gap-2" onSubmit={e => {

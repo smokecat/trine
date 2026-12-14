@@ -650,7 +650,7 @@ export type EngineSummary = z.infer<typeof EngineSummarySchema>;
 export const MachineInfoSchema = z.object({
   superAgent: z.object({
     version: z.literal(1), enabled: z.boolean(), paidText: z.literal(true).optional(),
-    development: z.enum(['local', 'metered']).optional(), briefing: z.literal(true).optional(), ownership: z.literal(true).optional(), liveActions: z.literal(true).optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional(), fileReport: z.literal(true).optional(),
+    development: z.enum(['local', 'metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), ownership: z.literal(true).optional(), liveActions: z.literal(true).optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional(), fileReport: z.literal(true).optional(),
   }).optional(),
   name: z.string(),
   platform: z.string(),

@@ -1,3 +1,4 @@
+import { ModelPolicy, type Experiment } from './model-policy.ts';
 import { Briefing, type BriefSources } from './briefing.ts';
 import { ReadBlocked } from './live-actions.ts';
 import type { RoleReport } from './check-archive.ts';
@@ -334,6 +335,19 @@ export class SuperStore {
     });
   }
 
+  modelPolicy?: ModelPolicy;
+  installPolicy(fingerprint: string, config: Experiment) {
+    const policy = this.policies.get(fingerprint);
+    if (this.modelPolicy || !policy || this.policies.size !== 1) throw Error('Invalid planner registration');
+    this.modelPolicy = new ModelPolicy(this.#db, this.now, fingerprint, policy, config, (task,model) => {
+      this.#continuity?.check();
+      const row = this.task(task);
+      return !!row && row.fingerprint === fingerprint && config.lowRisk(row.goal) === true &&
+        !!this.#db.query(`SELECT 1 FROM controller_calls WHERE taskId=? AND model=? AND attemptId=?
+          AND reason!='summary'`).get(task,model,row.attemptId);
+    });
+  }
+
   briefing?: Briefing;
   #timer?: ReturnType<typeof setInterval>;
   installBriefing(sources: BriefSources) {
@@ -479,6 +493,11 @@ export class SuperStore {
       let id: string = randomUUID();
       let context: Environment | undefined;
       switch (action.type) {
+        case 'policy.change':
+          if (action.expectedRevision !== settings.revision || !this.modelPolicy?.change(action.revision,action.option))
+            return { ok: false, reason: 'conflict' };
+          id = 'settings';
+          break;
         case 'brief.configure':
         case 'brief.cancel':
           if (action.expectedRevision !== settings.revision || !this.briefing ||
@@ -682,6 +701,7 @@ export class SuperStore {
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
             if (models) {
               const policy = this.policies.get(env.fingerprint)!;
+              this.modelPolicy?.bind(id,action.goal,action.model);
               db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent,plannerLimit,totalLimit) VALUES (?,?,?,?,?,?,?,?,?)',
                 [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls,
                   policy.timeoutMs === undefined ? null : this.now() + policy.timeoutMs, policy.maxConcurrent ?? null,
@@ -696,7 +716,7 @@ export class SuperStore {
           break;
       }
       const cursor = this.#record(action.type === 'task.takeover' ? 'task.pause' :
-        action.type === 'brief.configure' || action.type === 'brief.cancel' ? 'configure' : action.type, id);
+        action.type === 'policy.change' || action.type === 'brief.configure' || action.type === 'brief.cancel' ? 'configure' : action.type, id);
       if (action.type === 'message.append') {
         db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);
         if (context) {
@@ -801,6 +821,8 @@ export class SuperStore {
     if (!binding) return null;
     if (binding.deadline !== null && this.now() >= binding.deadline) return 'deadline_exceeded';
     const policy = this.policies.get(task.fingerprint);
+    if (!this.modelPolicy && this.#db.query("SELECT 1 FROM sqlite_schema WHERE name='model_choices'").get() &&
+        this.#db.query("SELECT 1 FROM model_choices WHERE task=?").get(task.id)) return 'model_unavailable';
     if (!policy || binding.catalog !== catalog(policy) || binding.callLimit === null) return 'model_unavailable';
     if (this.#remaining(task.id, binding.plannerLimit, policy.maxPlannerMicros) === -1) return 'budget_exhausted';
     let remaining = this.#remaining(task.id, binding.totalLimit, policy.maxTotalMicros, binding.extraCalls);
@@ -1198,7 +1220,10 @@ export class SuperStore {
       try {
         if (binding) {
           this.#slots.hold(id, task.fingerprint, 1);
-          const policy = () => this.policies.get(task.fingerprint);
+          const policy = () => {
+            const current = this.policies.get(task.fingerprint);
+            return current && this.modelPolicy ? this.modelPolicy.resolve(id,current,claim.goal,!!binding.pin) : current;
+          };
           const scope = { topic: binding.topic, project: task.projectId, revision: task.environmentRevision,
             fingerprint: task.fingerprint };
           const memory = policy()?.memory === true;
@@ -1250,6 +1275,7 @@ export class SuperStore {
                 [id, claim.attemptId, row.model, row.tier, row.used, row.budget, row.reason, row.version,
                   charge?.inputTokens ?? null, charge?.reservedMicros ?? null]);
               this.#record('task.step', id);
+              this.modelPolicy?.record(row.tier,row.reason,row.used,row.budget);
               if (!charge) return true;
               return (output: number, cost: number) => this.#db.transaction(() => {
                 const settled = this.#db.run(`UPDATE controller_calls SET outputTokens=?,settledMicros=?

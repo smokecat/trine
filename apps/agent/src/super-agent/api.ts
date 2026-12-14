@@ -28,6 +28,8 @@ export class SuperApi {
       new LiveActions(() => store, access, device => this.authority(device));
   }
 
+  get localPolicy() { return this.store.modelPolicy; }
+
   signalBriefing(source: 'calendar' | 'todos', event: string, at: number) {
     return this.store.briefing?.signal(source, event, at);
   }
@@ -63,6 +65,7 @@ export class SuperApi {
         version: 1, enabled: this.store.settings().enabled,
         ...(this.development && { development: this.development }),
         ...(this.actions && { liveActions: true as const }),
+        ...(this.store.modelPolicy && { modelPolicy: true as const }),
         ...(this.store.briefing && { briefing: true as const }),
         ...(this.development && { ownership: true as const }),
         plannerUsage: true, totalUsage: true, fileReport: true,
@@ -99,6 +102,7 @@ export class SuperApi {
         const settings = this.store.settings();
         const liveActions = settings.enabled && session ? this.actions!.list() : undefined;
         const response = {
+          ...(settings.enabled && event.modelPolicy && this.store.modelPolicy && { modelPolicy: this.store.modelPolicy.view() }),
           ...(settings.enabled && event.briefing && this.store.briefing && { briefing: this.store.briefing.view() }),
           ...(liveActions && { liveActions }),
           type: 'super.open.response', reqId, version: 1, token, ...settings, ...this.store.watermark(),
