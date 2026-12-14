@@ -128,3 +128,11 @@ Trine 是供长时间使用的远程 AI 工作台。设计以任务连续性、�
 原生横屏暴露出 portal 不继承外壳左右安全区的问题：Sheet 内容现在单独预留左右 safe-area；绝对定位的关闭按钮也预留右侧安全区，并保证触屏至少 44×44px。复测中标题从左边缘移至 62px 安全区内，真实新建面板的关闭按钮宽44px、落在安全区内，实际点击可关闭并恢复底页。
 
 原生测试等待弹层及键盘动画结束。XCTest 对部分 WebView 控件的语义点击会出现坐标偏移，此时以当前控件 frame 换算的原生坐标点击复核。iOS 27.2 模拟器主屏 Web 容器仍出现白屏，独立窗口验收在可正常加载的 iOS 26.5 环境完成；这项观察不能据此归因为产品缺陷，也不代表 iOS 27.2 主屏模式已通过。物理设备复核清单继续保留，供后续设备覆盖使用。
+
+### Mobile portal checks (#8)
+
+Test installed portrait and landscape layouts with a notch. With a 320 px visual
+viewport and a 59 px top inset, a bottom sheet must stay at or below that inset
+even with the keyboard open. Keep dialog close controls inside the safe rectangle
+and verify scrolling to the last action. Also check toast dismissal, boot and
+error screens and the composer after keyboard dismissal on a flat display.
