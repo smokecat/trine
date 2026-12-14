@@ -352,6 +352,57 @@ describe('agent 接线 · 端到端', () => {
     });
   }
 
+  test('停机时仍有审批请求不生成修复副本', async () => {
+    const client = await pairAndConnect();
+    const sid = await createSession(client);
+    send(client, { type: 'input.send', sessionId: sid, clientMsgId: 'waiting', text: 'perm:example' });
+    await waitFor(() => app.manager.busyCount > 0, '等待审批');
+    await app.stop();
+    expect(existsSync(agentPaths(home).state + '.repair')).toBe(false);
+    client.close();
+  });
+
+  test('空闲停机后原位损坏：离线修复保留游标，重连不重复执行，旧副本不能重用', async () => {
+    const client = await pairAndConnect();
+    const sid = await createSession(client);
+    await chat(client, sid, 'before');
+    await app.router.idle();
+    app.state.updateSession(sid, { permissionMode: 'bypassPermissions', effort: 'high' });
+    await app.stop();
+    const path = agentPaths(home).state;
+    const original = await Bun.file(path).json();
+    const copy = await readFile(path + '.repair');
+    const proof = await readFile(path + '.repair.seal');
+    expect((await stat(path + '.repair')).mode & 0o777).toBe(0o600);
+    expect(copy.toString()).not.toContain('bypassPermissions');
+    const sub = parseSubcommand(['repair-state', '--home', home], {})!;
+    const run = (answer = 'REPAIR', interactive = true) => runSubcommand(sub.command, sub.home, {
+      print: () => {}, ask: async () => answer, interactive,
+    });
+    expect(await run()).toBe(1);
+    await writeFile(path, '{');
+    await expect(createApp()).rejects.toThrow('损坏');
+    expect(await run('REPAIR', false)).toBe(2);
+    expect(await run('no')).toBe(1);
+    expect(await readFile(path, 'utf8')).toBe('{');
+    expect(await run()).toBe(0);
+    expect(server.registry.isAgentOnline('mbp')).toBe(false);
+    const repaired = await Bun.file(path).json();
+    expect(repaired.inCursors).toEqual(original.inCursors);
+    expect(repaired.outSeq).toEqual(original.outSeq);
+    expect(repaired.sessions[sid]).toEqual({ ...original.sessions[sid], permissionMode: 'default' });
+    await restartAgent();
+    await chat(client, sid, 'after');
+    expect(eventsOf(client).filter(e => e.type === 'assistant.done' && e.text === 'echo: before')).toHaveLength(1);
+    await app.stop();
+    await writeFile(path + '.repair', copy);
+    await writeFile(path + '.repair.seal', proof);
+    await writeFile(path, '{');
+    expect(await run()).toBe(1);
+    expect(await readFile(path, 'utf8')).toBe('{');
+    client.close();
+  });
+
   test('c. 仅出站计数落后再重启 → 首帧被拒 → 自愈重发 → client 收到且 seq 单调', async () => {
     const client = await pairAndConnect();
     const sid = await createSession(client);

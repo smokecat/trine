@@ -98,6 +98,7 @@ import { isGeminiMode } from '../engine/gemini/modes.ts';
 import { probeAgyQuota } from '../engine/gemini/quota.ts';
 import { GeminiLatestChecker, geminiVersionNumber } from '../engine/gemini/update.ts';
 import { FLAGS_SWEEP_INTERVAL_MS, SessionFlagsStore } from './session-flags.ts';
+import { checkpoint, discardRepair } from './repair.ts';
 import { AgentState } from './state.ts';
 
 /** 退出时给每个会话 drain 收尾的上限（整机退出总预算 10s 由 cli 兜底） */
@@ -225,6 +226,7 @@ export class AgentApp {
   #restartMarker: RestartMarker | undefined = undefined;
 
   private constructor(
+    private readonly home: string,
     readonly node: AgentNode,
     readonly manager: SessionManager,
     readonly emitter: EventEmitter,
@@ -430,6 +432,8 @@ export class AgentApp {
     state = node.identityCreated
       ? await AgentState.initialize(stateOptions)
       : await AgentState.load(stateOptions);
+    // Keep the offline repair available on failed validation, retire it before accepting work.
+    await discardRepair(paths.state);
     // 快路径恢复：出站序列起点（+余量）、入站游标（原样）。都在任何帧收发之前
     emitter.restore(state.outSeqForRestore());
     node.cursors.restore(state.inCursorsForRestore());
@@ -550,6 +554,7 @@ export class AgentApp {
     router.attachExtensions(extensions);
 
     app = new AgentApp(
+      config.home,
       node,
       manager,
       emitter,
@@ -805,6 +810,7 @@ export class AgentApp {
   async stop(reason = 'agent 正在退出'): Promise<void> {
     if (this.#stopped) return;
     this.#stopped = true;
+    const quiet = !this.#superAgent && !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
     try {
       this.#superAgent?.close();
     } catch {
@@ -837,6 +843,9 @@ export class AgentApp {
     await this.#extRecords.flush();
     await this.#extRegistry.flush();
     await this.node.disconnect();
+    if (quiet && !this.router.hasPendingWork && !this.flags.dirty && !this.state.dirty) {
+      await checkpoint(this.home, this.state).catch(() => this.log('[state] 无法生成本次停机的离线修复副本'));
+    }
   }
 
   /**
@@ -1050,8 +1059,8 @@ export class AgentApp {
   #onInbound(event: Parameters<Router['handle']>[0], sender: Recipient): void {
     // 自重启已开始退出：不处理、也不记游标。游标停在这一帧之前落盘，重启后 relay 补发它，
     // 而不是在这里开了头又被退出打断（见 restart.ts）
-    if (this.#restart?.exiting === true) {
-      this.log(`[restart] 正在重启，${event.type} 留给重启后的新进程处理`);
+    if (this.#stopped || this.#restart?.exiting === true) {
+      this.log(`[restart] 正在退出，${event.type} 留给新进程处理`);
       return;
     }
     // 游标已在 node 内推进（accept 通过才会到这），这里把快照记下来等 debounce 落盘

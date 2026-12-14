@@ -406,6 +406,17 @@ and [中文说明](docs/AGENT-ENROLLMENT.zh-CN.md).
 
 ## Lost devices and recovery
 
+The optional offline `repair-state` command covers accidental in-place damage
+after a quiet shutdown on the original filesystem. Its private checkpoint
+contains paths and replay state. The digest binds those bytes to file metadata,
+the installation path, identity, recipients and session flags. It cannot
+authenticate local files against the account owner, prove a command's outcome,
+or detect coordinated rollback. A cursor records reception only. Keep both
+services isolated if the history is uncertain. Never restore repair files
+from backups or remove a recovery hold to force the command through.
+A successful repair leaves the agent offline. On reconnection the relay can
+still deliver pending inputs, including requests to change session settings.
+
 Stop the agent and restrict relay access if a paired device is compromised.
 `trine-agent devices revoke <device>` removes a browser from one agent's recipient
 list (the agent stops encrypting for it and drops its messages), but does not

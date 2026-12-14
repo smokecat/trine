@@ -348,6 +348,8 @@ export class SessionFlagsStore implements SessionFlags {
     return removed;
   }
 
+  get dirty(): boolean { return this.#dirty; }
+
   /** 有未落盘改动时立即写（退出路径）；失败只 log */
   async flush(): Promise<void> {
     if (this.#dirty) await this.#persist().catch(() => {});

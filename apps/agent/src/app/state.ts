@@ -21,6 +21,7 @@
  */
 import { createHash, randomBytes } from 'node:crypto';
 import { link, mkdir, open, readFile, rename, unlink } from 'node:fs/promises';
+import { isDeepStrictEqual } from 'node:util';
 import { dirname } from 'node:path';
 import { currentSnapshot, readJsonFile, readMatchingPreferences, snapshot } from './preferences.ts';
 import { z } from 'zod';
@@ -200,6 +201,11 @@ export class AgentState {
       await state.#writing;
     }
     return state;
+  }
+
+  /** Used only to verify the last disk write before a quiet shutdown. */
+  matchesDisk(data: AgentStateFile): boolean {
+    return !this.dirty && isDeepStrictEqual(data, JSON.parse(JSON.stringify(this.#data)));
   }
 
   /** 是否有尚未落盘的改动（测试用） */
@@ -390,7 +396,7 @@ function emptyState(machineId: string): AgentStateFile {
 }
 
 /** tmp + rename + 0600，与 identity.ts 同一套手法 */
-async function writeAtomic(path: string, payload: string | Buffer, exclusive = false): Promise<void> {
+export async function writeAtomic(path: string, payload: string | Buffer, exclusive = false): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
   const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
   const file = await open(tmp, 'wx', FILE_MODE);

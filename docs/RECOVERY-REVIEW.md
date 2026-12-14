@@ -77,3 +77,16 @@ Repeated starts with the same bytes do not overwrite a copy. Keep these files
 private. A missing file, wrong machine or unsupported version also stops startup.
 A copy cannot prove which commands ran. Never restore permissions or replay
 cursors from transcripts or the preferences backup.
+
+For an ordinary v1 agent, a quiet shutdown can leave a separate, one-use
+checkpoint. See [offline repair](../README.md#configuration-and-data). Before
+confirming, stop automatic restarts, check the original installation and
+compare each sender's outstanding inputs against the relay queue and independent
+evidence of execution. Include withdrawals and pending approvals. If a result
+is unknown or a snapshot might have been restored, cancel and keep both ends
+isolated. The v7 report cannot establish coverage for v1 sessions.
+
+On a confirmed repair, the agent keeps a private copy of the damaged bytes,
+restores the checkpoint's exact per-sender cursors and rewind points, restricts
+session permissions and leaves reconnection to the owner. The new checkpoint
+format does not make previous installations or unclean exits recoverable.

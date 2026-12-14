@@ -279,6 +279,31 @@ directories, rewind points, replay cursors or execution outcomes. The files
 are replaced separately without fsync. A crash can lose recent changes and a
 matching pair can still be stale. Keep both files private.
 
+**Repair after a clean stop.** On a normal, idle shutdown the agent can leave a
+one-use local checkpoint in `state.json.repair` and `state.json.repair.seal` (0600).
+Keep them private. The plaintext checkpoint includes working directories, session
+settings, costs, rewind points and per-stream sequence numbers. A successful
+state load retires it before connection. Busy exits, self-restarts, crashes and
+the Super Agent pilot do not produce this checkpoint.
+
+If the current file was damaged **in place** after that stop, disable automatic
+restart. Check the original machine, installation, relay history, outstanding
+inputs and effects independently. Only if these are known and settled, run
+`trine-agent repair-state --home <dir>` in a private terminal and type `REPAIR`.
+The command preserves the damaged bytes, replaces the main file atomically
+and leaves the agent stopped. Review the result before starting it. Claude
+and Gemini return to default or plan mode, Codex to read-only. No approvals
+or prompts are restored. Missing or replaced files, changed identity, recipients,
+session flags or checkpoint, and pending restart markers prevent repair.
+The command is disabled under `TRINE_RECOVERY_HOLD`. Never use it for a clone,
+downgrade or backup restore. See [limits](SECURITY.md#lost-devices-and-recovery).
+
+When resuming a Claude session without local parameters or a pending rewind,
+the agent can read up to 4 MiB of local transcript from the matching project.
+Only the latest main-branch plan setting and supported effort are considered.
+Saved choices take precedence. Missing, oversized or inconsistent history
+falls back to ordinary resume. Effort may affect model usage and cost.
+
 For restored data or uncertain history, follow [recovery isolation](apps/server/deploy/README.md#recovery-isolation)
 before startup. Set `TRINE_RECOVERY_HOLD=1` for both services. Restarts with
 `--continue` now require a one-use temporary file. Legacy continuations are skipped.

@@ -100,7 +100,7 @@ export function agentPaths(home: string): {
 }
 
 export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [--home DIR] [--name NAME] [--claude-bin PATH]
-      trine-agent <pair | devices [list] | devices revoke DEVICE | status | review-preferences> [--home DIR]
+      trine-agent <pair | devices [list] | devices revoke DEVICE | status | review-preferences | repair-state> [--home DIR]
       trine-agent ext <list | add DIR | remove ID | reload [ID] | validate DIR | test ID OP [...]> [--home DIR]
       trine-agent restart [--now] [--note TEXT] [--continue PROMPT] [--session ID] [--home DIR]
       trine-agent restart cancel [--home DIR]
@@ -117,7 +117,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
   --claude-bin PATH  会话使用的 claude 可执行文件（或 env TRINE_CLAUDE_BIN；
                   默认 PATH 上的 claude，找不到则用 SDK 内置）
 
-子命令（操作同一 --home 下正在运行的 agent，无需停机）：
+子命令（操作同一 --home，离线核对和修复须先停机）：
   pair            给运行中的 agent 配对一个新浏览器，在本终端比对校验码
   devices [list]  列出已配对设备
   devices revoke DEVICE  移除一台已配对设备（完整 deviceId 或唯一前缀）
@@ -137,6 +137,7 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
     --continue PROMPT  重启后把这段话作为一条消息发进发起会话（让 Claude 接着核实）
     --session ID    发起会话（默认取会话里的 env TRINE_SESSION_ID）
   restart cancel  取消还没执行的重启
+  repair-state  交互确认后用上次空闲停机副本修复原位损坏，收紧会话权限
   review-preferences  停机后只读核对配置备份，不恢复状态或连接服务端
   selfcheck       加载全部代码后退出（重启预检用）
 
@@ -211,6 +212,7 @@ export function parseSubcommand(
   let command: Subcommand | undefined;
   if (name === 'pair' && rest.length === 0) command = { name: 'pair' };
   else if (name === 'status' && rest.length === 0) command = { name: 'status' };
+  else if (name === 'repair-state' && rest.length === 0) command = { name: 'repair-state' };
   else if (name === 'review-preferences' && rest.length === 0) command = { name: 'review-preferences' };
   else if (name === 'selfcheck' && rest.length === 0) command = { name: 'selfcheck' };
   else if (name === 'restart' && rest.length === 1 && rest[0] === 'cancel') {

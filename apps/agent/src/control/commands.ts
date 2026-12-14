@@ -12,6 +12,7 @@ import { join } from 'node:path';
 import { sodiumReady } from '@trine/core/crypto';
 import { acquireInstanceLock, InstanceLockError, lockHolder } from '../app/instance-lock.ts';
 import { readIdentity } from '../net/identity.ts';
+import { repairState } from '../app/repair.ts';
 import { reviewPreferences } from '../app/state.ts';
 import { readJsonFile } from '../app/preferences.ts';
 import { SessionFlagsFileSchema } from '../app/session-flags.ts';
@@ -31,6 +32,7 @@ export type Subcommand =
   | { name: 'devices.list' }
   | { name: 'devices.revoke'; device: string }
   | { name: 'selfcheck' }
+  | { name: 'repair-state' }
   | { name: 'review-preferences' }
   | { name: 'restart'; now: boolean; sessionId?: string; note?: string; continuePrompt?: string }
   | { name: 'restart.cancel' }
@@ -60,7 +62,7 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
     return 2;
   }
 
-  if (command.name === 'review-preferences') return runOffline(command, home, io);
+  if (command.name === 'review-preferences' || command.name === 'repair-state') return runOffline(command, home, io);
 
   // selfcheck：能跑到这里说明整个模块图都加载成功了（cli.ts 静态导入了全部代码）
   if (command.name === 'selfcheck') {
@@ -365,6 +367,24 @@ async function runOffline(command: Subcommand, home: string, io: CommandIO): Pro
     throw err;
   }
   try {
+    if (command.name === 'repair-state') {
+      if (!io.interactive) {
+        io.print('repair-state 需要在交互式终端核对未决输入。');
+        return 2;
+      }
+      try {
+        const repaired = await repairState(home, async count => {
+          io.print(`将使用上次空闲停机时的游标和 ${count} 个会话，权限收紧为询问、计划或只读。重新上线会接收排队输入。`);
+          io.print('仅限原机原目录原位损坏。若有回滚、换版、克隆、未确认的命令结果或待发输入，请取消并保持隔离。');
+          return await io.ask('已核对两端历史连续且无未决操作，输入 REPAIR 确认：') === 'REPAIR';
+        });
+        io.print(repaired ? '已保留损坏原件并完成修复，未启动 agent。' : '已取消修复。');
+        return repaired ? 0 : 1;
+      } catch {
+        io.print('无法验证或写入停机副本和原件。保持停机，检查身份、文件、代次和未决输入。');
+        return 1;
+      }
+    }
     if (command.name === 'review-preferences') {
       const paths = agentPaths(home);
       try {

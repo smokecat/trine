@@ -222,6 +222,7 @@ afterEach(async () => {
 });
 
 async function makeHarness(options: {
+  resumePreferences?: RouterDeps['resumePreferences'];
   superAgent?: RouterDeps["superAgent"];
   maxConcurrent?: number;
   listed?: Awaited<ReturnType<typeof listSessions>>;
@@ -321,6 +322,7 @@ async function makeHarness(options: {
   const timers: { fn: () => void; ms: number; cleared: boolean }[] = [];
   const renames: string[] = [];
   router = new Router({
+    ...(options.resumePreferences ? { resumePreferences: options.resumePreferences } : {}),
     cliOrigins: new CliOrigins(dir),
     sessionControl: options.sessionControl === true,
     ...(options.geminiEngine ? { engines: [{ id: 'gemini', label: 'Gemini', defaultModel: 'default',
@@ -432,6 +434,20 @@ async function makeHarness(options: {
 const params = { cwd: '/repo', model: 'claude-opus-4', permissionMode: 'default' as const };
 
 describe('Router · resolveSession', () => {
+  test('只有缺少保存参数的 Claude 主链会话才补计划模式和强度', async () => {
+    const probed: string[] = [];
+    const h = await makeHarness({
+      listed: [listed('s1', '/repo'), listed('s2', '/repo')],
+      resumePreferences: async sid => { probed.push(sid); return { plan: true, effort: 'high' }; },
+    });
+    h.state.rememberSession('s2', { ...params, permissionMode: 'default', effort: 'low' });
+    await h.router.resolveSession('s1');
+    await h.router.resolveSession('s2');
+    expect(probed).toEqual(['s1']);
+    expect(h.state.sessionParams('s1')).toMatchObject({ permissionMode: 'plan', effort: 'high' });
+    expect(h.state.sessionParams('s2')).toMatchObject({ permissionMode: 'default', effort: 'low' });
+  });
+
   test('state.json 有参数 → 以 resume 方式 acquire，一次即可', async () => {
     const h = await makeHarness();
     h.state.rememberSession('s1', params);

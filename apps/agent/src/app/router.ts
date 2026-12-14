@@ -129,6 +129,7 @@ import {
   transcriptImages,
 } from '../bridge/history.ts';
 import { finishedSubagents, readSubagentTranscript } from '../bridge/subagent-history.ts';
+import { resumePreferences } from '../bridge/resume-preferences.ts';
 import { readTranscriptOrigins, type TranscriptOrigins } from '../bridge/task-notification.ts';
 
 /** 默认的来源信息读取：主转录的 origin / 附件通知 + 子转录 meta.json 的 finished */
@@ -369,6 +370,8 @@ export interface RouterDeps {
   setTimeoutImpl?: (fn: () => void, ms: number) => unknown;
   clearTimeoutImpl?: (handle: unknown) => void;
   listCacheMs?: number;
+  /** Only used for Claude sessions without saved parameters. */
+  resumePreferences?: typeof resumePreferences;
   /** 读本机转录（session.history.request）；测试注入假实现，默认走 SDK */
   getSessionMessagesFn?: typeof getSessionMessages;
   /** 读子 agent 转录（subagent.history.request）；测试注入假实现，默认读本机文件 */
@@ -485,6 +488,10 @@ export class Router {
    */
   get inFlight(): number {
     return this.#chains.size + this.#inputPrep.size + this.#resolving.size;
+  }
+
+  get hasPendingWork(): boolean {
+    return this.inFlight > 0 || this.#background.size > 0 || this.pendingResumeCount > 0 || this.pendingRecheckCount > 0;
   }
 
   /** 删除后复查定时器数（测试用） */
@@ -1536,6 +1543,18 @@ export class Router {
         message: `会话 ${sessionId} 不存在`,
       });
       return undefined;
+    }
+    // Saved choices always win. A native Claude transcript may narrow permissions, never raise them.
+    if (engineId === undefined && !this.#deps.state.sessionParams(sessionId) && !this.#deps.state.pendingRewind(sessionId)) {
+      const read = this.#deps.resumePreferences ?? (this.#deps.getSessionMessagesFn ? undefined : resumePreferences);
+      const hint = await read?.(sessionId, params.cwd);
+      if (hint) {
+        params = {
+          ...params,
+          ...(hint.plan && params.permissionMode === 'default' ? { permissionMode: 'plan' } : {}),
+          ...(hint.effort && params.effort === undefined ? { effort: hint.effort } : {}),
+        };
+      }
     }
     try {
       // started 省略 = 历史会话有转录 → resume；本进程 create 出来还没发过消息的
