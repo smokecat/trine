@@ -2510,3 +2510,15 @@ test('title seed comes only from the first successful user turn, without prepare
   expect(seeds).toEqual(['plain']);
   await session.close();
 });
+
+test('a failed first turn cannot promote a later prompt to title seed', async () => {
+  const seeds: string[] = [];
+  const { session, events } = makeSession([[resultMessage({ is_error: true })], [resultMessage()]], {
+    onFirstSuccess: text => seeds.push(text),
+  });
+  session.send('one', 'failed');
+  session.send('two', 'later');
+  await waitFor(() => events.filter(e => e.type === 'run.done').length === 2);
+  expect(seeds).toEqual([]);
+  await session.close();
+});

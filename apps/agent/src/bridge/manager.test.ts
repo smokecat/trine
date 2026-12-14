@@ -3,6 +3,12 @@
  *
  * 用假的 ClaudeSession 工厂注入，避免起真子进程——这些逻辑本身与 SDK 无关。
  */
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { SessionFlagsStore } from '../app/session-flags.ts';
+import { TitleQueue, titleProvider } from './auto-title.ts';
+
 import { describe, expect, test } from 'bun:test';
 import type { SessionMeta } from '@trine/core';
 import type { listSessions } from '@anthropic-ai/claude-agent-sdk';
@@ -1131,12 +1137,6 @@ test('已绑定的实例不能被另一引擎复用', () => {
   expect(created).toHaveLength(1);
 });
 
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { SessionFlagsStore } from '../app/session-flags.ts';
-import { TitleQueue, titleProvider } from './auto-title.ts';
-
 test('自动标题只给显式新建的 Claude，重启保留，改名和删除使在途结果失效', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'trine-title-'));
   try {
@@ -1184,4 +1184,26 @@ test('title provider never inherits auth, follows redirects or sends extra conte
   expect(titleProvider({ ...env, TRINE_AUTO_TITLE: 'on', TRINE_AUTO_TITLE_API_KEY: '' }, fake)).toBeUndefined();
   const provider = titleProvider({ ...env, TRINE_AUTO_TITLE: 'on' }, fake)!;
   expect(await provider('question', AbortSignal.timeout(1000))).toBe('Topic');
+});
+
+test('title queue serializes requests, drops overflow and ignores failures and invalid output', async () => {
+  let running = 0;
+  let concurrent = 0;
+  let calls = 0;
+  const saved: string[] = [];
+  const queue = new TitleQueue(async (text, signal) => {
+    calls++;
+    concurrent = Math.max(concurrent, ++running);
+    await Bun.sleep(1);
+    running--;
+    if (text === '0') throw new DOMException('timeout', 'TimeoutError');
+    if (text === '1') return 'two\nlines';
+    if (signal.aborted) throw new Error('unexpected abort');
+    return text;
+  });
+  for (let i = 0; i < 20; i++) queue.enqueue(String(i), async () => true, async title => { saved.push(title); });
+  for (let i = 0; i < 100 && saved.length < 14; i++) await Bun.sleep(5);
+  expect(concurrent).toBe(1);
+  expect(calls).toBe(16);
+  expect(saved).toEqual(Array.from({ length: 14 }, (_, i) => String(i + 2)));
 });
