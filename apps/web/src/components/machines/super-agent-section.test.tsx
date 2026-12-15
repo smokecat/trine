@@ -17,6 +17,9 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const taskId = crypto.randomUUID();
   let submitted: unknown;
   let permits = 0;
+  let matchingReport = false;
+  const report = ['独立测试和 Claude 评审通过。原仓未修改，未合并。', '已修复加法。', '候选 ' + '2'.repeat(64),
+    '工作树 ' + crypto.randomUUID(), '', 'diff --git a/demo b/demo'].join('\n');
   const liveTicket = 'action:' + crypto.randomUUID();
   const challenge = crypto.randomUUID();
   let enabled = true;
@@ -67,7 +70,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           if (!files || !fileReport || query.type !== 'task') expect(query).not.toHaveProperty('fileReport');
           const pending = machine === 'meter-pending';
           if (query.type === 'task') return { type: 'super.read.response', epoch, view: {
-            type: 'task', id: taskId, goal: 'Example', projectId, environmentRevision: 7,
+            type: 'task', id: taskId, goal: matchingReport ? '[trine:develop] Fix add' : 'Example', projectId, environmentRevision: 7,
             status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false, independent: false },
             taskRevision,
             ...(files && { reason: 'verification_failed', evidence: { candidate: true, independent: false, review: false, tests: false } }),
@@ -86,7 +89,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
               } : undefined },
           } };
           return { type: 'super.read.response', epoch, view: {
-            type: query.type, id, taskIds: [taskId], messages: [{ cursor: 2, text: machine + ' message',
+            type: query.type, id, taskIds: [taskId], messages: [{ cursor: 2, text: matchingReport ? report : machine + ' message',
               ...(machine === 'auto' && { reply: { taskId, type: 'answer' } }),
               context: { projectId, environmentRevision: 7, sourceRevision: 4, withdrawn: false } }],
           } };
@@ -191,21 +194,34 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     await act(async () => button('加入草稿').click());
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     expect(host.textContent).toContain('src/calc.py');
-    const panel = () => host.querySelector('[aria-label="候选报告"]');
+    const panel = () => host.querySelector('[aria-label="修改详情"]');
     expect(panel()).toBeNull();
-    await act(async () => button('查看报告').click());
+    await act(async () => button('查看修改详情').click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { operation: 'recover' }, goal: '2'.repeat(64) });
     expect(panel()?.textContent).toContain('auto message');
-    expect(button('收起报告').getAttribute('aria-expanded')).toBe('true');
+    expect(button('收起详情').getAttribute('aria-expanded')).toBe('true');
     const reportCommand = submitted;
-    await act(async () => button('收起报告').click());
+    await act(async () => button('收起详情').click());
     expect(panel()).toBeNull();
     expect(submitted).toBe(reportCommand);
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
-    await act(async () => button('验收（不合并）').click());
+    await act(async () => button('确认完成').click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'accept' }, goal: '2'.repeat(64) });
-    await act(async () => button('发送源码并研发').click());
+    await act(async () => button('发送源码并开始修改').click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'develop' }, goal: 'Synthetic reference' });
+    const lastCommand = submitted;
+    await render('auto', false);
+    matchingReport = true;
+    await render('auto');
+    expect(button('继续修改').closest('article')?.textContent).toContain('已修复加法。');
+    await act(async () => button('查看修改详情').click());
+    expect(panel()?.textContent).toContain('diff --git');
+    await act(async () => button('加入草稿').click());
+    await act(async () => button('继续修改').click());
+    expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value)
+      .toBe('Fix add\n\n补充要求：Synthetic reference');
+    expect(submitted).toBe(lastCommand);
+    matchingReport = false;
     enabled = false;
     expect(host.textContent).toContain('不附带历史消息或晨报');
     expect(host.textContent).not.toContain('再次批准');

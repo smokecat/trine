@@ -1,0 +1,74 @@
+import { CircleCheck, FileCode2 } from 'lucide-react';
+import type { ReactNode } from 'react';
+import type { SuperSnapshot } from '@/lib/super-agent.ts';
+import { Button } from '@/components/ui/button.tsx';
+
+const develop = '[trine:develop] ';
+// Only use the agent's report envelope to label cards. The action target and
+// allowed operations always come from sourceProject, never from model text.
+const header = /^独立测试和 Claude 评审通过。原仓未修改，未合并。\n([\s\S]{1,500})\n候选 ([a-f0-9]{64})\n工作树 [a-f0-9-]{36}\n\n/;
+const interrupted = /^本地验证中断，未交付。可恢复候选 ([a-f0-9]{64})$/;
+
+export function ProjectResults({ state, disabled, expanded, panel, toggle, accept, revise }: {
+  state: SuperSnapshot;
+  disabled: boolean;
+  expanded?: string;
+  panel: ReactNode;
+  toggle: (candidate: string, text?: string) => void;
+  accept: (candidate: string) => void;
+  revise: (goal: string) => void;
+}) {
+  const tasks = new Map(state.tasks.map(t => [t.id, t]));
+  const results = new Map<string, { goal: string; summary?: string; text?: string }>();
+  for (const { reply, text } of state.messages) {
+    if (reply?.type !== 'answer') continue;
+    const task = tasks.get(reply.taskId);
+    if (!task?.goal.startsWith(develop)) continue;
+    const match = header.exec(text);
+    const candidate = match?.[2] ?? interrupted.exec(text)?.[1];
+    if (candidate) results.set(candidate, {
+      goal: task.goal.slice(develop.length), summary: match?.[1], text: match ? text : undefined,
+    });
+  }
+  const candidates = state.sourceProject!.candidates;
+  const current = candidates.filter(c => results.has(c.candidate));
+  const others = candidates.filter(c => !results.has(c.candidate));
+  function card({ candidate, phase }: typeof candidates[number], index: number) {
+    const result = results.get(candidate);
+    const open = expanded === candidate;
+    const resume = phase === 'reviewed';
+    const accepted = phase === 'accepted';
+    return <article key={candidate} className="border-border bg-surface space-y-3 rounded-2xl border p-4 text-sm [overflow-wrap:anywhere]">
+      <div className="flex flex-wrap items-center justify-between gap-1">
+        <span role="status" className="bg-brand-soft text-brand-ink rounded-full px-2 py-1 text-xs font-medium">
+          {resume ? '验证中断' : accepted ? '已确认完成' : '待你确认'}
+        </span>
+        {!resume && <span className="text-green flex items-center gap-1 text-xs"><CircleCheck size={15} />测试和评审通过</span>}
+      </div>
+      <h3 className="whitespace-pre-wrap text-base font-semibold">{result?.goal ?? '项目修改 ' + (index + 1)}</h3>
+      {result?.summary && <p className="whitespace-pre-wrap leading-relaxed">{result.summary}</p>}
+      <p className="text-text-2 text-xs leading-relaxed">
+        {resume ? '请恢复本地验证，通过后才能确认。' : accepted ? '已记录你的确认。原项目未改动，代码未合并或发布。' :
+          '符合预期就确认完成。确认只记录你的认可，不会修改原项目、合并代码或发布。'}
+      </p>
+      {!resume && !accepted && <div className="flex flex-wrap gap-2">
+        <Button className="h-11 flex-1" disabled={disabled} onClick={() => accept(candidate)}>确认完成</Button>
+        {result && <Button className="h-11 flex-1" variant="outline" disabled={disabled}
+          onClick={() => revise(result.goal)}>继续修改</Button>}
+      </div>}
+      <Button variant={resume ? 'outline' : 'ghost'} className="h-10 w-full" disabled={disabled}
+        aria-expanded={open} onClick={() => toggle(candidate, result?.text)}>
+        <FileCode2 />{open ? '收起详情' : resume ? '恢复验证' : '查看修改详情'}
+      </Button>
+      {open && panel}
+    </article>;
+  }
+  return <>
+    {current.map(card)}
+    {!!others.length && <details className="text-text-2 space-y-2 text-sm">
+      <summary className="cursor-pointer">项目的其他结果（{others.length}）</summary>
+      <p>这些结果未关联到本话题的要求，请先查看修改详情再确认。</p>
+      {others.map(card)}
+    </details>}
+  </>;
+}

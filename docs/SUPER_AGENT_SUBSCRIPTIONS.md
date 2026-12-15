@@ -73,7 +73,7 @@ the job. Use an ordinary checkout with a loose local branch ref or detached
 HEAD. A different project, file list, test program or revision needs a fresh
 registration. The operator must protect the checkout against concurrent edits.
 
-The paired device sees the selected paths. **发送源码并研发** sends the goal
+The paired device sees the selected paths. **发送源码并开始修改** sends the goal
 and those committed files to Codex and Gemini. They independently propose
 implementation and test replacements. Gemini takes implementation when
 its estimated headroom exceeds Codex's by more than 15 percentage points.
@@ -89,7 +89,12 @@ local checks produce a delivery. Ordinary text sends remain text-only.
 
 The panel lists the five most recent reviewed, delivered or accepted
 candidates. **恢复验证** uses the stored bytes and runs only local checks.
-**查看报告** retrieves a completed report. **验收（不合并）** records the
+A result card connects the original request to the review summary and
+check status. **查看修改详情** shows the saved report and available diff.
+Results without a matching request appear separately under **项目的其他结果**.
+**继续修改** copies the original request into the draft, keeping unsent text.
+Submitting it starts from the registered baseline, without the prior patch.
+**确认完成** records the
 decision for that exact candidate without invoking a provider. Operator
 command `projects FILE` lists up to twenty run IDs, phases and digests.
 The full patch remains at `FILE.work-ID/candidate.patch` beside the private
@@ -125,7 +130,7 @@ passed to `superAgentFactory`. Set `options` to `{ githubOnly: true }` to
 use only the configured public repository. Existing registrations retain
 their manual approval policy. Never replace a registration in place.
 
-After enabling the workspace on the pinned device, **发送给三个引擎**
+After enabling the workspace on the pinned device, **仅发送文字给三个引擎**
 authorizes both steps. OpenAI and Google receive the current task text.
 Anthropic receives the same text and both answers. No topic history,
 references or reports are added automatically. Text pasted into the task

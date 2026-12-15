@@ -1,3 +1,4 @@
+import { ProjectResults } from './ProjectResults.tsx';
 import { PolicyPanel } from './PolicyPanel.tsx';
 import { BriefingPanel } from './BriefingPanel.tsx';
 import { suggestProject } from '../../lib/super-agent.ts';
@@ -100,7 +101,10 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const [drafts, setDrafts] = useState(page.drafts);
   const [model, setModel] = useState('');
   const [project, setProject] = useState('');
-  const [reportRequest, setReportRequest] = useState<{ candidate: string; taskId?: string }>();
+  const [reportRequest, setReportRequest] = useState<{ candidate: string; taskId?: string; text?: string }>();
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const [draftError, setDraftError] = useState('');
+  const [revising, setRevising] = useState('');
   const reportPanel = useRef<HTMLDivElement>(null);
   const [references, setReferences] = useState(false);
   const selected = useRef(page.selected);
@@ -116,15 +120,18 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   }, [page, state?.selected]);
 
   const reportId = reportRequest?.taskId;
-  const reportText = reportId && state?.messages.find(m => m.reply?.taskId === reportId)?.text;
+  const reportText = reportRequest?.text ?? (reportId && state?.messages.find(m => m.reply?.taskId === reportId)?.text);
   const reportTask = reportId ? state?.tasks.find(t => t.id === reportId) : undefined;
   const reportPending = !!reportId && !reportText &&
     (!reportTask || reportTask.status === 'queued' || reportTask.status === 'running' || reportTask.reason === 'answered');
 
   useEffect(() => {
-    if (!reportPending || busy || !online || !state?.enabled) return;
+    const processing = state?.sourceProject && state.tasks.some(t => t.status === 'queued' || t.status === 'running');
+    if ((!reportPending && !processing) || busy || !online || !state?.enabled) return;
     // Read the existing task again. Never resubmit the recovery command.
-    const timer = setTimeout(() => run.current(), 1500);
+    const timer = setTimeout(() => {
+      if (document.visibilityState === 'visible') run.current();
+    }, 2500);
     return () => clearTimeout(timer);
   }, [reportPending, busy, online, state]);
 
@@ -135,6 +142,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   useEffect(() => {
     setReportRequest(undefined);
     function reset() {
+      setDraftError(''); setRevising('');
       pages?.delete(machineId);
       page.offsets = {};
       page.generation = undefined;
@@ -172,8 +180,10 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             setTitle('');
           } else if (action.type === 'message.append' || action.type === 'task.create') {
             if (action.type === 'task.create') setModel('');
-            if (action.type !== 'task.create' || !action.source || action.source.operation === 'develop')
+            if (action.type !== 'task.create' || !action.source || action.source.operation === 'develop') {
+              setDraftError(''); setRevising('');
               setDrafts(old => ({ ...old, [action.conversationId]: '' }));
+            }
           }
         }
         if (report !== undefined) target = report ?? undefined;
@@ -185,7 +195,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           page.generation = workspace.generation;
           pages?.set(machineId, page);
         }
-        if (selected.current !== next.selected) { setReportRequest(undefined); setReferences(false); setProject(''); setModel(''); }
+        if (selected.current !== next.selected) { setDraftError(''); setRevising(''); setReportRequest(undefined); setReferences(false); setProject(''); setModel(''); }
         page.selected = selected.current = next.selected;
         setState(next);
         setError('');
@@ -227,12 +237,30 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const suggested = !project && state?.sourceProject && state.projects.length === 1 ? state.projects[0]
     : !paid && !project && state ? suggestProject(state.projects, draft) : undefined;
   const target = suggested ?? state?.projects.find(p => p.projectId + '/' + p.revision === project);
-  return (
-    <>
-      {automatic && <p className="text-text-2 text-sm">
+  const source = state?.sourceProject;
+  const disclosure = <p className="text-text-2 text-sm">
         发送任务后，OpenAI 和 Google 会收到本次任务正文，Anthropic 会收到正文和两份回答。使用订阅额度，CLI 可能重试。无法核实超额设置时仍会发送，可能产生额外费用。
         不附带历史消息或晨报。条件不满足时直接阻止，不再弹出审批。
-      </p>}
+      </p>;
+  const goals = new Map(state?.tasks.map(t => [t.id, t.goal]));
+  const visibleMessages = state?.messages.filter(m => {
+    if (!source || !m.reply) return true;
+    const goal = goals.get(m.reply.taskId);
+    if (goal?.startsWith('[trine:develop] ')) return !m.text.startsWith('独立测试和 Claude 评审通过。') &&
+      !m.text.startsWith('本地验证中断，未交付。');
+    return !goal?.startsWith('[trine:');
+  }) ?? [];
+  const visibleCursors = new Set(visibleMessages.map(m => m.cursor));
+  const TopicForm = source && id ? 'details' : 'div';
+  const Secondary = source ? 'details' : 'div';
+  function local(candidate: string, operation: 'recover' | 'accept') {
+    if (id && target && source && state) run.current(id, { type: 'task.create',
+      conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
+      expectedRevision: state.revision, goal: candidate, source: { pin: source.pin, operation } });
+  }
+  return (
+    <>
+      {automatic && !source && disclosure}
       {subscription && !automatic && <p className="text-text-2 text-sm">
         仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给 OpenAI（Codex）和 Google（Gemini）。
         再次批准后，Anthropic（Claude）会收到原文和两份回答。仅返回文字，使用现有订阅，超额可能收费。
@@ -278,10 +306,19 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             }}>{approval.stage === 'prepare' ? '批准发送' : '批准转交'}</Button>
           </div>
         </section>}
+        {(state.modelPolicy || state.briefing) && <Secondary className={source ? 'text-text-2 space-y-2 text-sm' : 'contents'}>
+          {source && <summary className="cursor-pointer">模型与晨报设置</summary>}
         {state.modelPolicy && <PolicyPanel policy={state.modelPolicy} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
         {state.briefing && <BriefingPanel subscription={!!subscription} rule={state.briefing} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
+        </Secondary>}
+        {source && !id && <div className="space-y-2">
+          <h2 className="text-lg font-semibold">想让 Super Agent 改什么？</h2>
+          <p className="text-text-2 text-sm">先给话题起个名字，再写下要求。你可以查看修改和测试结果，原项目保持不变。</p>
+        </div>}
+        <TopicForm className={source && id ? 'text-sm' : 'contents'} key={id}>
+          {source && id && <summary className="cursor-pointer">＋ 新建话题</summary>}
         <form className="flex gap-2" onSubmit={e => {
           e.preventDefault();
           if (title.trim()) run.current(id, { type: 'conversation.create', title: title.trim() });
@@ -290,6 +327,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             disabled={busy} onChange={e => setTitle(e.target.value)} />
           <Button disabled={busy || !title.trim()}>新建话题</Button>
         </form>
+        </TopicForm>
         {id && <>
           <select aria-label="当前话题" className="bg-surface border-border w-full rounded-lg border p-2" value={id}
             disabled={busy} onChange={e => { setProject(''); setModel(''); run.current(e.target.value); }}>
@@ -313,21 +351,61 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               </Button>
             </div>)}
           </details>}
-          {state.messages.some(m => m.context) && <label className="text-sm"><input type="checkbox" checked={references}
+          {source && <>
+            {state.tasks.filter(task => task.status === 'queued' || task.status === 'running' ||
+              ((task.status === 'cancelled' || task.status === 'waiting') && task.reason !== 'answered')).map(task =>
+              <p key={task.id} role="status" className="bg-surface-2 rounded-xl p-3 text-sm break-words">
+                {task.goal.startsWith('[trine:accept]') ? '记录确认' : task.goal.startsWith('[trine:recover]') ? '读取修改' :
+                  task.goal.replace(/^\[trine:develop\] /, '')} · {statusLabel[task.status]}
+                {task.reason && ' · ' + reasonLabel[task.reason]}
+              </p>)}
+            <ProjectResults state={state} disabled={busy || !target} expanded={reportRequest?.candidate}
+              panel={<div ref={reportPanel} role="region" aria-label="修改详情" className="bg-surface-2 min-w-0 rounded-lg p-3">
+                {reportText ? <pre className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{reportText}</pre> :
+                  <p role="status">{!reportId || reportPending ? '正在读取修改详情…' :
+                    reportTask?.reason ? reasonLabel[reportTask.reason] : '未能读取详情，请刷新后重试。'}</p>}
+              </div>}
+              toggle={(candidate, text) => {
+                if (reportRequest?.candidate === candidate) setReportRequest(undefined);
+                else if (text) setReportRequest({ candidate, text });
+                else local(candidate, 'recover');
+              }}
+              accept={candidate => local(candidate, 'accept')}
+              revise={goal => {
+                const prefix = goal + '\n\n补充要求：';
+                const value = draft.startsWith(prefix) ? draft : prefix + draft;
+                if (value.length > 8000) {
+                  setDraftError('合并原要求后会超过 8000 字，请先缩短草稿。当前草稿已保留。');
+                  composer.current?.focus();
+                  return;
+                }
+                setDrafts({ ...drafts, [id]: value });
+                setDraftError(''); setRevising(id);
+                composer.current?.focus();
+                composer.current?.scrollIntoView?.({ block: 'center' });
+              }} />
+          </>}
+          {(!source || visibleMessages.length > 0) && <>
+          {visibleMessages.some(m => m.context) && <label className="text-sm"><input type="checkbox" checked={references}
             onChange={e => setReferences(e.target.checked)} /> 仅查看本话题的项目记忆及来源版本</label>}
           <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
             className="bg-surface-2 max-h-72 shrink-0 overflow-auto rounded-xl p-3 text-sm">
-            {state.messages.length === 0 && <p className="text-text-2">还没有消息</p>}
-            {state.messages.filter(m => !references || m.context).map(m => <div className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
+            {visibleMessages.length === 0 && <p className="text-text-2">还没有消息</p>}
+            {visibleMessages.filter(m => !references || m.context).map(m => <div className="mb-2 whitespace-pre-wrap break-words" key={m.cursor}>
               {m.context && <span className="text-text-2">[主控参考 · {state.projects.find(p => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v{m.context.environmentRevision} · 来源 #{m.cursor} r{m.context.sourceRevision}] </span>}
               {m.reply && <span className="text-text-2">[主控{m.reply.type === 'answer' ? '回答' : '提问'} · {
-                state.tasks.find(t => t.id === m.reply?.taskId)?.goal.slice(0, 48) ?? '关联任务'}] </span>}
+                goals.get(m.reply.taskId)?.replace(/^\[trine:develop\] /, '').slice(0, 48) ?? '关联任务'}] </span>}
               {m.text}
               {m.context && !m.context.withdrawn && <ReferenceControls key={m.context.sourceRevision}
                 text={m.text} copyOnly={automatic} busy={busy} send={action => run.current(id, action)}
                 source={{ conversationId: id, source: m.cursor, sourceRevision: m.context.sourceRevision, expectedRevision: state.revision }} />}
             </div>)}
           </div>
+          </>}
+          <Secondary className={source ? 'space-y-2 text-sm' : 'contents'}>
+          {source && <summary className="text-text-2 cursor-pointer">任务记录与技术信息（{state.tasks.length}）</summary>}
+          {source && state.messages.filter(m => !visibleCursors.has(m.cursor)).map(m =>
+            <pre key={m.cursor} className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{m.text}</pre>)}
           {state.tasks.map(task => (
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
               <h3 className="font-medium break-words">{task.goal}</h3>
@@ -373,10 +451,29 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               </select>
             </article>
           ))}
+          </Secondary>
           <div className={standalone ? 'bg-surface flex min-w-0 shrink-0 flex-col gap-2 rounded-xl p-3' : 'contents'}>
-          <textarea className="bg-surface border-border rounded-lg border p-3 text-sm" aria-label="话题消息" rows={3}
-            maxLength={8192} value={draft} placeholder="记录消息或描述任务" disabled={busy}
-            onChange={e => setDrafts({ ...drafts, [id]: e.target.value })} />
+          {source && <label className="font-medium" htmlFor="source-goal">{revising === id ? '补充修改要求' : '描述你的需求'}</label>}
+          {revising === id && <p className="text-text-2 text-sm">会从原项目重新生成，不会接着上一版改。请保留所有要求，检查后再发送。</p>}
+          {draftError && <p role="alert" className="text-red text-sm">{draftError}</p>}
+          <textarea ref={composer} id={source ? 'source-goal' : undefined} className="bg-surface border-border rounded-lg border p-3 text-base sm:text-sm" aria-label="话题消息" rows={3}
+            maxLength={8192} value={draft} placeholder={source ? '例如：修复加法结果错误，并补上测试' : '记录消息或描述任务'} disabled={busy && !source} readOnly={busy && !!source}
+            onChange={e => { setDraftError(''); setDrafts({ ...drafts, [id]: e.target.value }); }} />
+              {state.sourceProject && <div className="flex w-full flex-col gap-2 text-sm">
+                <p>{target?.label} · v{target?.revision} · 需求和以下文件会发给 Codex、Gemini 和 Claude。Claude 还会收到修改供评审。原项目不变。</p>
+                <p className="break-all">{state.sourceProject.files.join(' · ')}</p>
+                <p className="text-text-2 text-xs leading-relaxed">将自动发送，不再审批。使用订阅额度，可能重试。无法核实超额设置时仍会发送，可能产生额外费用。不附带历史消息或晨报。</p>
+                <Button disabled={busy || !target || !draft.trim() || draft.trim().length > 8000}
+                  onClick={() => target && state.sourceProject && run.current(id, { type: 'task.create',
+                    conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
+                    expectedRevision: state.revision, goal: draft.trim(), source: { pin: state.sourceProject.pin, operation: 'develop' } })}>
+                  发送源码并开始修改
+                </Button>
+                {draft.trim().length > 8000 && <p role="alert">请将需求缩短到 8000 字以内。</p>}
+              </div>}
+          <Secondary className={source ? 'space-y-2 text-sm' : 'contents'}>
+            {source && <summary className="text-text-2 cursor-pointer">仅提问或保存文字</summary>}
+            {source && disclosure}
           <div className="flex flex-wrap gap-2">
             <Button disabled={busy || !draft.trim()} onClick={() =>
               run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() })}>记录消息</Button>
@@ -398,47 +495,12 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 {model && !target.models?.some(m => m.id === model) && <option disabled value={model}>{model} 已下架</option>}
                 {target.models?.map(m => <option key={m.id} value={m.id}>{tiers[m.tier]} · {m.id}</option>)}
               </select>}
-              {state.sourceProject && <div className="flex w-full flex-col gap-2 text-sm">
-                <p>研发会把任务和以下文件发送给 Codex、Gemini 和 Claude。测试通过后保留独立补丁，原仓不变。</p>
-                <p className="break-all">{state.sourceProject.files.join(' · ')}</p>
-                <Button disabled={busy || !target || !draft.trim() || draft.trim().length > 8000}
-                  onClick={() => target && state.sourceProject && run.current(id, { type: 'task.create',
-                    conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
-                    expectedRevision: state.revision, goal: draft.trim(), source: { pin: state.sourceProject.pin, operation: 'develop' } })}>
-                  发送源码并研发
-                </Button>
-                {state.sourceProject.candidates.map(({ candidate, phase }) =>
-                  <div className="flex flex-wrap items-center gap-2" key={candidate}>
-                    <span title={candidate}>候选 {candidate.slice(0, 12)} · {phase === 'reviewed' ? '待验证' : phase === 'accepted' ? '已验收' : '待验收'}</span>
-                    {(['recover', 'accept'] as const).map(operation => {
-                      if (operation === 'accept' && phase !== 'delivered') return null;
-                      const reading = operation === 'recover';
-                      const expanded = reading && reportRequest?.candidate === candidate;
-                      return <Button key={operation} variant="outline" disabled={busy || !target}
-                        aria-expanded={reading ? expanded : undefined}
-                        onClick={() => {
-                          if (expanded) return setReportRequest(undefined);
-                          if (target && state.sourceProject) run.current(id, { type: 'task.create',
-                            conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
-                            expectedRevision: state.revision, goal: candidate, source: { pin: state.sourceProject.pin, operation } });
-                        }}>
-                        {expanded ? '收起报告' : reading ? phase === 'reviewed' ? '恢复验证' : '查看报告' : '验收（不合并）'}
-                      </Button>;
-                    })}
-                    {reportRequest?.candidate === candidate && <div ref={reportPanel} role="region" aria-label="候选报告"
-                      className="bg-surface-2 w-full min-w-0 rounded-lg p-3">
-                      {reportText ? <pre className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{reportText}</pre> :
-                        <p role="status">{!reportId || reportPending ? phase === 'reviewed' ? '正在恢复验证…' : '正在读取报告…' :
-                          reportTask?.reason ? reasonLabel[reportTask.reason] : '未能读取报告，请刷新后重试。'}</p>}
-                    </div>}
-                  </div>)}
-
-              </div>}
               <Button variant="outline" disabled={busy || !target || !draft.trim() || (!!model && !target.models?.some(m => m.id === model))} onClick={() => target &&
                 run.current(id, { type: 'task.create', conversationId: id, projectId: target.projectId,
-                  ...(model ? { model } : target.models ? { requireController: true } : {}), environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>{automatic ? '发送给三个引擎' : '创建任务'}</Button>
+                  ...(model ? { model } : target.models ? { requireController: true } : {}), environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>{source ? '仅发送文字给三个引擎' : automatic ? '发送给三个引擎' : '创建任务'}</Button>
             </>}
           </div>
+          </Secondary>
           </div>
         </>}
       </>}
