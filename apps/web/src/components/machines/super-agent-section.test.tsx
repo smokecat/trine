@@ -87,6 +87,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           } };
           return { type: 'super.read.response', epoch, view: {
             type: query.type, id, taskIds: [taskId], messages: [{ cursor: 2, text: machine + ' message',
+              ...(machine === 'auto' && { reply: { taskId, type: 'answer' } }),
               context: { projectId, environmentRevision: 7, sourceRevision: 4, withdrawn: false } }],
           } };
         }
@@ -190,6 +191,17 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     await act(async () => button('加入草稿').click());
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     expect(host.textContent).toContain('src/calc.py');
+    const panel = () => host.querySelector('[aria-label="候选报告"]');
+    expect(panel()).toBeNull();
+    await act(async () => button('查看报告').click());
+    expect(submitted).toMatchObject({ type: 'task.create', source: { operation: 'recover' }, goal: '2'.repeat(64) });
+    expect(panel()?.textContent).toContain('auto message');
+    expect(button('收起报告').getAttribute('aria-expanded')).toBe('true');
+    const reportCommand = submitted;
+    await act(async () => button('收起报告').click());
+    expect(panel()).toBeNull();
+    expect(submitted).toBe(reportCommand);
+    expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     await act(async () => button('验收（不合并）').click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'accept' }, goal: '2'.repeat(64) });
     await act(async () => button('发送源码并研发').click());

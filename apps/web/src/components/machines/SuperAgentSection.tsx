@@ -100,6 +100,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const [drafts, setDrafts] = useState(page.drafts);
   const [model, setModel] = useState('');
   const [project, setProject] = useState('');
+  const [reportRequest, setReportRequest] = useState<{ candidate: string; taskId?: string }>();
+  const reportPanel = useRef<HTMLDivElement>(null);
   const [references, setReferences] = useState(false);
   const selected = useRef(page.selected);
   const run = useRef<Run>(() => {});
@@ -113,12 +115,31 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
     if (reader.current && state?.selected) reader.current.scrollTop = page.offsets[state.selected] ?? 0;
   }, [page, state?.selected]);
 
+  const reportId = reportRequest?.taskId;
+  const reportText = reportId && state?.messages.find(m => m.reply?.taskId === reportId)?.text;
+  const reportTask = reportId ? state?.tasks.find(t => t.id === reportId) : undefined;
+  const reportPending = !!reportId && !reportText &&
+    (!reportTask || reportTask.status === 'queued' || reportTask.status === 'running' || reportTask.reason === 'answered');
+
   useEffect(() => {
+    if (!reportPending || busy || !online || !state?.enabled) return;
+    // Read the existing task again. Never resubmit the recovery command.
+    const timer = setTimeout(() => run.current(), 1500);
+    return () => clearTimeout(timer);
+  }, [reportPending, busy, online, state]);
+
+  useLayoutEffect(() => {
+    reportPanel.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [reportRequest?.candidate, reportText]);
+
+  useEffect(() => {
+    setReportRequest(undefined);
     function reset() {
       pages?.delete(machineId);
       page.offsets = {};
       page.generation = undefined;
       page.selected = selected.current = undefined;
+      setReportRequest(undefined);
       setTitle('');
       setDrafts({});
     }
@@ -140,8 +161,11 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
         if (action?.type === 'live.decide') {
           await workspace.decide(action.ticket, action.allow);
         } else if (action) {
+          const reading = action.type === 'task.create' && action.source?.operation === 'recover';
+          if (reading) setReportRequest({ candidate: action.goal });
           const result = await workspace.command(action);
           if (disposed) return;
+          if (reading) setReportRequest({ candidate: action.goal, taskId: result });
           if (action.type === 'conversation.create') {
             id = result;
             setProject(''); setModel('');
@@ -161,13 +185,14 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           page.generation = workspace.generation;
           pages?.set(machineId, page);
         }
-        if (selected.current !== next.selected) { setReferences(false); setProject(''); setModel(''); }
+        if (selected.current !== next.selected) { setReportRequest(undefined); setReferences(false); setProject(''); setModel(''); }
         page.selected = selected.current = next.selected;
         setState(next);
         setError('');
       } catch (err) {
         if (!disposed) {
           target = undefined;
+          setReportRequest(undefined);
           setState(undefined);
           setError(err instanceof Error ? err.message : '同步失败，请刷新');
         }
@@ -348,7 +373,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               </select>
             </article>
           ))}
-          <div className={standalone ? 'bg-surface sticky bottom-0 flex shrink-0 flex-col gap-2 rounded-xl p-3' : 'contents'}>
+          <div className={standalone ? 'bg-surface flex min-w-0 shrink-0 flex-col gap-2 rounded-xl p-3' : 'contents'}>
           <textarea className="bg-surface border-border rounded-lg border p-3 text-sm" aria-label="话题消息" rows={3}
             maxLength={8192} value={draft} placeholder="记录消息或描述任务" disabled={busy}
             onChange={e => setDrafts({ ...drafts, [id]: e.target.value })} />
@@ -385,14 +410,27 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 {state.sourceProject.candidates.map(({ candidate, phase }) =>
                   <div className="flex flex-wrap items-center gap-2" key={candidate}>
                     <span title={candidate}>候选 {candidate.slice(0, 12)} · {phase === 'reviewed' ? '待验证' : phase === 'accepted' ? '已验收' : '待验收'}</span>
-                    {(['recover', 'accept'] as const).map(operation =>
-                      operation === 'accept' && phase !== 'delivered' ? null :
-                      <Button key={operation} variant="outline" disabled={busy || !target}
-                        onClick={() => target && state.sourceProject && run.current(id, { type: 'task.create',
-                          conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
-                          expectedRevision: state.revision, goal: candidate, source: { pin: state.sourceProject.pin, operation } })}>
-                        {operation === 'recover' ? phase === 'reviewed' ? '恢复验证' : '查看报告' : '验收（不合并）'}
-                      </Button>)}
+                    {(['recover', 'accept'] as const).map(operation => {
+                      if (operation === 'accept' && phase !== 'delivered') return null;
+                      const reading = operation === 'recover';
+                      const expanded = reading && reportRequest?.candidate === candidate;
+                      return <Button key={operation} variant="outline" disabled={busy || !target}
+                        aria-expanded={reading ? expanded : undefined}
+                        onClick={() => {
+                          if (expanded) return setReportRequest(undefined);
+                          if (target && state.sourceProject) run.current(id, { type: 'task.create',
+                            conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
+                            expectedRevision: state.revision, goal: candidate, source: { pin: state.sourceProject.pin, operation } });
+                        }}>
+                        {expanded ? '收起报告' : reading ? phase === 'reviewed' ? '恢复验证' : '查看报告' : '验收（不合并）'}
+                      </Button>;
+                    })}
+                    {reportRequest?.candidate === candidate && <div ref={reportPanel} role="region" aria-label="候选报告"
+                      className="bg-surface-2 w-full min-w-0 rounded-lg p-3">
+                      {reportText ? <pre className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{reportText}</pre> :
+                        <p role="status">{!reportId || reportPending ? phase === 'reviewed' ? '正在恢复验证…' : '正在读取报告…' :
+                          reportTask?.reason ? reasonLabel[reportTask.reason] : '未能读取报告，请刷新后重试。'}</p>}
+                    </div>}
                   </div>)}
 
               </div>}
