@@ -1,10 +1,36 @@
 # Subscription text collaboration
 
 This opt-in integration lets one paired device submit a text task under a
-registered dispatch policy. A trusted operator must supply a `SubscriptionHost`. This repository
-does not ship a general-purpose online CLI adapter. Setting an environment
+registered dispatch policy. Linux operators can opt into the native subscription host or supply a custom `SubscriptionHost`. Setting an environment
 variable alone cannot send a request. The ordinary agent, offline team and
 single-provider text pilot do not acquire subscription access on upgrade.
+
+## Native CLI registration
+
+On Linux with a systemd user manager, cgroup v2, bubblewrap and Python 3,
+run `bun apps/agent/src/super-agent/operator.ts init-native FILE HOME DEVICE [REPO]`
+from the repository. See the file and pairing requirements below. An optional
+public GitHub repository enables GitHub-only briefing. This creates a new
+automatic registration. Existing registrations never acquire native access.
+Activation uses the same environment variable and device opt-in as below.
+
+The driver uses the current user's local Codex ChatGPT, agy consumer and
+Claude Pro/Max sessions. Each operation checks one private login file inside
+a disposable namespace. A temporary in-memory home receives the checked
+login. No project, ordinary history, user settings or API key environment
+is mounted. The CLI can reach the network. Tool restrictions depend on
+the installed CLI, including agy deny rules and a pre-tool hook. Tool events
+invalidate a response. Do not use untrusted binaries. Refreshes made by an
+ordinary login are visible on the next call. Isolated changes are discarded.
+Expired logins may require renewal through the ordinary CLI. Changing the
+pinned account requires new registration.
+
+Codex and Gemini usage is read on demand. The host also reads a matching
+Claude usage cache and uses fresh session summaries for effort hints.
+No background poll is added. Low headroom favors lighter effort. Claude
+uses Haiku or Sonnet, Gemini uses Neon low or medium, and Codex uses its
+default model at low or medium effort. Unknown limits follow automatic
+policy. A CLI timeout stops the entire transient service, including children.
 
 ## Register a host
 

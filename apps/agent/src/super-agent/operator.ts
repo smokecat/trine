@@ -1,5 +1,5 @@
 import { createInterface } from 'node:readline/promises';
-import { approveTurn, claudeText, initializePilot, reviewTurns } from './pilot.ts';
+import { approveTurn, claudeText, initializePilot, initializeNativeSubscriptions, reviewTurns } from './pilot.ts';
 
 const [command, path, argument, device, model] = process.argv.slice(2);
 async function confirm(message: string, word: string) {
@@ -13,7 +13,10 @@ async function confirm(message: string, word: string) {
 }
 
 try {
-  if (command === 'init' && path && argument && device && model) {
+  if (command === 'init-native' && path && argument && device) {
+    await initializeNativeSubscriptions(path, argument, device, model);
+    console.log('已绑定本机三家订阅和指定设备。');
+  } else if (command === 'init' && path && argument && device && model) {
     initializePilot(path, argument, device, model);
     console.log('已登记本机试点。');
   } else if (command === 'approve' && path) {
@@ -29,7 +32,7 @@ try {
     if (await confirm('请确认旧进程已退出，且已核对服务商账单和调用结果。', 'REVIEWED'))
       console.table(reviewTurns(path, argument));
   } else {
-    console.error('init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
+    console.error('init-native FILE HOME DEVICE [REPO] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
     process.exitCode = 2;
   }
 } catch {

@@ -7,6 +7,7 @@ import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
 import { QuotaRefused, checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { dailySources, repository } from './daily-sources.ts';
 import { pinGoogleGrant } from './google-counts.ts';
+import { nativeHost, nativeAccounts } from './native-subscriptions.ts';
 import { MobileApproval } from './mobile-approval.ts';
 import { SuperApi } from './api.ts';
 import { SuperStore } from './store.ts';
@@ -30,9 +31,11 @@ const configSchema = z.strictObject({
   mobileApproval: z.literal(true).optional(),
   reviewed: z.literal(true).optional(),
   automaticText: z.literal(true).optional(),
+  native: z.literal(true).optional(),
   githubOnly: z.literal(true).optional(),
   home: z.string(),
-}).refine(c => !c.automaticText || (!!c.accounts && !c.reviewed && !c.mobileApproval))
+}).refine(c => !c.native || c.automaticText)
+  .refine(c => !c.automaticText || (!!c.accounts && !c.reviewed && !c.mobileApproval))
   .refine(c => (!c.reviewed || !!c.mobileApproval) && (!c.githubOnly || (!!c.dailyRepo && !c.googlePin)))
   .refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.googlePin || !!c.dailyRepo) && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
 
@@ -74,7 +77,13 @@ export function initializeAutomaticSubscriptions(path: string, home: string, dev
     undefined, google, options, true);
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions, automaticText?: true) {
+export async function initializeNativeSubscriptions(path: string, home: string, device: string, dailyRepo?: string) {
+  const accounts = await nativeAccounts(nativeHost(), AbortSignal.timeout(30000));
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo),
+    undefined, undefined, dailyRepo ? { githubOnly: true } : {}, true, true);
+}
+
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions, automaticText?: true, native?: true) {
   const { reviewed, githubOnly } = z.strictObject({ reviewed: z.literal(true).optional(), githubOnly: z.literal(true).optional() }).parse(options ?? {});
   if (automaticText && reviewed) throw Error('Conflicting approval policies');
   if (githubOnly && (!dailyRepo || google)) throw Error('Invalid GitHub-only registration');
@@ -98,7 +107,7 @@ function register(path: string, home: string, device: string, model: string, acc
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly, automaticText }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly, automaticText, native }),
     ]);
   } finally {
     db.close();
@@ -140,10 +149,11 @@ function cancel(db: Database, id: string) {
   );
 }
 
-export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false, host?: SubscriptionHost) {
+export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false, host?: SubscriptionHost, usage?: Parameters<typeof nativeHost>[0]) {
   const { db, config } = openPilotFile(path);
   try {
     if (subscriptions !== !!config.accounts || home !== config.home) throw Error('Wrong pilot home');
+    if (config.native) host ??= nativeHost(usage);
     if (!!host !== !!(config.mobileApproval || config.automaticText)) throw Error('Wrong approval channel');
     const mobile = config.mobileApproval ? new MobileApproval() : undefined;
     const witness = openWitness(db, config.slot);

@@ -1,0 +1,111 @@
+import { createHash } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { lstat, readFile } from 'node:fs/promises';
+import type { MachineInfo, RateLimitWindow } from '@trine/core';
+import { planUsageFrom } from '../bridge/usage.ts';
+import { rateWindows } from '../engine/codex/engine.ts';
+import { quotaToWindows } from '../engine/gemini/quota.ts';
+import { subscriptionTurn } from './linux-turn.ts';
+import { QuotaRefused, type SubscriptionHost } from './subscriptions.ts';
+import type { Accounts } from './pilot.ts';
+import { validOutput } from './development.ts';
+
+const providers = ['codex', 'gemini', 'claude'] as const;
+type Provider = keyof Accounts;
+type Evidence = ReturnType<SubscriptionHost['inspect']> & { remaining?: number; at: number };
+type Transport = typeof subscriptionTurn;
+type Snapshot = Pick<MachineInfo, 'engines' | 'rateLimits'>;
+const fresh = (at: number) => at <= Date.now() && Date.now() - at < 300_000;
+
+export function nativeModel(provider: Provider, body: string, remaining?: number) {
+  const complex = body.length > 900 || /review|implement|debug|重构|实现|修复|审查|研发/i.test(body);
+  const deep = complex && (remaining === undefined || remaining >= 15);
+  if (provider === 'claude') return deep ? 'sonnet' : 'haiku';
+  if (provider === 'codex') return deep ? 'medium' : 'low';
+  return deep ? 'gemini-4-neon-medium' : 'gemini-4-neon-low';
+}
+
+// Ordinary session summaries are rounded and may span an account switch.
+// Use them only to reduce effort, never as proof of identity or a refusal.
+function hint(info: Snapshot | undefined, provider: Provider): number | undefined {
+  const limits = provider === 'claude' ? info?.rateLimits : info?.engines?.find(e => e.id === provider)?.rateLimits;
+  if (!limits || !fresh(limits.updatedAt)) return;
+  return remaining('windows' in limits ? limits.windows : [limits.fiveHour, limits.sevenDay]);
+}
+
+function remaining(windows: (RateLimitWindow | undefined)[]) {
+  const used = windows.flatMap(w => w && (w.resetsAt === undefined || w.resetsAt > Date.now()) &&
+    Number.isFinite(w.percent) && w.percent >= 0 && w.percent <= 100 ? [w.percent] : []);
+  return used.length ? 100 - Math.max(...used) : undefined;
+}
+
+// The account-bound Claude cache can carry extra_usage even when the SDK
+// returns null. Never mount the user's settings or MCP definitions in a CLI.
+async function claudeUsage(pin: string) {
+  const path = join(homedir(), '.claude.json');
+  const stat = await lstat(path);
+  if (!stat.isFile() || stat.uid !== process.getuid?.() || stat.size > 8_388_608) return;
+  const { cachedUsageUtilization: cache, oauthAccount: account } = JSON.parse(await readFile(path, 'utf8'));
+  if (!account) return;
+  const key = JSON.stringify(['claude', account.accountUuid, account.organizationUuid]);
+  if (createHash('sha256').update(key).digest('hex') !== pin) return;
+  if (account.hasExtraUsageEnabled === true) return { left: undefined, overage: true };
+  if (!cache || account.accountUuid !== cache.accountUuid || !fresh(cache.fetchedAtMs)) return;
+  const parsed = planUsageFrom({ rate_limits: cache.utilization });
+  return { left: parsed?.available ? remaining([parsed.limits.fiveHour, parsed.limits.sevenDay]) : undefined,
+    overage: cache.utilization?.extra_usage?.is_enabled };
+}
+
+export function nativeHost(snapshot?: () => Snapshot, transport: Transport = subscriptionTurn,
+  cache = claudeUsage): SubscriptionHost {
+  const evidence = new Map<Provider, Evidence>();
+  const inspect = (provider: Provider) => {
+    const view = evidence.get(provider);
+    if (!view || !fresh(view.at)) throw Error('Subscription evidence expired');
+    return view;
+  };
+  return {
+    inspect,
+    async refresh(signal) {
+      evidence.clear();
+      signal.throwIfAborted();
+      const next = await Promise.all(providers.map(async provider => {
+        const raw = JSON.parse(await transport(provider, '{"op":"inspect"}', signal));
+        if (!/^[0-9a-f]{64}$/.test(raw.pin)) throw Error('Missing subscription identity');
+        const claude = provider === 'claude' ? await cache(raw.pin).catch(() => undefined) : undefined;
+        const windows = provider === 'codex' ? rateWindows({ rateLimits: raw.limits }) : quotaToWindows(raw.buckets);
+        const left = claude?.left ?? remaining(windows);
+        const exhausted = provider === 'gemini'
+          ? Object.values(raw.buckets ?? {}).some(b => (b as { remaining_fraction: number }).remaining_fraction === 0)
+          : provider === 'codex' && left === 0;
+        const view: Evidence = { fingerprint: raw.pin, auth: 'subscription', tools: false, apiFallback: false,
+          overage: typeof claude?.overage === 'boolean' ? claude.overage : 'unknown', retries: 'unknown',
+          quota: exhausted ? 'exhausted' : left === undefined || left === 0 ? 'unknown' : 'available',
+          remaining: left ?? hint(snapshot?.(), provider), at: Date.now() };
+        return [provider, view] as const;
+      }));
+      signal.throwIfAborted();
+      for (const [provider, view] of next) evidence.set(provider, view);
+    },
+    async invoke(provider, pin, body, signal) {
+      signal.throwIfAborted();
+      const view = inspect(provider);
+      if (view.fingerprint !== pin || view.overage === true) throw Error('Subscription unavailable');
+      if (view.quota === 'exhausted') throw new QuotaRefused();
+      const model = nativeModel(provider, body, view.remaining);
+      const result = JSON.parse(await transport(provider, JSON.stringify({ op: 'invoke', pin, model, body }), signal));
+      signal.throwIfAborted();
+      if (view !== inspect(provider)) throw Error('Subscription changed');
+      if (result.refused === true) throw new QuotaRefused();
+      if (!validOutput(result.answer)) throw Error('Invalid native answer');
+      return result.answer;
+    },
+  };
+}
+
+export async function nativeAccounts(host: SubscriptionHost, signal: AbortSignal): Promise<Accounts> {
+  await host.refresh(signal);
+  return { codex: host.inspect('codex').fingerprint, gemini: host.inspect('gemini').fingerprint,
+    claude: host.inspect('claude').fingerprint };
+}
