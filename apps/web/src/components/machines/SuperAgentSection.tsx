@@ -203,7 +203,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   return (
     <>
       {automatic && <p className="text-text-2 text-sm">
-        发送任务后，OpenAI 和 Google 会收到本次任务正文，Anthropic 会收到正文和两份回答。使用订阅额度，CLI 可能重试。
+        发送任务后，OpenAI 和 Google 会收到本次任务正文，Anthropic 会收到正文和两份回答。使用订阅额度，CLI 可能重试。无法核实超额设置时仍会发送，可能产生额外费用。
         不附带历史消息或晨报。条件不满足时直接阻止，不再弹出审批。
       </p>}
       {subscription && !automatic && <p className="text-text-2 text-sm">

@@ -1528,7 +1528,7 @@ describe('Super Agent · Web', () => {
         createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, true, {
           async refresh(signal) { signal.throwIfAborted(); },
           inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'unknown', tools: false,
-            apiFallback: false, overage: false, retries: 'unknown' }),
+            apiFallback: false, overage: 'unknown', retries: 'unknown' }),
           async invoke(provider, _, body) {
             expect(JSON.parse(body).prompt).toBe('Synthetic task');
             expect(body).not.toContain('private note');

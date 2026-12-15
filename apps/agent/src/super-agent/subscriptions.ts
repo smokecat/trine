@@ -5,6 +5,12 @@ import type { IsolatedExecutor } from './store.ts';
 type Provider = keyof Accounts;
 const providers = { implementation: 'codex', samples: 'gemini', integration: 'claude' } as const;
 
+// Only for a definitive provider quota refusal. Never infer from model text,
+// timeouts, generic HTTP 429s or an unreadable response.
+export class QuotaRefused extends Error {
+  constructor() { super('Subscription unavailable: quota exhausted'); }
+}
+
 // The trusted local operator owns the native transports. No executable paths,
 // credentials or provider selections are accepted from the paired client.
 export interface SubscriptionHost {
@@ -29,16 +35,25 @@ export type Dispatch = 'strict' | 'reviewed' | 'automatic';
 // Only new paired-device registrations may accept uncertain native CLI behavior.
 // The preview covers the worst case even if evidence changes while awaiting approval.
 export function checkAccounts(host: SubscriptionHost, accounts: Accounts, mode: Dispatch = 'strict') {
+  if (checkForExhaustion(host, accounts, mode)) throw new QuotaRefused();
+}
+
+// Validate all other evidence even if an earlier provider ran out of quota.
+// Exhaustion prevents a new invocation but does not invalidate a received answer.
+function checkForExhaustion(host: SubscriptionHost, accounts: Accounts, mode: Dispatch) {
   const relaxed = mode === 'reviewed' || mode === 'automatic';
+  let exhausted = false;
   for (const provider of Object.values(providers)) {
     const view = host.inspect(provider);
-    const quotaOK = view.quota === 'available' || (relaxed && view.quota === 'unknown');
+    if (view.quota === 'exhausted') exhausted = true;
+    else if (view.quota !== 'available' && !(relaxed && view.quota === 'unknown')) throw Error('Subscription unavailable');
     const retryOK = view.retries === false || (relaxed && (view.retries === true || view.retries === 'unknown'));
-    const billingOK = view.overage === false || (mode === 'reviewed' && view.overage === 'unknown');
+    const billingOK = view.overage === false || (relaxed && view.overage === 'unknown');
     if (view.fingerprint !== accounts[provider] || view.auth !== 'subscription' ||
-        view.tools !== false || view.apiFallback !== false || !quotaOK || !retryOK || !billingOK)
+        view.tools !== false || view.apiFallback !== false || !retryOK || !billingOK)
       throw Error('Subscription unavailable');
   }
+  return exhausted;
 }
 
 export function preparation(prompt: string) {
@@ -54,30 +69,66 @@ export async function collaborate(
 ) {
   const inputs = preparation(prompt);
   let declined = false;
+  const refused = new Set<Provider>();
+  function partial(artifacts: { implementation: string; samples: string }) {
+    signal.throwIfAborted();
+    if (!active()) throw Error('Subscription turn expired');
+    const parts = [];
+    if (!refused.has('codex')) parts.push('Codex\n' + artifacts.implementation);
+    if (!refused.has('gemini')) parts.push('Gemini\n' + artifacts.samples);
+    if (!parts.length) throw new QuotaRefused();
+    const text = ['订阅额度耗尽，以下回答未经 Claude 汇总。', ...parts].join('\n\n');
+    if (text.length <= 8192) return text;
+    return text.slice(0, 8170).replace(/[\uD800-\uDBFF]$/, '') + '\n（内容已截断）';
+  }
   const worker = (step: Step): IsolatedExecutor => ({
     inspect: () => undefined,
     async run({ signal: stop, artifacts }) {
       const provider = providers[step];
-      const verify = () => {
+      const checkForQuotaLoss = () => {
         stop.throwIfAborted();
         if (!active()) throw Error('Subscription turn expired');
-        checkAccounts(host, accounts, mode);
+        return checkForExhaustion(host, accounts, mode);
       };
-      verify();
+      const exhausted = checkForQuotaLoss();
+      if (exhausted) {
+        if (mode === 'automatic' && artifacts) return partial(artifacts);
+        throw new QuotaRefused();
+      }
       let body: string;
       if (provider === 'claude') {
         if (!artifacts) throw Error('Missing preparations');
         body = JSON.stringify({ role: 'integration', prompt, artifacts });
-        if (!await handoff(body)) {
-          declined = true;
-          throw Error('Handoff declined');
+        // A refused preparation is never forwarded. Wait for the other
+        // worker to finish, so any ambiguous failure still blocks the turn.
+        if (refused.size) return partial(artifacts);
+        try {
+          if (!await handoff(body)) {
+            declined = true;
+            throw Error('Handoff declined');
+          }
+        } catch (error) {
+          if (mode === 'automatic' && error instanceof QuotaRefused) return partial(artifacts);
+          throw error;
         }
-        verify();
+        if (checkForQuotaLoss()) {
+          if (mode === 'automatic') return partial(artifacts);
+          throw new QuotaRefused();
+        }
       } else {
         body = inputs[provider];
       }
-      const answer = await host.invoke(provider, accounts[provider], body, stop);
-      verify();
+      let answer: string;
+      try {
+        answer = await host.invoke(provider, accounts[provider], body, stop);
+      } catch (error) {
+        if (mode !== 'automatic' || !(error instanceof QuotaRefused)) throw error;
+        checkForQuotaLoss();
+        if (artifacts) return partial(artifacts);
+        refused.add(provider);
+        return 'quota refused'; // internal only, tracked by provider, never by text
+      }
+      if (checkForQuotaLoss() && mode !== 'automatic') throw new QuotaRefused();
       if (!validOutput(answer)) throw Error('Invalid subscription result');
       return answer;
     },

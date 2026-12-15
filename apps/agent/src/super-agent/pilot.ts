@@ -4,7 +4,7 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
-import { checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
+import { QuotaRefused, checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { dailySources, repository } from './daily-sources.ts';
 import { pinGoogleGrant } from './google-counts.ts';
 import { MobileApproval } from './mobile-approval.ts';
@@ -506,6 +506,11 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
       )
         throw Error('Late result');
       return true;
+    } catch (error) {
+      if (config.automaticText && error instanceof QuotaRefused) {
+        db.run("UPDATE turns SET state='exhausted' WHERE id=? AND state='sending'", [id]);
+      }
+      throw error;
     } finally {
       clearInterval(monitor);
       db.run("UPDATE turns SET state='unknown' WHERE id=? AND state IN ('sending','handoff','released')", [id]);

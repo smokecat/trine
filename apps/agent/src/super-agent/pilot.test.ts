@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
 import { superAgentFactory } from './startup.ts';
-import { checkAccounts, type SubscriptionHost } from './subscriptions.ts';
+import { QuotaRefused, checkAccounts, type SubscriptionHost } from './subscriptions.ts';
 import { initializeAutomaticSubscriptions, approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
@@ -472,7 +472,10 @@ test('reviewed registration still blocks unsafe settings and post-preview quota 
   expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'cancelled' });
 });
 
-for (const outcome of ['done', 'unknown billing', 'quota loss', 'disconnect'] as const) {
+for (const outcome of [
+  'done', 'unknown billing', 'billing enabled', 'quota loss', 'disconnect',
+  'codex refused', 'claude refused', 'both refused', 'ambiguous', 'mixed failure',
+] as const) {
   test('automatic subscriptions decide without approval on ' + outcome, async () => {
     const calls: string[] = [];
     let refreshes = 0;
@@ -483,12 +486,17 @@ for (const outcome of ['done', 'unknown billing', 'quota loss', 'disconnect'] as
       },
       inspect: provider => ({
         fingerprint: accounts[provider], auth: 'subscription', tools: false, apiFallback: false,
-        retries: true, overage: outcome === 'unknown billing' ? 'unknown' : false,
-        quota: outcome === 'quota loss' && refreshes === 2 ? 'exhausted' : 'unknown',
+        retries: true, overage: outcome === 'unknown billing' ? 'unknown' : outcome === 'billing enabled',
+        quota: (outcome === 'quota loss' && refreshes === 2) ||
+          (outcome === 'codex refused' && provider === 'codex' && calls.length === 2) ? 'exhausted' : 'unknown',
       }),
       async invoke(provider, _, body) {
         calls.push(provider);
         expect(JSON.parse(body).prompt).toBe('解释 synthetic');
+        if (outcome === 'mixed failure' && provider === 'gemini' || outcome === 'ambiguous' && provider === 'claude')
+          throw Error('quota exhausted'); // text is not authoritative
+        if (outcome === provider + ' refused' || outcome === 'both refused' || outcome === 'mixed failure')
+          throw new QuotaRefused();
         return provider;
       },
     };
@@ -496,7 +504,10 @@ for (const outcome of ['done', 'unknown billing', 'quota loss', 'disconnect'] as
     await expect(approveSubscriptions(f.path, yes, host)).rejects.toThrow('Wrong approval channel');
     const commandId = randomUUID();
     const id = f.create(commandId);
-    const state = outcome === 'done' ? 'done' : outcome === 'quota loss' ? 'unknown' : 'cancelled';
+    const complete = outcome === 'done' || outcome === 'unknown billing';
+    const partial = ['quota loss', 'codex refused', 'claude refused'].includes(outcome);
+    const state = complete || partial ? 'done' : outcome === 'both refused' ? 'exhausted' :
+      outcome === 'ambiguous' || outcome === 'mixed failure' ? 'unknown' : 'cancelled';
     for (let i = 0; i < 80; i++) {
       const row = reviewTurns(f.path)[0] as { state: string } | undefined;
       if (row?.state === state) break;
@@ -504,13 +515,21 @@ for (const outcome of ['done', 'unknown billing', 'quota loss', 'disconnect'] as
       await Bun.sleep(20);
     }
     expect(reviewTurns(f.path)[0]).toMatchObject({ state });
-    if (outcome === 'done') {
+    if (complete) {
       await Bun.sleep(200);
       expect(JSON.stringify(f.messages())).toContain('claude');
       expect(f.create(commandId)).toBe(id);
       expect(refreshes).toBe(2);
     }
-    expect(calls).toEqual(outcome === 'done' ? ['codex', 'gemini', 'claude'] :
-      outcome === 'quota loss' ? ['codex', 'gemini'] : []);
+    if (partial) {
+      await Bun.sleep(200);
+      const messages = JSON.stringify(f.messages());
+      expect(messages).toContain('未经 Claude 汇总');
+      expect(messages).toContain('gemini');
+      expect(messages.includes('codex')).toBe(outcome !== 'codex refused');
+      expect(messages).not.toContain('quota refused');
+    }
+    expect(calls).toEqual(complete || outcome === 'claude refused' || outcome === 'ambiguous'
+      ? ['codex', 'gemini', 'claude'] : state === 'cancelled' ? [] : ['codex', 'gemini']);
   });
 }

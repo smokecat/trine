@@ -39,13 +39,24 @@ references or reports are added automatically. Text pasted into the task
 is shared. Recording a message alone does not send it to any model.
 
 Before preparation and again before handoff, Trine checks the three
-subscription accounts. Unavailable quota readings and native CLI retries
-are allowed. Retries can consume additional subscription allowance.
-Exhaustion, unverified or enabled overage, unexpected identities, tool
-access and paid API fallback stop dispatch without opening an approval
-dialog. Hosts must enforce the same policy at invocation. An interruption
+subscription accounts. Automatic registrations, including existing ones
+after upgrade, allow explicitly unknown quota, overage and native retry
+settings without prompting. Retries can consume additional allowance.
+**If overage cannot be read, the provider may charge extra.** Known
+exhaustion, enabled overage, missing evidence fields, unexpected identities,
+tool access and paid API fallback stop dispatch without an approval dialog.
+Hosts must enforce the same policy at invocation. An interruption
 after dispatch can still require local outcome review. No external action,
 repository write or publication is authorized.
+
+A host may throw `QuotaRefused` only for a definitive quota rejection.
+A generic 429, timeout, or model text is insufficient. If one preparation
+is refused, Trine waits for the other and returns its valid text directly.
+If quota runs out before or during integration, it returns both preparations.
+These replies are labelled as unsummarized and may be truncated. Two
+definitive refusals end the turn as `exhausted`. An ambiguous failure in
+either parallel request still blocks replay. No replacement request is sent.
+Manual approval policies are unchanged.
 
 This registration requires both peers to negotiate `automaticText`.
 An older client cannot open it. Older agents reject the registration.
