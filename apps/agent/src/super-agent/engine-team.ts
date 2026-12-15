@@ -30,9 +30,10 @@ export interface Route {
   execution: { local: Fixture } | { metered: Metered };
 }
 
+type LocalFile = Readonly<{ path: string; text: string }>;
 export interface DevelopmentProject {
   label: string;
-  localSource?: Readonly<{ path: string; text: string }>;
+  localSource?: LocalFile | { files: readonly LocalFile[] };
   routes: Record<Step, Route>;
   policy: Policy;
   checks: Required<Pick<Checks, 'review' | 'tests' | 'archive' | 'delivery'>> & Checks;
@@ -59,7 +60,7 @@ export function developmentApi(home: string, connection: ConstructorParameters<t
     project.checks.review !== project.checks.tests && typeof project.allowGoal === 'function' &&
     typeof project.allowHandoff === 'function');
   const roles = ['implementation', 'samples', 'integration'] as const;
-  const source = project.localSource && Object.freeze({ ...project.localSource });
+  const source = project.localSource && structuredClone(project.localSource);
   const snapshot = (role: Step) => {
     const route = project.routes[role];
     const proof = route.observe();

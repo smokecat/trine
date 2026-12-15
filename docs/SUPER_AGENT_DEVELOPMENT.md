@@ -44,6 +44,7 @@ The UTF-8 JSON manifest accepts only these fields.
 | `directory`, `expiresAt` | Main checkout and a future Unix timestamp in milliseconds |
 | `profile` | Path to a non-secret local identity descriptor, used only for hashing |
 | `sourceFile` (optional) | A project-root source filename in `path` and its lowercase hex `sha256`. Incompatible with `checkers`. |
+| `sourceFiles` (optional) | Ordered array of two to four such entries. Cannot be combined with `sourceFile` or `checkers`. |
 | `provider` | Path to a trusted Python program implementing the local protocol below |
 | `review`, `tests` | Paths to distinct Python verification programs |
 | `checkers` (optional) | Both `review` and `tests` endpoints, each with a numeric Linux `uid`, absolute Unix `socket` path and Ed25519 `publicKey` |
@@ -124,6 +125,22 @@ for a changed baseline. No patch is applied to the checkout.
 The source and replacement persist as plaintext in the private team state.
 Protect retained attempts and backups. Older agents reject this manifest.
 Existing registrations keep the default behavior.
+
+### Multiple source files
+
+For a small coordinated change, use `sourceFiles` with two to four
+distinct project-root files. The same authorization and retention rules
+apply to each file. Names must be unique even when case is ignored.
+The total source limit is 4096 bytes. JSON escaping, goal and artifacts
+also consume the existing worker input budget.
+
+Workers receive `source.files`, an array of `{path, text}` in registration
+order. Integration must return a JSON array of complete, nonempty replacement
+strings in that exact order. Include unchanged files. At least one file must
+change. The agent assigns paths from the registration and rejects incomplete
+arrays before writing a candidate. Both suites should check every relevant
+file and their relationships. A changed baseline invalidates the registration.
+There is no automatic checkout write, merge or push.
 
 ### Separate checker processes
 

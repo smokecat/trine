@@ -31,6 +31,10 @@ const adapter = join(import.meta.dir, 'native-turn.py');
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 const name = z.string().regex(/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$/);
 const engine = z.strictObject({ binary: z.string(), version: name, model: name });
+const targetSchema = z.strictObject({
+  path: z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}\.(?:py|ts|js|go|rs)$/),
+  sha256: digest,
+});
 const registration = z.strictObject({
   format: z.literal('offline-team-v1'),
   projectId: z.uuid(),
@@ -48,10 +52,8 @@ const registration = z.strictObject({
   isolation: z.literal('private-tool-free-no-descendants'),
   transfer: z.literal('goal-to-both-and-results-to-integration'),
   checkers: endpoints.optional(),
-  sourceFile: z.strictObject({
-    path: z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,95}\.(?:py|ts|js|go|rs)$/),
-    sha256: digest,
-  }).optional(),
+  sourceFile: targetSchema.optional(),
+  sourceFiles: z.array(targetSchema).min(2).max(4).optional(),
 });
 const key = z.strictObject({ publicKey: z.string(), secretKey: z.string() });
 const stored = z.strictObject({
@@ -151,8 +153,12 @@ function readTarget(directory: string, target: NonNullable<Config['sourceFile']>
 }
 
 function prepare(config: Config) {
-  check(config.expiresAt > Date.now() && !(config.sourceFile && config.checkers));
-  const target = config.sourceFile && readTarget(config.directory, config.sourceFile);
+  check(config.expiresAt > Date.now() && !(config.sourceFile && config.sourceFiles));
+  const pins = config.sourceFiles ?? (config.sourceFile ? [config.sourceFile] : []);
+  check(!(pins.length && config.checkers));
+  check(new Set(pins.map(pin => pin.path.toLowerCase())).size === pins.length);
+  const targets = pins.map(pin => readTarget(config.directory, pin));
+  check(targets.reduce((sum, file) => sum + Buffer.byteLength(file.text), 0) <= 4096);
   const review = source(config.review),
     tests = source(config.tests);
   check(review.trim() && tests.trim() && review !== tests);
@@ -188,7 +194,7 @@ function prepare(config: Config) {
       execution: { local: { ...spec.local, mounts: [...spec.local.mounts, [binary, '/tools/' + engine]] } },
       observe() {
         exe.validate();
-        if (config.sourceFile) readTarget(directory, config.sourceFile);
+        for (const pin of pins) readTarget(directory, pin);
         return trusted.observe();
       },
     };
@@ -199,7 +205,7 @@ function prepare(config: Config) {
     c = route('integration');
   return {
     pin: hash(JSON.stringify([a.pin, b.pin, c.pin])),
-    target,
+    pins, targets,
     review,
     tests,
     routes: { implementation: a.value, samples: b.value, integration: c.value },
@@ -255,7 +261,7 @@ export function registerTeam(home: string, path: string, manifest: string, appro
   mkdirSync(root, { mode: 0o700 });
   mkdirSync(join(root, 'base'), { mode: 0o700 });
   writeFileSync(join(root, 'base', 'project'), team.pin, { mode: 0o600, flag: 'wx' });
-  if (team.target) writeFileSync(join(root, 'base', team.target.path), team.target.text, { mode: 0o600, flag: 'wx' });
+  for (const file of team.targets) writeFileSync(join(root, 'base', file.path), file.text, { mode: 0o600, flag: 'wx' });
   writeFileSync(path, '', { mode: 0o600, flag: 'wx' });
   using db = database(path);
   const record = {
@@ -330,9 +336,9 @@ export function localTeamApi(home: string, path: string, connection: Constructor
     });
     const candidate = (attempt: string) => join(root, z.uuid().parse(attempt));
     const delivery = (attempt: string) => {
-      if (config.sourceFile) {
-        readTarget(config.directory, config.sourceFile);
-        readTarget(base, config.sourceFile);
+      for (const file of team.pins) {
+        readTarget(config.directory, file);
+        readTarget(base, file);
       }
       return {
         base,
@@ -355,7 +361,7 @@ export function localTeamApi(home: string, path: string, connection: Constructor
       connection,
       {
         label: config.label,
-        localSource: team.target,
+        localSource: config.sourceFiles ? { files: team.targets } : team.targets[0],
         routes: team.routes,
         checks,
         allowGoal: allow,
@@ -381,11 +387,20 @@ export function localTeamApi(home: string, path: string, connection: Constructor
         },
         publish(attempt, output) {
           secure(root, true);
-          if (team.target) check(output !== team.target.text && !output.includes('\0'));
+          // The integration result supplies bytes only. Paths come from the pinned manifest.
+          const texts = config.sourceFiles
+            ? z.array(z.string().min(1)).length(team.targets.length).parse(JSON.parse(output))
+            : [output];
+          if (team.targets.length) {
+            check(texts.every(text => !text.includes('\0') && !/[\ud800-\udfff]/u.test(text)));
+            check(team.targets.some((file, i) => texts[i] !== file.text));
+          }
           const dir = candidate(attempt);
           mkdirSync(dir, { mode: 0o700 });
           writeFileSync(join(dir, 'project'), pin, { flag: 'wx', mode: 0o600 });
-          writeFileSync(join(dir, team.target?.path ?? 'candidate.txt'), output, { flag: 'wx', mode: 0o600 });
+          for (const [i, text] of texts.entries()) {
+            writeFileSync(join(dir, team.targets[i]?.path ?? 'candidate.txt'), text, { flag: 'wx', mode: 0o600 });
+          }
         },
       },
       witness,

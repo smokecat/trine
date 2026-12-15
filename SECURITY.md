@@ -150,9 +150,9 @@ goals, see shared topics and approve checks. Never register it for a machine
 with untrusted pairings. The operator approves the exact project and the
 transfer of goals and preparation results between the three roles. There is
 no default provider. No provider credentials or project checkout are mounted.
-An optional offline `sourceFile` registration authorizes the three local
+An optional offline `sourceFile` or `sourceFiles` registration authorizes the three local
 workers and both local suites to receive the selected working copy bytes.
-Keep secrets out of that file and protect its retained plaintext copies.
+Keep secrets out of all selected files and protect their retained plaintext copies.
 The host must protect the pinned executables, Python sources, Git metadata
 and runtime against concurrent changes and independently qualify isolation.
 The provider shares a private network namespace with its worker and confirms

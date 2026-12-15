@@ -357,7 +357,7 @@ const rejectedStreams = {
   'oversized response': 'if role=="samples": events[0]["padding"]="x"*1048576',
 };
 for (const scenario of [
-  'delivery', 'source delivery', 'source drift', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
+  'delivery', 'source delivery', 'source drift', 'source pair', 'source incomplete', 'provider mismatch', 'engine changed', 'detached witness', 'repeat generation',
   'independent delivery', 'independent wrong key', 'independent unavailable',
   ...interruptions, ...Object.keys(rejectedStreams),
 ])
@@ -377,6 +377,33 @@ for (const scenario of [
           'assert get("before")==b"def export(x): return x"; tree=ast.parse(get("after")); ';
         writeFileSync(f.config.review, read + 'assert tree.body[0].name=="export"; print("pass")');
         writeFileSync(f.config.tests, read + 'assert ast.unparse(tree.body[0].body[0])=="return x + 1"; print("pass")');
+      }
+      const multi = scenario === 'source pair' || scenario === 'source incomplete';
+      const second = join(f.config.directory, 'usage.py');
+      if (multi) {
+        const text = 'assert export(41)==41';
+        writeFileSync(second, text, { mode: 0o600 });
+        f.git('add', 'usage.py');
+        f.git('commit', '-m', 'second source');
+        const other = { path: 'usage.py', sha256: createHash('sha256').update(text).digest('hex') };
+        for (const extra of [{ sourceFiles: [sourceFile, sourceFile] }, { sourceFiles: [sourceFile, other], sourceFile }]) {
+          writeFileSync(f.manifest, JSON.stringify({ ...f.config, ...extra }));
+          expect(f.inspect).toThrow();
+        }
+        writeFileSync(f.manifest, JSON.stringify({ ...f.config, sourceFiles: [sourceFile, other] }));
+        const result = JSON.stringify(scenario === 'source pair'
+          ? ['def export(x): return x + 1', 'assert export(41)==42'] : ['missing second file']);
+        const literal = JSON.stringify(result);
+        const expected = JSON.stringify({ files: [{ path: 'export.py', text: original }, { path: 'usage.py', text }] });
+        writeFileSync(f.config.claude.binary, fakeCLI.replace('req=json.load(sys.stdin)',
+          'req=json.load(sys.stdin); assert req["source"]==' + expected)
+          .replace(/result="def export.*"/, 'result=' + literal));
+        writeFileSync(f.config.provider, readFileSync(f.config.provider, 'utf8')
+          .replace(/"integration":"def export.*"/, '"integration":' + literal));
+        const verify = 'import json,base64,sys; d=json.load(sys.stdin)["delivery"]; ' +
+          'get=lambda k:{f["path"]:base64.b64decode(f["base64"]) for f in d[k]}; ';
+        writeFileSync(f.config.tests, verify + 'assert get("before")["usage.py"]==b"assert export(41)==41"; ' +
+          'assert get("after")["usage.py"]==b"assert export(41)==42"; print("pass")');
       }
       if (Object.hasOwn(rejectedStreams, scenario)) {
         const change = rejectedStreams[scenario as keyof typeof rejectedStreams];
@@ -471,7 +498,7 @@ for (const scenario of [
           expect(task().status).not.toBe('delivered');
           return;
         }
-        if (!stop && scenario !== 'delivery' && !source) {
+        if (scenario === 'source incomplete' || (!stop && scenario !== 'delivery' && !source)) {
           const failed = await until('waiting');
           expect(failed.evidence.candidate).toBe(false);
           expect(failed.reason).toBe(scenario === 'engine changed' ? 'environment_changed' : 'execution_failed');
@@ -560,6 +587,10 @@ for (const scenario of [
           const root = join(f.home, 'offline-team');
           const dirs = readdirSync(root).filter(name => /^[a-f0-9-]{36}$/.test(name));
           expect(dirs).toHaveLength(1);
+          if (multi) {
+            expect(readFileSync(join(root, dirs[0]!, 'usage.py'), 'utf8')).toBe('assert export(41)==42');
+            expect(readFileSync(second, 'utf8')).toBe('assert export(41)==41');
+          }
           expect(readFileSync(target, 'utf8')).toBe(original);
           expect(readFileSync(join(root, dirs[0]!, sourceFile.path), 'utf8')).toContain('return x + 1');
           f.git('diff', '--exit-code', 'HEAD');
