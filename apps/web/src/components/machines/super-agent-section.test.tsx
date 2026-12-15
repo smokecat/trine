@@ -423,7 +423,7 @@ test('first send binds the new topic before dispatch, and a lost response never 
   const gate = Promise.withResolvers<void>();
   const client = {
     connection: { status: 'open' },
-    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true, automaticText: true } } }),
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true, automaticText: true, adaptiveText: true } } }),
     async request(_: string, body: { type: string; command: import('@trine/core').SuperCommand }) {
       switch (body.type) {
         case 'super.open.request':
@@ -454,6 +454,7 @@ test('first send binds the new topic before dispatch, and a lost response never 
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Example\ntask');
       input.dispatchEvent(new Event('input', { bubbles: true }));
     });
+    expect(host.textContent).toContain("Codex · 单引擎");
     const width = Object.getOwnPropertyDescriptor(window, 'innerWidth');
     const enter = async (options: KeyboardEventInit = {}) => act(async () => {
       input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, ...options }));
@@ -472,7 +473,7 @@ test('first send binds the new topic before dispatch, and a lost response never 
     }
     expect(actions[0]).toEqual({ type: 'conversation.create', title: 'Example task' });
     expect(actions[1]).toEqual({ type: 'task.create', conversationId: id, projectId: 'demo',
-      environmentRevision: 1, expectedRevision: 1, goal: 'Example\ntask' });
+      environmentRevision: 1, expectedRevision: 1, directOnly: true, goal: 'Example\ntask' });
     await render(false);
     await render(true);
     expect(actions).toHaveLength(2);
@@ -487,6 +488,8 @@ test('first send binds the new topic before dispatch, and a lost response never 
         composer.dispatchEvent(new Event('input', { bubbles: true }));
       });
     }
+    edit('交叉验证两种方案');
+    expect(host.textContent).toContain('Codex + Gemini → Claude');
     edit('Submitted');
     await submit();
     expect(actions).toHaveLength(4);

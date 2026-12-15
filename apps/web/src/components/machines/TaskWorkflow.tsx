@@ -4,6 +4,7 @@ import type { SuperSnapshot } from '@/lib/super-agent.ts';
 type Task = SuperSnapshot['tasks'][number];
 type Workflow = NonNullable<Task['workflow']>;
 const roles = {
+  direct: ['直接回答', '本条消息', '由 Codex 单独回答。'],
   answer: ['独立解答', '本条消息', '与 Gemini 并行处理。'],
   alternative: ['独立解答', '本条消息', '与 Codex 并行处理。'],
   synthesis: ['汇总答案', '本条消息和两份回答', '两份回答返回后开始汇总。'],
@@ -95,16 +96,16 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
           ))}
           {later.map((step) => (
             <div key={step.role} className="space-y-2">
-              <p className="text-text-2 text-xs">{step.role === 'verification' ? '评审通过后' : '并行结果返回后'}</p>
+              {step.role !== 'direct' && <p className="text-text-2 text-xs">{step.role === 'verification' ? '评审通过后' : '并行结果返回后'}</p>}
               <Stage step={step} />
             </div>
           ))}
           <details className="text-text-2 text-xs leading-5">
             <summary className="cursor-pointer py-1">为什么这样分工？</summary>
             <p>
-              {coding
+              {steps[0]?.role === 'direct' ? '本条较短，未识别到复杂任务或复核要求，只发给 Codex。' : coding
                 ? '实现与测试并行。Gemini 剩余额度比 Codex 高出 15 个百分点以上（不含 15）时负责实现，否则由 Codex 实现。未知额度按中间值参与分配。Claude 评审后再由本机验证。'
-                : '订阅协作固定由 Codex 和 Gemini 分别作答，Claude 汇总。遇到明确的额度拒绝时，可能只返回已有回答。'}
+                : '本次协作由 Codex 和 Gemini 分别作答，Claude 汇总。遇到明确的额度拒绝时，可能只返回已有回答。'}
             </p>
           </details>
         </>

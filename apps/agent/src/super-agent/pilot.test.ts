@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true, adaptiveText: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -69,11 +69,12 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   command({ type: 'configure', enabled: true, expectedRevision: 0 });
   opened = open();
   const conversationId = command({ type: 'conversation.create', title: 'test' });
-  const create = (commandId = randomUUID()) =>
+  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true) =>
     command(
       {
         type: 'task.create',
-        goal: '解释 synthetic',
+        goal,
+        ...(directOnly && { directOnly }),
         conversationId,
         projectId: opened.projects![0]!.projectId,
         environmentRevision: 1,
@@ -95,9 +96,9 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   }
   return {
     path, home, sender,
-    task(id: string, workflow?: true) {
+    task(id: string, workflow?: true, adaptiveText?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
-        query: { type: "task", id, limit: 10, ...(workflow && { workflow }) } }, sender);
+        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText }) } }, sender);
       if (response?.type !== "super.read.response" || response.view.type !== "task") throw Error("task read");
       return response.view;
     },
@@ -515,7 +516,7 @@ for (const outcome of [
       }),
       async invoke(provider, _, body) {
         calls.push(provider);
-        expect(JSON.parse(body).prompt).toBe('解释 synthetic');
+        expect(JSON.parse(body).prompt).toBe('交叉验证 synthetic');
         if (outcome === 'mixed failure' && provider === 'gemini' || outcome === 'ambiguous' && provider === 'claude')
           throw Error('quota exhausted'); // text is not authoritative
         if (outcome === provider + ' refused' || outcome === 'both refused' || outcome === 'mixed failure')
@@ -601,5 +602,34 @@ for (const disconnect of [false, true]) {
       f.restart();
       expect(f.task(first, true).workflow).toEqual(done);
     } finally { gate.resolve(); }
+  });
+}
+
+for (const refused of [false, true]) {
+  test('simple chat checks and calls only Codex, refusal=' + refused, async () => {
+    const calls: string[] = [];
+    const f = fixture(true, undefined, {
+      async refresh(_, only) { calls.push('refresh ' + only); },
+      inspect(provider) {
+        if (provider !== 'codex') throw Error('unavailable');
+        return { fingerprint: accounts.codex, auth: 'subscription', tools: false,
+          apiFallback: false, retries: true, overage: false, quota: 'available' };
+      },
+      async invoke(provider, _, body, signal, selected) {
+        calls.push(provider, body);
+        selected?.('low');
+        if (refused) throw new QuotaRefused();
+        return 'synthetic reply';
+      },
+    }, 'automatic');
+    expect(() => f.create(randomUUID(), '交叉验证结果', true)).toThrow('write');
+    const id = f.create(randomUUID(), '你好', true);
+    for (let i = 0; i < 150 && ['queued','running'].includes(f.task(id).status); i++) await Bun.sleep(20);
+    expect(calls).toEqual(['refresh codex','codex',JSON.stringify({ prompt: '你好' })]);
+    expect(f.task(id, true).workflow).toBeUndefined();
+    const steps = f.task(id, true, true).workflow!.steps;
+    expect(steps).toHaveLength(1);
+    expect(steps[0]).toMatchObject({ role: 'direct', engine: 'codex', selection: 'low', status: refused ? 'refused' : 'returned' });
+    if (!refused) expect(f.task(id).reason).toBe('answered');
   });
 }

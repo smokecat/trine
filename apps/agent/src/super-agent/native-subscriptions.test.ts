@@ -78,3 +78,16 @@ test('expired login refreshes once via the existing usage tracker without infere
   expect(refreshed).toBe(2);
   expect(() => host.inspect('claude')).toThrow();
 });
+
+test('direct chat probes only Codex and still checks its pinned identity', async () => {
+  const probes: string[] = [];
+  const host = nativeHost(undefined, async (provider, data) => {
+    probes.push(provider + ' ' + JSON.parse(data).op);
+    return JSON.stringify({ pin: pins[provider] });
+  });
+  await host.refresh(signal, 'codex');
+  expect(probes).toEqual(['codex inspect']);
+  checkAccounts(host, pins, 'automatic', 'codex');
+  expect(() => checkAccounts(host, { ...pins, codex: pins.gemini }, 'automatic', 'codex')).toThrow();
+  expect(() => host.inspect('gemini')).toThrow();
+});

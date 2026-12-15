@@ -4,7 +4,7 @@ import type { IsolatedExecutor } from './store.ts';
 
 type Provider = keyof Accounts;
 export type Selection = 'low' | 'medium' | 'gemini-4-neon-low' | 'gemini-4-neon-medium' | 'haiku' | 'sonnet';
-export type Trace = (role: 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
+export type Trace = (role: 'direct' | 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
   engine: Provider | 'local', status: 'running' | 'returned' | 'refused' | 'unknown' | 'passed' | 'failed' | 'interrupted', selection?: Selection) => void;
 
 export async function observe(trace: Trace | undefined, role: Parameters<Trace>[0], engine: Provider,
@@ -32,7 +32,7 @@ export class QuotaRefused extends Error {
 export interface SubscriptionHost {
   // Refresh read-only account evidence without blocking the agent loop.
   // Never start inference here. inspect() reads the latest evidence synchronously.
-  refresh(signal: AbortSignal): Promise<void>;
+  refresh(signal: AbortSignal, only?: 'codex'): Promise<void>;
   inspect(provider: Provider): {
     fingerprint: string;
     auth: 'subscription' | 'unknown' | 'api';
@@ -51,16 +51,16 @@ export type Dispatch = 'strict' | 'reviewed' | 'automatic';
 
 // Only new paired-device registrations may accept uncertain native CLI behavior.
 // The preview covers the worst case even if evidence changes while awaiting approval.
-export function checkAccounts(host: SubscriptionHost, accounts: Accounts, mode: Dispatch = 'strict') {
-  if (checkForExhaustion(host, accounts, mode)) throw new QuotaRefused();
+export function checkAccounts(host: SubscriptionHost, accounts: Accounts, mode: Dispatch = 'strict', only?: 'codex') {
+  if (checkForExhaustion(host, accounts, mode, only)) throw new QuotaRefused();
 }
 
 // Validate all other evidence even if an earlier provider ran out of quota.
 // Exhaustion prevents a new invocation but does not invalidate a received answer.
-function checkForExhaustion(host: SubscriptionHost, accounts: Accounts, mode: Dispatch) {
+function checkForExhaustion(host: SubscriptionHost, accounts: Accounts, mode: Dispatch, only?: 'codex') {
   const relaxed = mode === 'reviewed' || mode === 'automatic';
   let exhausted = false;
-  for (const provider of Object.values(providers)) {
+  for (const provider of only ? [only] : Object.values(providers)) {
     const view = host.inspect(provider);
     if (view.quota === 'exhausted') exhausted = true;
     else if (view.quota !== 'available' && !(relaxed && view.quota === 'unknown')) throw Error('Subscription unavailable');
@@ -161,4 +161,17 @@ export async function collaborate(
     if (declined) return;
     throw error;
   }
+}
+
+export async function directAnswer(host: SubscriptionHost, accounts: Accounts, body: string,
+  signal: AbortSignal, active: () => boolean, trace?: Trace) {
+  signal.throwIfAborted();
+  if (!active()) throw Error('Subscription turn expired');
+  checkAccounts(host, accounts, 'automatic', 'codex');
+  const answer = await observe(trace, 'direct', 'codex',
+    selected => host.invoke('codex', accounts.codex, body, signal, selected));
+  signal.throwIfAborted();
+  if (!active() || !validOutput(answer)) throw Error('Invalid subscription result');
+  checkForExhaustion(host, accounts, 'automatic', 'codex');
+  return answer;
 }

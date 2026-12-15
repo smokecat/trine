@@ -149,9 +149,14 @@ and filters the displayed page. Linking a task shares its status without
 copying the original conversation or dispatching it again. Use **自动化**
 to manage briefings separately.
 
-In automatic mode, the **发送** arrow
-authorizes both steps. OpenAI and Google receive the current task text.
-Anthropic receives the same text and both answers. No topic history,
+In automatic mode, **发送** authorizes the route shown under the draft.
+After an agent upgrade, automatic subscriptions use local rules on the
+current text. No model call is needed for classification. Short questions
+normally go to OpenAI (Codex) alone. Requests for cross-checks, recognized
+complex work such as comparing designs, fenced code and long messages
+(over 900 UTF-16 code units) normally use collaboration. These heuristics
+can misclassify a request. In collaboration, OpenAI and Google receive the
+task text and Anthropic receives the same text and both answers. No topic history,
 references or reports are added automatically. Text pasted into the task
 is shared. Recording a message alone does not send it to any model.
 
@@ -174,7 +179,13 @@ task channel along with the candidate digest where available. Older
 clients omit the request and older tasks may have no step records.
 A returned call alone does not establish successful review or testing.
 
-For text, Codex and Gemini prepare answers in parallel and Claude combines
+Machines advertise adaptive routing with `adaptiveText`. Updated clients
+send `directOnly` for single-engine drafts. A route mismatch blocks the
+request. Clients request the new `direct` step only when supported. Older
+clients may still show the three-provider notice and omit direct steps.
+Older agents retain the fixed team route. Manual approvals are unchanged.
+
+For collaborative text, Codex and Gemini prepare answers in parallel and Claude combines
 them. For registered project edits, Gemini handles implementation if its
 remaining allowance exceeds Codex's by more than 15 percentage points.
 Otherwise Codex handles implementation. Missing values use 50 for routing
@@ -182,8 +193,9 @@ only. The other engine writes tests. Claude reviews the combined changes
 before local verification. Native hosts select a model or effort level per
 call. These choices never authorize source sharing.
 
-Before preparation and again before handoff, Trine checks the three
-subscription accounts. Automatic registrations, including existing ones
+Direct answers check only the Codex account. A refusal ends that turn
+without contacting another provider. For collaboration Trine checks all
+three subscription accounts before preparation and again before handoff. Automatic registrations, including existing ones
 after upgrade, allow explicitly unknown quota, overage and native retry
 settings without prompting. Retries can consume additional allowance.
 **If overage cannot be read, the provider may charge extra.** Known

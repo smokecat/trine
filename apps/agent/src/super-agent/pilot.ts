@@ -1,3 +1,4 @@
+import { textRoute } from '@trine/core/protocol';
 import type { SuperView } from '@trine/core';
 import type { Trace } from './subscriptions.ts';
 import { Database } from 'bun:sqlite';
@@ -6,7 +7,7 @@ import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { z } from 'zod';
 import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
-import { QuotaRefused, checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
+import { QuotaRefused, checkAccounts, collaborate, directAnswer, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { dailySources, repository } from './daily-sources.ts';
 import { pinGoogleGrant } from './google-counts.ts';
 import { projectSchema, pinProject, baseline, type Project } from './project-worktrees.ts';
@@ -186,7 +187,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       projectId: config.slot,
       revision: 1,
       fingerprint: hash(JSON.stringify(config)),
-      label: config.project?.label ?? (subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费'),
+      label: config.project?.label ?? (config.automaticText ? '按需协作' : subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费'),
     };
     let closed = false;
     let live: (() => boolean) | undefined;
@@ -358,7 +359,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
@@ -369,7 +370,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         )
           return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
         if (event.type === 'super.command.request' && event.command.action.type === 'task.create') {
-          const { source, ...action } = event.command.action;
+          const { source, directOnly, ...action } = event.command.action;
+          // A stale draft preview must never authorize additional recipients.
+          if (directOnly && (source || !config.automaticText || textRoute(action.goal) !== 'direct'))
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+          if (directOnly) event = { ...event, command: { ...event.command, action } };
           if (source) {
             if (!config.project || source.pin !== project.fingerprint || action.projectId !== project.projectId ||
                 action.goal.length > 8000 || (source.operation !== 'develop' && !/^[0-9a-f]{64}$/.test(action.goal)))
@@ -390,7 +395,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               'SELECT turn,role,engine,started,ended,status,selection FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
             ).all(result.view.id, attempt);
             const first = rows[0];
-            if (first) {
+            if (first && (first.role !== 'direct' || event.query.adaptiveText)) {
               const candidate = config.project && db.query<{candidate:string|null},[string]>(
                 'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
               result.view.workflow = { attempt, ...(candidate && { candidate }),
@@ -517,13 +522,14 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const deadline = AbortSignal.timeout(Math.max(0, expires - Date.now()));
     const beforeDispatch = 'host' in mode && mode.lifetime ? AbortSignal.any([deadline, mode.lifetime]) : deadline;
     const dispatch = config.automaticText ? 'automatic' : config.reviewed ? 'reviewed' : 'strict';
+    const direct = config.automaticText && !prompt.startsWith(projectPrefix) && textRoute(prompt) === 'direct' ? JSON.stringify({ prompt }) : undefined;
     async function refresh(signal: AbortSignal) {
       if (!accounts || !('host' in mode)) return;
       signal.throwIfAborted();
-      await mode.host.refresh(signal);
+      await mode.host.refresh(signal, direct ? 'codex' : undefined);
       signal.throwIfAborted();
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
-      checkAccounts(mode.host, accounts, dispatch);
+      checkAccounts(mode.host, accounts, dispatch, direct ? 'codex' : undefined);
     }
     if (accounts && !config.automaticText) {
       await refresh(beforeDispatch);
@@ -532,7 +538,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const risk = config.reviewed ? {
       warning: '逐次确认模式：额度或超额设置可能未知，CLI 可能自动重试并产生额外费用。仅在接受这些风险时批准。',
     } : undefined;
-    const preview = accounts
+    const preview = direct ? { id, recipients: ['OpenAI'], inputs: { codex: direct } } : accounts
       ? { ...risk, id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
       : { id, model: config.model, max_tokens: 1024, prompt };
     const allowed = await confirm(display(preview), beforeDispatch);
@@ -604,6 +610,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         const result = config.project && prompt.startsWith(projectPrefix)
           ? await runProject({ db, path, id, project: config.project, goal: prompt.slice(projectPrefix.length),
             signal, active, handoff, host: mode.host, accounts, trace: mode.trace })
+          : direct ? await directAnswer(mode.host, accounts, direct, signal, active, mode.trace)
           : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch, mode.trace);
         if (result === undefined) {
           if (!db.run("UPDATE turns SET state='declined' WHERE id=? AND state='sending'", [id]).changes)

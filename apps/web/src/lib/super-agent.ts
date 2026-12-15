@@ -124,7 +124,7 @@ export class SuperWorkspace {
     const { token, epoch } = open;
     if (query.type === 'task') {
       const caps = this.client.machine(this.machineId)?.info?.superAgent;
-      if (caps?.workflow && caps.automaticText) query = { ...query, workflow: true };
+      if (caps?.workflow && caps.automaticText) query = { ...query, workflow: true, ...(caps.adaptiveText && { adaptiveText: true as const }) };
       if (caps?.ownership) query = { ...query, ownership: true };
       if (caps?.plannerUsage) query = { ...query, plannerUsage: true };
       if (caps?.totalUsage) query = { ...query, totalUsage: true };

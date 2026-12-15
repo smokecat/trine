@@ -74,10 +74,10 @@ export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport 
   };
   return {
     inspect,
-    async refresh(signal) {
+    async refresh(signal, only) {
       evidence.clear();
       signal.throwIfAborted();
-      const next = await Promise.all(providers.map(async provider => {
+      const next = await Promise.all((only ? [only] : providers).map(async provider => {
         const probe = async () => JSON.parse(await transport(provider, '{"op":"inspect"}', signal));
         let raw = await probe();
         if (provider === 'claude' && raw.expired === true) {
