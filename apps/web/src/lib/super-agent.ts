@@ -15,6 +15,7 @@ export interface SuperSnapshot {
   briefing?: Open['briefing'];
   liveActions?: Open['liveActions'];
   mobileApproval?: Open['mobileApproval'];
+  projectNotes?: Open['projectNotes'];
   enabled: boolean;
   revision: number;
   projects: SuperProject[];
@@ -179,7 +180,7 @@ export class SuperWorkspace {
       target = undefined;
     }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { ...(automaticText && enabled && { projectNotes: open.projectNotes }), ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。

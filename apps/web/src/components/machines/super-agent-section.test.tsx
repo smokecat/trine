@@ -40,6 +40,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           if (machine === 'dev') expect(body).toMatchObject({ development: 'local', liveSession: expect.any(String) });
           opens++;
           return { type: 'super.open.response', token, epoch, enabled, revision: 3, cursor: 2,
+            ...(machine === 'auto' && { projectNotes: [{ conversationId: id, cursor: 2, sourceRevision: 1, text: 'Synthetic reference' }] }),
             ...(machine === 'dev' && { liveActions: permits ? [] : [{ ticket: liveTicket, taskId,
               action: 'staging.read', candidate: '5'.repeat(64), expires: Date.now()+60000, account: 'Reader',
               target: 'Preview', change: 'Schema', impact: 'One read' }] }),
@@ -182,7 +183,12 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     enabled = false;
     await render('files');
     expect(host.textContent).not.toContain('签名者否决');
+    enabled = true;
     await render('auto');
+    expect(host.textContent).toContain('Synthetic reference');
+    await act(async () => button('加入草稿').click());
+    expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
+    enabled = false;
     expect(host.textContent).toContain('不附带历史消息或晨报');
     expect(host.textContent).not.toContain('再次批准');
     await render('subscription');

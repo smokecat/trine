@@ -14,6 +14,7 @@ interface Model {
 
 export interface Policy {
   replyOnly?: true;
+  omitHistory?: true;
   models: readonly Model[];
   preset?: Preset;
   memory?: boolean;

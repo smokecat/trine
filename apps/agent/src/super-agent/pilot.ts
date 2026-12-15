@@ -158,6 +158,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     let current: string | undefined;
     const policy: Policy = {
       replyOnly: true,
+      omitHistory: config.automaticText,
       maxCalls: 1,
       maxTotalCalls: 1,
       maxInput: 16384,
@@ -290,7 +291,16 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             ['task.retry', 'task.revise'].includes(event.command.action.type))
         )
           return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
-        return super.handle(event, sender);
+        const result = super.handle(event, sender);
+        if (config.automaticText && result?.type === 'super.open.response' && result.enabled) {
+          try {
+            return { ...result, projectNotes: store.projectNotes(project) };
+          } catch {
+            // Keep workspace shutdown available if the optional note read fails.
+            return result;
+          }
+        }
+        return result;
       }
       override forgetDevice(deviceId: string) {
         mobile?.cancel();

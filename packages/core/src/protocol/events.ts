@@ -126,6 +126,10 @@ const superResponses = [
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
     ...superResponse, type: z.literal('super.open.response'),
+    projectNotes: z.array(z.strictObject({
+      conversationId: z.uuid(), cursor: z.int().positive(), sourceRevision: z.int().positive(),
+      text: z.string().min(1).max(8192),
+    })).max(5).optional(),
     mobileApproval: z.strictObject({
       ticket: z.string().regex(/^subscription:[0-9a-f-]{36}$/),
       preview: z.string().min(1).max(131072), stage: z.enum(['prepare','share']),

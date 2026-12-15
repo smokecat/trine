@@ -759,6 +759,19 @@ export class SuperStore {
       FROM tasks LEFT JOIN teams ON teams.taskId=tasks.id WHERE tasks.id=?`).get(id);
   }
 
+  // The automatic subscription workspace has one pinned environment. Only
+  // explicit project notes may appear across topics, never regular messages.
+  projectNotes(env: Environment) {
+    return this.#db.query<{
+      conversationId: string; cursor: number; sourceRevision: number; text: string;
+    }, [string, number, string]>(`
+      SELECT m.conversationId,m.cursor,c.sourceRevision,m.text
+      FROM message_context c JOIN messages m USING(cursor)
+      WHERE c.projectId=? AND c.environmentRevision=? AND c.fingerprint=? AND c.withdrawn=0
+        AND NOT EXISTS (SELECT 1 FROM events e WHERE e.kind='conversation.archive' AND e.objectId=m.conversationId)
+      ORDER BY c.cursor DESC LIMIT 5`).all(env.projectId, env.revision, env.fingerprint);
+  }
+
   models(fingerprint: string) {
     const policy = this.policies.get(fingerprint);
     if (!policy) return;
@@ -1255,7 +1268,7 @@ export class SuperStore {
           };
           const decision = await decide({
             remainingMicros,
-            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent, related, segment,
+            policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent: policy()?.omitHistory ? [] : recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,
               steps: team ? ['implementation', 'samples', 'integration'] : ['implementation'] },
             reserve: (row, max, consumed, charge) => this.#db.transaction(() => {

@@ -272,6 +272,20 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             onClick={() => { if (window.confirm('归档当前话题？话题会从列表隐藏，关联任务仍可从其他话题查看。'))
               run.current(id, { type: 'conversation.archive', conversationId: id, expectedRevision: state.revision }); }}>
             归档话题</Button>}
+          {automatic && !!state.projectNotes?.length && <details className="text-sm">
+            <summary className="cursor-pointer">项目记忆 · 最近 {state.projectNotes.length} 条</summary>
+            <p className="text-text-2">跨话题可见。加入草稿会复制当前版本，之后的更正或撤回不会更改副本。</p>
+            {state.projectNotes.map(note => <div key={note.cursor} className="border-border border-b py-2">
+              <p className="text-text-2 break-words">
+                {state.topics.find(t => t.id === note.conversationId)?.title ?? '来源话题'} · #{note.cursor} r{note.sourceRevision}
+              </p>
+              <p className="max-h-36 overflow-auto whitespace-pre-wrap break-words">{note.text}</p>
+              <Button size="sm" variant="outline" disabled={busy || draft.length + (draft ? 1 : 0) + note.text.length > 8192}
+                onClick={() => setDrafts(old => ({ ...old, [id]: draft ? draft + '\n' + note.text : note.text }))}>
+                加入草稿
+              </Button>
+            </div>)}
+          </details>}
           {state.messages.some(m => m.context) && <label className="text-sm"><input type="checkbox" checked={references}
             onChange={e => setReferences(e.target.checked)} /> 仅查看本话题的项目记忆及来源版本</label>}
           <div ref={reader} key={id} onScroll={e => { page.offsets[id] = e.currentTarget.scrollTop; }}
@@ -283,7 +297,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 state.tasks.find(t => t.id === m.reply?.taskId)?.goal.slice(0, 48) ?? '关联任务'}] </span>}
               {m.text}
               {m.context && !m.context.withdrawn && <ReferenceControls key={m.context.sourceRevision}
-                text={m.text} busy={busy} send={action => run.current(id, action)}
+                text={m.text} copyOnly={automatic} busy={busy} send={action => run.current(id, action)}
                 source={{ conversationId: id, source: m.cursor, sourceRevision: m.context.sourceRevision, expectedRevision: state.revision }} />}
             </div>)}
           </div>
@@ -346,10 +360,10 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 <option value="">选择项目</option>
                 {state.projects.map(p => <option key={p.projectId} value={p.projectId + '/' + p.revision}>{p.label} · v{p.revision}</option>)}
               </select>
-              {!automatic && target?.models && <Button variant="outline" disabled={busy || !draft.trim()} onClick={() =>
+              {target?.models && <Button variant="outline" disabled={busy || !draft.trim()} onClick={() =>
                 run.current(id, { type: 'message.append', conversationId: id, text: draft.trim(),
                   context: { projectId: target.projectId, environmentRevision: target.revision, expectedRevision: state.revision } })}>
-                记录为本话题的项目主控参考
+                {automatic ? '保存为跨话题项目记忆' : '记录为本话题的项目主控参考'}
               </Button>}
               {target && (target.models || model) && <select aria-label="任务主控" value={model} disabled={busy}
                 className="bg-surface border-border max-w-full rounded-lg border px-2" onChange={e => setModel(e.target.value)}>
@@ -369,7 +383,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   );
 }
 
-function ReferenceControls({ text, busy, source, send }: {
+function ReferenceControls({ text, busy, source, send, copyOnly }: {
+  copyOnly?: boolean;
   text: string; busy: boolean; send(action: Action): void;
   source: Omit<Extract<Action, { type: 'message.withdraw' }>, 'type'>;
 }) {
@@ -382,7 +397,7 @@ function ReferenceControls({ text, busy, source, send }: {
   return <div className="mt-2 flex flex-col gap-2">
     {mode === 'correct' && <textarea className="bg-surface rounded-lg p-2" aria-label="更正主控参考"
       maxLength={8192} value={value} disabled={busy} onChange={e => setValue(e.target.value)} />}
-    <p>引用此版本的任务将暂停，候选和验收结果将失效。</p>
+    <p>{copyOnly ? '已复制到草稿或已发送的内容不会随之更改。' : '引用此版本的任务将暂停，候选和验收结果将失效。'}</p>
     <div className="flex gap-2">
       <Button size="sm" disabled={busy || (mode === 'correct' && (!value.trim() || value.trim() === text))}
         onClick={() => send(mode === 'correct' ? { type: 'message.correct', ...source, text: value.trim() }

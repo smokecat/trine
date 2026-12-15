@@ -51,6 +51,22 @@ This registration requires both peers to negotiate `automaticText`.
 An older client cannot open it. Older agents reject the registration.
 Drain before rollback and preserve the registration, witness and store.
 
+### Project notes across topics
+
+In the automatic workspace, choose the task project and select **保存为跨话题项目记忆**
+to save a note without invoking a model. The workspace shows the five most
+recently saved active notes for the registered project, environment version
+and fingerprint, with source topic, cursor and revision. Ordinary messages
+and briefing copies stay out of this list. Refresh to see corrections and
+withdrawals from the original topic. Notes use the existing plaintext
+message store and travel only to the registered device over the encrypted
+workspace connection.
+
+**加入草稿** copies the displayed text into the current draft. This copy
+is independent. Withdrawing or editing its source does not change the
+draft or retract a sent task. Automatic dispatch never adds the notes
+to a request on its own.
+
 ## Send a task with terminal approval
 
 Run `approveAtTerminal(path, host)` from the trusted operator process for

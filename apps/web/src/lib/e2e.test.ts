@@ -1532,6 +1532,7 @@ describe('Super Agent · Web', () => {
           async invoke(provider, _, body) {
             expect(JSON.parse(body).prompt).toBe('Synthetic task');
             expect(body).not.toContain('private note');
+            expect(body).not.toContain('updated decision');
             calls.push(provider);
             return 'Synthetic ' + provider;
           },
@@ -1541,13 +1542,25 @@ describe('Super Agent · Web', () => {
       const initial = await workspace.refresh();
       await workspace.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
       const enabled = await workspace.refresh();
+      const noteTopic = await workspace.command({ type: 'conversation.create', title: 'Memory' });
+      const project = enabled.projects[0]!;
+      await workspace.command({ type: 'message.append', conversationId: noteTopic, text: 'project decision',
+        context: { projectId: project.projectId, environmentRevision: project.revision, expectedRevision: enabled.revision } });
       const conversationId = await workspace.command({ type: 'conversation.create', title: 'Synthetic' });
       await workspace.command({ type: 'message.append', conversationId, text: 'private note' });
-      const project = enabled.projects[0]!;
+      const notes = (await workspace.refresh(conversationId)).projectNotes!;
+      expect(notes).toHaveLength(1);
+      expect(notes[0]).toMatchObject({ conversationId: noteTopic, text: 'project decision', sourceRevision: 1 });
+      const source = { conversationId: noteTopic, source: notes[0]!.cursor, expectedRevision: enabled.revision };
+      await workspace.command({ type: 'message.correct', ...source, sourceRevision: 1, text: 'updated decision' });
+      expect((await workspace.refresh(conversationId)).projectNotes?.[0]).toMatchObject({ text: 'updated decision', sourceRevision: 2 });
       await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
         expectedRevision: enabled.revision, environmentRevision: project.revision, goal: 'Synthetic task' });
       await waitFor(async () => (await workspace.refresh(conversationId)).messages.some(m => m.text === 'Synthetic claude'), 'answer');
       expect(calls).toEqual(['codex','gemini','claude']);
+      await workspace.command({ type: 'message.withdraw', ...source, sourceRevision: 2 });
+      expect((await workspace.refresh(conversationId)).projectNotes).toEqual([]);
+      expect(calls).toHaveLength(3);
     } finally {
       workspace.close();
       await agent.stop();
