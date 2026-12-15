@@ -110,6 +110,7 @@ export const reasonLabel = {
 };
 
 export function WorkspaceDetail({
+  locate,
   workspace,
   state,
   caps,
@@ -117,6 +118,7 @@ export function WorkspaceDetail({
   setTab,
   openPanel,
 }: {
+  locate(task: string, topic: string): void;
   workspace: ReturnType<typeof useWorkspace>;
   state: SuperSnapshot;
   caps: MachineInfo['superAgent'];
@@ -132,13 +134,14 @@ export function WorkspaceDetail({
   const approval = state.mobileApproval;
   const center = panel === '任务中心' || panel === '待我处理' ? state.center : undefined;
   const tasks = (center?.tasks ?? state.tasks).filter((task) => {
+    if (panel === '在途任务' || (!panel && automatic)) return task.status === 'running' || task.status === 'queued';
     if (panel === '任务详情') return task.id === taskId;
     if (panel === '待我处理')
       return (
         !!task.approval ||
         state.liveActions?.some((item) => item.taskId === task.id) ||
         task.status === 'verifying' ||
-        (task.status === 'waiting' && task.reason !== 'answered')
+        (task.status === 'waiting' && task.reason !== 'answered' && task.reason !== 'revised')
       );
     return !filter || task.status === filter;
   });
@@ -215,6 +218,7 @@ export function WorkspaceDetail({
         .map((task) => (
           <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
             <h3 className="font-medium break-words">{taskNumber(state, task.id)} {task.goal.replace(/^\[trine:develop\] /, '')}</h3>
+            {!center && id && <button className="text-brand self-start" onClick={() => locate(task.id, id)}>定位到对话</button>}
             {center &&
               state.topics
                 .filter((topic) => task.conversationIds.includes(topic.id))
@@ -225,8 +229,7 @@ export function WorkspaceDetail({
                     disabled={busy}
                     className="min-w-0"
                     onClick={() => {
-                      openPanel();
-                      run.current(topic.id);
+                      locate(task.id, topic.id);
                     }}
                   >
                     <span className="truncate">查看话题 · {topic.title}</span>

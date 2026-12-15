@@ -69,13 +69,14 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   command({ type: 'configure', enabled: true, expectedRevision: 0 });
   opened = open();
   const conversationId = command({ type: 'conversation.create', title: 'test' });
-  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true | import('@trine/core').PlannerOrder) =>
+  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true | import('@trine/core').PlannerOrder, replaces?: { taskId: string; attempt: string }) =>
     command(
       {
         type: 'task.create',
         goal,
         ...(directOnly && { directOnly }),
         ...(orchestrate && { orchestrate }),
+        ...(replaces && { replaces }),
         conversationId,
         projectId: opened.projects![0]!.projectId,
         environmentRevision: 1,
@@ -815,3 +816,142 @@ for (const failure of ['timeout', 'invalid plan', 'identity', 'all refused']) {
     if (failure === 'all refused') expect(f.task(id).reason).not.toBe('answered');
   });
 }
+
+test('two blocked assignments leave the same conversation available for a follow-up', async () => {
+  const gates = new Map(['白屏调查', '销售提纲'].map(goal => [goal, Promise.withResolvers<void>()]));
+  const running: string[] = [];
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(_, __, body, signal, selected, purpose) {
+      const { prompt } = JSON.parse(body);
+      if (purpose === 'planner') return JSON.stringify(gates.has(prompt)
+        ? { mode: 'delegate', first: { engine: 'gemini', task: prompt } }
+        : { mode: 'progress' });
+      running.push(prompt);
+      await gates.get(prompt)!.promise;
+      signal.throwIfAborted();
+      return '完成 ' + prompt;
+    },
+  }, 'automatic');
+  const send = (text: string) => f.create(randomUUID(), text, undefined, true);
+  async function until(check: () => boolean) {
+    for (let i = 0; i < 75 && !check(); i++) await Bun.sleep(20);
+    expect(check()).toBe(true);
+  }
+  try {
+    const first = send('白屏调查');
+    await until(() => running.length === 1);
+    const second = send('销售提纲');
+    await until(() => running.length === 2);
+    const progress = send('进度如何？');
+    await until(() => f.task(progress).reason === 'answered');
+    expect(JSON.stringify(f.messages())).toContain('「白屏调查」 · 执行中');
+    expect(JSON.stringify(f.messages())).toContain('「销售提纲」 · 执行中');
+    gates.get('销售提纲')!.resolve();
+    await until(() => f.task(second).reason === 'answered');
+    expect(f.task(first).status).toBe('running');
+    gates.get('白屏调查')!.resolve();
+    await until(() => f.task(first).reason === 'answered');
+    expect(running).toEqual(['白屏调查', '销售提纲']);
+  } finally {
+    for (const gate of gates.values()) gate.resolve();
+  }
+});
+
+test('replacing a running assignment fences its late reply and dependent review', async () => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(provider, _, body, signal, selected, purpose) {
+      const { prompt } = JSON.parse(body);
+      calls.push(provider);
+      if (purpose === 'planner') return JSON.stringify(prompt === '白屏调查'
+        ? { mode: 'sequence', first: { engine: 'gemini', task: '复现' }, second: { engine: 'claude', task: '核对' } }
+        : { mode: 'reply', text: '新结果 ' + prompt });
+      started.resolve();
+      await gate.promise;
+      return '过时结果';
+    },
+  }, 'automatic');
+  try {
+    const taskId = f.create(randomUUID(), '白屏调查', undefined, true);
+    await started.promise;
+    const attempt = f.task(taskId, true, true, true).workflow!.attempt;
+    const amend = (id: string) => f.create(randomUUID(), '白屏调查，只在弱网发生', undefined, true, { taskId, attempt: id });
+    expect(() => amend(randomUUID())).toThrow();
+    const successor = amend(attempt);
+    expect(() => amend(attempt)).toThrow();
+    for (let i = 0; i < 80 && f.task(successor).reason !== 'answered'; i++) await Bun.sleep(20);
+    expect(f.task(successor).reason).toBe('answered');
+    gate.resolve();
+    await Bun.sleep(350);
+    expect(f.task(taskId).reason).toBe('revised');
+    expect(calls).toEqual(['codex', 'gemini', 'codex']);
+    expect(JSON.stringify(f.messages())).toContain('新结果 白屏调查，只在弱网发生');
+    expect(JSON.stringify(f.messages())).not.toContain('过时结果');
+    const next = f.create(randomUUID(), '继续', undefined, true);
+    for (let i = 0; i < 80 && f.task(next).reason !== 'answered'; i++) await Bun.sleep(20);
+    expect(f.task(next).reason).toBe('answered');
+  } finally { gate.resolve(); }
+});
+
+test('concurrent peers see the same handoff and revocation only stops its own turn', async () => {
+  const gate = Promise.withResolvers<void>();
+  const running = new Map<string, AbortSignal>();
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(_, __, body, signal, selected, purpose) {
+      const { prompt } = JSON.parse(body);
+      if (purpose === 'planner') return JSON.stringify({ mode: 'delegate', first: { engine: 'gemini', task: prompt } });
+      running.set(prompt, signal);
+      await gate.promise;
+      signal.throwIfAborted();
+      return 'answer ' + prompt;
+    },
+  }, 'automatic');
+  const peer = { ...f.sender, deviceId: 'tablet', boxPubKey: 'peer', signPubKey: 'peer' };
+  writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, peer] }));
+  await workspaceAccess(f.path, peer.deviceId, true, yes);
+  const api = f.api();
+  const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
+  const open = api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, peer);
+  if (open?.type !== 'super.open.response') throw Error('peer open');
+  try {
+    const first = f.create(randomUUID(), 'owner', undefined, true);
+    const task = f.task(first);
+    const second = api.handle({ ...base, token: open.token, type: 'super.command.request', command: {
+      commandId: randomUUID(), expiresAt: Date.now() + 60000, action: {
+        type: 'task.create', conversationId: task.conversationIds[0]!, projectId: task.projectId,
+        expectedRevision: open.revision, environmentRevision: 1, goal: 'peer', orchestrate: true,
+      },
+    } }, peer);
+    if (second?.type !== 'super.command.response' || !second.result.ok) throw Error('submit');
+    for (let i = 0; i < 100 && running.size < 2; i++) await Bun.sleep(20);
+    expect([...running.keys()]).toEqual(['owner', 'peer']);
+    const view = api.handle({ ...base, token: open.token, type: 'super.read.request', epoch: open.epoch,
+      query: { type: 'task', id: first, limit: 10, workflow: true, orchestrate: true } }, peer);
+    if (view?.type !== 'super.read.response' || view.view.type !== 'task') throw Error('read');
+    expect(view.view.workflow).toEqual(f.task(first, true, true, true).workflow!);
+    await workspaceAccess(f.path, peer.deviceId, false, yes);
+    api.forgetDevice(peer.deviceId);
+    for (let i = 0; i < 75 && !running.get('peer')?.aborted; i++) await Bun.sleep(20);
+    expect(running.get('peer')?.aborted).toBe(true);
+    expect(running.get('owner')?.aborted).toBe(false);
+    gate.resolve();
+    for (let i = 0; i < 100 && f.task(first).status === 'running'; i++) await Bun.sleep(20);
+    expect(f.task(first).reason).toBe('answered');
+    expect(JSON.stringify(f.messages())).not.toContain('answer peer');
+    const next = f.create(randomUUID(), 'blocked', undefined, true);
+    for (let i = 0; i < 50 && ['running','queued'].includes(f.task(next).status); i++) await Bun.sleep(20);
+    expect(f.task(next).reason).toBe('execution_failed');
+    expect(running.size).toBe(2);
+  } finally { gate.resolve(); }
+});

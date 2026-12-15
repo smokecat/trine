@@ -250,6 +250,7 @@ export class SuperStore {
           PRAGMA user_version=15;
         `);
         db.exec('CREATE TABLE IF NOT EXISTS takeovers(task TEXT PRIMARY KEY REFERENCES tasks, device TEXT NOT NULL)');
+        db.exec('CREATE TABLE IF NOT EXISTS replacements(previous TEXT PRIMARY KEY, attempt TEXT NOT NULL, successor TEXT NOT NULL UNIQUE)');
         if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -702,6 +703,23 @@ export class SuperStore {
                 new Set([plan.implementation, plan.samples, env.fingerprint]).size !== 3)) {
               return { ok: false, reason: 'unavailable' };
             }
+            // A replacement is a new, explicitly submitted text turn. Fence the
+            // old attempt in the same transaction as creation and the receipt.
+            // Let already dispatched calls settle to retain their outcome.
+            if (action.replaces) {
+              const { taskId, attempt } = action.replaces;
+              const prior = this.task(taskId);
+              if (!action.orchestrate || action.source || !models || prior?.status !== 'running' ||
+                  prior.attemptId !== attempt || this.#owner(taskId) || prior.projectId !== env.projectId ||
+                  prior.environmentRevision !== env.revision || prior.fingerprint !== env.fingerprint ||
+                  this.#binding(taskId)?.topic !== action.conversationId ||
+                  !this.policies.get(env.fingerprint)?.replaceable?.(taskId, attempt))
+                return { ok: false, reason: 'conflict' };
+              db.run("UPDATE tasks SET status='waiting',reason='revised' WHERE id=?", [taskId]);
+              this.#archive(prior);
+              this.#record('task.waiting', taskId);
+              db.run('INSERT INTO replacements VALUES(?,?,?)', [taskId, attempt, id]);
+            }
             dispatch = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
@@ -785,6 +803,7 @@ export class SuperStore {
       LEFT JOIN planner_replies r ON r.taskId=t.id AND r.attemptId=t.attemptId AND r.invalid=0
       LEFT JOIN messages m ON m.cursor=r.cursor AND m.conversationId=current.topic
       WHERE current.taskId=? AND t.status!='cancelled'
+        AND NOT EXISTS (SELECT 1 FROM replacements WHERE previous=t.id)
       ORDER BY previous.rowid DESC LIMIT 12`).all(id);
   }
 

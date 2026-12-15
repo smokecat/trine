@@ -55,6 +55,7 @@ export const SuperCommandSchema = z.strictObject({
       expectedRevision: revision.optional(),
       source: z.strictObject({ pin: z.string().regex(/^[a-f0-9]{64}$/),
         operation: z.enum(['develop', 'accept', 'recover']) }).optional(),
+      replaces: z.strictObject({ taskId: id, attempt: id }).optional(),
       goal: text, inputs: SuperInputsSchema.optional(), directOnly: z.literal(true).optional(), orchestrate: z.union([z.literal(true), PlannerOrderSchema]).optional(), model: model.optional(), requireController: z.literal(true).optional(),
     }),
     z.strictObject({ type: z.literal('task.pause'), ...target }),

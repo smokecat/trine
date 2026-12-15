@@ -231,24 +231,58 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       } catch { return; }
     };
     // Async work inherits the submitting pairing, including across turns
-    // queued on another device's promise. Reads never replace this authority.
-    const submission = new AsyncLocalStorage<{ device: string; valid: () => boolean }>();
-    let currentDevice: string | undefined;
-    let current: string | undefined;
-    let tail = Promise.resolve();
+    // waiting for another device's work. Reads never replace this authority.
+    type Submission = { device: string; valid: () => boolean; topic?: string };
+    const submission = new AsyncLocalStorage<Submission>();
+    const turns = new Map<string, string>();
+    // Only managed text can overlap. All other operations form exclusive
+    // FIFO barriers, including project acceptance and legacy single turns.
+    const capacity = config.automaticText ? 3 : 1;
+    const queue: { owner: Submission; dispatch: (valid: boolean) => Promise<void> }[] = [];
+    // One foreground decision per conversation. Release it as soon as
+    // a worker starts, or after committing a direct reply to history.
+    const planning = new Map<string, Submission>();
+    let occupied = 0;
+    function pump() {
+      while (!closed && queue.length) {
+        let index = 0;
+        while (index < queue.length) {
+          const topic = queue[index]!.owner.topic;
+          if (!topic || !planning.has(topic)) break;
+          index++;
+        }
+        if (index === queue.length) return;
+        const { owner, dispatch } = queue[index]!;
+        const slots = owner.topic ? 1 : capacity;
+        if (occupied + slots > capacity) return;
+        queue.splice(index, 1);
+        if (owner.topic) planning.set(owner.topic, owner);
+        occupied += slots;
+        submission.run(owner, async () => {
+          try {
+            await dispatch(owner.valid());
+          } finally {
+            if (owner.topic && planning.get(owner.topic) === owner) planning.delete(owner.topic);
+            occupied -= slots;
+            queueMicrotask(pump);
+          }
+        }).catch(() => {});
+      }
+    }
     const policy: Policy = {
-      // Only explicitly submitted automatic turns can wait. Never resume one
-      // after a reconnect, restart, cancellation or expiry.
       enqueue: config.automaticText ? dispatch => {
-        const connected = submission.getStore()?.valid;
-        tail = tail.then(() => dispatch(!closed && !!connected?.())).catch(() => {});
+        queue.push({ owner: submission.getStore()!, dispatch });
+        queueMicrotask(pump);
       } : undefined,
+      replaceable: config.automaticText ? (task, attempt) => !!db.query(
+        "SELECT 1 FROM workflow_steps WHERE task=? AND attempt=? AND role IN ('worker','branchA','branchB','refine','merge') AND status='running'"
+      ).get(task, attempt) : undefined,
       replyOnly: true,
       omitHistory: config.automaticText,
       maxCalls: 1,
       maxTotalCalls: 1,
       maxInput: 16384,
-      maxConcurrent: 1,
+      maxConcurrent: capacity,
       timeoutMs: subscriptions ? 300000 : 180000,
       models: [
         {
@@ -258,7 +292,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           limits: { input: 16384, output: 1024, overhead: 0 },
           async run({ body, signal, execution }) {
             const valid = submission.getStore()?.valid;
-            if (!valid?.() || current) throw Error('Unavailable');
+            if (!valid?.() || (turns.size && !execution?.orchestrate)) throw Error('Unavailable');
             if (config.automaticText) {
               // Send only the explicitly submitted goal, never the context packet.
               body = z.object({ goal: z.string().trim().min(1) }).parse(JSON.parse(body)).goal;
@@ -274,7 +308,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               baseline(config.project);
             }
             const inputs = execution?.inputs;
-            const turnHost = inputs ? host?.withInputs?.(inputs) : host;
+            const turnHost = inputs ? host?.withInputs?.(inputs) : host?.fork?.() ?? host;
             if (inputs && (!turnHost || !config.automaticText || body.startsWith('[trine:'))) throw Error('Unsupported inputs');
             const history: History | undefined = execution?.orchestrate && config.automaticText
               ? store.previousTurns(execution.taskId).filter(t => db.query(
@@ -287,26 +321,34 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             const id = randomUUID();
             const expires = Date.now() + 120000;
             db.transaction(() => {
-              if (db.query('SELECT 1 FROM turns WHERE ' + active).get()) throw Error('Review outstanding turn');
+              const pending = db.query<{ id: string; state: string }, []>('SELECT id,state FROM turns WHERE ' + active).all();
+              if (pending.some(t => t.state === 'unknown' || !turns.has(t.id) || !execution?.orchestrate)) throw Error('Review outstanding turn');
               if (inputs) db.run('INSERT INTO input_names VALUES(?,?)', [execution!.taskId, JSON.stringify(inputs.map(i => i.name))]);
               db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, turnDigest(config, body), body, expires]);
             }).immediate();
-            currentDevice = submission.getStore()?.device;
-            current = id;
+            turns.set(id, submission.getStore()!.device);
             const lifetime = new AbortController();
             if (turnHost) {
               let stage = 0;
-              const activeTurn = () => !closed && current === id && !signal.aborted && valid();
+              const blocked = () => !closed && (!!db.query("SELECT 1 FROM turns WHERE state='unknown'").get() ||
+                (!!execution?.orchestrate && store.task(execution.taskId)?.reason === 'revised'));
+              const activeTurn = () => !closed && turns.has(id) && !signal.aborted && valid();
               const confirm: Confirm = mobile
                 ? (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview, AbortSignal.any([signal, abort]), activeTurn)
                 : async (_, abort) => !!config.automaticText && !abort.aborted && activeTurn();
               const trace: Trace | undefined = execution && config.automaticText ? (role, engine, status, selection) => {
-                if (closed || current !== id) return;
+                if (closed || !turns.has(id)) return;
                 const { taskId, attemptId } = execution;
                 if (selection) {
                   db.run("UPDATE workflow_steps SET selection=? WHERE task=? AND attempt=? AND turn=? AND role=? AND status='running'",
                     [selection, taskId, attemptId, id, role]);
                 } else if (status === 'running') {
+                  const owner = submission.getStore();
+                  if (owner?.topic && planning.get(owner.topic) === owner &&
+                      !['planner', 'fallback1', 'fallback2'].includes(role)) {
+                    planning.delete(owner.topic);
+                    queueMicrotask(pump);
+                  }
                   db.run('INSERT INTO workflow_steps VALUES(?,?,?,?,?,?,NULL,?,NULL)',
                     [taskId, attemptId, id, role, engine, Date.now(), status]);
                 } else {
@@ -315,8 +357,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 }
               } : undefined;
               const order = Array.isArray(execution?.orchestrate) ? execution.orchestrate : undefined;
-              void approve(path, confirm, { host: turnHost, trace, history, order, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
-                if (!closed && current === id) cancel(db, id, config.project);
+              void approve(path, confirm, { host: turnHost, trace, history, order, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
+                if (!closed && turns.has(id)) cancel(db, id, config.project);
               });
             }
             const stop = () => {
@@ -334,6 +376,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 if (turn.state === 'approved' && Date.now() < expires) {
                   // Check freshness again before releasing the one-use permission.
                   store.checkContinuity();
+                  if (db.query("SELECT 1 FROM turns WHERE state='unknown'").get()) break;
                   db.run("UPDATE turns SET state='ready' WHERE id=? AND state='approved'", [id]);
                 } else if (subscriptions && turn.state === 'handoff') {
                   store.checkContinuity();
@@ -351,8 +394,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               stop();
               lifetime.abort();
               mobile?.cancel();
-              currentDevice = undefined;
-              current = undefined;
+              turns.delete(id);
             }
           },
         },
@@ -479,7 +521,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           }
         }
-        const result = submission.run({ device: sender.deviceId, valid }, () => super.handle(event, sender));
+        const result = submission.run({ device: sender.deviceId, valid,
+          topic: event.type === 'super.command.request' && event.command.action.type === 'task.create' &&
+            event.command.action.orchestrate ? event.command.action.conversationId : undefined }, () => super.handle(event, sender));
         if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
             event.query.inputFiles && result?.type === 'super.read.response' && result.view.type === 'task') {
           const row = db.query<{ names: string }, [string]>('SELECT names FROM input_names WHERE task=?').get(result.view.id);
@@ -523,9 +567,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         return result;
       }
       override forgetDevice(deviceId: string) {
-        if (current && currentDevice === deviceId) {
+        for (const [id, device] of turns) if (device === deviceId) {
           mobile?.cancel();
-          cancel(db, current, config.project);
+          cancel(db, id, config.project);
         }
         super.forgetDevice(deviceId);
       }
@@ -605,7 +649,9 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; history?: History; order?: Provider[] } | { send: Send }) {
+class HandoffBlocked extends Error {}
+
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; history?: History; order?: Provider[] } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -614,8 +660,9 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     if (accounts && 'host' in mode) {
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
     }
-    const turn = db.query<Turn, []>("SELECT * FROM turns WHERE state='waiting'").get();
-    if (!turn || ('host' in mode && (mode.mobile || mode.automatic) && turn.id !== mode.id) || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
+    const turn = 'host' in mode && mode.id ? getTurn(db, mode.id)
+      : db.query<Turn, []>("SELECT * FROM turns WHERE state='waiting'").get();
+    if (!turn || turn.state !== 'waiting' || ('host' in mode && (mode.mobile || mode.automatic) && turn.id !== mode.id) || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
       throw Error('No pending turn');
     const { id, prompt, digest, expires } = turn;
     const deadline = AbortSignal.timeout(Math.max(0, expires - Date.now()));
@@ -678,7 +725,8 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
       Date.now() >= expires ||
       !db.run(
         `UPDATE turns SET state='sending',prompt=NULL WHERE id=? AND state='ready'
-      AND digest=? AND prompt=? AND expires=? AND expires>?`,
+      AND digest=? AND prompt=? AND expires=? AND expires>?
+      AND NOT EXISTS (SELECT 1 FROM turns WHERE state='unknown')`,
         [id, digest, prompt, expires, Date.now()],
       ).changes
     )
@@ -700,10 +748,12 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         const active = () => process.env.TRINE_RECOVERY_HOLD === undefined &&
           getTurn(db, id)?.state === 'sending';
         const handoff = async (body: string, targets?: readonly Provider[]) => {
+          if (mode.blocked?.()) throw new HandoffBlocked();
           const allow = await confirm(display({ ...risk, id, accounts, recipient: targets ?? 'Anthropic', body }), signal);
           signal.throwIfAborted();
           if (!allow) return false;
           await refresh(signal, targets);
+          if (mode.blocked?.()) throw new HandoffBlocked();
           // Recheck the live pairing and store witness in the agent process.
           if (!db.run("UPDATE turns SET state='handoff' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Handoff cancelled');
@@ -714,6 +764,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
           signal.throwIfAborted();
           if (!db.run("UPDATE turns SET state='sending' WHERE id=? AND state='released'", [id]).changes)
             throw Error('Handoff expired');
+          if (mode.blocked?.()) throw new HandoffBlocked();
           return true;
         };
         const result = config.project && prompt.startsWith(projectPrefix)
@@ -742,6 +793,10 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         throw Error('Late result');
       return true;
     } catch (error) {
+      if (error instanceof HandoffBlocked) {
+        db.run("UPDATE turns SET state='cancelled' WHERE id=? AND state='sending'", [id]);
+        return false;
+      }
       if (config.automaticText && error instanceof QuotaRefused) {
         db.run("UPDATE turns SET state='exhausted' WHERE id=? AND state='sending'", [id]);
       }

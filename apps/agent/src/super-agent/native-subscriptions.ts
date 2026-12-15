@@ -74,6 +74,7 @@ export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport 
   };
   return {
     inspect,
+    fork: () => nativeHost(snapshot, transport, cache),
     withInputs: files => nativeHost(snapshot, transport, cache, files),
     async refresh(signal, only) {
       evidence.clear();

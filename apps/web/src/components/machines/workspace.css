@@ -112,7 +112,8 @@
 .sa > .sa-nav.fold {
   display: none;
 }
-@media (min-width: 1190px) {
+@media (min-width: 1180px) {
+  .sa > .sa-detail.hidden-rail { display: none; }
   .sa {
     padding: 12px 12px 12px 0;
   }
@@ -123,7 +124,7 @@
     border-radius: 0 18px 18px 0;
   }
 }
-@media (max-width: 1189px) {
+@media (max-width: 1179px) {
   .sa > .sa-detail {
     position: fixed;
     inset: var(--app-viewport-top, 0px) 0 var(--app-viewport-bottom, 0px) auto;

@@ -557,3 +557,68 @@ test('task center pages unique task IDs from events without reading unrelated me
     workspace.close();
   }
 });
+
+test('task numbers open observed handoffs locally and amendments bind the exact attempt', async () => {
+  const { ReadingContext } = await import('./SuperNavigation.tsx');
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const [epoch, topic, taskId, attempt] = Array.from({ length: 4 }, () => crypto.randomUUID()) as [string,string,string,string];
+  const pages = new Map([['demo', { selected: topic, drafts: {}, offsets: {} }]]);
+  const actions: import('@trine/core').SuperCommand['action'][] = [];
+  const client = {
+    connection: { status: 'open' },
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true,
+      automaticText: true, workflow: true, orchestrate: true, plannerOrder: true, unboundChat: true } } }),
+    async request(_: string, body: { type: string; query: { type: string }; command: import('@trine/core').SuperCommand }) {
+      switch (body.type) {
+        case 'super.open.request':
+          return { type: 'super.open.response', token: 'demo', epoch, enabled: true, revision: 1, cursor: 2,
+            projects: [{ projectId: 'demo', label: 'example', revision: 1 }] };
+        case 'super.sync.request':
+          return { type: 'super.sync.response', epoch, cursor: 2, changes: [
+            { kind: 'conversation.create', objectId: topic, title: 'Example', cursor: 1 },
+            { kind: 'task.create', objectId: taskId, cursor: 2 },
+          ] };
+        case 'super.read.request':
+          return { type: 'super.read.response', epoch, view: body.query.type === 'conversation'
+            ? { type: 'conversation', id: topic, taskIds: [taskId] }
+            : { type: 'task', id: taskId, conversationIds: [topic], projectId: epoch, environmentRevision: 1,
+              goal: '白屏调查', status: 'running', workflow: { attempt, steps: [
+                { role: 'planner', engine: 'codex', status: 'returned', started: 1, ended: 2 },
+                { role: 'worker', engine: 'gemini', status: 'running', started: 3 },
+              ] } } };
+        case 'super.command.request':
+          actions.push(body.command.action);
+          return { type: 'super.command.response', result: { ok: true, id: crypto.randomUUID() } };
+      }
+    },
+  } as unknown as TrineClient;
+  try {
+    await act(async () => root.render(<ReadingContext value={pages}>
+      <Workspace machineId="demo" client={client} online enabled standalone />
+    </ReadingContext>));
+    const input = host.querySelector('textarea')!;
+    const send = async (text: string) => {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, text);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="发送"]')!.click());
+    };
+    await send('#A2.2 进度如何？');
+    expect(host.querySelector<HTMLDetailsElement>('.sa-detail [data-step="#A2.2"]')?.open).toBe(true);
+    expect(host.textContent).toContain('上游 · #A2.1');
+    await send('#T9 补充：弱网');
+    expect(input.value).toBe('#T9 补充：弱网');
+    await send('#T2 补充：#T3 弱网');
+    expect(actions).toHaveLength(0);
+    await send('#T2 补充：弱网');
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ type: 'task.create', projectId: epoch, conversationId: topic,
+      replaces: { taskId, attempt }, goal: '白屏调查\n#T2 补充：弱网', orchestrate: ['codex'] });
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});

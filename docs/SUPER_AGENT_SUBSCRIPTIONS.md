@@ -240,6 +240,12 @@ saves these preferences separately for each machine. Each send carries
 its own ordered list, including while queued. The next send starts with
 the preferred planner again.
 
+For an existing topic, **当前话题与项目** can pin a single planner for
+this page and project scope. This overrides the machine order and disables
+planner fallback until you select **跟随机器设置**. It leaves saved preferences
+and worker selection unchanged. The pin lives in the open workspace
+component. Other windows and devices keep their own selections.
+
 Only definitive quota exhaustion can advance the list. The agent checks
 the next account and validates the live session before handing off.
 An identity mismatch, disallowed billing, timeout, disconnect, ambiguous
@@ -250,7 +256,7 @@ fallback is enabled. Older clients send the original Codex-only choice.
 
 Each planner invoked receives the message and up to three recent main-agent turns
 from the same original topic, project scope and pinned environment. At dispatch the host
-looks back at up to 12 prior non-cancelled tasks, truncating each eligible
+looks back at up to 12 prior tasks excluding cancelled and replaced work, truncating each eligible
 question to 600 characters and each valid answer to 1200. Linked tasks from
 other topics, local-rule messages, notes, reports and source operations
 are excluded. User-pasted text is part of the question.
@@ -281,12 +287,46 @@ is shared. Recording a message alone does not send it to any model.
 
 ### Concurrent input and task details
 
-The composer stays editable while results sync. Each send creates a new,
-independent task. Automatic registrations run one subscription turn at a
-time in submission order. Waiting uses the existing five-minute task
-deadline. Cancelled, expired or interrupted tasks do not start on reconnect
-or restart. An uncertain prior provider outcome still blocks subsequent
-dispatch. Older hosts may report a concurrency limit instead of queueing.
+Automatic registrations can run up to three managed text tasks at once.
+The next decision in the same conversation waits until the previous
+planner starts a worker or its direct reply is committed. A follow-up can
+therefore run during two outstanding assignments. Each assignment can
+use two providers in parallel. Overlapping calls can consume subscription
+quota faster. Results appear in completion order with links to their
+original requests. Local-rule sends and project operations still run
+exclusively. Manual approvals retain their existing behavior.
+
+Waiting counts toward the five-minute deadline. Every dispatch and handoff
+uses the submitting device's grant and connection. Disconnect, expiry and
+restart never resume pending requests. A provider outcome marked unknown
+blocks further dispatch until reviewed. Already issued calls may still
+complete. No call is retried to resolve uncertainty.
+
+On screens at least 1180 CSS pixels wide the active task list opens
+automatically unless dismissed. Use **在途** to reopen it or browse it
+on smaller screens. **定位到对话** takes you to the request. Step numbers
+such as `#A12.2` identify the second recorded step of `#T12`. Expand a step
+to inspect upstream and downstream roles inferred from recorded execution.
+The count covers steps already started. It cannot predict future work.
+
+In main-agent mode, submit a bare task or step number in its topic
+(optionally followed by **进度如何？**) for a local lookup without a model
+call. To change a managed assignment while a worker is running, send
+`#T12 补充：只在弱网发生` in the same topic and project scope. The client
+includes the original request text and new instructions in a new task.
+Only newly attached files accompany it. Verify the displayed planner and
+project before sending. This replaces the whole assignment, including any
+pending review, and may incur a new set of calls. Other tasks keep running.
+
+The agent checks the original task and attempt IDs and records the
+replacement atomically with the new request. An old call can finish but
+cannot publish its reply or start a later review. A failed replacement
+does not restore the old task. A stale target or an unsupported agent
+can reject the command. Check the conversation before resubmitting.
+Upgrade the agent and web client together for amendments. Existing tasks
+and approval settings are retained. The local store adds a table linking
+the previous task and attempt to the new task. Older agents continue
+to serialize text requests and cannot process replacement commands.
 
 When the machine advertises `workflow`, the paired client requests
 per-task records. The local registration database retains the task,

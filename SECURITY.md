@@ -148,8 +148,15 @@ disabled. New mobile registrations can opt into reviewed dispatch. Both
 previews then warn that quota and overage settings may be unknown and
 native retries may incur charges. Known exhaustion or enabled overage still
 blocks dispatch. A separate automatic registration lets each authorized device
-authorize both steps by sending a task. Only the task text and preparation
-answers cross providers. No history is appended. Automatic mode tolerates
+authorize model dispatch by sending a task. Local-rule text excludes
+history. Main-agent mode can share up to three recent turns from the
+same topic and project scope with the selected planner and any authorized
+quota fallback. Worker assignments can include context from those turns.
+Each participating provider can receive the attachments selected for
+this send. A replacement resubmits the original request text with the
+amendment. Previously issued calls can still incur charges. Up to three
+managed tasks can overlap, each with independent account evidence and
+the original submitting connection and pairing. Automatic mode tolerates
 unknown quota, unknown overage settings and native retries without prompting.
 The agent cannot independently verify host declarations.
 Unverified usage and potential overage charges remain operator risks.

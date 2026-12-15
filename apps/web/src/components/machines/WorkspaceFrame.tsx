@@ -5,8 +5,9 @@ import type { SuperSnapshot } from '@/lib/super-agent.ts';
 import type { ReadingState } from './SuperNavigation.tsx';
 import './workspace.css';
 
-export type Panel = '任务中心' | '待我处理' | '自动化' | '模型设置' | '任务详情';
+export type Panel = '在途任务' | '任务中心' | '待我处理' | '自动化' | '模型设置' | '任务详情';
 export function WorkspaceFrame({
+  automatic,
   state,
   name,
   width,
@@ -21,6 +22,7 @@ export function WorkspaceFrame({
   detail,
   children,
 }: {
+  automatic: boolean;
   state: SuperSnapshot;
   name?: string;
   width?: number | null;
@@ -38,6 +40,9 @@ export function WorkspaceFrame({
   const [drawer, setDrawer] = useState(false);
   const [collapsed, setCollapsed] = useState(false);
   const [search, setSearch] = useState(page.search ?? '');
+  const [dismissed, setDismissed] = useState(!!page.railDismissed);
+  const active = state.tasks.filter(t => t.status === 'running' || t.status === 'queued').length;
+  const auto = automatic && !!active && !dismissed;
   const nav = useRef<HTMLElement>(null);
   const drag = useSidebarResize(nav, {
     onCommit: resize,
@@ -144,6 +149,11 @@ export function WorkspaceFrame({
             <span className="sr-only">刷新</span>
             <RefreshCw className={busy ? 'animate-spin' : ''} />
           </button>
+          {!!active && (
+            <button aria-label="打开在途任务" onClick={() => { setDismissed(page.railDismissed = false); show('在途任务'); }}>
+              在途 {active}
+            </button>
+          )}
           <button disabled={busy} aria-label="打开任务中心" onClick={() => show('任务中心')}>
             <PanelRight />
           </button>
@@ -151,11 +161,14 @@ export function WorkspaceFrame({
         {children}
       </main>
       {panel && <button className="sa-cover" aria-label="返回对话" onClick={() => show()} />}
-      <section className={'sa-detail ' + (panel ? 'shown' : '')}>
+      <section className={'sa-detail ' + (panel ? 'shown' : auto || !automatic ? '' : 'hidden-rail')}>
         <header>
-          <strong className="flex-1">{panel ?? '关联任务'}</strong>
-          {panel && (
-            <button aria-label="关闭详情" onClick={() => show()}>
+          <strong className="flex-1">{panel ?? (automatic ? '在途任务' : '关联任务')}</strong>
+          {(panel || auto) && (
+            <button aria-label="关闭详情" onClick={() => {
+              if (!panel || panel === '在途任务') setDismissed(page.railDismissed = true);
+              show();
+            }}>
               <X />
             </button>
           )}

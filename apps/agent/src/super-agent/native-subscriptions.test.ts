@@ -132,3 +132,16 @@ test('automatic files are bound to a single turn, including its fallback and wor
   expect(requests.at(-1)?.images).toBeUndefined();
   expect(requests.at(-1)?.body).toBe('{"prompt":"next"}');
 });
+
+test('concurrent native turns keep independent account evidence', async () => {
+  const { host, state } = setup();
+  const other = host.fork!();
+  await host.refresh(signal, 'codex');
+  state.pin = '0'.repeat(64);
+  await other.refresh(signal, 'codex');
+  expect(() => checkAccounts(other, pins, 'automatic', 'codex')).toThrow();
+  expect(host.inspect('codex').fingerprint).toBe(pins.codex);
+  await other.refresh(signal, 'gemini');
+  expect(() => other.inspect('codex')).toThrow();
+  expect(() => host.inspect('gemini')).toThrow();
+});

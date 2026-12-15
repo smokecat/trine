@@ -1,5 +1,5 @@
 import { Check, CircleDashed, GitBranch, LoaderCircle, TriangleAlert } from 'lucide-react';
-import type { SuperSnapshot } from '@/lib/super-agent.ts';
+import { taskNumber, type SuperSnapshot } from '@/lib/super-agent.ts';
 
 type Task = SuperSnapshot['tasks'][number];
 type Workflow = NonNullable<Task['workflow']>;
@@ -40,17 +40,18 @@ export function runningSteps(task: Task) {
     .join(' / ');
 }
 
-function Stage({ step }: { step: Workflow['steps'][number] }) {
+type Step = Workflow['steps'][number];
+function Stage({ step, number, from, to }: { step: Step; number: string; from: string; to: string }) {
   const [label, input, description] = roles[step.role];
   const working = step.status === 'running';
   const completed = step.status === 'returned' || step.status === 'passed';
   const Icon = working ? LoaderCircle : completed ? Check : TriangleAlert;
   return (
-    <details className="border-border rounded-xl border px-3">
+    <details data-step={number} className="border-border rounded-xl border px-3">
       <summary className="flex min-h-12 cursor-pointer items-center gap-2 text-sm">
         <Icon size={16} className={working ? 'text-brand animate-spin' : completed ? 'text-green' : 'text-amber'} />
         <span className="flex-1">
-          {engines[step.engine]} · {label}
+          {number} {engines[step.engine]} · {label}
         </span>
         <span className="text-text-2 text-xs">{states[step.status]}</span>
       </summary>
@@ -69,6 +70,8 @@ function Stage({ step }: { step: Workflow['steps'][number] }) {
             {step.engine === 'codex' ? '推理强度' : '请求模型'} · {step.selection}
           </p>
         )}
+        {from && <p>上游 · {from}</p>}
+        {to && <p>下游 · {to}</p>}
         <p>输入范围 · {input}</p>
         <p>{description}</p>
       </div>
@@ -78,11 +81,25 @@ function Stage({ step }: { step: Workflow['steps'][number] }) {
 
 export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot }) {
   const steps = task.workflow?.steps ?? [];
+  const prefix = taskNumber(state, task.id).replace('#T', '#A');
+  const number = (step: Step) => prefix ? prefix + '.' + (steps.indexOf(step) + 1) : '';
   const project = state.projects.find((p) => p.projectId === task.projectId);
   const coding = task.goal.startsWith('[trine:develop] ');
   const planners = steps.filter(s => s.role === 'planner' || s.role.startsWith('fallback'));
   const planner = planners.at(-1);
   const parallel = steps.filter((s) => ['branchA', 'branchB', 'answer', 'alternative', 'implementation', 'tests'].includes(s.role));
+  function upstream(step: Step) {
+    if (planners.includes(step)) return planners.slice(0, planners.indexOf(step)).slice(-1);
+    if (['merge', 'synthesis', 'review'].includes(step.role)) return parallel;
+    if (step.role === 'refine') return steps.filter(s => s.role === 'worker');
+    if (step.role === 'verification') return steps.filter(s => s.role === 'review');
+    return planner ? [planner] : [];
+  }
+  const stage = (step: Step) => (
+    <Stage key={step.role} step={step} number={number(step)}
+      from={upstream(step).map(number).join('、')}
+      to={steps.filter(s => upstream(s).includes(step)).map(number).join('、')} />
+  );
   const later = steps.filter((s) => !planners.includes(s) && !parallel.includes(s));
   return (
     <div className="space-y-2">
@@ -95,23 +112,22 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
         <p className="text-text-2">{task.status === 'running' ? '正在等待引擎记录' : '没有可用的分步记录'}</p>
       ) : (
         <>
-          {planners.map(step => <Stage key={step.role} step={step} />)}
+          <p className="text-text-2 text-xs">已结束 {steps.filter(s => s.status !== 'running').length} / {steps.length} 个已启动步骤</p>
+          {planners.map(stage)}
           {!!parallel.length && (
             <p className="text-brand flex items-center gap-2 text-xs font-medium">
               <GitBranch size={15} />
               并行处理
             </p>
           )}
-          {parallel.map((step) => (
-            <Stage key={step.role} step={step} />
-          ))}
+          {parallel.map(stage)}
           {later.map((step) => (
             <div key={step.role} className="space-y-2">
               {step.role !== 'direct' && <p className="text-text-2 text-xs">
                 {step.role === 'worker' ? '主 Agent 分派后' : step.role === 'refine' ? '前一步返回后' :
                   step.role === 'verification' ? '评审通过后' : '并行结果返回后'}
               </p>}
-              <Stage step={step} />
+              {stage(step)}
             </div>
           ))}
           <details className="text-text-2 text-xs leading-5">

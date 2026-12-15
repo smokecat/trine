@@ -10,7 +10,7 @@ import { deliveries, ProjectResults } from './ProjectResults.tsx';
 import { suggestProject, taskNumber } from '../../lib/super-agent.ts';
 import { Button } from '@/components/ui/button.tsx';
 import { WorkspaceFrame, type Panel } from './WorkspaceFrame.tsx';
-import { useState, useRef } from 'react';
+import { useState, useRef, useLayoutEffect } from 'react';
 import { WorkspaceDetail, statusLabel, reasonLabel, tiers } from './WorkspaceDetail.tsx';
 import { useWorkspace, type Props, type Action } from './use-workspace.ts';
 
@@ -63,12 +63,34 @@ export function Workspace({
     reportPending,
   } = workspace;
   const [tab, setTab] = useState('编排');
+  const [pins, setPins] = useState<Record<string, PlannerOrder[number]>>({});
   const [localOnly, setLocalOnly] = useState(false);
   const [defaults, setDefaults] = useState(() => client.prefs?.plannerDefaults ?? {});
   const [snippets, setSnippets] = useState(false);
   const [preparing, setPreparing] = useState(false);
   const picker = useRef<HTMLInputElement>(null);
   const [options, setOptions] = useState(false);
+  const [stepTarget, setStepTarget] = useState<string>();
+  const [location, setLocation] = useState<{ task: string; topic: string }>();
+  useLayoutEffect(() => {
+    if (stepTarget && panel === '任务详情') {
+      const nodes = reader.current?.closest('.sa')?.querySelectorAll<HTMLDetailsElement>('.sa-detail details[data-step]');
+      const step = Array.from(nodes ?? []).find(node => node.dataset.step === stepTarget);
+      if (step) {
+        step.open = true;
+        step.scrollIntoView?.({ block: 'nearest' });
+      }
+      setStepTarget(undefined);
+    }
+    const pending = location;
+    if (!pending || pending.topic !== state?.selected || references) return;
+    const node = Array.from(reader.current?.querySelectorAll<HTMLElement>('[data-task]') ?? [])
+      .find(el => el.dataset.task === pending.task);
+    if (!node) return;
+    setLocation(undefined);
+    node.scrollIntoView?.({ block: 'center' });
+    node.focus({ preventScroll: true });
+  });
   if (!online)
     return (
       <div className="p-4">
@@ -119,7 +141,10 @@ export function Workspace({
   const adaptive = automatic && caps?.adaptiveText;
   const prefKey = 'machine/' + machineId;
   const saved = caps?.plannerOrder ? defaults[prefKey] : undefined;
-  const order: PlannerOrder = saved?.order ?? ['codex'];
+  const defaultOrder: PlannerOrder = saved?.order ?? ['codex'];
+  const scope = JSON.stringify([machineId, page.generation, id, unbound || target?.projectId, target?.revision]);
+  const pin = id && caps?.plannerOrder ? pins[scope] : undefined;
+  const order: PlannerOrder = pin ? [pin] : defaultOrder;
   const singleTurn = caps?.plannerOrder ? !!saved?.singleTurn : localOnly;
   function savePlanner(order: PlannerOrder, singleTurn: boolean) {
     if (!caps?.plannerOrder) return setLocalOnly(singleTurn);
@@ -196,6 +221,10 @@ export function Workspace({
   }
   // Creation and reply cursors share one machine event stream. Never pair
   // replies by list position, as simultaneous tasks may finish out of order.
+  const lookup = !develop && managed && draft.trim().match(/^#(T|A)([1-9]\d*)(?:\.([1-9]\d*))?(?:\s*进度(?:如何)?[？?]?)?$/);
+  const amendment = automatic && !develop && draft.trim().match(/^(#T[1-9]\d*)\s+补充[：:]\s*([\s\S]*)$/);
+  const prior = amendment && state.tasks.find(t => taskNumber(state, t.id) === amendment[1]);
+  const amended = prior && amendment ? prior.goal + '\n' + draft.trim() : '';
   const timeline = [
     ...visibleMessages.filter((m) => !references || m.context).map((message) => ({ cursor: message.cursor, message })),
     ...state.tasks.flatMap((task) => {
@@ -254,6 +283,7 @@ export function Workspace({
   );
   return (
     <WorkspaceFrame
+      automatic={!!automatic}
       state={state}
       page={page}
       busy={busy}
@@ -267,6 +297,12 @@ export function Workspace({
       refresh={() => run.current()}
       detail={
         <WorkspaceDetail
+          locate={(task, topic) => {
+            setLocation({ task, topic });
+            setReferences(false);
+            openPanel();
+            if (topic !== id) run.current(topic);
+          }}
           workspace={workspace}
           state={state}
           caps={caps}
@@ -361,6 +397,7 @@ export function Workspace({
                   return (
                     <button
                       key={task.id}
+                      data-task={task.id}
                       className="bg-surface-2 ml-auto block max-w-[90%] rounded-2xl px-4 py-3 text-left whitespace-pre-wrap"
                       onClick={() => {
                         setTaskId(task.id);
@@ -604,6 +641,29 @@ export function Workspace({
               onClick={() => {
                 setOptions(false);
                 setSnippets(false);
+                if (lookup) {
+                  const task = state.tasks.find(t => taskNumber(state, t.id) === '#T' + lookup[2]);
+                  const step = lookup[3] ? task?.workflow?.steps[Number(lookup[3]) - 1] : undefined;
+                  if (!task || (lookup[1] === 'A' ? !step : !!lookup[3])) {
+                    setDraftError('本话题中没有这个编号。');
+                    return;
+                  }
+                  setStepTarget(step ? '#A' + lookup[2] + '.' + lookup[3] : undefined);
+                  setTaskId(task.id);
+                  openPanel('任务详情');
+                  return;
+                }
+                if (automatic && !develop && !amendment && /^#[TA]\d.*?\s+补充[：:]/.test(draft.trim())) {
+                  setDraftError('请使用单个任务编号，例如 #T2 补充：仅在弱网下复现。');
+                  return;
+                }
+                if (amendment && (!prior || !managed || prior.status !== 'running' || !prior.workflow ||
+                    !prior.workflow.steps.some(s => s.status === 'running' && ['branchA','branchB','worker','refine','merge'].includes(s.role)) ||
+                    prior.projectId !== (unbound || target?.projectId) || !amendment[2] || amended.length > 8192 ||
+                    (draft.match(/#[TA]\d+/g)?.length ?? 0) !== 1)) {
+                  setDraftError('请确认只补充一个本话题、同项目的在途主 Agent 子任务，并检查补充内容和总长度。');
+                  return;
+                }
                 if (!state.projects.length)
                   run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() });
                 else if (target)
@@ -614,7 +674,8 @@ export function Workspace({
                     ...(model ? { model } : target.models ? { requireController: true } : {}),
                     environmentRevision: target.revision,
                     expectedRevision: state.revision,
-                    goal: draft.trim() || '请分析所附内容。',
+                    ...(prior && prior.workflow && { replaces: { taskId: prior.id, attempt: prior.workflow.attempt } }),
+                    goal: amended || draft.trim() || '请分析所附内容。',
                     ...(files.length && { inputs: files.map(f => f.input) }),
                     ...(managed && { orchestrate: caps?.plannerOrder ? order : true as const }),
                     ...(route === 'direct' && { directOnly: true as const }),
@@ -642,6 +703,10 @@ export function Workspace({
             {managed ? ' · 最近 3 轮 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
           </div>
         )}
+        {lookup && <p className="text-text-2 text-xs">查看本话题内的任务进度，不调用模型。</p>}
+        {amendment && <p className="text-amber text-xs">
+          将合并原要求，重新派发 {amendment[1]}。旧结果不再交付，原附件不会重发，已发起的调用仍可能计费。
+        </p>}
         {automatic && !develop && state.tasks.some((t) => t.status === 'running' || t.status === 'queued') && (
           <p className="text-text-2 text-xs">
             {managed && running && (
@@ -649,7 +714,7 @@ export function Workspace({
                 {runningSteps(running) || '执行中'} · 查看进度
               </button>
             )}
-            {caps?.workflow ? '可继续发送，新消息将排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
+            {managed ? '可继续追问。用 #T编号 补充：新要求 调整在途任务。' : caps?.workflow ? '可继续发送，新消息将排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
           </p>
         )}
         {develop && state.sourceProject && (
@@ -711,12 +776,30 @@ export function Workspace({
             )}
             {automatic && caps?.orchestrate && (
               <label className="flex items-center gap-2">
-                <input type="checkbox" checked={singleTurn} onChange={e => savePlanner(order, e.target.checked)} />
+                <input type="checkbox" checked={singleTurn} onChange={e => savePlanner(defaultOrder, e.target.checked)} />
                 仅发送本条，使用本地规则
               </label>
             )}
             {managed && caps?.plannerOrder && (
-              <PlannerSettings order={order} change={next => savePlanner(next, false)} />
+              <>
+                {!!id && <label className="flex flex-wrap items-center gap-2">
+                  当前话题与项目
+                  <select className="bg-surface-2 rounded-lg px-2 py-2" value={pin ?? ''}
+                    onChange={event => {
+                      const next = { ...pins };
+                      const value = event.target.value;
+                      if (value === 'codex' || value === 'gemini' || value === 'claude') next[scope] = value;
+                      else delete next[scope];
+                      setPins(next);
+                    }}>
+                    <option value="">跟随机器设置</option>
+                    {Object.entries(plannerLabels).map(([engine, label]) =>
+                      <option key={engine} value={engine}>固定 {label}</option>)}
+                  </select>
+                </label>}
+                {pin ? <p>本页内固定主 Agent，额度不足时停止。子任务仍可使用其他引擎。</p>
+                  : <PlannerSettings order={defaultOrder} change={next => savePlanner(next, false)} />}
+              </>
             )}
             {automatic && disclosure}
             {automatic && !!state.projectNotes?.length && (

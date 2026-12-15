@@ -182,7 +182,7 @@ export class SuperApi {
       }
       const action = event.command.action;
       // Only a provisioned pilot may consume these routing constraints.
-      if (action.type === 'task.create' && (action.source || action.directOnly || ((action.orchestrate || action.inputs) && !this.acceptsOrchestration)))
+      if (action.type === 'task.create' && (action.source || action.directOnly || ((action.orchestrate || action.inputs || action.replaces) && !this.acceptsOrchestration)))
         return { type: 'super.error', reqId, reason: 'unavailable' };
       if (action.type === 'task.retry' && this.actions?.ledger.uncertain().some(row => row.task === action.taskId))
         return { type: 'super.error', reqId, reason: 'unavailable' };
