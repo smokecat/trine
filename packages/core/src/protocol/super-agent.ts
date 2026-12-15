@@ -41,7 +41,7 @@ export const SuperCommandSchema = z.strictObject({
       expectedRevision: revision.optional(),
       source: z.strictObject({ pin: z.string().regex(/^[a-f0-9]{64}$/),
         operation: z.enum(['develop', 'accept', 'recover']) }).optional(),
-      goal: text, directOnly: z.literal(true).optional(), model: model.optional(), requireController: z.literal(true).optional(),
+      goal: text, directOnly: z.literal(true).optional(), orchestrate: z.literal(true).optional(), model: model.optional(), requireController: z.literal(true).optional(),
     }),
     z.strictObject({ type: z.literal('task.pause'), ...target }),
     z.strictObject({ type: z.literal('task.cancel'), ...target }),
@@ -73,7 +73,7 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
@@ -105,7 +105,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
       attempt: id,
       candidate: z.hash('sha256').optional(),
       steps: z.array(z.strictObject({
-        role: z.enum(['direct','answer','alternative','synthesis','implementation','tests','review','verification']),
+        role: z.enum(['planner','worker','branchA','branchB','refine','merge','direct','answer','alternative','synthesis','implementation','tests','review','verification']),
         engine: z.enum(['codex','gemini','claude','local']),
         selection: z.enum(['low','medium','gemini-4-neon-low','gemini-4-neon-medium','haiku','sonnet']).optional(),
         started: revision, ended: revision.optional(),

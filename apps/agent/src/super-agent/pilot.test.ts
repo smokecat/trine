@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true, adaptiveText: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true, adaptiveText: true, orchestrate: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -69,12 +69,13 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   command({ type: 'configure', enabled: true, expectedRevision: 0 });
   opened = open();
   const conversationId = command({ type: 'conversation.create', title: 'test' });
-  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true) =>
+  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true) =>
     command(
       {
         type: 'task.create',
         goal,
         ...(directOnly && { directOnly }),
+        ...(orchestrate && { orchestrate }),
         conversationId,
         projectId: opened.projects![0]!.projectId,
         environmentRevision: 1,
@@ -96,9 +97,9 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   }
   return {
     path, home, sender,
-    task(id: string, workflow?: true, adaptiveText?: true) {
+    task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
-        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText }) } }, sender);
+        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate }) } }, sender);
       if (response?.type !== "super.read.response" || response.view.type !== "task") throw Error("task read");
       return response.view;
     },
@@ -633,3 +634,49 @@ for (const refused of [false, true]) {
     if (!refused) expect(f.task(id).reason).toBe('answered');
   });
 }
+
+test('orchestrated chat uses only opted-in turns and negotiates planner records', async () => {
+  const inputs: { prompt: string; history?: unknown[] }[] = [];
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(provider, _, body, signal, selected, purpose) {
+      const input = JSON.parse(body);
+      inputs.push(input);
+      if (purpose !== 'planner') return 'reply ' + provider;
+      selected?.('low');
+      if (input.prompt === 'plan') return JSON.stringify({ mode: 'sequence',
+        first: { engine: 'gemini', task: 'draft' }, second: { engine: 'claude', task: 'review' } });
+      return JSON.stringify({ mode: 'reply', text: 'hello' });
+    },
+  }, 'automatic');
+  async function send(text: string, managed?: true) {
+    const id = f.create(randomUUID(), text, undefined, managed);
+    for (let i = 0; i < 180 && ['running','queued'].includes(f.task(id).status); i++) await Bun.sleep(20);
+    expect(f.task(id).reason).toBe('answered');
+    return id;
+  }
+  await send('private');
+  const first = await send('hi', true);
+  expect(inputs[1]?.history).toEqual([]);
+  expect(f.task(first, true, true).workflow).toBeUndefined();
+  expect(f.task(first, true, true, true).workflow?.steps[0]).toMatchObject({ role: 'planner', selection: 'low' });
+  const second = await send('plan', true);
+  expect(inputs[2]?.history).toEqual([{ goal: 'hi', status: '已回复', answer: 'hello' }]);
+  expect(inputs[3]?.history).toBeUndefined();
+  expect(inputs[4]).toMatchObject({ previous: ['reply gemini'] });
+  expect(f.task(second, true, true, true).workflow?.steps.map(s => s.engine)).toEqual(['codex','gemini','claude']);
+  f.restart();
+  await send('follow-up', true);
+  expect(inputs.at(-1)?.history).toHaveLength(2);
+  const other = f.command({ type: 'conversation.create', title: 'another topic' });
+  f.command({ type: 'task.link', conversationId: other, taskId: second });
+  const id = f.command({ type: 'task.create', conversationId: other, projectId: f.open().projects![0]!.projectId,
+    expectedRevision: 1, environmentRevision: 1, orchestrate: true, goal: 'another' });
+  for (let i = 0; i < 100 && ['running','queued'].includes(f.task(id).status); i++) await Bun.sleep(20);
+  expect(f.task(id).reason).toBe('answered');
+  expect(inputs.at(-1)?.history).toEqual([]);
+  expect(() => f.create(randomUUID(), 'conflicting modes', true, true)).toThrow('write');
+  expect(() => f.create(randomUUID(), '[trine:develop] example', undefined, true)).toThrow('write');
+});

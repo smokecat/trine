@@ -149,9 +149,33 @@ and filters the displayed page. Linking a task shares its status without
 copying the original conversation or dispatching it again. Use **自动化**
 to manage briefings separately.
 
-In automatic mode, **发送** authorizes the route shown under the draft.
-After an agent upgrade, automatic subscriptions use local rules on the
-current text. No model call is needed for classification. Short questions
+### Main conversation and routing
+
+In automatic mode, **发送** authorizes the routing mode under the draft.
+When both peers support `orchestrate`, the composer defaults to **主 Agent**.
+OpenAI receives the message and up to three recent main-agent turns
+from the same original topic and pinned environment. At dispatch the host
+looks back at up to 12 prior non-cancelled tasks, truncating each eligible
+question to 600 characters and each valid answer to 1200. Linked tasks from
+other topics, local-rule messages, notes, reports and source operations
+are excluded. User-pasted text is part of the question.
+
+The first call uses the registered Codex model at low reasoning effort.
+It can answer, request a local progress summary, point to cancellation
+controls, assign one job, run two dependent jobs or request two independent
+jobs and a merge. The host validates a closed JSON schema and permits at
+most four Trine calls per message. Malformed plans stop before delegation.
+The selected Codex, Gemini or Claude workers receive the current question
+and model-written assignments, which may contain details from prior turns.
+Later steps also receive earlier results. Only the providers needed for each
+stage are checked. The model cannot authorize file sharing, cancel tasks,
+change an active job or run arbitrary tools. Follow-ups run as new tasks
+after earlier work finishes. Use **查看进度** for live activity while waiting.
+
+Select **仅发送本条，使用本地规则** under the mode button to exclude history
+and skip the planner for subsequent text sends in this workspace view.
+This switch resets when the workspace remounts. Clients without the new
+capability keep the previous behavior. With local rules, short questions
 normally go to OpenAI (Codex) alone. Requests for cross-checks, recognized
 complex work such as comparing designs, fenced code and long messages
 (over 900 UTF-16 code units) normally use collaboration. These heuristics
@@ -185,7 +209,7 @@ request. Clients request the new `direct` step only when supported. Older
 clients may still show the three-provider notice and omit direct steps.
 Older agents retain the fixed team route. Manual approvals are unchanged.
 
-For collaborative text, Codex and Gemini prepare answers in parallel and Claude combines
+For local-rule collaborative text, Codex and Gemini prepare answers in parallel and Claude combines
 them. For registered project edits, Gemini handles implementation if its
 remaining allowance exceeds Codex's by more than 15 percentage points.
 Otherwise Codex handles implementation. Missing values use 50 for routing
@@ -194,7 +218,7 @@ before local verification. Native hosts select a model or effort level per
 call. These choices never authorize source sharing.
 
 Direct answers check only the Codex account. A refusal ends that turn
-without contacting another provider. For collaboration Trine checks all
+without contacting another provider. For local-rule collaboration Trine checks all
 three subscription accounts before preparation and again before handoff. Automatic registrations, including existing ones
 after upgrade, allow explicitly unknown quota, overage and native retry
 settings without prompting. Retries can consume additional allowance.
@@ -206,7 +230,7 @@ after dispatch can still require local outcome review. No external action,
 repository write or publication is authorized.
 
 A host may throw `QuotaRefused` only for a definitive quota rejection.
-A generic 429, timeout, or model text is insufficient. If one preparation
+A generic 429, timeout, or model text is insufficient. In local-rule collaboration, if one preparation
 is refused, Trine waits for the other and returns its valid text directly.
 If quota runs out before or during integration, it returns both preparations.
 These replies are labelled as unsummarized and may be truncated. Two

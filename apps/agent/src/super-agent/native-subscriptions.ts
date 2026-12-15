@@ -77,7 +77,7 @@ export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport 
     async refresh(signal, only) {
       evidence.clear();
       signal.throwIfAborted();
-      const next = await Promise.all((only ? [only] : providers).map(async provider => {
+      const next = await Promise.all((only ? typeof only === 'string' ? [only] : only : providers).map(async provider => {
         const probe = async () => JSON.parse(await transport(provider, '{"op":"inspect"}', signal));
         let raw = await probe();
         if (provider === 'claude' && raw.expired === true) {
@@ -106,12 +106,12 @@ export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport 
       signal.throwIfAborted();
       for (const [provider, view] of next) evidence.set(provider, view);
     },
-    async invoke(provider, pin, body, signal, selected) {
+    async invoke(provider, pin, body, signal, selected, purpose) {
       signal.throwIfAborted();
       const view = inspect(provider);
       if (view.fingerprint !== pin || view.overage === true) throw Error('Subscription unavailable');
       if (view.quota === 'exhausted') throw new QuotaRefused();
-      const model = nativeModel(provider, body, view.remaining);
+      const model = purpose === 'planner' && provider === 'codex' ? 'low' : nativeModel(provider, body, view.remaining);
       selected?.(model);
       const result = JSON.parse(await transport(provider, JSON.stringify({ op: 'invoke', pin, model, body }), signal));
       signal.throwIfAborted();

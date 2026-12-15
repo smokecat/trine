@@ -91,3 +91,10 @@ test('direct chat probes only Codex and still checks its pinned identity', async
   expect(() => checkAccounts(host, { ...pins, codex: pins.gemini }, 'automatic', 'codex')).toThrow();
   expect(() => host.inspect('gemini')).toThrow();
 });
+
+test('the orchestrator uses low effort even with complex history', async () => {
+  const { host, calls } = setup();
+  await host.refresh(signal, 'codex');
+  await host.invoke('codex', pins.codex, 'review'.repeat(200), signal, undefined, 'planner');
+  expect(calls).toEqual(['low']);
+});

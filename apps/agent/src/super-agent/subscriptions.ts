@@ -2,9 +2,10 @@ import { develop, validOutput, type Step } from './development.ts';
 import type { Accounts } from './pilot.ts';
 import type { IsolatedExecutor } from './store.ts';
 
-type Provider = keyof Accounts;
+export type Provider = keyof Accounts;
+export type Targets = Provider | readonly Provider[];
 export type Selection = 'low' | 'medium' | 'gemini-4-neon-low' | 'gemini-4-neon-medium' | 'haiku' | 'sonnet';
-export type Trace = (role: 'direct' | 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
+export type Trace = (role: 'planner' | 'worker' | 'branchA' | 'branchB' | 'refine' | 'merge' | 'direct' | 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
   engine: Provider | 'local', status: 'running' | 'returned' | 'refused' | 'unknown' | 'passed' | 'failed' | 'interrupted', selection?: Selection) => void;
 
 export async function observe(trace: Trace | undefined, role: Parameters<Trace>[0], engine: Provider,
@@ -32,7 +33,7 @@ export class QuotaRefused extends Error {
 export interface SubscriptionHost {
   // Refresh read-only account evidence without blocking the agent loop.
   // Never start inference here. inspect() reads the latest evidence synchronously.
-  refresh(signal: AbortSignal, only?: 'codex'): Promise<void>;
+  refresh(signal: AbortSignal, only?: Targets): Promise<void>;
   inspect(provider: Provider): {
     fingerprint: string;
     auth: 'subscription' | 'unknown' | 'api';
@@ -44,23 +45,23 @@ export interface SubscriptionHost {
     retries: boolean | 'unknown';
   };
   // Must atomically check the pinned identity and limits at invocation time.
-  invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal, selected?: (value: Selection) => void): Promise<string>;
+  invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal, selected?: (value: Selection) => void, purpose?: 'planner'): Promise<string>;
 }
 
 export type Dispatch = 'strict' | 'reviewed' | 'automatic';
 
 // Only new paired-device registrations may accept uncertain native CLI behavior.
 // The preview covers the worst case even if evidence changes while awaiting approval.
-export function checkAccounts(host: SubscriptionHost, accounts: Accounts, mode: Dispatch = 'strict', only?: 'codex') {
+export function checkAccounts(host: SubscriptionHost, accounts: Accounts, mode: Dispatch = 'strict', only?: Targets) {
   if (checkForExhaustion(host, accounts, mode, only)) throw new QuotaRefused();
 }
 
 // Validate all other evidence even if an earlier provider ran out of quota.
 // Exhaustion prevents a new invocation but does not invalidate a received answer.
-function checkForExhaustion(host: SubscriptionHost, accounts: Accounts, mode: Dispatch, only?: 'codex') {
+function checkForExhaustion(host: SubscriptionHost, accounts: Accounts, mode: Dispatch, only?: Targets) {
   const relaxed = mode === 'reviewed' || mode === 'automatic';
   let exhausted = false;
-  for (const provider of only ? [only] : Object.values(providers)) {
+  for (const provider of only ? typeof only === 'string' ? [only] : only : Object.values(providers)) {
     const view = host.inspect(provider);
     if (view.quota === 'exhausted') exhausted = true;
     else if (view.quota !== 'available' && !(relaxed && view.quota === 'unknown')) throw Error('Subscription unavailable');

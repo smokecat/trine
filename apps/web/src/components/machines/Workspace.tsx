@@ -57,6 +57,7 @@ export function Workspace({
     reportPending,
   } = workspace;
   const [tab, setTab] = useState('编排');
+  const [singleTurn, setSingleTurn] = useState(false);
   const [options, setOptions] = useState(false);
   if (!online)
     return (
@@ -81,16 +82,20 @@ export function Workspace({
   const target = suggested ?? state?.projects.find((p) => p.projectId + '/' + p.revision === project);
   const source = state?.sourceProject;
   const adaptive = automatic && caps?.adaptiveText;
-  const route = adaptive && draft.trim() ? textRoute(draft) : undefined;
+  const managed = automatic && caps?.orchestrate && !singleTurn;
+  const route = !managed && adaptive && draft.trim() ? textRoute(draft) : undefined;
+  const running = state?.tasks.find(t => t.status === 'running');
   const disclosure = (
     <p className="text-text-2 text-xs leading-relaxed">
+      {managed ? 'OpenAI（Codex low）读取本条及同话题最近三轮主 Agent 对话片段。按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。每条最多调用四次。' : <>
       {adaptive && '本机按本条内容选择引擎。'}
       {route === 'direct' ? '本条只发给 OpenAI（Codex）。' :
         (adaptive && !route ? '简单问答只发给 OpenAI（Codex）。协作时，' : '') +
         'OpenAI 和 Google 会收到本次任务正文，Anthropic 会收到正文和两份回答。'}
+      不附带历史消息或晨报。</>}
       使用订阅额度，CLI
       可能重试。无法核实超额设置时仍会发送，可能产生额外费用。
-      不附带历史消息或晨报。条件不满足时直接阻止，不再弹出审批。
+      条件不满足时直接阻止，不再弹出审批。
     </p>
   );
   const goals = new Map(state?.tasks.map((t) => [t.id, t.goal]));
@@ -508,6 +513,7 @@ export function Workspace({
                     environmentRevision: target.revision,
                     expectedRevision: state.revision,
                     goal: draft.trim(),
+                    ...(managed && { orchestrate: true as const }),
                     ...(route === 'direct' && { directOnly: true as const }),
                   });
               }}
@@ -528,14 +534,19 @@ export function Workspace({
         {automatic && !develop && (
           <div className="text-text-2 text-xs leading-5">
             <button className="text-brand" onClick={() => setOptions(!options)}>
-              {route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
+              {managed ? '主 Agent · 最近 3 轮' : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
             </button>
-            {' · 仅本条 · 可能额外收费'}
+            {managed ? ' · 按需协作 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
           </div>
         )}
         {automatic && !develop && state.tasks.some((t) => t.status === 'running' || t.status === 'queued') && (
           <p className="text-text-2 text-xs">
-            {caps?.workflow ? '可继续发送，新消息将独立排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
+            {managed && running && (
+              <button className="text-brand mr-2" onClick={() => { setTaskId(running.id); openPanel('任务详情'); }}>
+                {runningSteps(running) || '执行中'} · 查看进度
+              </button>
+            )}
+            {caps?.workflow ? '可继续发送，新消息将排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
           </p>
         )}
         {develop && state.sourceProject && (
@@ -583,6 +594,12 @@ export function Workspace({
               >
                 附上项目文件并请求修改
               </Button>
+            )}
+            {automatic && caps?.orchestrate && (
+              <label className="flex items-center gap-2">
+                <input type="checkbox" checked={singleTurn} onChange={e => setSingleTurn(e.target.checked)} />
+                仅发送本条，使用本地规则
+              </label>
             )}
             {automatic && disclosure}
             {automatic && !!state.projectNotes?.length && (

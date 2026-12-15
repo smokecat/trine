@@ -4,6 +4,12 @@ import type { SuperSnapshot } from '@/lib/super-agent.ts';
 type Task = SuperSnapshot['tasks'][number];
 type Workflow = NonNullable<Task['workflow']>;
 const roles = {
+  planner: ['主 Agent', '本条和同话题最近三轮主 Agent 对话片段', '直接回答，或为需要分工的任务选择引擎。'],
+  worker: ['执行子任务', '本条和任务说明', '按主 Agent 的分工处理。'],
+  branchA: ['子任务一', '本条和任务说明', '与子任务二独立执行。'],
+  branchB: ['子任务二', '本条和任务说明', '与子任务一独立执行。'],
+  refine: ['继续处理', '本条、任务说明和前一步结果', '基于前一步结果完成回答。'],
+  merge: ['汇总答案', '本条和两份子任务结果', '核对并合并子任务结果。'],
   direct: ['直接回答', '本条消息', '由 Codex 单独回答。'],
   answer: ['独立解答', '本条消息', '与 Gemini 并行处理。'],
   alternative: ['独立解答', '本条消息', '与 Codex 并行处理。'],
@@ -72,8 +78,9 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
   const steps = task.workflow?.steps ?? [];
   const project = state.projects.find((p) => p.projectId === task.projectId);
   const coding = task.goal.startsWith('[trine:develop] ');
-  const parallel = steps.filter((s) => ['answer', 'alternative', 'implementation', 'tests'].includes(s.role));
-  const later = steps.filter((s) => !parallel.includes(s));
+  const planner = steps.find(s => s.role === 'planner');
+  const parallel = steps.filter((s) => ['branchA', 'branchB', 'answer', 'alternative', 'implementation', 'tests'].includes(s.role));
+  const later = steps.filter((s) => s !== planner && !parallel.includes(s));
   return (
     <div className="space-y-2">
       {task.status === 'queued' ? (
@@ -85,6 +92,7 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
         <p className="text-text-2">{task.status === 'running' ? '正在等待引擎记录' : '没有可用的分步记录'}</p>
       ) : (
         <>
+          {planner && <Stage step={planner} />}
           {!!parallel.length && (
             <p className="text-brand flex items-center gap-2 text-xs font-medium">
               <GitBranch size={15} />
@@ -96,14 +104,21 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
           ))}
           {later.map((step) => (
             <div key={step.role} className="space-y-2">
-              {step.role !== 'direct' && <p className="text-text-2 text-xs">{step.role === 'verification' ? '评审通过后' : '并行结果返回后'}</p>}
+              {step.role !== 'direct' && <p className="text-text-2 text-xs">
+                {step.role === 'worker' ? '主 Agent 分派后' : step.role === 'refine' ? '前一步返回后' :
+                  step.role === 'verification' ? '评审通过后' : '并行结果返回后'}
+              </p>}
               <Stage step={step} />
             </div>
           ))}
           <details className="text-text-2 text-xs leading-5">
             <summary className="cursor-pointer py-1">为什么这样分工？</summary>
             <p>
-              {steps[0]?.role === 'direct' ? '本条较短，未识别到复杂任务或复核要求，只发给 Codex。' : coding
+              {planner ? (parallel.length ? '主 Agent 将工作拆成两个可以独立执行的子任务。' :
+                steps.some(s => s.role === 'refine') ? '后一步需要前一步的结果，因此依次执行。' :
+                steps.length > 1 ? '主 Agent 选择了一个引擎处理这条需求。' :
+                '当前只调用了主 Agent。简单问题和追问可以直接回复。') :
+                steps[0]?.role === 'direct' ? '本条较短，未识别到复杂任务或复核要求，只发给 Codex。' : coding
                 ? '实现与测试并行。Gemini 剩余额度比 Codex 高出 15 个百分点以上（不含 15）时负责实现，否则由 Codex 实现。未知额度按中间值参与分配。Claude 评审后再由本机验证。'
                 : '本次协作由 Codex 和 Gemini 分别作答，Claude 汇总。遇到明确的额度拒绝时，可能只返回已有回答。'}
             </p>

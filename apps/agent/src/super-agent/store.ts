@@ -755,7 +755,7 @@ export class SuperStore {
           this.#claim(result.id, 'interrupted');
           return;
         }
-        await this.execute(result.id, executors, resolve);
+        await this.execute(result.id, executors, resolve, action.type === 'task.create' ? action.orchestrate : undefined);
       };
       if (enqueue) enqueue(dispatchTask);
       else void dispatchTask(true).catch(() => {});
@@ -766,6 +766,19 @@ export class SuperStore {
   task(id: string) {
     return this.#db.query<Task, [string]>(`SELECT tasks.*, implementation, samples, (SELECT MAX(cursor) FROM events WHERE objectId=tasks.id) AS taskRevision
       FROM tasks LEFT JOIN teams ON teams.taskId=tasks.id WHERE tasks.id=?`).get(id);
+  }
+
+  // Use the original controller topic, never secondary task links or ordinary messages.
+  previousTurns(id: string) {
+    return this.#db.query<{ id: string; goal: string; status: string; reason: string | null; answer: string | null }, [string]>(`
+      SELECT t.id,substr(t.goal,1,600) goal,t.status,t.reason,substr(m.text,1,1200) answer
+      FROM controllers current JOIN tasks self ON self.id=current.taskId
+      JOIN controllers previous ON previous.topic=current.topic AND previous.rowid<current.rowid
+      JOIN tasks t ON t.id=previous.taskId AND t.fingerprint=self.fingerprint
+      LEFT JOIN planner_replies r ON r.taskId=t.id AND r.attemptId=t.attemptId AND r.invalid=0
+      LEFT JOIN messages m ON m.cursor=r.cursor AND m.conversationId=current.topic
+      WHERE current.taskId=? AND t.status!='cancelled'
+      ORDER BY previous.rowid DESC LIMIT 12`).all(id);
   }
 
   // The automatic subscription workspace has one pinned environment. Only
@@ -1207,7 +1220,7 @@ export class SuperStore {
     }
   }
 
-  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject): Promise<boolean> {
+  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject, orchestrate?: true): Promise<boolean> {
     if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
@@ -1276,7 +1289,7 @@ export class SuperStore {
             return total === undefined ? planner : Math.min(total, planner ?? Infinity);
           };
           const decision = await decide({
-            execution: { taskId: id, attemptId: claim.attemptId },
+            execution: { taskId: id, attemptId: claim.attemptId, ...(orchestrate && { orchestrate }) },
             remainingMicros,
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent: policy()?.omitHistory ? [] : recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,

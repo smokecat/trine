@@ -16,6 +16,7 @@ export class SuperApi {
     challenge?: { id: string; ticket: string; issued: number };
   }>();
   readonly actions?: LiveActions;
+  protected acceptsOrchestration = false;
   protected mobile?: MobileApproval;
 
   constructor(
@@ -172,7 +173,7 @@ export class SuperApi {
       }
       const action = event.command.action;
       // Only a provisioned pilot may consume these routing constraints.
-      if (action.type === 'task.create' && (action.source || action.directOnly))
+      if (action.type === 'task.create' && (action.source || action.directOnly || (action.orchestrate && !this.acceptsOrchestration)))
         return { type: 'super.error', reqId, reason: 'unavailable' };
       if (action.type === 'task.retry' && this.actions?.ledger.uncertain().some(row => row.task === action.taskId))
         return { type: 'super.error', reqId, reason: 'unavailable' };

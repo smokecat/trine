@@ -1,6 +1,7 @@
 import { textRoute } from '@trine/core/protocol';
 import type { SuperView } from '@trine/core';
-import type { Trace } from './subscriptions.ts';
+import { orchestrate, planningInput, type History } from './orchestrator.ts';
+import type { Trace, Targets, Provider } from './subscriptions.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -230,6 +231,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               if (!body.startsWith(projectPrefix)) throw Error('Invalid source operation');
               baseline(config.project);
             }
+            const history: History | undefined = execution?.orchestrate && config.automaticText
+              ? store.previousTurns(execution.taskId).filter(t => db.query(
+                  "SELECT 1 FROM workflow_steps WHERE task=? AND role='planner' AND status='returned'"
+                ).get(t.id)).slice(0, 3).reverse().map(t => ({
+                  goal: t.goal, answer: t.answer,
+                  status: t.answer ? '已回复' : t.status === 'running' ? '执行中' : t.status === 'queued' ? '排队中' : '未取得有效回复',
+                }))
+              : undefined;
             const id = randomUUID();
             const expires = Date.now() + 120000;
             db.transaction(() => {
@@ -258,7 +267,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                     [Date.now(), status, taskId, attemptId, id, role]);
                 }
               } : undefined;
-              void approve(path, confirm, { host, trace, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
+              void approve(path, confirm, { host, trace, history, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
                 if (!closed && current === id) cancel(db, id, config.project);
               });
             }
@@ -352,6 +361,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     }
     class Pilot extends SuperApi {
       protected override mobile = mobile;
+      protected override acceptsOrchestration = !!config.automaticText;
       override visibleTo(recipient: Recipient) {
         return identity(recipient) === config.owner;
       }
@@ -359,7 +369,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
@@ -371,6 +381,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
         if (event.type === 'super.command.request' && event.command.action.type === 'task.create') {
           const { source, directOnly, ...action } = event.command.action;
+          if (action.orchestrate && (!config.automaticText || source || directOnly || action.goal.trimStart().startsWith('[trine:')))
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           // A stale draft preview must never authorize additional recipients.
           if (directOnly && (source || !config.automaticText || textRoute(action.goal) !== 'direct'))
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
@@ -395,7 +407,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               'SELECT turn,role,engine,started,ended,status,selection FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
             ).all(result.view.id, attempt);
             const first = rows[0];
-            if (first && (first.role !== 'direct' || event.query.adaptiveText)) {
+            if (first && (first.role !== 'direct' || event.query.adaptiveText) &&
+                (first.role !== 'planner' || event.query.orchestrate)) {
               const candidate = config.project && db.query<{candidate:string|null},[string]>(
                 'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
               result.view.workflow = { attempt, ...(candidate && { candidate }),
@@ -506,7 +519,7 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; history?: History } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -522,14 +535,15 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const deadline = AbortSignal.timeout(Math.max(0, expires - Date.now()));
     const beforeDispatch = 'host' in mode && mode.lifetime ? AbortSignal.any([deadline, mode.lifetime]) : deadline;
     const dispatch = config.automaticText ? 'automatic' : config.reviewed ? 'reviewed' : 'strict';
-    const direct = config.automaticText && !prompt.startsWith(projectPrefix) && textRoute(prompt) === 'direct' ? JSON.stringify({ prompt }) : undefined;
-    async function refresh(signal: AbortSignal) {
+    const history = 'host' in mode ? mode.history : undefined;
+    const direct = !history && config.automaticText && !prompt.startsWith(projectPrefix) && textRoute(prompt) === 'direct' ? JSON.stringify({ prompt }) : undefined;
+    async function refresh(signal: AbortSignal, targets: Targets | undefined = history || direct ? 'codex' : undefined) {
       if (!accounts || !('host' in mode)) return;
       signal.throwIfAborted();
-      await mode.host.refresh(signal, direct ? 'codex' : undefined);
+      await mode.host.refresh(signal, targets);
       signal.throwIfAborted();
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
-      checkAccounts(mode.host, accounts, dispatch, direct ? 'codex' : undefined);
+      checkAccounts(mode.host, accounts, dispatch, targets);
     }
     if (accounts && !config.automaticText) {
       await refresh(beforeDispatch);
@@ -538,7 +552,8 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const risk = config.reviewed ? {
       warning: '逐次确认模式：额度或超额设置可能未知，CLI 可能自动重试并产生额外费用。仅在接受这些风险时批准。',
     } : undefined;
-    const preview = direct ? { id, recipients: ['OpenAI'], inputs: { codex: direct } } : accounts
+    const preview = history ? { id, recipients: ['OpenAI'], inputs: { codex: planningInput(prompt, history) } }
+      : direct ? { id, recipients: ['OpenAI'], inputs: { codex: direct } } : accounts
       ? { ...risk, id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
       : { id, model: config.model, max_tokens: 1024, prompt };
     const allowed = await confirm(display(preview), beforeDispatch);
@@ -590,11 +605,11 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
       if ('host' in mode && accounts) {
         const active = () => process.env.TRINE_RECOVERY_HOLD === undefined &&
           getTurn(db, id)?.state === 'sending';
-        const handoff = async (body: string) => {
-          const allow = await confirm(display({ ...risk, id, accounts, recipient: 'Anthropic', body }), signal);
+        const handoff = async (body: string, targets?: readonly Provider[]) => {
+          const allow = await confirm(display({ ...risk, id, accounts, recipient: targets ?? 'Anthropic', body }), signal);
           signal.throwIfAborted();
           if (!allow) return false;
-          await refresh(signal);
+          await refresh(signal, targets);
           // Recheck the live pairing and store witness in the agent process.
           if (!db.run("UPDATE turns SET state='handoff' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Handoff cancelled');
@@ -610,6 +625,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         const result = config.project && prompt.startsWith(projectPrefix)
           ? await runProject({ db, path, id, project: config.project, goal: prompt.slice(projectPrefix.length),
             signal, active, handoff, host: mode.host, accounts, trace: mode.trace })
+          : history ? await orchestrate(mode.host, accounts, prompt, history, signal, active, handoff, mode.trace)
           : direct ? await directAnswer(mode.host, accounts, direct, signal, active, mode.trace)
           : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch, mode.trace);
         if (result === undefined) {
