@@ -1,0 +1,183 @@
+.sa {
+  display: flex;
+  flex: 1;
+  min-height: 0;
+  font-size: 14px;
+  background: var(--phone-bg);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+.sa > :is(main, aside, section) {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+.sa > main {
+  background: var(--surface);
+  flex: 1;
+  overflow: hidden;
+}
+.sa > :is(main, aside, section) > header {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  min-height: 56px;
+  border-bottom: 1px solid var(--border-c);
+  font-size: 16px;
+}
+.sa header button,
+.sa-nav button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 38px;
+  min-height: 40px;
+  border-radius: 10px;
+  cursor: pointer;
+}
+.sa header svg,
+.sa-nav svg {
+  width: 18px;
+  height: 18px;
+}
+.sa header button:hover,
+.sa-nav button:hover {
+  background: var(--surface-2);
+}
+.sa > .sa-nav {
+  position: relative;
+  flex: none;
+  max-width: 32vw;
+  padding: 0 12px 12px;
+  gap: 3px;
+}
+.sa > .sa-nav > header {
+  border: 0;
+  padding-inline: 6px;
+}
+.sa-nav :is(button:not(header button), input) {
+  width: 100%;
+  justify-content: start;
+  gap: 10px;
+  padding: 8px 12px;
+  border-radius: 10px;
+}
+.sa-nav input {
+  margin: 12px 0 4px;
+  background: var(--surface);
+  font-size: 16px;
+}
+.sa-switch {
+  display: flex;
+  padding: 4px;
+  background: var(--surface-2);
+  border-radius: 12px;
+  margin-bottom: 10px;
+}
+.sa-nav .sa-switch > * {
+  flex: 1;
+  text-align: center;
+  line-height: 36px;
+  justify-content: center;
+  padding: 0;
+  font-weight: 500;
+}
+.sa-switch strong {
+  border-radius: 9px;
+  color: var(--accent-ink);
+  background: var(--surface);
+  box-shadow: 0 1px 4px #0001;
+}
+.sa-nav button.sa-new,
+.sa-nav button[aria-pressed='true'] {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
+  font-weight: 600;
+}
+.sa-drag {
+  position: absolute;
+  inset: 0 -3px 0 auto;
+  width: 7px;
+  cursor: col-resize;
+  touch-action: none;
+}
+.sa > .sa-detail {
+  width: clamp(320px, 28vw, 440px);
+  background: var(--surface);
+  border-left: 1px solid var(--border-c);
+}
+.sa-shade,
+.sa-cover,
+.sa header button.sa-mobile,
+.sa > .sa-nav.fold {
+  display: none;
+}
+@media (min-width: 1190px) {
+  .sa {
+    padding: 12px 12px 12px 0;
+  }
+  .sa > main {
+    border-radius: 18px 0 0 18px;
+  }
+  .sa > .sa-detail {
+    border-radius: 0 18px 18px 0;
+  }
+}
+@media (max-width: 1189px) {
+  .sa > .sa-detail {
+    position: fixed;
+    inset: var(--app-viewport-top, 0px) 0 var(--app-viewport-bottom, 0px) auto;
+    width: min(480px, 100%);
+    z-index: 32;
+    display: none;
+    padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+  }
+  .sa > .sa-detail.shown {
+    display: flex;
+  }
+  .sa-cover {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: #0005;
+    z-index: 31;
+  }
+}
+@media (max-width: 899px) {
+  .sa > .sa-nav {
+    display: none;
+    position: fixed;
+    inset: var(--app-viewport-top, 0px) auto var(--app-viewport-bottom, 0px) 0;
+    max-width: 88vw;
+    background: var(--phone-bg);
+    z-index: 34;
+    padding-block: env(safe-area-inset-top) env(safe-area-inset-bottom);
+  }
+  .sa > .sa-nav.shown,
+  .sa header button.sa-mobile {
+    display: flex;
+  }
+  .sa-shade {
+    display: block;
+    position: fixed;
+    inset: 0;
+    background: #0005;
+    z-index: 33;
+  }
+  .sa > .sa-detail {
+    width: 100%;
+  }
+  .sa header button,
+  .sa-nav button {
+    min-height: 44px;
+  }
+}
+.sa > main > :last-child > * {
+  flex-shrink: 0;
+}
+@media (pointer: coarse) {
+  .sa main button,
+  .sa-detail button {
+    min-height: 44px;
+  }
+}

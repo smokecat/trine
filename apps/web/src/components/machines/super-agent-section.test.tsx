@@ -4,6 +4,7 @@ import type { TrineClient } from '@/lib/client.ts';
 
 const { act } = await import('react');
 const { createRoot } = await import('react-dom/client');
+const { Workspace } = await import('./Workspace.tsx');
 const { SuperAgentSection } = await import('./SuperAgentSection.tsx');
 
 test('Super Agent panel opens on demand, discards late reads and clears details on disable', async () => {
@@ -99,12 +100,12 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     },
   } as unknown as TrineClient;
   async function render(machineId: string, online = true) {
-    await act(async () => root.render(<SuperAgentSection machineId={machineId} client={client} online={online} enabled={enabled} />));
+    await act(async () => root.render(<Workspace key={machineId} machineId={machineId} client={client} online={online} enabled={enabled} />));
   }
   try {
-    await render('first');
+    await act(async () => root.render(<SuperAgentSection machineId="first" client={client} online enabled />));
     expect(opens).toBe(0);
-    await act(async () => host.querySelector('button')!.click());
+    await render("first");
     expect(opens).toBe(1);
     await render('second');
     expect(host.textContent).toContain('second message');
@@ -193,7 +194,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.textContent).toContain('Synthetic reference');
     await act(async () => button('加入草稿').click());
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
-    expect(host.textContent).toContain('src/calc.py');
+    expect(host.textContent).not.toContain('src/calc.py');
     const panel = () => host.querySelector('[aria-label="修改详情"]');
     expect(panel()).toBeNull();
     await act(async () => button('查看修改详情').click());
@@ -207,7 +208,9 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     await act(async () => button('确认完成').click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'accept' }, goal: '2'.repeat(64) });
-    await act(async () => button('发送源码并开始修改').click());
+    await act(async () => button("研发").click());
+    expect(host.textContent).toContain("src/calc.py");
+    await act(async () => button("发送源码并开始修改").click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'develop' }, goal: 'Synthetic reference' });
     const lastCommand = submitted;
     await render('auto', false);
@@ -225,13 +228,15 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     enabled = false;
     expect(host.textContent).toContain('不附带历史消息或晨报');
     expect(host.textContent).not.toContain('再次批准');
-    await render('subscription');
+    await act(async () => root.render(<SuperAgentSection machineId="subscription" client={client} online enabled={false} />));
+    await act(async () => host.querySelector('button')!.click());
+    expect(host.textContent).toContain('启用 Super Agent');
     expect(host.textContent).toContain('OpenAI（Codex）和 Google（Gemini）');
     expect(host.textContent).toContain('Anthropic（Claude）');
     expect(host.textContent).not.toContain('所有配对设备');
     await render('second');
     expect(host.textContent).not.toContain('second message');
-    expect(host.textContent).toContain('启用 Super Agent');
+    expect(host.querySelector("textarea")).toBeNull();
   } finally {
     act(() => root.unmount());
     host.remove();
@@ -239,7 +244,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
 });
 
 test('standalone reading state follows machine, topic and settings generation across navigation', async () => {
-  const { Workspace } = await import('./SuperAgentSection.tsx');
+
   const { ReadingContext } = await import('./SuperNavigation.tsx');
   const pages = new Map<string, import('./SuperNavigation.tsx').ReadingState>();
   const host = document.createElement('div');
@@ -279,9 +284,8 @@ test('standalone reading state follows machine, topic and settings generation ac
     await render('one');
     write('topic b');
     await act(async () => {
-      const select = host.querySelector('select')!;
-      select.value = 'a';
-      select.dispatchEvent(new Event('change', { bubbles: true }));
+      const select = host.querySelector(".sa-nav button:last-child span")!.parentElement!;
+      select.click();
     });
     expect(host.querySelector('textarea')!.value).toBe('');
     write('topic a');
@@ -293,7 +297,7 @@ test('standalone reading state follows machine, topic and settings generation ac
     expect(host.querySelector('textarea')!.value).toBe('');
     write('other machine');
     await render('one');
-    expect(host.querySelector('select')!.value).toBe('a');
+    expect(host.querySelector(".sa-nav button[aria-pressed=true] span")!.textContent).toBe("a");
     expect(host.querySelector('textarea')!.value).toBe('topic a');
     expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(42);
     await render('one', false);
@@ -342,7 +346,7 @@ test('briefing and policy panels send revision-bound actions, never render sourc
     window.confirm = text => { prompt = text ?? ''; return false; };
     await act(async () => root.render(<BriefingPanel source="github" subscription busy={false}
       expectedRevision={4} send={send} rule={{ enabled:false, revision:3, next:null, history:[] }} />));
-    await act(async () => host.querySelector('button')!.click());
+    await act(async () => host.querySelector("button")!.click());
     for (const text of [host.textContent, prompt]) {
       expect(text).toContain('仅查询 GitHub');
       expect(text).not.toMatch(/日历|邮件|Google|待办/);
@@ -387,10 +391,9 @@ test('mobile previews render as inert text and require a separate decision at ea
     Array.from(host.querySelectorAll('button')).find(b => b.textContent === text)!.click();
   });
   try {
-    await act(async () => root.render(<SuperAgentSection machineId="synthetic" client={client} online enabled />));
-    await click('查看话题');
+    await act(async () => root.render(<Workspace machineId="synthetic" client={client} online enabled />));
     expect(host.querySelector('pre')?.textContent).toBe(tickets[0]!.preview);
-    expect(host.querySelector('img')).toBeNull();
+    expect(host.querySelector("img:not([src='/icon.svg'])")).toBeNull();
     window.confirm = () => false;
     await click('批准发送');
     expect(decisions).toEqual([]);
@@ -404,5 +407,111 @@ test('mobile previews render as inert text and require a separate decision at ea
     window.confirm = original;
     await act(async () => root.unmount());
     host.remove();
+  }
+});
+
+test('first send binds the new topic before dispatch, and a lost response never triggers a new send on reconnect', async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const actions: import('@trine/core').SuperCommand['action'][] = [];
+  const id = crypto.randomUUID();
+  let created = false;
+  const client = {
+    connection: { status: 'open' },
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true, automaticText: true } } }),
+    async request(_: string, body: { type: string; command: import('@trine/core').SuperCommand }) {
+      switch (body.type) {
+        case 'super.open.request':
+          return { type: 'super.open.response', token: 'demo', epoch: 'test', enabled: true, revision: 1, cursor: Number(created),
+            projects: [{ projectId: 'demo', label: 'example', revision: 1 }],
+            sourceProject: { files: ['sample.py'], candidates: [], pin: 'a'.repeat(64) } };
+        case 'super.sync.request':
+          return { type: 'super.sync.response', epoch: 'test', cursor: 1,
+            changes: [{ kind: 'conversation.create', objectId: id, title: 'Example task', cursor: 1 }] };
+        case 'super.read.request':
+          return { type: 'super.read.response', epoch: 'test', view: { type: 'conversation', id, taskIds: [] } };
+        case 'super.command.request':
+          actions.push(body.command.action);
+          if (actions.length === 2) throw Error('missing response');
+          created = true;
+          return { type: 'super.command.response', result: { ok: true, id } };
+      }
+    },
+  } as unknown as TrineClient;
+  const render = async (online: boolean) => act(async () => root.render(
+    <Workspace machineId="demo" client={client} online={online} enabled standalone />));
+  const submit = async () => act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '发送文字')!.click());
+  try {
+    await render(true);
+    const input = host.querySelector('textarea')!;
+    act(() => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(input, 'Example\ntask');
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    const width = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const enter = async (options: KeyboardEventInit = {}) => act(async () => {
+      input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, ...options }));
+    });
+    try {
+      Object.defineProperty(window, 'innerWidth', { value: 390, configurable: true });
+      await enter();
+      Object.defineProperty(window, 'innerWidth', { value: 1280, configurable: true });
+      await enter({ shiftKey: true });
+      await enter({ isComposing: true });
+      expect(actions).toHaveLength(0);
+      await enter();
+    } finally {
+      if (width) Object.defineProperty(window, 'innerWidth', width);
+      else Reflect.deleteProperty(window, 'innerWidth');
+    }
+    expect(actions[0]).toEqual({ type: 'conversation.create', title: 'Example task' });
+    expect(actions[1]).toEqual({ type: 'task.create', conversationId: id, projectId: 'demo',
+      environmentRevision: 1, expectedRevision: 1, goal: 'Example\ntask' });
+    await render(false);
+    await render(true);
+    expect(actions).toHaveLength(2);
+    expect(host.querySelector('textarea')!.value).toBe('Example\ntask');
+    await submit();
+    expect(actions[2]).toEqual(actions[1]!);
+    expect(host.querySelector('textarea')!.value).toBe('');
+  } finally {
+    act(() => root.unmount());
+    host.remove();
+  }
+});
+
+test('task center pages unique task IDs from events without reading unrelated messages', async () => {
+  const { SuperWorkspace } = await import('../../lib/super-agent.ts');
+  const changes = Array.from({ length: 11 }, (_, i) => ({
+    kind: 'task.create', objectId: String(i), cursor: i + 1, at: i + 1,
+  }));
+  changes.push({ kind: 'task.link', objectId: '0', cursor: 12, at: 22 });
+  const read: string[] = [];
+  const client = {
+    connection: { status: 'open' },
+    machine: () => ({ online: true, info: { superAgent: { version: 1 } } }),
+    async request(_: string, body: { type: string; query: { type: string; id: string } }) {
+      if (body.type === 'super.open.request') return { type: 'super.open.response', token: 'token', epoch: 'test',
+        enabled: true, revision: 1, cursor: changes.length };
+      if (body.type === 'super.sync.request') return { type: 'super.sync.response', epoch: 'test', changes, cursor: changes.length };
+      expect(body.query.type).toBe('task');
+      read.push(body.query.id);
+      return { type: 'super.read.response', epoch: 'test', view: { ...body.query, conversationIds: ['a', 'b'] } };
+    },
+  } as unknown as TrineClient;
+  const workspace = new SuperWorkspace(client, 'demo');
+  try {
+    expect((await workspace.refresh('')).tasks).toEqual([]);
+    expect(read).toHaveLength(0);
+    const first = await workspace.refresh('', undefined, 0);
+    expect(first.center?.total).toBe(11);
+    expect(first.center?.tasks).toHaveLength(10);
+    expect(first.activity?.get('0')?.map(event => event.at)).toEqual([1, 22]);
+    const second = await workspace.refresh('', undefined, 1);
+    expect(second.center?.tasks.map(task => task.id)).toEqual(['0']);
+    expect(read).toHaveLength(11);
+  } finally {
+    workspace.close();
   }
 });

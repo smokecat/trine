@@ -1,0 +1,696 @@
+import { ProjectResults } from './ProjectResults.tsx';
+import { suggestProject } from '../../lib/super-agent.ts';
+import { Button } from '@/components/ui/button.tsx';
+import { WorkspaceFrame, type Panel } from './WorkspaceFrame.tsx';
+import { useState } from 'react';
+import { WorkspaceDetail, statusLabel, reasonLabel, tiers } from './WorkspaceDetail.tsx';
+import { useWorkspace, type Props, type Action } from './use-workspace.ts';
+
+export function Workspace({
+  client,
+  machineId,
+  online,
+  enabled,
+  standalone,
+  name,
+  width,
+  back,
+}: Props & { standalone?: boolean; name?: string; width?: number | null; back?(): void }) {
+  const workspace = useWorkspace({ client, machineId, online, enabled }, false, !!standalone);
+  const {
+    page,
+    reader,
+    state,
+    error,
+    busy,
+    develop,
+    setDevelop,
+    panel,
+    show,
+    centerPage,
+    setFilter,
+    setTaskId,
+    send,
+    drafts,
+    setDrafts,
+    model,
+    setModel,
+    project,
+    setProject,
+    reportRequest,
+    setReportRequest,
+    composer,
+    draftError,
+    setDraftError,
+    revising,
+    setRevising,
+    reportPanel,
+    references,
+    setReferences,
+    run,
+    reportId,
+    reportText,
+    reportTask,
+    reportPending,
+  } = workspace;
+  const [tab, setTab] = useState('编排');
+  if (!online)
+    return (
+      <div className="p-4">
+        {back && <Button onClick={back}>返回会话</Button>}
+        <p className="text-text-2 text-sm">离线，重新连接后自动同步。草稿保留在本页。</p>
+      </div>
+    );
+  const caps = client.machine(machineId)?.info?.superAgent;
+  const subscription = caps?.subscriptionText;
+  const automatic = caps?.automaticText;
+  const paid = caps?.paidText || subscription;
+  const approval = state?.mobileApproval;
+  const id = state?.selected ?? '';
+  const draft = drafts[id] ?? '';
+  const suggested =
+    !project && automatic && state?.projects.length === 1
+      ? state.projects[0]
+      : !paid && !project && state
+        ? suggestProject(state.projects, draft)
+        : undefined;
+  const target = suggested ?? state?.projects.find((p) => p.projectId + '/' + p.revision === project);
+  const source = state?.sourceProject;
+  const disclosure = (
+    <p className="text-text-2 text-xs leading-relaxed">
+      发送任务后，OpenAI 和 Google 会收到本次任务正文，Anthropic 会收到正文和两份回答。使用订阅额度，CLI
+      可能重试。无法核实超额设置时仍会发送，可能产生额外费用。
+      不附带历史消息或晨报。条件不满足时直接阻止，不再弹出审批。
+    </p>
+  );
+  const goals = new Map(state?.tasks.map((t) => [t.id, t.goal]));
+  const visibleMessages =
+    state?.messages.filter((m) => {
+      if (!source || !m.reply) return true;
+      const goal = goals.get(m.reply.taskId);
+      if (goal?.startsWith('[trine:develop] '))
+        return !m.text.startsWith('独立测试和 Claude 评审通过。') && !m.text.startsWith('本地验证中断，未交付。');
+      return !goal?.startsWith('[trine:');
+    }) ?? [];
+  const visibleCursors = new Set(visibleMessages.map((m) => m.cursor));
+  function local(candidate: string, operation: 'recover' | 'accept') {
+    if (id && target && source && state)
+      run.current(id, {
+        type: 'task.create',
+        conversationId: id,
+        projectId: target.projectId,
+        environmentRevision: target.revision,
+        expectedRevision: state.revision,
+        goal: candidate,
+        source: { pin: source.pin, operation },
+      });
+  }
+
+  if (!state?.enabled)
+    return (
+      <div className="space-y-3 p-3">
+        {back && <Button onClick={back}>返回会话</Button>}
+        <Button variant="ghost" disabled={busy} onClick={() => run.current()}>
+          {busy ? '同步中…' : '刷新'}
+        </Button>
+        {error && (
+          <p role="alert" className="text-red text-sm">
+            {error}
+          </p>
+        )}
+        {standalone && state && !state.enabled && <p>已停用 Super Agent。</p>}
+      </div>
+    );
+
+  function openPanel(value?: Panel, index = 0) {
+    const center = value === '任务中心' || value === '待我处理';
+    centerPage.current = center ? index : undefined;
+    if (value !== panel) setFilter('');
+    if (value === '任务详情') setTab('编排');
+    show(value);
+    if (center) run.current();
+  }
+  // Creation and reply cursors share one machine event stream. Never pair
+  // replies by list position, as simultaneous tasks may finish out of order.
+  const timeline = [
+    ...visibleMessages.filter((m) => !references || m.context).map((message) => ({ cursor: message.cursor, message })),
+    ...state.tasks.flatMap((task) => {
+      if (references || (source && /^\[trine:(accept|recover)\]/.test(task.goal) && task.reason === 'answered'))
+        return [];
+      const created = state.activity?.get(task.id)?.find((event) => event.kind === 'task.create');
+      return [{ cursor: created?.cursor ?? 0, task }];
+    }),
+  ].sort((a, b) => a.cursor - b.cursor);
+  return (
+    <WorkspaceFrame
+      state={state}
+      page={page}
+      busy={busy}
+      name={name}
+      width={width}
+      resize={(sidebarWidth) => client.updatePrefs({ sidebarWidth })}
+      back={back}
+      panel={panel}
+      show={openPanel}
+      select={(value) => run.current(value)}
+      refresh={() => run.current()}
+      detail={
+        <WorkspaceDetail
+          workspace={workspace}
+          state={state}
+          caps={caps}
+          tab={tab}
+          setTab={setTab}
+          openPanel={openPanel}
+        />
+      }
+    >
+      <div
+        ref={reader}
+        key={id}
+        onScroll={(e) => {
+          page.offsets[id] = e.currentTarget.scrollTop;
+        }}
+        className="min-h-0 flex-1 overflow-auto px-4 py-5"
+      >
+        <div className="mx-auto max-w-3xl space-y-4 [overflow-wrap:anywhere]">
+          {approval && (
+            <section key={approval.ticket} className="border-border rounded-xl border p-3 text-sm">
+              <h3 className="font-medium">
+                {approval.stage === 'prepare' ? '首次审批 · OpenAI 和 Google' : '交接审批 · Anthropic'}
+              </h3>
+              <p>
+                {approval.stage === 'prepare'
+                  ? '核对两份请求。批准后将并行发送，消耗订阅额度。'
+                  : '两份准备请求已发送。请核对将要转交的原文和两份回答。'}
+                超额可能收费。
+              </p>
+              <pre dir="ltr" className="my-2 max-h-64 overflow-auto whitespace-pre-wrap break-all text-xs">
+                {approval.preview}
+              </pre>
+              <div className="flex flex-wrap gap-2">
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => run.current(id, { type: 'live.decide', ticket: approval.ticket, allow: false })}
+                >
+                  拒绝
+                </Button>
+                <Button
+                  disabled={busy}
+                  onClick={() => {
+                    if (
+                      window.confirm(
+                        approval.stage === 'prepare' ? '确认发送给 OpenAI 和 Google？' : '确认转交给 Anthropic？',
+                      )
+                    )
+                      run.current(id, { type: 'live.decide', ticket: approval.ticket, allow: true });
+                  }}
+                >
+                  {approval.stage === 'prepare' ? '批准发送' : '批准转交'}
+                </Button>
+              </div>
+            </section>
+          )}
+
+          {!id && (
+            <div className="mt-[12vh] space-y-2 text-center">
+              <img src="/icon.svg" width="44" alt="" className="mx-auto mb-4" />
+              <h2 className="text-2xl font-semibold">今天想做什么？</h2>
+              <p className="text-text-2">直接写下需求，发送后自动建立话题。</p>
+            </div>
+          )}
+          {id && (
+            <>
+              {caps?.development && (
+                <Button
+                  variant="outline"
+                  disabled={busy}
+                  onClick={() => {
+                    if (window.confirm('归档当前话题？话题会从列表隐藏，关联任务仍可从其他话题查看。'))
+                      run.current(id, {
+                        type: 'conversation.archive',
+                        conversationId: id,
+                        expectedRevision: state.revision,
+                      });
+                  }}
+                >
+                  归档话题
+                </Button>
+              )}
+              {automatic && !!state.projectNotes?.length && (
+                <details className="text-sm">
+                  <summary className="cursor-pointer">项目记忆 · 最近 {state.projectNotes.length} 条</summary>
+                  <p className="text-text-2">跨话题可见。加入草稿会复制当前版本，之后的更正或撤回不会更改副本。</p>
+                  {state.projectNotes.map((note) => (
+                    <div key={note.cursor} className="border-border border-b py-2">
+                      <p className="text-text-2 break-words">
+                        {state.topics.find((t) => t.id === note.conversationId)?.title ?? '来源话题'} · #{note.cursor} r
+                        {note.sourceRevision}
+                      </p>
+                      <p className="max-h-36 overflow-auto whitespace-pre-wrap break-words">{note.text}</p>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || draft.length + (draft ? 1 : 0) + note.text.length > 8192}
+                        onClick={() =>
+                          setDrafts((old) => ({ ...old, [id]: draft ? draft + '\n' + note.text : note.text }))
+                        }
+                      >
+                        加入草稿
+                      </Button>
+                    </div>
+                  ))}
+                </details>
+              )}
+              {visibleMessages.some((m) => m.context) && (
+                <label className="text-sm">
+                  <input type="checkbox" checked={references} onChange={(e) => setReferences(e.target.checked)} />{' '}
+                  仅查看本话题的项目记忆及来源版本
+                </label>
+              )}
+
+              {timeline.map((item) => {
+                if ('task' in item) {
+                  const { task } = item;
+                  return (
+                    <button
+                      key={task.id}
+                      className="bg-surface-2 ml-auto block max-w-[90%] rounded-2xl px-4 py-3 text-left whitespace-pre-wrap"
+                      onClick={() => {
+                        setTaskId(task.id);
+                        openPanel('任务详情');
+                      }}
+                    >
+                      {task.goal.startsWith('[trine:accept]')
+                        ? '记录确认'
+                        : task.goal.startsWith('[trine:recover]')
+                          ? '读取修改'
+                          : task.goal.replace(/^\[trine:develop\] /, '')}
+                      <span className="text-brand mt-1 block text-xs">
+                        {task.conversationIds.length > 1 && '关联任务 · '}
+                        {task.reason === 'answered' ? '已回复' : statusLabel[task.status]} · 查看详情
+                      </span>
+                      {task.reason && task.reason !== 'answered' && (
+                        <span className="text-text-2 text-xs">{reasonLabel[task.reason]}</span>
+                      )}
+                    </button>
+                  );
+                }
+                const m = item.message;
+                return (
+                  <div key={m.cursor} className="space-y-3">
+                    <div
+                      className={
+                        m.reply
+                          ? 'whitespace-pre-wrap leading-7'
+                          : 'bg-surface-2 ml-auto max-w-[90%] rounded-2xl p-3 whitespace-pre-wrap'
+                      }
+                    >
+                      {m.context && (
+                        <span className="text-text-2">
+                          [主控参考 ·{' '}
+                          {state.projects.find((p) => p.projectId === m.context?.projectId)?.label ?? '项目不可用'} v
+                          {m.context.environmentRevision} · 来源 #{m.cursor} r{m.context.sourceRevision}]{' '}
+                        </span>
+                      )}
+                      {m.reply?.invalid && <p className="text-amber">这条回复的依据已失效，请重新核对。</p>}
+                      {m.text}
+                      {m.context && !m.context.withdrawn && (
+                        <ReferenceControls
+                          key={m.context.sourceRevision}
+                          text={m.text}
+                          copyOnly={automatic}
+                          busy={busy}
+                          send={(action) => run.current(id, action)}
+                          source={{
+                            conversationId: id,
+                            source: m.cursor,
+                            sourceRevision: m.context.sourceRevision,
+                            expectedRevision: state.revision,
+                          }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+              {source && !references && (
+                <>
+                  <ProjectResults
+                    state={state}
+                    disabled={busy || !target}
+                    expanded={reportRequest?.candidate}
+                    panel={
+                      <div
+                        ref={reportPanel}
+                        role="region"
+                        aria-label="修改详情"
+                        className="bg-surface-2 min-w-0 rounded-lg p-3"
+                      >
+                        {reportText ? (
+                          <pre className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{reportText}</pre>
+                        ) : (
+                          <p role="status">
+                            {!reportId || reportPending
+                              ? '正在读取修改详情…'
+                              : reportTask?.reason
+                                ? reasonLabel[reportTask.reason]
+                                : '未能读取详情，请刷新后重试。'}
+                          </p>
+                        )}
+                      </div>
+                    }
+                    toggle={(candidate, text) => {
+                      if (reportRequest?.candidate === candidate) setReportRequest(undefined);
+                      else if (text) setReportRequest({ candidate, text });
+                      else local(candidate, 'recover');
+                    }}
+                    accept={(candidate) => local(candidate, 'accept')}
+                    revise={(goal) => {
+                      const prefix = goal + '\n\n补充要求：';
+                      const value = draft.startsWith(prefix) ? draft : prefix + draft;
+                      if (value.length > 8000) {
+                        setDraftError('合并原要求后会超过 8000 字，请先缩短草稿。当前草稿已保留。');
+                        composer.current?.focus();
+                        return;
+                      }
+                      setDrafts({ ...drafts, [id]: value });
+                      setDraftError('');
+                      setRevising(id);
+                      setDevelop(true);
+                      composer.current?.focus();
+                      composer.current?.scrollIntoView?.({ block: 'center' });
+                    }}
+                  />
+                </>
+              )}
+
+              {source && state.messages.some((m) => !visibleCursors.has(m.cursor)) && (
+                <details>
+                  <summary>技术记录</summary>
+                  {source &&
+                    state.messages
+                      .filter((m) => !visibleCursors.has(m.cursor))
+                      .map((m) => (
+                        <pre key={m.cursor} className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">
+                          {m.text}
+                        </pre>
+                      ))}
+                </details>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+      <div className="border-border bg-surface mx-auto mb-2 flex max-h-[46%] w-[calc(100%-1.5rem)] max-w-3xl shrink-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-3 shadow-sm">
+        {subscription && !automatic && (
+          <p className="text-text-2 text-sm">
+            仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给
+            OpenAI（Codex）和 Google（Gemini）。
+            再次批准后，Anthropic（Claude）会收到原文和两份回答。仅返回文字，使用现有订阅，超额可能收费。
+          </p>
+        )}
+        {caps?.paidText && (
+          <p className="text-text-2 text-sm">
+            仅指定配对设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}
+            批准，才会将任务和相关上下文发给 Anthropic。
+            每项最多请求一次，按量付费，无金额硬上限。仅返回文字，取消后仍可能计费。
+          </p>
+        )}
+        {caps?.development && (
+          <p className="text-text-2 text-sm">
+            研发模式 · 所有配对设备共享。创建或重试会并行准备实现和样本，再交给集成引擎。
+            {caps.development === 'metered'
+              ? '目标和产物可能发往已登记的服务，须在本机逐次授权，按用量计费。'
+              : '隔离执行器使用本机资源。'}
+          </p>
+        )}
+
+        {!paid && !caps?.development && <span className="text-text-2 text-xs">配对设备共享 · 仅合成执行器</span>}
+        {revising && revising === id && develop && <p>会从原项目重新生成，请保留所有要求。</p>}
+        {draftError && (
+          <p role="alert" className="text-red text-sm">
+            {draftError}
+          </p>
+        )}
+
+        <textarea
+          ref={composer}
+          className="min-h-12 resize-none text-base outline-none"
+          aria-label="话题消息"
+          rows={2}
+          maxLength={8192}
+          value={draft}
+          placeholder={develop ? '描述修改要求…' : '给 Super Agent 发消息…'}
+          readOnly={busy}
+          onKeyDown={(e) => {
+            if (
+              e.key !== 'Enter' ||
+              e.shiftKey ||
+              e.nativeEvent.isComposing ||
+              e.keyCode === 229 ||
+              window.innerWidth < 900
+            )
+              return;
+            if (develop) return;
+            e.preventDefault();
+            if (!e.repeat) send.current?.click();
+          }}
+          onChange={(e) => {
+            setDraftError('');
+            setDrafts({ ...drafts, [id]: e.target.value });
+          }}
+        />
+
+        <div className="flex flex-wrap items-center gap-2">
+          {source && (
+            <>
+              <Button
+                size="sm"
+                variant={develop ? 'ghost' : 'secondary'}
+                disabled={busy}
+                onClick={() => setDevelop(false)}
+              >
+                文字
+              </Button>
+              <Button
+                size="sm"
+                variant={develop ? 'secondary' : 'ghost'}
+                disabled={busy}
+                onClick={() => setDevelop(true)}
+              >
+                研发
+              </Button>
+            </>
+          )}
+          {target && (
+            <span className="text-text-2 truncate text-xs">
+              {target.label} · v{target.revision}
+            </span>
+          )}
+          {!develop && (
+            <Button
+              ref={send}
+              className="ml-auto"
+              disabled={
+                busy ||
+                !draft.trim() ||
+                (state.projects.length > 0 && (!target || (!!model && !target.models?.some((m) => m.id === model))))
+              }
+              onClick={() => {
+                if (!state.projects.length)
+                  run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() });
+                else if (target)
+                  run.current(id, {
+                    type: 'task.create',
+                    conversationId: id,
+                    projectId: target.projectId,
+                    ...(model ? { model } : target.models ? { requireController: true } : {}),
+                    environmentRevision: target.revision,
+                    expectedRevision: state.revision,
+                    goal: draft.trim(),
+                  });
+              }}
+            >
+              {!state.projects.length ? '记录消息' : automatic ? '发送文字' : '创建任务'}
+            </Button>
+          )}
+        </div>
+        {automatic && !develop && disclosure}
+        {develop && state.sourceProject && (
+          <div className="flex w-full flex-col gap-2 text-sm">
+            <p>
+              {target?.label} · v{target?.revision} · 需求和以下文件会发给 Codex、Gemini 和 Claude。Claude
+              还会收到修改供评审。原项目不变。
+            </p>
+            <p className="break-all">{state.sourceProject.files.join(' · ')}</p>
+            <p className="text-text-2 text-xs leading-relaxed">
+              将自动发送，不再审批。使用订阅额度，可能重试。无法核实超额设置时仍会发送，可能产生额外费用。不附带历史消息或晨报。
+            </p>
+            <Button
+              disabled={busy || !target || !draft.trim() || draft.trim().length > 8000}
+              onClick={() =>
+                target &&
+                state.sourceProject &&
+                run.current(id, {
+                  type: 'task.create',
+                  conversationId: id,
+                  projectId: target.projectId,
+                  environmentRevision: target.revision,
+                  expectedRevision: state.revision,
+                  goal: draft.trim(),
+                  source: { pin: state.sourceProject.pin, operation: 'develop' },
+                })
+              }
+            >
+              发送源码并开始修改
+            </Button>
+            {draft.trim().length > 8000 && <p role="alert">请将需求缩短到 8000 字以内。</p>}
+          </div>
+        )}
+
+        {!!state.projects.length && !develop && (
+          <details className="text-text-2 text-sm" open={!target}>
+            <summary className="cursor-pointer">项目、主控与记录</summary>
+            <div className="flex flex-wrap gap-2">
+              <Button
+                disabled={busy || !draft.trim()}
+                onClick={() => run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() })}
+              >
+                记录消息
+              </Button>
+              <select
+                aria-label="任务项目"
+                className="bg-surface border-border max-w-full rounded-lg border px-2"
+                value={target ? target.projectId + '/' + target.revision : ''}
+                disabled={busy}
+                onChange={(e) => {
+                  setProject(e.target.value);
+                  setModel('');
+                }}
+              >
+                <option value="">选择项目</option>
+                {state.projects.map((p) => (
+                  <option key={p.projectId} value={p.projectId + '/' + p.revision}>
+                    {p.label} · v{p.revision}
+                  </option>
+                ))}
+              </select>
+              {target?.models && (
+                <Button
+                  variant="outline"
+                  disabled={busy || !draft.trim()}
+                  onClick={() =>
+                    run.current(id, {
+                      type: 'message.append',
+                      conversationId: id,
+                      text: draft.trim(),
+                      context: {
+                        projectId: target.projectId,
+                        environmentRevision: target.revision,
+                        expectedRevision: state.revision,
+                      },
+                    })
+                  }
+                >
+                  {automatic ? '保存为跨话题项目记忆' : '记录为本话题的项目主控参考'}
+                </Button>
+              )}
+              {target && (target.models || model) && (
+                <select
+                  aria-label="任务主控"
+                  value={model}
+                  disabled={busy}
+                  className="bg-surface border-border max-w-full rounded-lg border px-2"
+                  onChange={(e) => setModel(e.target.value)}
+                >
+                  <option value="">自动选择主控</option>
+                  {model && !target.models?.some((m) => m.id === model) && (
+                    <option disabled value={model}>
+                      {model} 已下架
+                    </option>
+                  )}
+                  {target.models?.map((m) => (
+                    <option key={m.id} value={m.id}>
+                      {tiers[m.tier]} · {m.id}
+                    </option>
+                  ))}
+                </select>
+              )}
+            </div>
+          </details>
+        )}
+      </div>
+    </WorkspaceFrame>
+  );
+}
+
+function ReferenceControls({
+  text,
+  busy,
+  source,
+  send,
+  copyOnly,
+}: {
+  copyOnly?: boolean;
+  text: string;
+  busy: boolean;
+  send(action: Action): void;
+  source: Omit<Extract<Action, { type: 'message.withdraw' }>, 'type'>;
+}) {
+  const [mode, setMode] = useState<'correct' | 'withdraw'>();
+  const [value, setValue] = useState(text);
+  if (!mode)
+    return (
+      <span className="ml-2 inline-flex gap-2">
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setMode('correct')}>
+          更正
+        </Button>
+        <Button size="sm" variant="outline" disabled={busy} onClick={() => setMode('withdraw')}>
+          撤回
+        </Button>
+      </span>
+    );
+  return (
+    <div className="mt-2 flex flex-col gap-2">
+      {mode === 'correct' && (
+        <textarea
+          className="bg-surface rounded-lg p-2"
+          aria-label="更正主控参考"
+          maxLength={8192}
+          value={value}
+          disabled={busy}
+          onChange={(e) => setValue(e.target.value)}
+        />
+      )}
+      <p>{copyOnly ? '已复制到草稿或已发送的内容不会随之更改。' : '引用此版本的任务将暂停，候选和验收结果将失效。'}</p>
+      <div className="flex gap-2">
+        <Button
+          size="sm"
+          disabled={busy || (mode === 'correct' && (!value.trim() || value.trim() === text))}
+          onClick={() =>
+            send(
+              mode === 'correct'
+                ? { type: 'message.correct', ...source, text: value.trim() }
+                : { type: 'message.withdraw', ...source },
+            )
+          }
+        >
+          {mode === 'correct' ? '确认更正' : '确认撤回'}
+        </Button>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={busy}
+          onClick={() => {
+            setMode(undefined);
+            setValue(text);
+          }}
+        >
+          取消
+        </Button>
+      </div>
+    </div>
+  );
+}

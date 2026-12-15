@@ -1,0 +1,252 @@
+import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
+import { useContext, useLayoutEffect, useEffect, useRef, useState } from 'react';
+import type { SuperCommand } from '@trine/core';
+import type { TrineClient } from '@/lib/client.ts';
+import { SuperWorkspace, type FileTarget, type SuperSnapshot } from '@/lib/super-agent.ts';
+import type { Panel } from './WorkspaceFrame.tsx';
+export interface Props {
+  machineId: string;
+  client: TrineClient;
+  online: boolean;
+  enabled: boolean;
+}
+
+export type Action = SuperCommand['action'] | { type: 'live.decide'; ticket: string; allow: boolean };
+type Run = (selected?: string, action?: Action, report?: FileTarget | null) => void;
+
+export function useWorkspace({ client, machineId, online, enabled }: Props, settings: boolean, standalone = true) {
+  const pages = useContext(ReadingContext);
+  const [page] = useState<ReadingState>(() => (!settings && pages?.get(machineId)) || { drafts: {}, offsets: {} });
+  const reader = useRef<HTMLDivElement>(null);
+  const [state, setState] = useState<SuperSnapshot>();
+  const [error, setError] = useState('');
+  const [busy, setBusy] = useState(false);
+
+  const [develop, setDevelop] = useState(false);
+  const [panel, show] = useState<Panel>();
+  const centerPage = useRef<number | undefined>(undefined);
+  const [filter, setFilter] = useState('');
+  const [taskId, setTaskId] = useState('');
+  const send = useRef<HTMLButtonElement>(null);
+  const [drafts, setDrafts] = useState(page.drafts);
+  const [model, setModel] = useState('');
+  const [project, setProject] = useState('');
+  const [reportRequest, setReportRequest] = useState<{ candidate: string; taskId?: string; text?: string }>();
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const [draftError, setDraftError] = useState('');
+  const [revising, setRevising] = useState('');
+  const reportPanel = useRef<HTMLDivElement>(null);
+  const [references, setReferences] = useState(false);
+  const selected = useRef(page.selected ?? (standalone || settings ? '' : undefined));
+  const run = useRef<Run>(() => {});
+
+  useLayoutEffect(() => {
+    page.drafts = drafts;
+  }, [page, drafts]);
+
+  useLayoutEffect(() => {
+    if (reader.current && state?.selected)
+      reader.current.scrollTop = page.offsets[state.selected] ?? reader.current.scrollHeight;
+  }, [page, state?.selected, state?.messages.length, state?.tasks.length]);
+
+  const reportId = reportRequest?.taskId;
+  const reportText =
+    reportRequest?.text ?? (reportId && state?.messages.find((m) => m.reply?.taskId === reportId)?.text);
+  const reportTask = reportId ? state?.tasks.find((t) => t.id === reportId) : undefined;
+  const reportPending =
+    !!reportId &&
+    !reportText &&
+    (!reportTask ||
+      reportTask.status === 'queued' ||
+      reportTask.status === 'running' ||
+      reportTask.reason === 'answered');
+
+  useEffect(() => {
+    const processing = state?.tasks.some((t) => t.status === 'queued' || t.status === 'running');
+    if ((!reportPending && !processing) || busy || !online || !state?.enabled) return;
+    // Read the existing task again. Never resubmit the recovery command.
+    const timer = setTimeout(() => {
+      if (document.visibilityState === 'visible') run.current();
+    }, 2500);
+    return () => clearTimeout(timer);
+  }, [reportPending, busy, online, state]);
+
+  useLayoutEffect(() => {
+    reportPanel.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [reportRequest?.candidate, reportText]);
+
+  useEffect(() => {
+    setReportRequest(undefined);
+    function reset() {
+      setDraftError('');
+      setRevising('');
+      if (!settings || !enabled) pages?.delete(machineId);
+      page.offsets = {};
+      page.generation = undefined;
+      page.selected = selected.current = undefined;
+      setReportRequest(undefined);
+      setFilter('');
+      setDevelop(false);
+      centerPage.current = undefined;
+      show(undefined);
+      setDrafts({});
+    }
+    setState(undefined);
+    setDevelop(false);
+    setProject('');
+    setModel('');
+    if (!enabled) reset();
+    setError('');
+    if (!online) return;
+    const workspace = new SuperWorkspace(client, machineId);
+    let disposed = false;
+    let pending = false;
+    let target: FileTarget | undefined;
+    async function refresh(id = selected.current, action?: Action, report?: FileTarget | null) {
+      if (disposed || pending) return;
+      pending = true;
+      setBusy(true);
+      try {
+        if (action?.type === 'live.decide') {
+          await workspace.decide(action.ticket, action.allow);
+        } else if (action) {
+          // Move the draft as soon as creation is acknowledged. A failed second
+          // command must not cause another topic to be created on retry.
+          if (
+            (action.type === 'message.append' || action.type === 'task.create' || action.type === 'task.link') &&
+            !action.conversationId
+          ) {
+            const text =
+              action.type === 'message.append'
+                ? action.text
+                : action.type === 'task.link'
+                  ? '关联任务 ' + action.taskId.slice(0, 8)
+                  : action.goal;
+            const title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 48).join('');
+            const created = await workspace.command({ type: 'conversation.create', title });
+            if (!created) throw Error('未收到话题编号，请刷新核对');
+            page.selected = selected.current = id = created;
+            page.drafts = { ...page.drafts, [created]: page.drafts[''] ?? '', '': '' };
+            if (disposed) return;
+            setDrafts(page.drafts);
+            action = { ...action, conversationId: created };
+          }
+          const reading =
+            action.type === 'task.create' && action.source?.operation === 'recover' ? action.goal : undefined;
+          if (reading) setReportRequest({ candidate: reading });
+          const result = await workspace.command(action);
+          if (disposed) return;
+          if (reading) setReportRequest({ candidate: reading, taskId: result });
+          if (action.type === 'task.link') {
+            setFilter('');
+            centerPage.current = undefined;
+            show(undefined);
+          }
+          if (action.type === 'conversation.create') {
+            id = result;
+            setProject('');
+            setModel('');
+            setFilter('');
+            setDevelop(false);
+            centerPage.current = undefined;
+            show(undefined);
+          } else if (action.type === 'message.append' || action.type === 'task.create') {
+            if (action.type === 'task.create') setModel('');
+            if (action.type !== 'task.create' || !action.source || action.source.operation === 'develop') {
+              setDraftError('');
+              setRevising('');
+              setDevelop(false);
+              const sent = action.conversationId;
+              delete page.offsets[sent];
+              setDrafts((old) => ({ ...old, [sent]: '' }));
+            }
+          }
+        }
+        if (report !== undefined) target = report ?? undefined;
+        const next = await workspace.refresh(id, target, centerPage.current);
+        if (!next.tasks.some((task) => task.fileReport !== undefined)) target = undefined;
+        if (disposed) return;
+        if (!next.enabled || (page.generation && page.generation !== workspace.generation)) reset();
+        if (next.enabled) {
+          page.generation = workspace.generation;
+          if (!settings) pages?.set(machineId, page);
+        }
+        if (selected.current !== (next.selected ?? '')) {
+          setDevelop(false);
+          setDraftError('');
+          setRevising('');
+          setReportRequest(undefined);
+          setReferences(false);
+          setProject('');
+          setModel('');
+        }
+        page.selected = selected.current = next.selected ?? '';
+        setState(next);
+        setError('');
+      } catch (err) {
+        if (!disposed) {
+          target = undefined;
+          setReportRequest(undefined);
+          setState(undefined);
+          const reason = err instanceof Error ? err.message : '同步失败，请刷新';
+          setError(action ? reason + '。请刷新核对话题和任务记录，避免重复提交。' : reason);
+        }
+      } finally {
+        pending = false;
+        if (!disposed) setBusy(false);
+      }
+    }
+    run.current = refresh;
+    void refresh();
+    const timer = setInterval(() => {
+      if (document.visibilityState === 'visible' && !document.activeElement?.matches('input, textarea, select')) {
+        void refresh();
+      }
+    }, 15000);
+    return () => {
+      disposed = true;
+      workspace.close();
+      clearInterval(timer);
+      run.current = () => {};
+    };
+  }, [client, machineId, online, enabled, page, pages, settings]);
+
+  return {
+    page,
+    reader,
+    state,
+    error,
+    busy,
+    develop,
+    setDevelop,
+    panel,
+    show,
+    centerPage,
+    filter,
+    setFilter,
+    taskId,
+    setTaskId,
+    send,
+    drafts,
+    setDrafts,
+    model,
+    setModel,
+    project,
+    setProject,
+    reportRequest,
+    setReportRequest,
+    composer,
+    draftError,
+    setDraftError,
+    revising,
+    setRevising,
+    reportPanel,
+    references,
+    setReferences,
+    run,
+    reportId,
+    reportText,
+    reportTask,
+    reportPending,
+  };
+}

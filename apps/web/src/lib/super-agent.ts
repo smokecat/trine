@@ -6,6 +6,8 @@ type Body = Extract<OutboundBody, { type: `super.${string}` }>;
 type WithoutRequestId<T> = T extends Body ? Omit<T, 'reqId'> : never;
 type Open = Extract<AgentToClientEvent, { type: 'super.open.response' }>;
 type Task = Extract<SuperView, { type: 'task' }>;
+type Change = Extract<AgentToClientEvent, { type: 'super.sync.response' }>['changes'][number];
+export const taskPageSize = 10;
 type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 
 export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
@@ -24,6 +26,8 @@ export interface SuperSnapshot {
   selected?: string;
   messages: Message[];
   tasks: Task[];
+  activity?: ReadonlyMap<string, readonly Change[]>;
+  center?: { page: number; total: number; tasks: Task[] };
 }
 
 // 每个展开的机器面板独占一个实例。详情、令牌和游标不写入普通会话的持久化快照。
@@ -37,6 +41,7 @@ export class SuperWorkspace {
   #messages = new Map<string, Message[]>();
   #latestMessage = new Map<string, number>();
   #links = new Map<string, string[]>();
+  #activity = new Map<string, Change[]>();
   #tasks = new Map<string, Task>();
 
   constructor(private readonly client: TrineClient, private readonly machineId: string) {}
@@ -48,6 +53,7 @@ export class SuperWorkspace {
     this.#messages.clear();
     this.#latestMessage.clear();
     this.#links.clear();
+    this.#activity.clear();
     this.#tasks.clear();
   }
 
@@ -156,7 +162,7 @@ export class SuperWorkspace {
     }
   }
 
-  async refresh(selected?: string, target?: FileTarget): Promise<SuperSnapshot> {
+  async refresh(selected?: string, target?: FileTarget, centerPage?: number): Promise<SuperSnapshot> {
     const caps = this.client.machine(this.machineId)?.info?.superAgent;
     const paidText = caps?.paidText;
     const subscriptionText = caps?.subscriptionText;
@@ -192,7 +198,13 @@ export class SuperWorkspace {
         this.#clear();
         throw Error('同步进度已重置，请刷新');
       }
-      for (const { kind, objectId, title, cursor } of page.changes) {
+      for (const change of page.changes) {
+        const { kind, objectId, title, cursor } = change;
+        if (kind.startsWith('task.')) {
+          const history = this.#activity.get(objectId) ?? [];
+          history.push(change);
+          this.#activity.set(objectId, history);
+        }
         if (kind === 'message.correct' || kind === 'message.withdraw' || kind === 'message.invalidate') this.#messages.delete(objectId);
         if (kind === 'message.append') this.#latestMessage.set(objectId, cursor);
         if (kind === 'conversation.archive') {
@@ -207,7 +219,22 @@ export class SuperWorkspace {
       this.#cursor = page.cursor;
     }
     snapshot.topics = Array.from(this.#topics, ([id, title]) => ({ id, title })).reverse();
-    const id = selected && this.#topics.has(selected) ? selected : snapshot.topics[0]?.id;
+    // A task may be linked to several topics. The event log indexes each ID
+    // once, without loading unrelated conversation bodies or project files.
+    snapshot.activity = this.#activity;
+    if (centerPage !== undefined) {
+      const ids = Array.from(this.#activity.keys()).reverse();
+      const start = centerPage * taskPageSize;
+      const tasks: Task[] = [];
+      for (const taskId of ids.slice(start, start + taskPageSize)) {
+        if (!this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId);
+        const task = this.#tasks.get(taskId)!;
+        tasks.push(task);
+        if (task.ownership === 'draining') this.#tasks.delete(taskId);
+      }
+      snapshot.center = { page: centerPage, total: ids.length, tasks };
+    }
+    const id = selected === '' ? undefined : selected && this.#topics.has(selected) ? selected : snapshot.topics[0]?.id;
     if (!id) return snapshot;
     snapshot.selected = id;
     if (!this.#links.has(id)) await this.#relations(open, 'conversation', id);

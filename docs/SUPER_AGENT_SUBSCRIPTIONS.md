@@ -133,7 +133,23 @@ passed to `superAgentFactory`. Set `options` to `{ githubOnly: true }` to
 use only the configured public repository. Existing registrations retain
 their manual approval policy. Never replace a registration in place.
 
-After enabling the workspace on the pinned device, **仅发送文字给三个引擎**
+After enabling the workspace on the pinned device, switch from **会话** to
+**Super Agent**. Start typing in **新对话**. The first submission uses up to
+48 characters of the input for the topic title. The title and topic are
+stored on the agent. Unsent drafts and reading positions stay in memory
+until reload, client replacement or a workspace generation change.
+If sending fails after creation, refresh and check the topic and task
+records before submitting again. Reconnecting never initiates a new task.
+
+On desktop, Enter submits text and Shift+Enter adds a line. On mobile,
+tap the send button. For source sharing, choose **研发**, check the listed
+files and explicitly select **发送源码并开始修改**. Switching back to text
+leaves the files out. **任务中心** pages through distinct tasks across topics
+and filters the displayed page. Linking a task shares its status without
+copying the original conversation or dispatching it again. Use **自动化**
+to manage briefings separately.
+
+In automatic mode, **发送文字**
 authorizes both steps. OpenAI and Google receive the current task text.
 Anthropic receives the same text and both answers. No topic history,
 references or reports are added automatically. Text pasted into the task

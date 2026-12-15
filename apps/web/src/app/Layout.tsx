@@ -178,7 +178,9 @@ export function Layout(): React.JSX.Element {
       <MachineFilterContext value={filterValue}>
         <ListFiltersContext value={listFilters}>
           <SuperNavigation>
-          {isDesktop && !soloRoute ? (
+          {/^\/machines\/[^/]+\/super\/?$/.test(location.pathname) ? (
+            <div className="mobile-shell flex flex-col overflow-hidden">{content}</div>
+          ) : isDesktop && !soloRoute ? (
             // 横幅在侧栏**之上**通栏：断连、需升级这些是整个应用的状态，
             // 只压在右主区上会显得像某个视图自己的提示
             <div className="flex h-dvh flex-col overflow-hidden">
