@@ -13,13 +13,20 @@ import { validOutput } from './development.ts';
 
 const providers = ['codex', 'gemini', 'claude'] as const;
 type Provider = keyof Accounts;
-type Evidence = ReturnType<SubscriptionHost['inspect']> & { remaining?: number; at: number };
+type Evidence = ReturnType<SubscriptionHost['inspect']> & { at: number };
 type Transport = typeof subscriptionTurn;
-type Snapshot = Pick<MachineInfo, 'engines' | 'rateLimits'>;
+export type UsageSnapshot = Pick<MachineInfo, 'engines' | 'rateLimits'> & {
+  refreshClaude?: () => Promise<unknown>;
+};
 const fresh = (at: number) => at <= Date.now() && Date.now() - at < 300_000;
 
 export function nativeModel(provider: Provider, body: string, remaining?: number) {
-  const complex = body.length > 900 || /review|implement|debug|重构|实现|修复|审查|研发/i.test(body);
+  let goal = body;
+  try {
+    const input = JSON.parse(body);
+    if (typeof input.prompt === 'string') goal = input.prompt;
+  } catch { /* Plain text is allowed. */ }
+  const complex = body.length > 900 || /review|implement|debug|重构|实现|修复|审查|研发/i.test(goal);
   const deep = complex && (remaining === undefined || remaining >= 15);
   if (provider === 'claude') return deep ? 'sonnet' : 'haiku';
   if (provider === 'codex') return deep ? 'medium' : 'low';
@@ -28,7 +35,7 @@ export function nativeModel(provider: Provider, body: string, remaining?: number
 
 // Ordinary session summaries are rounded and may span an account switch.
 // Use them only to reduce effort, never as proof of identity or a refusal.
-function hint(info: Snapshot | undefined, provider: Provider): number | undefined {
+function hint(info: UsageSnapshot | undefined, provider: Provider): number | undefined {
   const limits = provider === 'claude' ? info?.rateLimits : info?.engines?.find(e => e.id === provider)?.rateLimits;
   if (!limits || !fresh(limits.updatedAt)) return;
   return remaining('windows' in limits ? limits.windows : [limits.fiveHour, limits.sevenDay]);
@@ -57,7 +64,7 @@ async function claudeUsage(pin: string) {
     overage: cache.utilization?.extra_usage?.is_enabled };
 }
 
-export function nativeHost(snapshot?: () => Snapshot, transport: Transport = subscriptionTurn,
+export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport = subscriptionTurn,
   cache = claudeUsage): SubscriptionHost {
   const evidence = new Map<Provider, Evidence>();
   const inspect = (provider: Provider) => {
@@ -71,7 +78,18 @@ export function nativeHost(snapshot?: () => Snapshot, transport: Transport = sub
       evidence.clear();
       signal.throwIfAborted();
       const next = await Promise.all(providers.map(async provider => {
-        const raw = JSON.parse(await transport(provider, '{"op":"inspect"}', signal));
+        const probe = async () => JSON.parse(await transport(provider, '{"op":"inspect"}', signal));
+        let raw = await probe();
+        if (provider === 'claude' && raw.expired === true) {
+          // Ask the existing session tracker once. Only inspect again, never
+          // replay a provider request or accept an unrefreshed credential.
+          const refresh = snapshot?.().refreshClaude;
+          if (!refresh) throw Error('Claude login expired');
+          signal.throwIfAborted();
+          await refresh();
+          signal.throwIfAborted();
+          raw = await probe();
+        }
         if (!/^[0-9a-f]{64}$/.test(raw.pin)) throw Error('Missing subscription identity');
         const claude = provider === 'claude' ? await cache(raw.pin).catch(() => undefined) : undefined;
         const windows = provider === 'codex' ? rateWindows({ rateLimits: raw.limits }) : quotaToWindows(raw.buckets);

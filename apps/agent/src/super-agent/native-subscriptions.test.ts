@@ -62,3 +62,19 @@ test('only a definitive zero or structured quota refusal counts as exhaustion', 
   await host.refresh(signal);
   expect(() => checkAccounts(host, pins, 'automatic')).toThrow(QuotaRefused);
 });
+
+test('expired login refreshes once via the existing usage tracker without inference', async () => {
+  let refreshed = 0;
+  let stale = false;
+  const host = nativeHost(() => ({ refreshClaude: async () => { refreshed++; } }),
+    async (p, request) => {
+      expect(JSON.parse(request).op).toBe('inspect');
+      return p === 'claude' && (!refreshed || stale) ? '{"expired":true}' : JSON.stringify({ pin: pins[p] });
+    }, async () => undefined);
+  expect(await nativeAccounts(host, signal)).toEqual(pins);
+  expect(refreshed).toBe(1);
+  stale = true;
+  await expect(host.refresh(signal)).rejects.toThrow();
+  expect(refreshed).toBe(2);
+  expect(() => host.inspect('claude')).toThrow();
+});

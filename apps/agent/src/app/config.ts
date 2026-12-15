@@ -280,7 +280,7 @@ export class ConfigError extends Error {
  * 未知开关直接报错而不是忽略：`--sever` 这种拼错被静默吞掉，用户会盯着
  * 一个连不上的 agent 找半天。
  */
-function parseEngines(raw: string | undefined): string[] {
+export function parseEngines(raw: string | undefined): string[] {
   const list = (raw ?? '')
     .split(',')
     .map((s) => s.trim().toLowerCase())

@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
@@ -18,6 +19,14 @@ def run(args, body=""):
                           stderr=subprocess.DEVNULL, timeout=66)
 
 
+class Expired(Exception):
+    pass
+
+
+def timeout(*_):
+    raise TimeoutError()
+
+
 def credential(provider):
     login = Path("/fixture/login").read_bytes()
     data = json.loads(login)
@@ -29,7 +38,9 @@ def credential(provider):
     elif provider == "claude":
         check(list(data) == ["claudeAiOauth"])
         account = data["claudeAiOauth"]
-        check(account["subscriptionType"] in ("max", "pro") and account["expiresAt"] > time.time()*1000)
+        check(account["subscriptionType"] in ("max", "pro"))
+        if account["expiresAt"] <= time.time()*1000:
+            raise Expired()
         identity = [account["accountUuid"], account["organizationUuid"]]
         path = ".claude/.credentials.json"
     else:
@@ -180,11 +191,14 @@ def main():
     os.chdir("work")
     provider, = sys.argv[1:]
     request = json.load(sys.stdin)
-    pin = credential(provider)
+    try:
+        pin = credential(provider)
+    except Expired:
+        check(request["op"] == "inspect")
+        return dict(expired=True)
     if request["op"] == "inspect":
         try:
-            import signal
-            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(TimeoutError()))
+            signal.signal(signal.SIGALRM, timeout)
             signal.alarm(10)
             return dict(pin=pin, **usage(provider))
         except Exception:

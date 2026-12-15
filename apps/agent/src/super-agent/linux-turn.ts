@@ -80,7 +80,8 @@ export async function isolatedCheck(program: string, payload: string, signal: Ab
 export async function subscriptionTurn(provider: 'codex' | 'gemini' | 'claude',
   request: string, signal: AbortSignal) {
   const name = provider === 'gemini' ? 'agy' : provider;
-  const path = Bun.which(name);
+  const override = process.env['TRINE_' + provider.toUpperCase() + '_BIN']?.trim();
+  const path = Bun.which(override || name);
   const login = join(homedir(), {
     codex: '.codex/auth.json', claude: '.claude/.credentials.json',
     gemini: '.gemini/antigravity-cli/antigravity-oauth-token',

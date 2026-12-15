@@ -111,8 +111,8 @@ function headlessProbeOption(deps: AgentAppDeps): { headlessProbe?: HeadlessProb
 
 export interface AgentAppDeps {
   titleQueue?: import('../bridge/auto-title.ts').TitleQueue;
-  /** 仅测试注入。普通启动不打开独立库。 */
-  createSuperAgent?: (connection: (sender: Recipient) => number | undefined, usage: () => Pick<MachineInfo, 'engines' | 'rateLimits'>) => SuperApi;
+  /** 显式登记时注入，默认不打开独立库。 */
+  createSuperAgent?: (connection: (sender: Recipient) => number | undefined, usage: () => Pick<MachineInfo, 'engines' | 'rateLimits'> & { refreshClaude: () => Promise<unknown> }) => SuperApi;
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
   spawnCodexAppServer?: SpawnAppServer;
   /**
@@ -484,6 +484,7 @@ export class AgentApp {
           return app.#connectionGeneration;
         }, () => ({
           rateLimits: app.#planUsage.current,
+          refreshClaude: () => app.#planUsage.refresh(),
           engines: [app.#codex?.summary(), app.#gemini?.summary()].filter((e): e is EngineSummary => !!e),
         }));
         superAgent.onBriefNotice((to, status) => {
