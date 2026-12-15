@@ -24,6 +24,7 @@
  * 其余视图（列表/归档/机器/设置）都很小，切分的收益抵不过多一次请求，保持静态。
  */
 import { createBrowserRouter } from 'react-router';
+import { lazyRoute, RouteErrorBoundary } from './lazy-route.tsx';
 import { Layout } from './Layout.tsx';
 import { ArchivedView } from '../views/ArchivedView.tsx';
 import { SuperAgentView } from "../views/SuperAgentView.tsx";
@@ -36,19 +37,21 @@ export const router = createBrowserRouter([
   {
     path: '/',
     Component: Layout,
+    // A failed lazy child can be omitted from the rendered matches entirely.
+    ErrorBoundary: RouteErrorBoundary,
     children: [
       { index: true, Component: SessionListView },
       { path: 'archived', Component: ArchivedView },
       {
         path: 's/:machineId/:sessionId',
-        lazy: async () => ({ Component: (await import('../views/ChatView.tsx')).ChatView }),
+        lazy: lazyRoute('ChatView', async () => (await import('../views/ChatView.tsx')).ChatView),
       },
       { path: 'machines', Component: MachinesView },
       { path: 'machines/:machineId', Component: MachineDetailView },
       { path: 'machines/:machineId/super', Component: SuperAgentView },
       {
         path: 'pair',
-        lazy: async () => ({ Component: (await import('../views/PairView.tsx')).PairView }),
+        lazy: lazyRoute('PairView', async () => (await import('../views/PairView.tsx')).PairView),
       },
       { path: 'settings', Component: SettingsView },
     ],
