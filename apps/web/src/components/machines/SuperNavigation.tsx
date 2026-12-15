@@ -6,6 +6,7 @@ export interface ReadingState {
   generation?: string;
   selected?: string;
   search?: string;
+  inputs?: Record<string, import('./super-inputs.ts').InputDraft[]>;
   drafts: Record<string, string>;
   offsets: Record<string, number>;
 }

@@ -88,7 +88,7 @@ export async function subscriptionTurn(provider: 'codex' | 'gemini' | 'claude',
   }[provider]);
   const info = await lstat(login);
   if (!path || !info.isFile() || info.uid !== process.getuid?.() || (info.mode & 0o077) ||
-      info.nlink !== 1 || await realpath(login) !== login || Buffer.byteLength(request) > 131072) fail();
+      info.nlink !== 1 || await realpath(login) !== login || Buffer.byteLength(request) > 524288) fail();
   const mounts: [string, string][] = [[await realpath(path), '/tools/' + name],
     [join(import.meta.dir, 'subscription-turn.py'), '/tools/driver.py'], [login, '/fixture/login']];
   return run({ mounts, command: ['/usr/bin/python3', '-I', '/tools/driver.py', provider] }, request, signal, true);

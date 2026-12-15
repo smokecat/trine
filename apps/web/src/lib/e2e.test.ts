@@ -1529,6 +1529,11 @@ describe('Super Agent · Web', () => {
     const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-auto-')));
     const path = join(dir, 'operator.sqlite');
     const calls: string[] = [];
+    const inputs: import('@trine/core').SuperInputs = [
+      { name: 'example.jpg', kind: 'image', data: Buffer.from([255,216,255,...new Array(165000).fill(1),255,217]).toString('base64') },
+      { name: 'example.csv', kind: 'text', data: 'sample,123' },
+    ];
+    let received = 0;
     const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
     const workspace = new SuperWorkspace(client, 'mbp');
     try {
@@ -1536,6 +1541,11 @@ describe('Super Agent · Web', () => {
       agent = await startEchoAgent({
         home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
         createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, true, {
+          withInputs(files) {
+            expect(files).toEqual(inputs);
+            received++;
+            return this;
+          },
           async refresh(signal) { signal.throwIfAborted(); },
           inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'unknown', tools: false,
             apiFallback: false, overage: 'unknown', retries: 'unknown' }),
@@ -1584,10 +1594,13 @@ describe('Super Agent · Web', () => {
       const simple = (await workspace.refresh(conversationId)).tasks.find(t => t.goal === "Hello");
       expect(simple?.workflow?.steps.map(s => s.role)).toEqual(["direct"]);
       await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
-        expectedRevision: enabled.revision, environmentRevision: project.revision, orchestrate: ['gemini','codex'], goal: 'Managed' });
+        expectedRevision: enabled.revision, environmentRevision: project.revision, orchestrate: ['gemini','codex'], goal: 'Managed', inputs });
       await waitFor(async () => (await workspace.refresh(conversationId)).messages.some(m => m.text === 'Managed reply'), 'managed');
       const managed = (await workspace.refresh(conversationId)).tasks.find(t => t.goal === 'Managed');
       expect(managed?.workflow?.steps.map(s => s.role)).toEqual(['planner']);
+      expect(received).toBe(1);
+      expect(managed?.inputNames).toEqual(['example.jpg','example.csv']);
+      expect(JSON.stringify(managed)).not.toContain('sample,123');
       await workspace.command({ type: 'message.withdraw', ...source, sourceRevision: 2 });
       expect((await workspace.refresh(conversationId)).projectNotes).toEqual([]);
       expect(calls).toEqual(['codex','gemini','claude','codex','gemini']);

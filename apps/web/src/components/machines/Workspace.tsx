@@ -1,12 +1,16 @@
 import { plannerLabels, PlannerSettings } from './PlannerSettings.tsx';
 import { textRoute, type PlannerOrder } from '@trine/core/protocol';
 import { runningSteps } from './TaskWorkflow.tsx';
-import { ArrowUp, Plus, X, FolderGit2 } from 'lucide-react';
+import { prepareInputs } from './super-inputs.ts';
+import { AttachmentStrip } from '../composer/AttachmentStrip.tsx';
+import { SnippetPicker } from '../composer/SnippetPicker.tsx';
+import { insertSnippet } from '../composer/snippet-model.ts';
+import { ArrowUp, ImagePlus, Paperclip, MessageSquareQuote, Plus, X, FolderGit2 } from 'lucide-react';
 import { ProjectResults } from './ProjectResults.tsx';
 import { suggestProject } from '../../lib/super-agent.ts';
 import { Button } from '@/components/ui/button.tsx';
 import { WorkspaceFrame, type Panel } from './WorkspaceFrame.tsx';
-import { useState } from 'react';
+import { useState, useRef } from 'react';
 import { WorkspaceDetail, statusLabel, reasonLabel, tiers } from './WorkspaceDetail.tsx';
 import { useWorkspace, type Props, type Action } from './use-workspace.ts';
 
@@ -35,6 +39,7 @@ export function Workspace({
     setFilter,
     setTaskId,
     send,
+    inputs, setInputs,
     drafts,
     setDrafts,
     model,
@@ -60,6 +65,9 @@ export function Workspace({
   const [tab, setTab] = useState('编排');
   const [localOnly, setLocalOnly] = useState(false);
   const [defaults, setDefaults] = useState(() => client.prefs?.plannerDefaults ?? {});
+  const [snippets, setSnippets] = useState(false);
+  const [preparing, setPreparing] = useState(false);
+  const picker = useRef<HTMLInputElement>(null);
   const [options, setOptions] = useState(false);
   if (!online)
     return (
@@ -74,7 +82,31 @@ export function Workspace({
   const paid = caps?.paidText || subscription;
   const approval = state?.mobileApproval;
   const id = state?.selected ?? '';
-  const draft = drafts[id || page.selected || ''] ?? '';
+  const key = id || page.selected || '';
+  const draft = drafts[key] ?? '';
+  const files = inputs[key] ?? [];
+  const canAttach = !!(automatic && caps?.inputFiles && !develop && state?.projects.length);
+  async function addFiles(list: FileList) {
+    if (!list.length || !canAttach || preparing || busy) return;
+    setPreparing(true);
+    setDraftError('');
+    try {
+      const next = await prepareInputs(files, Array.from(list), client.prefs?.attachMaxCount ?? 4);
+      setInputs(old => ({ ...old, [key]: next }));
+      setOptions(false);
+    } catch (error) {
+      setDraftError(error instanceof Error ? error.message : '附件读取失败');
+    } finally { setPreparing(false); }
+  }
+  function insert(text: string) {
+    const el = composer.current;
+    const next = insertSnippet(draft, el ? { start: el.selectionStart, end: el.selectionEnd } : null, text);
+    if (next.text.length > 8192) return setDraftError('插入后超过 8192 字符，请先缩短消息');
+    setDrafts(old => ({ ...old, [key]: next.text }));
+    setDraftError('');
+    setSnippets(false);
+    requestAnimationFrame(() => { el?.focus(); el?.setSelectionRange(next.caret, next.caret); });
+  }
   const suggested =
     !project && automatic && state?.projects.length === 1
       ? state.projects[0]
@@ -336,6 +368,11 @@ export function Workspace({
                         : task.goal.startsWith('[trine:recover]')
                           ? '读取修改'
                           : task.goal.replace(/^\[trine:develop\] /, '')}
+                      {task.inputNames?.map((name, index) => (
+                        <span key={index} className="text-text-2 mt-1 flex items-center gap-1 text-xs">
+                          <Paperclip size={13} /><span className="truncate">{name}</span>
+                        </span>
+                      ))}
                       <span className="text-brand mt-1 block text-xs">
                         {task.conversationIds.length > 1 && '关联任务 · '}
                         {task.reason === 'answered' ? '已回复' : runningSteps(task) || statusLabel[task.status]} ·
@@ -413,7 +450,15 @@ export function Workspace({
           )}
         </div>
       </div>
-      <div className="border-border bg-surface mx-auto mb-2 flex max-h-[46%] w-[calc(100%-1.5rem)] max-w-3xl shrink-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-3 shadow-sm">
+      <div
+        onDragOver={e => { if (e.dataTransfer.types.includes('Files')) e.preventDefault(); }}
+        onDrop={e => {
+          if (!e.dataTransfer.files.length) return;
+          e.preventDefault();
+          if (canAttach) void addFiles(e.dataTransfer.files);
+          else setDraftError('当前模式不支持附件');
+        }}
+        className="border-border bg-surface mx-auto mb-2 flex max-h-[46%] w-[calc(100%-1.5rem)] max-w-3xl shrink-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-3 shadow-sm">
         {subscription && !automatic && (
           <p className="text-text-2 text-sm">
             仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给
@@ -445,7 +490,26 @@ export function Workspace({
           </p>
         )}
 
+        {canAttach && <input hidden multiple type="file" ref={picker} aria-label="选择附件" onChange={e => {
+          if (e.target.files) void addFiles(e.target.files);
+          e.target.value = '';
+        }} />}
+        {preparing && <p role="status" className="text-text-2 text-xs">正在读取附件…</p>}
+        {!!files.length && <>
+          <AttachmentStrip drafts={files} className="shrink-0" onRetry={() => {}} onRemove={item => {
+            if (!preparing) setInputs(old => ({ ...old, [key]: files.filter(f => f.id !== item) }));
+          }} />
+          <p className="text-text-2 text-xs">{canAttach
+            ? '附件会发给本条实际调用的引擎，包括备用和子任务。图片压缩为静态 JPEG。'
+            : '此模式不支持附件，请先移除。'}</p>
+        </>}
+        {snippets && <SnippetPicker className="static mx-0 mb-0 shrink-0 max-h-48" snippets={client.prefs?.promptSnippets ?? []} onInsert={insert} />}
         <textarea
+          onPaste={e => {
+            if (!e.clipboardData.files.length || !canAttach) return;
+            e.preventDefault();
+            void addFiles(e.clipboardData.files);
+          }}
           ref={composer}
           className="min-h-8 max-h-32 resize-none text-base outline-none [field-sizing:content]"
           aria-label="话题消息"
@@ -484,12 +548,21 @@ export function Workspace({
               className="hover:bg-surface-2 flex size-10 shrink-0 items-center justify-center rounded-full"
               onClick={() => {
                 if (develop) setDevelop(false);
-                else setOptions(!options);
+                else { setSnippets(false); setOptions(!options); }
               }}
             >
               {options || develop ? <X size={19} /> : <Plus size={20} />}
             </button>
           )}
+          {automatic && <>
+            {canAttach && <button type="button" className="text-text-2 flex size-9 items-center justify-center"
+              aria-label="添加图片或文件" disabled={busy || preparing} onClick={() => {
+                if (picker.current) { picker.current.accept = ''; picker.current.click(); }
+              }}><Paperclip size={18} /></button>}
+            <button type="button" className="text-text-2 flex size-9 items-center justify-center"
+              aria-label="常用 prompt" aria-expanded={snippets} onPointerDown={e => e.preventDefault()}
+              onClick={() => { setOptions(false); setSnippets(!snippets); }}><MessageSquareQuote size={18} /></button>
+          </>}
           {target && (
             <button
               type="button"
@@ -513,11 +586,12 @@ export function Workspace({
               aria-label={automatic ? '发送' : undefined}
               disabled={
                 busy ||
-                !draft.trim() ||
+                preparing || (!draft.trim() && !files.length) || (!!files.length && !canAttach) ||
                 (state.projects.length > 0 && (!target || (!!model && !target.models?.some((m) => m.id === model))))
               }
               onClick={() => {
                 setOptions(false);
+                setSnippets(false);
                 if (!state.projects.length)
                   run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() });
                 else if (target)
@@ -528,7 +602,8 @@ export function Workspace({
                     ...(model ? { model } : target.models ? { requireController: true } : {}),
                     environmentRevision: target.revision,
                     expectedRevision: state.revision,
-                    goal: draft.trim(),
+                    goal: draft.trim() || '请分析所附内容。',
+                    ...(files.length && { inputs: files.map(f => f.input) }),
                     ...(managed && { orchestrate: caps?.plannerOrder ? order : true as const }),
                     ...(route === 'direct' && { directOnly: true as const }),
                   });
@@ -599,10 +674,21 @@ export function Workspace({
 
         {!!state.projects.length && !develop && (
           <div hidden={!options && !!target} className="border-border space-y-3 border-t pt-3 text-sm">
+            {canAttach && <div className="space-y-2">
+              <div className="flex gap-2">
+                <Button variant="outline" disabled={busy || preparing} onClick={() => {
+                  if (picker.current) { picker.current.accept = 'image/png,image/jpeg,image/webp,image/gif'; picker.current.click(); }
+                }}><ImagePlus size={16} />图片</Button>
+                <Button variant="outline" disabled={busy || preparing} onClick={() => {
+                  if (picker.current) { picker.current.accept = ''; picker.current.click(); }
+                }}><Paperclip size={16} />文件</Button>
+              </div>
+              <p className="text-text-2 text-xs">可粘贴或拖入图片和 UTF-8 文本、代码、CSV。最多 4 个，文本合计 16384 字符。</p>
+            </div>}
             {source && (
               <Button
                 variant="outline"
-                disabled={busy}
+                disabled={busy || preparing || !!files.length}
                 onClick={() => {
                   setOptions(false);
                   setDevelop(true);
@@ -666,7 +752,7 @@ export function Workspace({
             )}
             <div className="flex flex-wrap gap-2">
               <Button
-                disabled={busy || !draft.trim()}
+                disabled={busy || preparing || !!files.length || !draft.trim()}
                 onClick={() => run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() })}
               >
                 记录消息
@@ -691,7 +777,7 @@ export function Workspace({
               {target?.models && (
                 <Button
                   variant="outline"
-                  disabled={busy || !draft.trim()}
+                  disabled={busy || preparing || !!files.length || !draft.trim()}
                   onClick={() =>
                     run.current(id, {
                       type: 'message.append',

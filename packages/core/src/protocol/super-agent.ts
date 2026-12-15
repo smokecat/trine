@@ -4,6 +4,16 @@ export const PlannerOrderSchema = z.array(z.enum(['codex', 'gemini', 'claude']))
   .refine(order => new Set(order).size === order.length);
 export type PlannerOrder = z.infer<typeof PlannerOrderSchema>;
 
+const inputName = z.string().trim().min(1).max(160).regex(/^[^/\\\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]+$/u);
+export const SuperInputsSchema = z.array(z.discriminatedUnion('kind', [
+  z.strictObject({ name: inputName, kind: z.literal('text'), data: z.string().min(1).max(16384).regex(/^[^\0]*$/) }),
+  z.strictObject({ name: inputName, kind: z.literal('image'),
+    data: z.string().max(327680).startsWith('/9j/').refine(s =>
+      s.length % 4 === 0 && /^[a-zA-Z0-9+/]+={0,2}$/.test(s) && atob(s).endsWith('\xff\xd9')) }),
+])).min(1).max(4).refine(items => items.reduce((n, item) => n + item.data.length, 0) <= 327680 &&
+  items.reduce((n, item) => n + (item.kind === 'text' ? item.data.length : 0), 0) <= 16384);
+export type SuperInputs = z.infer<typeof SuperInputsSchema>;
+
 const id = z.uuid();
 const revision = z.int().nonnegative();
 const text = z.string().trim().min(1).max(8192);
@@ -45,7 +55,7 @@ export const SuperCommandSchema = z.strictObject({
       expectedRevision: revision.optional(),
       source: z.strictObject({ pin: z.string().regex(/^[a-f0-9]{64}$/),
         operation: z.enum(['develop', 'accept', 'recover']) }).optional(),
-      goal: text, directOnly: z.literal(true).optional(), orchestrate: z.union([z.literal(true), PlannerOrderSchema]).optional(), model: model.optional(), requireController: z.literal(true).optional(),
+      goal: text, inputs: SuperInputsSchema.optional(), directOnly: z.literal(true).optional(), orchestrate: z.union([z.literal(true), PlannerOrderSchema]).optional(), model: model.optional(), requireController: z.literal(true).optional(),
     }),
     z.strictObject({ type: z.literal('task.pause'), ...target }),
     z.strictObject({ type: z.literal('task.cancel'), ...target }),
@@ -77,7 +87,7 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), inputFiles: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
@@ -105,6 +115,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
+    inputNames: z.array(inputName).min(1).max(4).optional(),
     workflow: z.strictObject({
       attempt: id,
       candidate: z.hash('sha256').optional(),

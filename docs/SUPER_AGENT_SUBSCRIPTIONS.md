@@ -149,6 +149,34 @@ and filters the displayed page. Linking a task shares its status without
 copying the original conversation or dispatching it again. Use **自动化**
 to manage briefings separately.
 
+### Pictures, files and saved prompts
+
+Use the quote button to insert a prompt from this device's ordinary chat
+settings at the cursor or replace selected text. It remains editable until
+you send it. Automatic subscription hosts advertising `inputFiles` also
+support the paperclip, **+ → 图片 / 文件**, paste and drop in the composer.
+Remove an attachment with its × button. Sending attachments without a
+question uses **请分析所附内容。** as the goal.
+
+- Choose up to four attachments per message, subject to the device's lower
+  count preference. PNG, JPEG, WebP and GIF images up to 20 MiB each are
+  converted locally to static JPEG previews with a longest side of at most
+  1600 pixels. Check small text after compression. UTF-8 text, source code,
+  Markdown, JSON and CSV share a 16,384-character budget. PDF and Office
+  documents are unsupported. Encoded image data and text combined may
+  occupy up to 327,680 characters. Excess input is rejected before sending.
+- These inputs travel inside the encrypted task command. The agent holds
+  contents in memory for this turn and retains names for task display.
+  Each participating provider, including a replacement planner or worker,
+  receives the attachments. The extra input can increase usage. Do not
+  attach credentials or sensitive data. The next turn does not reattach
+  the originals, but prior answers may quote them.
+- The native driver supplies Codex with generated image paths in its
+  disposable workspace, Claude with image content blocks and Gemini with
+  ACP image blocks when supported. Unsupported media capability stops
+  the request. Local attachments cannot authorize repository edits.
+  Remove them before switching to a source operation or saving a note.
+
 ### Main conversation and routing
 
 In automatic mode, **发送** authorizes the routing mode under the draft.

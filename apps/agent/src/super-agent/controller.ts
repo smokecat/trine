@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { assemble, inputCeiling, capacity, type Entry, type Match, type Limits, type Preset, type Request, type Scope, type Segment, type Source } from './context.ts';
 
 export type Tier = 'fast' | 'standard' | 'deep';
-type Execution = { orchestrate?: true | import('@trine/core').PlannerOrder; taskId: string; attemptId: string };
+type Execution = { inputs?: import('@trine/core').SuperInputs; orchestrate?: true | import('@trine/core').PlannerOrder; taskId: string; attemptId: string };
 interface Model {
   id: string; // immutable local alias for one verified version and tier
   version: string;

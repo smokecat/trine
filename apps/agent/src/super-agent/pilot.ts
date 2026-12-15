@@ -183,7 +183,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     const witness = openWitness(db, config.slot);
     if (config.automaticText) db.exec(`CREATE TABLE IF NOT EXISTS workflow_steps(
       task TEXT, attempt TEXT, turn TEXT, role TEXT, engine TEXT, started INTEGER, ended INTEGER, status TEXT, selection TEXT,
-      PRIMARY KEY(task,attempt,role))`);
+      PRIMARY KEY(task,attempt,role));
+      CREATE TABLE IF NOT EXISTS input_names(task TEXT PRIMARY KEY, names TEXT NOT NULL)`);
     const project = {
       projectId: config.slot,
       revision: 1,
@@ -231,6 +232,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               if (!body.startsWith(projectPrefix)) throw Error('Invalid source operation');
               baseline(config.project);
             }
+            const inputs = execution?.inputs;
+            const turnHost = inputs ? host?.withInputs?.(inputs) : host;
+            if (inputs && (!turnHost || !config.automaticText || body.startsWith('[trine:'))) throw Error('Unsupported inputs');
             const history: History | undefined = execution?.orchestrate && config.automaticText
               ? store.previousTurns(execution.taskId).filter(t => db.query(
                   "SELECT 1 FROM workflow_steps WHERE task=? AND role IN ('planner','fallback1','fallback2') AND status='returned'"
@@ -243,11 +247,12 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             const expires = Date.now() + 120000;
             db.transaction(() => {
               if (db.query('SELECT 1 FROM turns WHERE ' + active).get()) throw Error('Review outstanding turn');
+              if (inputs) db.run('INSERT INTO input_names VALUES(?,?)', [execution!.taskId, JSON.stringify(inputs.map(i => i.name))]);
               db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, turnDigest(config, body), body, expires]);
             }).immediate();
             current = id;
             const lifetime = new AbortController();
-            if (host) {
+            if (turnHost) {
               let stage = 0;
               const activeTurn = () => !closed && current === id && !signal.aborted && valid();
               const confirm: Confirm = mobile
@@ -268,7 +273,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 }
               } : undefined;
               const order = Array.isArray(execution?.orchestrate) ? execution.orchestrate : undefined;
-              void approve(path, confirm, { host, trace, history, order, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
+              void approve(path, confirm, { host: turnHost, trace, history, order, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
                 if (!closed && current === id) cancel(db, id, config.project);
               });
             }
@@ -370,7 +375,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
@@ -382,6 +387,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
         if (event.type === 'super.command.request' && event.command.action.type === 'task.create') {
           const { source, directOnly, ...action } = event.command.action;
+          if (action.inputs && (!config.automaticText || !host?.withInputs || source || action.goal.trimStart().startsWith('[trine:')))
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           if (action.orchestrate !== undefined && action.orchestrate !== true && !PlannerOrderSchema.safeParse(action.orchestrate).success)
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           if (action.orchestrate && (!config.automaticText || source || directOnly || action.goal.trimStart().startsWith('[trine:')))
@@ -401,6 +408,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           }
         }
         const result = super.handle(event, sender);
+        if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
+            event.query.inputFiles && result?.type === 'super.read.response' && result.view.type === 'task') {
+          const row = db.query<{ names: string }, [string]>('SELECT names FROM input_names WHERE task=?').get(result.view.id);
+          if (row) result.view.inputNames = JSON.parse(row.names);
+        }
         if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
             event.query.workflow && result?.type === 'super.read.response' && result.view.type === 'task') {
           const task = store.task(result.view.id);

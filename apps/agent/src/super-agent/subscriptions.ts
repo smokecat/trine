@@ -31,6 +31,7 @@ export class QuotaRefused extends Error {
 // The trusted local operator owns the native transports. No executable paths,
 // credentials or provider selections are accepted from the paired client.
 export interface SubscriptionHost {
+  withInputs?(inputs: import('@trine/core').SuperInputs): SubscriptionHost;
   // Refresh read-only account evidence without blocking the agent loop.
   // Never start inference here. inspect() reads the latest evidence synchronously.
   refresh(signal: AbortSignal, only?: Targets): Promise<void>;

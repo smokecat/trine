@@ -755,7 +755,8 @@ export class SuperStore {
           this.#claim(result.id, 'interrupted');
           return;
         }
-        await this.execute(result.id, executors, resolve, action.type === 'task.create' ? action.orchestrate : undefined);
+        await this.execute(result.id, executors, resolve, action.type === 'task.create' ? action.orchestrate : undefined,
+          action.type === 'task.create' ? action.inputs : undefined);
       };
       if (enqueue) enqueue(dispatchTask);
       else void dispatchTask(true).catch(() => {});
@@ -1220,7 +1221,7 @@ export class SuperStore {
     }
   }
 
-  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject, orchestrate?: true | import('@trine/core').PlannerOrder): Promise<boolean> {
+  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject, orchestrate?: true | import('@trine/core').PlannerOrder, inputs?: import('@trine/core').SuperInputs): Promise<boolean> {
     if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
     if (task?.status !== 'queued') return false;
@@ -1289,7 +1290,7 @@ export class SuperStore {
             return total === undefined ? planner : Math.min(total, planner ?? Infinity);
           };
           const decision = await decide({
-            execution: { taskId: id, attemptId: claim.attemptId, ...(orchestrate && { orchestrate }) },
+            execution: { taskId: id, attemptId: claim.attemptId, ...(orchestrate && { orchestrate }), ...(inputs && { inputs }) },
             remainingMicros,
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent: policy()?.omitHistory ? [] : recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,

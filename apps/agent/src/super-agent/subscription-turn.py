@@ -1,4 +1,5 @@
 """One subscription operation inside a disposable user service and mount namespace."""
+import base64
 import hashlib
 import json
 import os
@@ -57,7 +58,7 @@ def credential(provider):
     return pin
 
 
-def gemini(body, model):
+def gemini(body, model, images):
     root = Path.home()/".gemini"
     config = root/"config"
     config.mkdir()
@@ -90,7 +91,9 @@ def gemini(body, model):
         raise ValueError()
 
     try:
-        rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
+        init = rpc(1, "initialize", protocolVersion=1, clientCapabilities={})
+        if images:
+            check(init.get("agentCapabilities", {}).get("promptCapabilities", {}).get("image") is True)
         rpc(2, "authenticate", methodId="oauth-personal")
         session = rpc(3, "session/new", cwd="/tmp/work", mcpServers=[])
         sid = session["sessionId"]
@@ -98,7 +101,9 @@ def gemini(body, model):
         if models.get("currentModelId") != model:
             check(any(m["modelId"] == model for m in models.get("availableModels", [])))
             rpc(4, "session/set_config_option", sessionId=sid, configId="model", value=model)
-        reply = rpc(5, "session/prompt", sessionId=sid, prompt=[{"type": "text", "text": body}])
+        prompt = [{"type": "text", "text": body}]
+        prompt.extend(dict(type="image", mimeType="image/jpeg", data=data) for data in images)
+        reply = rpc(5, "session/prompt", sessionId=sid, prompt=prompt)
         check(reply["stopReason"] == "end_turn" and not Path("/tmp/blocked").exists())
         return "".join(chunks)
     finally:
@@ -114,14 +119,25 @@ class Quota(Exception):
     pass
 
 
-def invoke(provider, body, model):
+def invoke(provider, body, model, images):
+    check(isinstance(images, list) and len(images) <= 4)
+    for data in images:
+        raw = base64.b64decode(data, validate=True)
+        check(raw.startswith(b"\xff\xd8\xff") and raw.endswith(b"\xff\xd9"))
     if provider == "gemini":
-        return gemini(body, model)
+        return gemini(body, model, images)
     if provider == "claude":
+        formats = ["--output-format", "json"]
+        if images:
+            formats = ["--input-format", "stream-json", "--output-format", "stream-json", "--verbose"]
+            content = [{"type": "text", "text": body}]
+            content.extend(dict(type="image", source=dict(type="base64", media_type="image/jpeg", data=data))
+                           for data in images)
+            body = json.dumps(dict(type="user", message=dict(role="user", content=content))) + "\n"
         result = run(["/tools/claude", "--safe-mode", "--restricted", "--no-session-persistence",
                       "--tools", "", "--strict-mcp-config", "--setting-sources", "", "--disable-slash-commands",
-                      "--max-turns", "1", "--model", model, "--output-format", "json", "-p"], body)
-        item = json.loads(result.stdout)
+                      "--max-turns", "1", "--model", model, *formats, "-p"], body)
+        item = json.loads(result.stdout.splitlines()[-1] if images else result.stdout)
         if item.get("is_error") and item.get("error") == "usage_limit_reached":
             raise Quota()
         check(not result.returncode and item["type"] == "result" and item["subtype"] == "success"
@@ -129,7 +145,13 @@ def invoke(provider, body, model):
               and item.get("stop_reason", "end_turn") == "end_turn")
         return item["result"]
     disabled = ["multi_agent", "shell_tool", "view_image", "goals", "image_generation"]
-    result = run(["/tools/codex", "exec", "--ignore-user-config", "--ignore-rules", "--ephemeral",
+    # Generated names only, inside the disposable namespace. Never use client paths.
+    files = []
+    for index, data in enumerate(images):
+        path = Path(f"input-{index}.jpg")
+        path.write_bytes(base64.b64decode(data, validate=True))
+        files.extend(["--image", str(path.absolute())])
+    result = run(["/tools/codex", "exec", *files, "--ignore-user-config", "--ignore-rules", "--ephemeral",
                   "--skip-git-repo-check", *[arg for feature in disabled for arg in ("--disable", feature)],
                   "-c", 'web_search="disabled"', "-c", "model_reasoning_effort="+json.dumps(model),
                   "-s", "read-only", "--json", "-"], body)
@@ -207,12 +229,13 @@ def main():
             signal.alarm(0)
     check(request["op"] == "invoke" and request["pin"] == pin)
     try:
-        return dict(answer=invoke(provider, request["body"], request["model"]))
+        return dict(answer=invoke(provider, request["body"], request["model"], request.get("images", [])))
     except Quota:
         return dict(refused=True)
 
 
-try:
-    print(json.dumps(main(), ensure_ascii=False))
-except Exception:
-    sys.exit(1)
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), ensure_ascii=False))
+    except Exception:
+        sys.exit(1)

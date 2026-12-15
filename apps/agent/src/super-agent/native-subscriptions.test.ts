@@ -107,3 +107,28 @@ test('planner model choices stay lightweight for all approved providers', async 
   }
   expect(calls).toEqual(['gemini-4-neon-low','haiku','low']);
 });
+
+test('automatic files are bound to a single turn, including its fallback and workers', async () => {
+  const requests: { body: string; images?: string[] }[] = [];
+  const host = nativeHost(undefined, async (provider, json) => {
+    const request = JSON.parse(json);
+    if (request.op === 'inspect') return JSON.stringify({ pin: pins[provider] });
+    requests.push(request);
+    return JSON.stringify({ answer: 'synthetic' });
+  }, async () => undefined);
+  const document = { kind: 'text', name: 'input.csv', data: 'field,value' } as const;
+  const attached = host.withInputs!([document, { kind: 'image', name: 'sample.jpg', data: '/9j/2Q==' }]);
+  for (const provider of ['gemini','claude','codex'] as const) {
+    await attached.refresh(signal, provider);
+    await attached.invoke(provider, pins[provider], '{"prompt":"test"}', signal);
+  }
+  for (const request of requests) {
+    expect(JSON.parse(request.body).attachments).toEqual([document, { kind: 'image', name: 'sample.jpg' }]);
+    expect(request.images).toEqual(['/9j/2Q==']);
+    expect(request.body).not.toContain('/9j/');
+  }
+  await host.refresh(signal, 'codex');
+  await host.invoke('codex', pins.codex, '{"prompt":"next"}', signal);
+  expect(requests.at(-1)?.images).toBeUndefined();
+  expect(requests.at(-1)?.body).toBe('{"prompt":"next"}');
+});

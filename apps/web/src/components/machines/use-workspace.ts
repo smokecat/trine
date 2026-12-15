@@ -28,6 +28,8 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
   const [filter, setFilter] = useState('');
   const [taskId, setTaskId] = useState('');
   const send = useRef<HTMLButtonElement>(null);
+  const [inputs, setInputs] = useState<NonNullable<ReadingState['inputs']>>(page.inputs ?? {});
+  useLayoutEffect(() => { page.inputs = inputs; }, [page, inputs]);
   const [drafts, setDrafts] = useState(page.drafts);
   const [model, setModel] = useState('');
   const [project, setProject] = useState('');
@@ -90,6 +92,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
       centerPage.current = undefined;
       show(undefined);
       setDrafts({});
+      setInputs({});
     }
     setState(undefined);
     setDevelop(false);
@@ -130,6 +133,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
             page.drafts = { ...page.drafts, [created]: page.drafts[''] ?? '', '': '' };
             if (disposed) return;
             setDrafts(page.drafts);
+            setInputs(old => ({ ...old, [created]: old[''] ?? [], '': [] }));
             action = { ...action, conversationId: created };
           }
           const reading =
@@ -159,6 +163,10 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
               setDevelop(false);
               const sent = action.conversationId;
               delete page.offsets[sent];
+              if (action.type === 'task.create' && action.inputs) {
+                const attached = action.inputs;
+                setInputs(old => ({ ...old, [sent]: (old[sent] ?? []).filter(d => !attached.includes(d.input)) }));
+              }
               // A refresh or receipt must never erase a newer edit.
               setDrafts((old) => old[sent] === original ? { ...old, [sent]: '' } : old);
             }
@@ -229,6 +237,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     taskId,
     setTaskId,
     send,
+    inputs, setInputs,
     drafts,
     setDrafts,
     model,
