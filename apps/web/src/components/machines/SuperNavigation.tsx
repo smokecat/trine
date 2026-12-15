@@ -33,7 +33,7 @@ export function SuperLink({ filter }: { filter: string | null }) {
   const capability = machine?.info?.superAgent;
   if (!machine || capability?.version !== 1 || !capability.enabled) return null;
   return <NavLink to={`/machines/${encodeURIComponent(machine.machineId)}/super`}
-    className="text-brand hover:bg-surface-2 mx-3 block truncate rounded-lg px-2 py-2 text-sm font-medium aria-[current=page]:bg-surface-2">
+    className="text-brand hover:bg-surface-2 mx-3 block shrink-0 truncate rounded-lg px-2 py-3 text-sm font-medium aria-[current=page]:bg-surface-2">
     Super Agent · {machine.name}
   </NavLink>;
 }
