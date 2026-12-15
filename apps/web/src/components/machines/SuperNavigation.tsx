@@ -28,12 +28,15 @@ export function SuperNavigation({ children }: { children: ReactNode }) {
 
 export function SuperLink({ filter }: { filter: string | null }) {
   const machines = useTrine(s => s.machines);
-  const items = Object.values(machines);
-  const machine = filter ? machines[filter] : items.length === 1 ? items[0] : undefined;
-  const capability = machine?.info?.superAgent;
-  if (!machine || capability?.version !== 1 || !capability.enabled) return null;
-  return <NavLink to={`/machines/${encodeURIComponent(machine.machineId)}/super`}
-    className="text-brand hover:bg-surface-2 mx-3 block shrink-0 truncate rounded-lg px-2 py-3 text-sm font-medium aria-[current=page]:bg-surface-2">
-    Super Agent · {machine.name}
-  </NavLink>;
+  const links = Object.values(machines).filter(machine => {
+    const capability = machine.info?.superAgent;
+    return (filter === null || machine.machineId === filter) && capability?.version === 1 && capability.enabled;
+  }).map(machine => (
+    <NavLink key={machine.machineId} to={`/machines/${encodeURIComponent(machine.machineId)}/super`}
+      className="text-brand hover:bg-surface-2 mx-3 block shrink-0 truncate rounded-lg px-2 py-3 text-sm font-medium aria-[current=page]:bg-surface-2">
+      Super Agent · {machine.name}
+    </NavLink>
+  ));
+  if (links.length < 2) return links[0] ?? null;
+  return <nav aria-label="Super Agent" className="flex shrink-0 overflow-x-auto">{links}</nav>;
 }
