@@ -7,6 +7,8 @@ import { RecipientBookSchema, type Recipient } from '../net/recipients.ts';
 import { QuotaRefused, checkAccounts, collaborate, preparation, type SubscriptionHost } from './subscriptions.ts';
 import { dailySources, repository } from './daily-sources.ts';
 import { pinGoogleGrant } from './google-counts.ts';
+import { projectSchema, pinProject, baseline, type Project } from './project-worktrees.ts';
+import { projectPrefix, runProject, projectResult, createProjectLedger } from './online-project.ts';
 import { nativeHost, nativeAccounts } from './native-subscriptions.ts';
 import { MobileApproval } from './mobile-approval.ts';
 import { SuperApi } from './api.ts';
@@ -32,9 +34,11 @@ const configSchema = z.strictObject({
   reviewed: z.literal(true).optional(),
   automaticText: z.literal(true).optional(),
   native: z.literal(true).optional(),
+  project: projectSchema.optional(),
   githubOnly: z.literal(true).optional(),
   home: z.string(),
-}).refine(c => !c.native || c.automaticText)
+}).refine(c => !c.project || c.automaticText)
+  .refine(c => !c.native || c.automaticText)
   .refine(c => !c.automaticText || (!!c.accounts && !c.reviewed && !c.mobileApproval))
   .refine(c => (!c.reviewed || !!c.mobileApproval) && (!c.githubOnly || (!!c.dailyRepo && !c.googlePin)))
   .refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.googlePin || !!c.dailyRepo) && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
@@ -77,13 +81,19 @@ export function initializeAutomaticSubscriptions(path: string, home: string, dev
     undefined, google, options, true);
 }
 
-export async function initializeNativeSubscriptions(path: string, home: string, device: string, dailyRepo?: string) {
-  const accounts = await nativeAccounts(nativeHost(), AbortSignal.timeout(30000));
+export async function initializeNativeSubscriptions(path: string, home: string, device: string, dailyRepo?: string, manifest?: string, host = nativeHost()) {
+  let project: Project | undefined;
+  if (manifest) {
+    privatePath(manifest, false);
+    if (lstatSync(manifest).size > 65536) throw Error('Invalid project');
+    project = pinProject(JSON.parse(readFileSync(manifest, 'utf8')));
+  }
+  const accounts = await nativeAccounts(host, AbortSignal.timeout(30000));
   register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo),
-    undefined, undefined, dailyRepo ? { githubOnly: true } : {}, true, true);
+    undefined, undefined, dailyRepo ? { githubOnly: true } : {}, true, true, project);
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions, automaticText?: true, native?: true) {
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions, automaticText?: true, native?: true, project?: Project) {
   const { reviewed, githubOnly } = z.strictObject({ reviewed: z.literal(true).optional(), githubOnly: z.literal(true).optional() }).parse(options ?? {});
   if (automaticText && reviewed) throw Error('Conflicting approval policies');
   if (githubOnly && (!dailyRepo || google)) throw Error('Invalid GitHub-only registration');
@@ -103,11 +113,12 @@ function register(path: string, home: string, device: string, model: string, acc
   const db = new Database(path);
   try {
     const slot = provisionWitness(db);
+    if (project) createProjectLedger(db);
     db.exec(`CREATE TABLE config(value TEXT NOT NULL);
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly, automaticText, native }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly, automaticText, native, project }),
     ]);
   } finally {
     db.close();
@@ -141,7 +152,13 @@ const active = "state IN ('waiting','approved','ready','sending','handoff','rele
 const getTurn = (db: Database, id: string) =>
   db.query<Turn, [string]>('SELECT * FROM turns WHERE id=?').get(id);
 
-function cancel(db: Database, id: string) {
+function cancel(db: Database, id: string, project?: Project) {
+  // Never infer completion from the presence of a patch. Only a durable
+  // post-review phase proves that there is no outstanding remote request.
+  if (project && db.run(`UPDATE turns SET state='cancelled',prompt=NULL
+      WHERE id=? AND state='sending' AND EXISTS (
+        SELECT 1 FROM project_runs WHERE id=turns.id AND phase IN
+        ('reviewed','delivered','accepted','rejected','failed','invalid','conflict'))`, [id]).changes) return;
   db.run(
     `UPDATE turns SET state=CASE WHEN state IN ('sending','handoff','released') THEN 'unknown' ELSE 'cancelled' END,
     prompt=NULL WHERE id=? AND state IN ('waiting','approved','ready','sending','handoff','released')`,
@@ -161,7 +178,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       projectId: config.slot,
       revision: 1,
       fingerprint: hash(JSON.stringify(config)),
-      label: subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费',
+      label: config.project?.label ?? (subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费'),
     };
     let closed = false;
     let live: (() => boolean) | undefined;
@@ -187,6 +204,16 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               // Send only the explicitly submitted goal, never the context packet.
               body = z.object({ goal: z.string().trim().min(1) }).parse(JSON.parse(body)).goal;
             }
+            if (config.project && body.startsWith('[trine:')) {
+              const local = /^\[trine:(accept|recover)\] ([a-f0-9]{64})$/.exec(body);
+              if (local) {
+                const text = await projectResult(db, path, config.project, local[2]!, local[1] === 'accept', signal);
+                if (!valid()) throw Error('Session ended');
+                return { type: 'answer', text };
+              }
+              if (!body.startsWith(projectPrefix)) throw Error('Invalid source operation');
+              baseline(config.project);
+            }
             const id = randomUUID();
             const expires = Date.now() + 120000;
             db.transaction(() => {
@@ -202,11 +229,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 ? (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview, AbortSignal.any([signal, abort]), activeTurn)
                 : async (_, abort) => !!config.automaticText && !abort.aborted && activeTurn();
               void approve(path, confirm, { host, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
-                if (!closed && current === id) cancel(db, id);
+                if (!closed && current === id) cancel(db, id, config.project);
               });
             }
             const stop = () => {
-              if (!closed) cancel(db, id);
+              if (!closed) cancel(db, id, config.project);
             };
             signal.addEventListener('abort', stop, { once: true });
             try {
@@ -281,7 +308,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       for (const row of db
         .query<{ id: string }, []>('SELECT id FROM turns WHERE ' + active + " AND state!='unknown'")
         .all())
-        cancel(db, row.id);
+        cancel(db, row.id, config.project);
       db.run("UPDATE turns SET answer=NULL WHERE state='done' AND answer IS NOT NULL");
     } catch (error) {
       store.close();
@@ -301,10 +328,27 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             ['task.retry', 'task.revise'].includes(event.command.action.type))
         )
           return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+        if (event.type === 'super.command.request' && event.command.action.type === 'task.create') {
+          const { source, ...action } = event.command.action;
+          if (source) {
+            if (!config.project || source.pin !== project.fingerprint || action.projectId !== project.projectId ||
+                action.goal.length > 8000 || (source.operation !== 'develop' && !/^[0-9a-f]{64}$/.test(action.goal)))
+              return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+            const goal = '[trine:' + source.operation + '] ' + action.goal;
+            event = { ...event, command: { ...event.command, action: { ...action, goal } } };
+          } else if (config.project && action.goal.trimStart().startsWith('[trine:')) {
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+          }
+        }
         const result = super.handle(event, sender);
         if (config.automaticText && result?.type === 'super.open.response' && result.enabled) {
           try {
-            return { ...result, projectNotes: store.projectNotes(project) };
+            return { ...result, ...(config.project && { sourceProject: { pin: project.fingerprint,
+              files: [...new Set([...config.project.implementation, ...config.project.tests])],
+              candidates: db.query<{ candidate: string; phase: 'reviewed' | 'delivered' | 'accepted' }, []>(
+                "SELECT candidate,phase FROM project_runs WHERE phase IN ('reviewed','delivered','accepted') ORDER BY rowid DESC LIMIT 5"
+              ).all(),
+            } }), projectNotes: store.projectNotes(project) };
           } catch {
             // Keep workspace shutdown available if the optional note read fails.
             return result;
@@ -314,7 +358,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       }
       override forgetDevice(deviceId: string) {
         mobile?.cancel();
-        if (current) cancel(db, current);
+        if (current) cancel(db, current, config.project);
         super.forgetDevice(deviceId);
       }
       override close() {
@@ -474,13 +518,13 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
       controller.abort();
     }, 100);
     try {
-      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(accounts ? 165000 : 45000)]);
+      const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(config.project ? 245000 : accounts ? 165000 : 45000)]);
       let answer: string;
       let usage: Usage | null = null;
       if ('host' in mode && accounts) {
         const active = () => process.env.TRINE_RECOVERY_HOLD === undefined &&
           getTurn(db, id)?.state === 'sending';
-        const result = await collaborate(mode.host, accounts, prompt, signal, active, async body => {
+        const handoff = async (body: string) => {
           const allow = await confirm(display({ ...risk, id, accounts, recipient: 'Anthropic', body }), signal);
           signal.throwIfAborted();
           if (!allow) return false;
@@ -496,7 +540,11 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
           if (!db.run("UPDATE turns SET state='sending' WHERE id=? AND state='released'", [id]).changes)
             throw Error('Handoff expired');
           return true;
-        }, dispatch);
+        };
+        const result = config.project && prompt.startsWith(projectPrefix)
+          ? await runProject({ db, path, id, project: config.project, goal: prompt.slice(projectPrefix.length),
+            signal, active, handoff, host: mode.host, accounts })
+          : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch);
         if (result === undefined) {
           if (!db.run("UPDATE turns SET state='declined' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Turn stopped');

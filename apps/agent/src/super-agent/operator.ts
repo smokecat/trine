@@ -13,7 +13,15 @@ async function confirm(message: string, word: string) {
 }
 
 try {
-  if (command === 'init-native' && path && argument && device) {
+  if (command === 'init-project' && path && argument && device && model) {
+    await initializeNativeSubscriptions(path, argument, device, process.argv[7], model);
+    console.log('已登记源码范围、独立验证程序、三家订阅和指定设备。');
+  } else if (command === 'projects' && path) {
+    const { openPilotFile } = await import('./pilot.ts');
+    const { db } = openPilotFile(path);
+    try { console.table(db.query('SELECT id,phase,candidate FROM project_runs ORDER BY rowid DESC LIMIT 20').all()); }
+    finally { db.close(); }
+  } else if (command === 'init-native' && path && argument && device) {
     await initializeNativeSubscriptions(path, argument, device, model);
     console.log('已绑定本机三家订阅和指定设备。');
   } else if (command === 'init' && path && argument && device && model) {
@@ -32,7 +40,7 @@ try {
     if (await confirm('请确认旧进程已退出，且已核对服务商账单和调用结果。', 'REVIEWED'))
       console.table(reviewTurns(path, argument));
   } else {
-    console.error('init-native FILE HOME DEVICE [REPO] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
+    console.error('init-project FILE HOME DEVICE MANIFEST [REPO] | projects FILE | init-native FILE HOME DEVICE [REPO] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
     process.exitCode = 2;
   }
 } catch {

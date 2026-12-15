@@ -263,7 +263,10 @@ The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
 [subscription workspace](docs/SUPER_AGENT_SUBSCRIPTIONS.md) uses
 `TRINE_SUPER_SUBSCRIPTIONS` and requires a trusted host for online work.
 Manual registrations keep two approvals. With a separate automatic
-registration, submitting the task authorizes both text transfers.
+registration, submitting the task authorizes both text transfers. The
+Linux native host reuses local CLI subscriptions. An optional
+[registered source project](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
+adds a separate action for sharing selected files and producing a tested Git patch.
 The optional briefing can read one public GitHub repository and Google
 counts. All three variables default to unset. Setting more than one
 disables the optional module.

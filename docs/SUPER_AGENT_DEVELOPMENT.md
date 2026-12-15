@@ -5,6 +5,11 @@ It has no default project, engine, account, command, receipt signer or tariff.
 An upgrade creates no tasks or provider requests. The standard agent can
 open one registered offline team. The paid text pilot remains separate.
 
+For an online workflow with a pinned device and existing CLI accounts,
+see [subscription development](SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development).
+Its source registration, verification and acceptance are separate from
+the offline team described here.
+
 ## Offline CLI registration
 
 This is a development mode for a trusted Linux host. All paired devices can

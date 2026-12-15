@@ -39,6 +39,8 @@ export const SuperCommandSchema = z.strictObject({
       projectId: id,
       environmentRevision: revision,
       expectedRevision: revision.optional(),
+      source: z.strictObject({ pin: z.string().regex(/^[a-f0-9]{64}$/),
+        operation: z.enum(['develop', 'accept', 'recover']) }).optional(),
       goal: text, model: model.optional(), requireController: z.literal(true).optional(),
     }),
     z.strictObject({ type: z.literal('task.pause'), ...target }),

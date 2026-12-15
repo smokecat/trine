@@ -40,7 +40,8 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           if (machine === 'dev') expect(body).toMatchObject({ development: 'local', liveSession: expect.any(String) });
           opens++;
           return { type: 'super.open.response', token, epoch, enabled, revision: 3, cursor: 2,
-            ...(machine === 'auto' && { projectNotes: [{ conversationId: id, cursor: 2, sourceRevision: 1, text: 'Synthetic reference' }] }),
+            ...(machine === 'auto' && { sourceProject: { pin: '1'.repeat(64), files: ['src/calc.py'],
+              candidates: [{ candidate: '2'.repeat(64), phase: 'delivered' }] }, projectNotes: [{ conversationId: id, cursor: 2, sourceRevision: 1, text: 'Synthetic reference' }] }),
             ...(machine === 'dev' && { liveActions: permits ? [] : [{ ticket: liveTicket, taskId,
               action: 'staging.read', candidate: '5'.repeat(64), expires: Date.now()+60000, account: 'Reader',
               target: 'Preview', change: 'Schema', impact: 'One read' }] }),
@@ -188,6 +189,11 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.textContent).toContain('Synthetic reference');
     await act(async () => button('加入草稿').click());
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
+    expect(host.textContent).toContain('src/calc.py');
+    await act(async () => button('验收（不合并）').click());
+    expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'accept' }, goal: '2'.repeat(64) });
+    await act(async () => button('发送源码并研发').click());
+    expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'develop' }, goal: 'Synthetic reference' });
     enabled = false;
     expect(host.textContent).toContain('不附带历史消息或晨报');
     expect(host.textContent).not.toContain('再次批准');

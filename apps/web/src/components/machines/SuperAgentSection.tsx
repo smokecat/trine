@@ -148,7 +148,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
             setTitle('');
           } else if (action.type === 'message.append' || action.type === 'task.create') {
             if (action.type === 'task.create') setModel('');
-            setDrafts(old => ({ ...old, [action.conversationId]: '' }));
+            if (action.type !== 'task.create' || !action.source || action.source.operation === 'develop')
+              setDrafts(old => ({ ...old, [action.conversationId]: '' }));
           }
         }
         if (report !== undefined) target = report ?? undefined;
@@ -198,7 +199,8 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const approval = state?.mobileApproval;
   const id = state?.selected;
   const draft = id ? drafts[id] ?? '' : '';
-  const suggested = !paid && !project && state ? suggestProject(state.projects, draft) : undefined;
+  const suggested = !project && state?.sourceProject && state.projects.length === 1 ? state.projects[0]
+    : !paid && !project && state ? suggestProject(state.projects, draft) : undefined;
   const target = suggested ?? state?.projects.find(p => p.projectId + '/' + p.revision === project);
   return (
     <>
@@ -371,6 +373,29 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 {model && !target.models?.some(m => m.id === model) && <option disabled value={model}>{model} 已下架</option>}
                 {target.models?.map(m => <option key={m.id} value={m.id}>{tiers[m.tier]} · {m.id}</option>)}
               </select>}
+              {state.sourceProject && <div className="flex w-full flex-col gap-2 text-sm">
+                <p>研发会把任务和以下文件发送给 Codex、Gemini 和 Claude。测试通过后保留独立补丁，原仓不变。</p>
+                <p className="break-all">{state.sourceProject.files.join(' · ')}</p>
+                <Button disabled={busy || !target || !draft.trim() || draft.trim().length > 8000}
+                  onClick={() => target && state.sourceProject && run.current(id, { type: 'task.create',
+                    conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
+                    expectedRevision: state.revision, goal: draft.trim(), source: { pin: state.sourceProject.pin, operation: 'develop' } })}>
+                  发送源码并研发
+                </Button>
+                {state.sourceProject.candidates.map(({ candidate, phase }) =>
+                  <div className="flex flex-wrap items-center gap-2" key={candidate}>
+                    <span title={candidate}>候选 {candidate.slice(0, 12)} · {phase === 'reviewed' ? '待验证' : phase === 'accepted' ? '已验收' : '待验收'}</span>
+                    {(['recover', 'accept'] as const).map(operation =>
+                      operation === 'accept' && phase !== 'delivered' ? null :
+                      <Button key={operation} variant="outline" disabled={busy || !target}
+                        onClick={() => target && state.sourceProject && run.current(id, { type: 'task.create',
+                          conversationId: id, projectId: target.projectId, environmentRevision: target.revision,
+                          expectedRevision: state.revision, goal: candidate, source: { pin: state.sourceProject.pin, operation } })}>
+                        {operation === 'recover' ? phase === 'reviewed' ? '恢复验证' : '查看报告' : '验收（不合并）'}
+                      </Button>)}
+                  </div>)}
+
+              </div>}
               <Button variant="outline" disabled={busy || !target || !draft.trim() || (!!model && !target.models?.some(m => m.id === model))} onClick={() => target &&
                 run.current(id, { type: 'task.create', conversationId: id, projectId: target.projectId,
                   ...(model ? { model } : target.models ? { requireController: true } : {}), environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>{automatic ? '发送给三个引擎' : '创建任务'}</Button>

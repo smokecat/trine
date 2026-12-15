@@ -37,13 +37,12 @@ is not a substitute for those controls, backups or TLS.
   and credentials locally. Protect the OS account and backups.
 - If a signed-in `codex` CLI is present, any paired device can read Codex's local sessions, account
   plan and limits through `codex app-server`, and run Codex on the machine, the same exposure as
-  Claude. The agent does not read Codex's credentials itself. New Codex sessions default to full
+  Claude. Ordinary sessions leave Codex credentials to the CLI. New Codex sessions default to full
   access, which means no approval prompts and no sandbox; a default can be changed in Settings, and
   approvals in the other modes always go to the browser, never to an automatic reviewer configured
   for Codex. Set `TRINE_ENGINES=claude` to turn this off.
 - The same applies to a signed-in Antigravity CLI (`agy`, agent 0.32.0 or later): paired devices can
-  list and read agy's local sessions and run agy on the machine through `agy acp`. The agent does not
-  read agy's credentials itself. New Gemini sessions default to full access, which runs them in an agy
+  list and read agy's local sessions and run agy on the machine through `agy acp`. Ordinary sessions leave agy credentials to the CLI. New Gemini sessions default to full access, which runs them in an agy
   process started with `--dangerously-skip-permissions` (no approval prompts at all); the default can
   be changed in Settings, and in the other modes approvals go to the browser. Set
   `TRINE_ENGINES=claude,codex` to turn Gemini off.
@@ -139,9 +138,26 @@ native retries may incur charges. Known exhaustion or enabled overage still
 blocks dispatch. A separate automatic registration lets the pinned device
 authorize both steps by sending a task. Only the task text and preparation
 answers cross providers. No history is appended. Automatic mode tolerates
-unknown quota and native retries but requires verified disabled overage.
+unknown quota, unknown overage settings and native retries without prompting.
 The agent cannot independently verify host declarations.
 Unverified usage and potential overage charges remain operator risks.
+
+The optional Linux subscription driver reads a single private login per
+operation, checks the local account identity and uses a temporary home.
+It also reads selected fields from the local Claude profile and usage cache.
+The CLI runs with network access and its own credential. Trust the installed
+CLI, the host and the account holder. Namespaces limit local file access.
+CLI tool switches, deny rules and hooks do not enforce network destinations.
+A compromised CLI or settings owner can violate these assumptions.
+
+A separate [source registration](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
+lets the designated device share the listed source bytes with all three
+providers using an explicit development action. Review the exact files
+for secrets and third-party data before registering. Input files, worktrees,
+patches and verification records remain plaintext on the host. The pinned
+verification program runs without login mounts or external network. It
+must treat model output as untrusted. Review and acceptance never authorize
+a merge, push or deployment.
 
 The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is
 available through a trusted host registration. The CLI accepts an explicitly

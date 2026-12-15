@@ -126,6 +126,10 @@ const superResponses = [
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
   z.strictObject({
     ...superResponse, type: z.literal('super.open.response'),
+    sourceProject: z.strictObject({ pin: z.string().regex(/^[a-f0-9]{64}$/),
+      files: z.array(z.string().min(1).max(160)).min(1).max(16),
+      candidates: z.array(z.strictObject({ candidate: z.string().regex(/^[a-f0-9]{64}$/),
+        phase: z.enum(['reviewed', 'delivered', 'accepted']) })).max(5) }).optional(),
     projectNotes: z.array(z.strictObject({
       conversationId: z.uuid(), cursor: z.int().positive(), sourceRevision: z.int().positive(),
       text: z.string().min(1).max(8192),

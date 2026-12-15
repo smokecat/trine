@@ -21,6 +21,7 @@ export interface SubscriptionHost {
     fingerprint: string;
     auth: 'subscription' | 'unknown' | 'api';
     quota: 'available' | 'exhausted' | 'unknown';
+    remaining?: number;
     tools: boolean;
     apiFallback: boolean;
     overage: boolean | 'unknown';

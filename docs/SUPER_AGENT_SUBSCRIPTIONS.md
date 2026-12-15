@@ -22,7 +22,11 @@ is mounted. The CLI can reach the network. Tool restrictions depend on
 the installed CLI, including agy deny rules and a pre-tool hook. Tool events
 invalidate a response. Do not use untrusted binaries. Refreshes made by an
 ordinary login are visible on the next call. Isolated changes are discarded.
-Expired logins may require renewal through the ordinary CLI. Changing the
+On an expired Claude credential, the running agent asks its existing usage
+tracker to refresh once and rechecks the local login without sending a prompt.
+Expired logins may still require renewal through the ordinary CLI. The native
+host honors the three engine binary environment overrides. Keep all three
+engines enabled in `TRINE_ENGINES`. Changing the
 pinned account requires new registration.
 
 Codex and Gemini usage is read on demand. The host also reads a matching
@@ -31,6 +35,65 @@ No background poll is added. Low headroom favors lighter effort. Claude
 uses Haiku or Sonnet, Gemini uses Neon low or medium, and Codex uses its
 default model at low or medium effort. Unknown limits follow automatic
 policy. A CLI timeout stops the entire transient service, including children.
+
+## Subscription development
+
+A new registration can include **one trusted Git project**. Use the same
+Linux prerequisites and private operator directory as above. Run
+`bun apps/agent/src/super-agent/operator.ts init-project FILE HOME DEVICE MANIFEST [REPO]`.
+The optional final argument is the public briefing repository. The absolute
+manifest path must point to a private, owner-only JSON file. Provision it
+outside the checkout and agent backups. It contains these fields.
+
+| Field | Meaning |
+| --- | --- |
+| `label` | Project name visible on the paired device |
+| `root` | Canonical path to the trusted main checkout |
+| `base` | Full 40-character Git commit at HEAD |
+| `implementation`, `tests` | Each an array of one to eight approved relative source paths |
+| `verify` | Trusted local Python 3 program as a string, at most 32,768 characters |
+
+The program receives JSON on stdin with the final file contents under
+`files`, keyed by relative path. It must independently exercise the expected
+behavior and run the generated tests. Return exactly `PASS` on stdout only
+after success. Return `FAIL` for a failed assertion. A crash or timeout
+leaves local verification resumable. It runs under the offline Linux
+sandbox with a 45-second limit. No package install, credentials or network
+access is provided. Do not put secrets in the program or source files.
+
+Use committed, non-executable UTF-8 source files, up to 16 KiB each and
+24 KiB total. Paths are restricted to simple directory and source names
+(see `project-worktrees.ts`). Symlinks, hard links, changed selected files,
+changed local Git config, ambiguous HEAD or an unexpected revision stop
+the job. Use an ordinary checkout with a loose local branch ref or detached
+HEAD. A different project, file list, test program or revision needs a fresh
+registration. The operator must protect the checkout against concurrent edits.
+
+The paired device sees the selected paths. **发送源码并研发** sends the goal
+and those committed files to Codex and Gemini. They independently propose
+implementation and test replacements. Gemini takes implementation when
+its estimated headroom exceeds Codex's by more than 15 percentage points.
+Each response is limited to 8,192 characters. Trine validates paths and
+stages both proposals in separate detached Git worktrees. An isolated
+repository borrows the original object database and materializes only
+approved paths. A third tree holds the combined result. Non-overlapping
+edits to one file use a three-way merge. A conflict preserves both trees
+and stops before review. Inspect both versions and submit revised
+instructions to try again. Claude receives the goal, original files and
+candidate for independent review. Only an affirmative review and passing
+local checks produce a delivery. Ordinary text sends remain text-only.
+
+The panel lists the five most recent reviewed, delivered or accepted
+candidates. **恢复验证** uses the stored bytes and runs only local checks.
+**查看报告** retrieves a completed report. **验收（不合并）** records the
+decision for that exact candidate without invoking a provider. Operator
+command `projects FILE` lists up to twenty run IDs, phases and digests.
+The full patch remains at `FILE.work-ID/candidate.patch` beside the private
+worktrees. Reports omit a patch longer than 7,000 characters. Only use a
+patch with a matching delivered or accepted record. Treat intermediate
+files and model-generated code as untrusted. No automatic cleanup, merge,
+push or deployment occurs. An interrupted provider operation still follows
+the unknown-turn recovery procedure below.
 
 ## Register a host
 
