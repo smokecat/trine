@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
 import { superAgentFactory } from './startup.ts';
 import { checkAccounts, type SubscriptionHost } from './subscriptions.ts';
-import { approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
+import { initializeAutomaticSubscriptions, approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -14,14 +14,16 @@ afterEach(() => {
 });
 
 const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
-function fixture(subscription = false, repo?: string, host?: SubscriptionHost, reviewed?: true) {
+function fixture(subscription = false, repo?: string, host?: SubscriptionHost, reviewed?: true | 'automatic') {
   const root = mkdtempSync(join(tmpdir(), 'pilot-'));
   const home = join(root, 'home');
   mkdirSync(home, { mode: 0o700 });
   const path = join(root, 'witness');
   const sender = { deviceId: 'device', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
   writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
-  if (host) initializeMobileSubscriptions(path, home, sender.deviceId, accounts, repo, undefined, { reviewed });
+  const automatic = reviewed === 'automatic';
+  if (reviewed === 'automatic') initializeAutomaticSubscriptions(path, home, sender.deviceId, accounts, repo);
+  else if (host) initializeMobileSubscriptions(path, home, sender.deviceId, accounts, repo, undefined, { reviewed });
   else if (subscription) initializeSubscriptions(path, home, sender.deviceId, accounts, repo);
   else initializePilot(path, home, sender.deviceId, 'claude-fixture');
   let generation = 1;
@@ -36,8 +38,9 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   });
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
   const mode = subscription ? { subscriptionText: true } as const : { paidText: true } as const;
-  const hello = { ...base, type: 'super.open.request', version: 1, ...mode, ...(host && { mobileApproval: true as const, liveSession: randomUUID() }), ...(repo && { briefing: true as const }) } as const;
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true }) });
+  const hello = { ...base, type: 'super.open.request', version: 1, ...mode, ...(automatic ? { automaticText: true as const } : host && { mobileApproval: true as const, liveSession: randomUUID() }), ...(repo && { briefing: true as const }) } as const;
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true }) });
+  if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
   expect(api.handle(hello, { ...sender, pairedAt: 2 })).toBeUndefined();
@@ -461,10 +464,53 @@ test('reviewed registration still blocks unsafe settings and post-preview quota 
   for (const change of [{ auth: 'api' }, { tools: true }, { apiFallback: true }, { overage: true },
     { fingerprint: '0'.repeat(64) }, { retries: undefined }, { quota: 'exhausted' }] as const) {
     f.host.inspect = provider => ({ ...inspect(provider), ...change }) as ReturnType<typeof inspect>;
-    expect(() => checkAccounts(f.host, accounts, true)).toThrow();
+    expect(() => checkAccounts(f.host, accounts, 'reviewed')).toThrow();
   }
   expect(f.decision(first.ticket, f.challenge(first.ticket))).toMatchObject({ accepted: true });
   await Bun.sleep(250);
   expect(f.calls).toEqual([]);
   expect(reviewTurns(f.path)[0]).toMatchObject({ state: 'cancelled' });
 });
+
+for (const outcome of ['done', 'unknown billing', 'quota loss', 'disconnect'] as const) {
+  test('automatic subscriptions decide without approval on ' + outcome, async () => {
+    const calls: string[] = [];
+    let refreshes = 0;
+    const host: SubscriptionHost = {
+      async refresh() {
+        refreshes++;
+        if (outcome === 'disconnect') f.disconnect();
+      },
+      inspect: provider => ({
+        fingerprint: accounts[provider], auth: 'subscription', tools: false, apiFallback: false,
+        retries: true, overage: outcome === 'unknown billing' ? 'unknown' : false,
+        quota: outcome === 'quota loss' && refreshes === 2 ? 'exhausted' : 'unknown',
+      }),
+      async invoke(provider, _, body) {
+        calls.push(provider);
+        expect(JSON.parse(body).prompt).toBe('解释 synthetic');
+        return provider;
+      },
+    };
+    const f = fixture(true, undefined, host, 'automatic');
+    await expect(approveSubscriptions(f.path, yes, host)).rejects.toThrow('Wrong approval channel');
+    const commandId = randomUUID();
+    const id = f.create(commandId);
+    const state = outcome === 'done' ? 'done' : outcome === 'quota loss' ? 'unknown' : 'cancelled';
+    for (let i = 0; i < 80; i++) {
+      const row = reviewTurns(f.path)[0] as { state: string } | undefined;
+      if (row?.state === state) break;
+      if (outcome !== 'disconnect') expect(f.open().mobileApproval).toBeUndefined();
+      await Bun.sleep(20);
+    }
+    expect(reviewTurns(f.path)[0]).toMatchObject({ state });
+    if (outcome === 'done') {
+      await Bun.sleep(200);
+      expect(JSON.stringify(f.messages())).toContain('claude');
+      expect(f.create(commandId)).toBe(id);
+      expect(refreshes).toBe(2);
+    }
+    expect(calls).toEqual(outcome === 'done' ? ['codex', 'gemini', 'claude'] :
+      outcome === 'quota loss' ? ['codex', 'gemini'] : []);
+  });
+}

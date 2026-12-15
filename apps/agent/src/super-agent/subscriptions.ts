@@ -24,14 +24,17 @@ export interface SubscriptionHost {
   invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal): Promise<string>;
 }
 
+export type Dispatch = 'strict' | 'reviewed' | 'automatic';
+
 // Only new paired-device registrations may accept uncertain native CLI behavior.
 // The preview covers the worst case even if evidence changes while awaiting approval.
-export function checkAccounts(host: SubscriptionHost, accounts: Accounts, reviewed = false) {
+export function checkAccounts(host: SubscriptionHost, accounts: Accounts, mode: Dispatch = 'strict') {
+  const relaxed = mode === 'reviewed' || mode === 'automatic';
   for (const provider of Object.values(providers)) {
     const view = host.inspect(provider);
-    const quotaOK = view.quota === 'available' || (reviewed && view.quota === 'unknown');
-    const retryOK = view.retries === false || (reviewed && (view.retries === true || view.retries === 'unknown'));
-    const billingOK = view.overage === false || (reviewed && view.overage === 'unknown');
+    const quotaOK = view.quota === 'available' || (relaxed && view.quota === 'unknown');
+    const retryOK = view.retries === false || (relaxed && (view.retries === true || view.retries === 'unknown'));
+    const billingOK = view.overage === false || (mode === 'reviewed' && view.overage === 'unknown');
     if (view.fingerprint !== accounts[provider] || view.auth !== 'subscription' ||
         view.tools !== false || view.apiFallback !== false || !quotaOK || !retryOK || !billingOK)
       throw Error('Subscription unavailable');
@@ -47,7 +50,7 @@ export function preparation(prompt: string) {
 
 export async function collaborate(
   host: SubscriptionHost, accounts: Accounts, prompt: string, signal: AbortSignal,
-  active: () => boolean, handoff: (body: string) => Promise<boolean>, reviewed = false,
+  active: () => boolean, handoff: (body: string) => Promise<boolean>, mode: Dispatch = 'strict',
 ) {
   const inputs = preparation(prompt);
   let declined = false;
@@ -58,7 +61,7 @@ export async function collaborate(
       const verify = () => {
         stop.throwIfAborted();
         if (!active()) throw Error('Subscription turn expired');
-        checkAccounts(host, accounts, reviewed);
+        checkAccounts(host, accounts, mode);
       };
       verify();
       let body: string;

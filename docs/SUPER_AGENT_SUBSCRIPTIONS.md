@@ -1,7 +1,7 @@
 # Subscription text collaboration
 
-This opt-in integration lets one paired device submit a text task for local
-review. A trusted operator must supply a `SubscriptionHost`. This repository
+This opt-in integration lets one paired device submit a text task under a
+registered dispatch policy. A trusted operator must supply a `SubscriptionHost`. This repository
 does not ship a general-purpose online CLI adapter. Setting an environment
 variable alone cannot send a request. The ordinary agent, offline team and
 single-provider text pilot do not acquire subscription access on upgrade.
@@ -24,7 +24,34 @@ from enabling the workspace on the designated device. Both endpoints must
 negotiate `subscriptionText`. Old clients cannot open the workspace.
 Re-pairing invalidates access.
 
-## Send a task
+## Automatic text dispatch
+
+For a fresh registration use `initializeAutomaticSubscriptions(path, home,
+deviceId, accounts, dailyRepo?, google?, options?)` with a trusted host
+passed to `superAgentFactory`. Set `options` to `{ githubOnly: true }` to
+use only the configured public repository. Existing registrations retain
+their manual approval policy. Never replace a registration in place.
+
+After enabling the workspace on the pinned device, **发送给三个引擎**
+authorizes both steps. OpenAI and Google receive the current task text.
+Anthropic receives the same text and both answers. No topic history,
+references or reports are added automatically. Text pasted into the task
+is shared. Recording a message alone does not send it to any model.
+
+Before preparation and again before handoff, Trine checks the three
+subscription accounts. Unavailable quota readings and native CLI retries
+are allowed. Retries can consume additional subscription allowance.
+Exhaustion, unverified or enabled overage, unexpected identities, tool
+access and paid API fallback stop dispatch without opening an approval
+dialog. Hosts must enforce the same policy at invocation. An interruption
+after dispatch can still require local outcome review. No external action,
+repository write or publication is authorized.
+
+This registration requires both peers to negotiate `automaticText`.
+An older client cannot open it. Older agents reject the registration.
+Drain before rollback and preserve the registration, witness and store.
+
+## Send a task with terminal approval
 
 Run `approveAtTerminal(path, host)` from the trusted operator process for
 each task. No API key is requested. Only one turn may be outstanding.
@@ -49,7 +76,7 @@ request. Honor cancellation and deadlines. An unknown quota or an
 unverifiable identity must block dispatch. Trine relies on the host for
 these guarantees. A login status alone cannot establish them.
 
-The host interface now requires an asynchronous, read-only `refresh(signal)`
+For manual approval, the host must perform an asynchronous, read-only `refresh(signal)`
 before the first preview and after each approval. Honor the abort signal.
 The synchronous `inspect` must reject stale evidence and explicitly report
 `overage: false` and `retries: false` alongside the existing checks. Hosts
@@ -103,7 +130,7 @@ a new comparison period.
 The agent assembles the report locally without model calls and retains
 plaintext report history in the task store. The paired workspace shows
 the latest eight periods. It can copy a ready report into a new topic.
-Review any subsequent sharing through the usual task approval flow.
+In automatic mode, only report text explicitly entered into a task is shared.
 
 ### Optional on-demand Google collector
 

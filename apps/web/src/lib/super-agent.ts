@@ -166,9 +166,11 @@ export class SuperWorkspace {
       this.#liveGeneration = this.client.liveGeneration;
       this.#liveSession = undefined;
     }
+    const automaticText = caps?.automaticText;
+    if (automaticText && (!subscriptionText || caps?.mobileApproval)) throw Error('自动派发模式冲突');
     const mobileApproval = subscriptionText && caps?.mobileApproval;
     const liveSession = mobileApproval || (caps?.liveActions && !paidText && !subscriptionText) ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.briefNotice && { briefNotice: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.briefNotice && { briefNotice: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(automaticText && { automaticText }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||

@@ -126,7 +126,7 @@ A shared user account or simultaneous rollback of all state defeats this boundar
 Use a trusted local terminal and host.
 
 [Subscription text collaboration](docs/SUPER_AGENT_SUBSCRIPTIONS.md)
-pins a single pairing and three account fingerprints. The designated
+pins a single pairing and three account fingerprints. In manual modes, the designated
 approver (a local operator by default, or the pinned device for an explicit
 mobile registration with a trusted embedded host) must
 approve the task context for OpenAI and Google, then separately approve
@@ -136,7 +136,11 @@ Strict registrations require available quota with native retries and overage
 disabled. New mobile registrations can opt into reviewed dispatch. Both
 previews then warn that quota and overage settings may be unknown and
 native retries may incur charges. Known exhaustion or enabled overage still
-blocks dispatch. The agent cannot independently verify host declarations.
+blocks dispatch. A separate automatic registration lets the pinned device
+authorize both steps by sending a task. Only the task text and preparation
+answers cross providers. No history is appended. Automatic mode tolerates
+unknown quota and native retries but requires verified disabled overage.
+The agent cannot independently verify host declarations.
 Unverified usage and potential overage charges remain operator risks.
 
 The [development team integration](docs/SUPER_AGENT_DEVELOPMENT.md) is

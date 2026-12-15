@@ -193,6 +193,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   if (!online) return <p className="text-text-2 text-sm">离线，重新连接后自动同步。</p>;
   const caps = client.machine(machineId)?.info?.superAgent;
   const subscription = caps?.subscriptionText;
+  const automatic = caps?.automaticText;
   const paid = caps?.paidText || subscription;
   const approval = state?.mobileApproval;
   const id = state?.selected;
@@ -201,7 +202,11 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
   const target = suggested ?? state?.projects.find(p => p.projectId + '/' + p.revision === project);
   return (
     <>
-      {subscription && <p className="text-text-2 text-sm">
+      {automatic && <p className="text-text-2 text-sm">
+        发送任务后，OpenAI 和 Google 会收到本次任务正文，Anthropic 会收到正文和两份回答。使用订阅额度，CLI 可能重试。
+        不附带历史消息或晨报。条件不满足时直接阻止，不再弹出审批。
+      </p>}
+      {subscription && !automatic && <p className="text-text-2 text-sm">
         仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给 OpenAI（Codex）和 Google（Gemini）。
         再次批准后，Anthropic（Claude）会收到原文和两份回答。仅返回文字，使用现有订阅，超额可能收费。
       </p>}
@@ -226,7 +231,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
       {error && <p role="alert" className="text-red text-sm">{error}</p>}
       {state && <ConfirmDialog open={confirm} onOpenChange={setConfirm} destructive={state.enabled}
         title={state.enabled ? '停用 Super Agent？' : '启用 Super Agent？'}
-        description={state.enabled ? '停止派发并请求中止执行，保留已有话题和任务。' : caps?.mobileApproval ? '此设备可以分两次批准外发，使用三家订阅额度。' : paid ? '仅登记的设备可用。每次外发均需本机批准。' : '本机所有已配对设备都能读取和修改话题与任务。'}
+        description={state.enabled ? '停止派发并请求中止执行，保留已有话题和任务。' : automatic ? '仅指定设备可发送任务。发送后将自动交给 OpenAI、Google 和 Anthropic。' : caps?.mobileApproval ? '此设备可以分两次批准外发，使用三家订阅额度。' : paid ? '仅登记的设备可用。每次外发均需本机批准。' : '本机所有已配对设备都能读取和修改话题与任务。'}
         busy={busy} confirmLabel={state.enabled ? '停用' : '启用'} onConfirm={() => {
           setConfirm(false);
           run.current(id, { type: 'configure', expectedRevision: state.revision, enabled: !state.enabled });
@@ -285,7 +290,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           {state.tasks.map(task => (
             <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
               <h3 className="font-medium break-words">{task.goal}</h3>
-              {subscription && <p className="text-text-2">每项最多三个引擎各调用一次，交接需单独批准。</p>}
+              {subscription && !automatic && <p className="text-text-2">每项最多三个引擎各调用一次，交接需单独批准。</p>}
               {!subscription && task.controller && <p className="text-text-2 break-words">
                 {paid ? '文本请求' : '主控'}{task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · {paid ? '已预留' : '已调用'} {task.controller.calls} 次
                 {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
@@ -341,7 +346,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
                 <option value="">选择项目</option>
                 {state.projects.map(p => <option key={p.projectId} value={p.projectId + '/' + p.revision}>{p.label} · v{p.revision}</option>)}
               </select>
-              {target?.models && <Button variant="outline" disabled={busy || !draft.trim()} onClick={() =>
+              {!automatic && target?.models && <Button variant="outline" disabled={busy || !draft.trim()} onClick={() =>
                 run.current(id, { type: 'message.append', conversationId: id, text: draft.trim(),
                   context: { projectId: target.projectId, environmentRevision: target.revision, expectedRevision: state.revision } })}>
                 记录为本话题的项目主控参考
@@ -354,7 +359,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
               </select>}
               <Button variant="outline" disabled={busy || !target || !draft.trim() || (!!model && !target.models?.some(m => m.id === model))} onClick={() => target &&
                 run.current(id, { type: 'task.create', conversationId: id, projectId: target.projectId,
-                  ...(model ? { model } : target.models ? { requireController: true } : {}), environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>创建任务</Button>
+                  ...(model ? { model } : target.models ? { requireController: true } : {}), environmentRevision: target.revision, expectedRevision: state.revision, goal: draft.trim() })}>{automatic ? '发送给三个引擎' : '创建任务'}</Button>
             </>}
           </div>
           </div>

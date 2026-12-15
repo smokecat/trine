@@ -1510,6 +1510,51 @@ describe('Super Agent · Web', () => {
     }
   });
 
+  test('automatic subscription dispatch negotiates the policy and sends only the current goal', async () => {
+    const { SuperWorkspace } = await import('./super-agent.ts');
+    const { initializeAutomaticSubscriptions, pilotApi } = await import('@trine/agent/src/super-agent/pilot.ts');
+    await pair();
+    const owner = agent.app.node.recipients.list()[0]!;
+    await agent.stop();
+    const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-auto-')));
+    const path = join(dir, 'operator.sqlite');
+    const calls: string[] = [];
+    const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
+    const workspace = new SuperWorkspace(client, 'mbp');
+    try {
+      initializeAutomaticSubscriptions(path, realpathSync(home), owner.deviceId, accounts);
+      agent = await startEchoAgent({
+        home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+        createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, true, {
+          async refresh(signal) { signal.throwIfAborted(); },
+          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'unknown', tools: false,
+            apiFallback: false, overage: false, retries: 'unknown' }),
+          async invoke(provider, _, body) {
+            expect(JSON.parse(body).prompt).toBe('Synthetic task');
+            expect(body).not.toContain('private note');
+            calls.push(provider);
+            return 'Synthetic ' + provider;
+          },
+        }),
+      });
+      await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.automaticText, 'auto capability');
+      const initial = await workspace.refresh();
+      await workspace.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
+      const enabled = await workspace.refresh();
+      const conversationId = await workspace.command({ type: 'conversation.create', title: 'Synthetic' });
+      await workspace.command({ type: 'message.append', conversationId, text: 'private note' });
+      const project = enabled.projects[0]!;
+      await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
+        expectedRevision: enabled.revision, environmentRevision: project.revision, goal: 'Synthetic task' });
+      await waitFor(async () => (await workspace.refresh(conversationId)).messages.some(m => m.text === 'Synthetic claude'), 'answer');
+      expect(calls).toEqual(['codex','gemini','claude']);
+    } finally {
+      workspace.close();
+      await agent.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test('no capability means no negotiation', async () => {
     const { SuperWorkspace } = await import('./super-agent.ts');
     await pair();

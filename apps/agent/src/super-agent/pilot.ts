@@ -29,9 +29,11 @@ const configSchema = z.strictObject({
   googlePin: fingerprint.optional(),
   mobileApproval: z.literal(true).optional(),
   reviewed: z.literal(true).optional(),
+  automaticText: z.literal(true).optional(),
   githubOnly: z.literal(true).optional(),
   home: z.string(),
-}).refine(c => (!c.reviewed || !!c.mobileApproval) && (!c.githubOnly || (!!c.dailyRepo && !c.googlePin)))
+}).refine(c => !c.automaticText || (!!c.accounts && !c.reviewed && !c.mobileApproval))
+  .refine(c => (!c.reviewed || !!c.mobileApproval) && (!c.githubOnly || (!!c.dailyRepo && !c.googlePin)))
   .refine(c => (c.model === subscriptionModel) === !!c.accounts && (!c.googlePin || !!c.dailyRepo) && (!(c.dailyRepo || c.mobileApproval) || !!c.accounts));
 
 // The legacy pilot keeps its original digest. A subscription approval also
@@ -65,8 +67,16 @@ export function initializeMobileSubscriptions(path: string, home: string, device
   register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo), true, google, options);
 }
 
-function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions) {
+// A new registration is required. Never silently upgrade a manual pairing.
+export function initializeAutomaticSubscriptions(path: string, home: string, device: string, accounts: Accounts,
+  dailyRepo?: string, google?: true, options?: Pick<MobileOptions, 'githubOnly'>) {
+  register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo),
+    undefined, google, options, true);
+}
+
+function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions, automaticText?: true) {
   const { reviewed, githubOnly } = z.strictObject({ reviewed: z.literal(true).optional(), githubOnly: z.literal(true).optional() }).parse(options ?? {});
+  if (automaticText && reviewed) throw Error('Conflicting approval policies');
   if (githubOnly && (!dailyRepo || google)) throw Error('Invalid GitHub-only registration');
   privatePath(dirname(path), true);
   if (google && !dailyRepo) throw Error('Missing briefing repository');
@@ -88,7 +98,7 @@ function register(path: string, home: string, device: string, model: string, acc
       CREATE TABLE turns(id TEXT PRIMARY KEY, digest TEXT NOT NULL, prompt TEXT, expires INTEGER NOT NULL,
         state TEXT NOT NULL, answer TEXT, usage TEXT);`);
     db.run('INSERT INTO config VALUES(?)', [
-      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly }),
+      JSON.stringify({ slot, owner: identity(owners[0]!), model, home, accounts, dailyRepo, mobileApproval, googlePin, reviewed, githubOnly, automaticText }),
     ]);
   } finally {
     db.close();
@@ -134,8 +144,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
   const { db, config } = openPilotFile(path);
   try {
     if (subscriptions !== !!config.accounts || home !== config.home) throw Error('Wrong pilot home');
-    if (!!host !== !!config.mobileApproval) throw Error('Wrong approval channel');
-    const mobile = host ? new MobileApproval() : undefined;
+    if (!!host !== !!(config.mobileApproval || config.automaticText)) throw Error('Wrong approval channel');
+    const mobile = config.mobileApproval ? new MobileApproval() : undefined;
     const witness = openWitness(db, config.slot);
     const project = {
       projectId: config.slot,
@@ -162,6 +172,10 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           async run({ body, signal }) {
             const valid = live;
             if (!valid?.() || current) throw Error('Unavailable');
+            if (config.automaticText) {
+              // Send only the explicitly submitted goal, never the context packet.
+              body = z.object({ goal: z.string().trim().min(1) }).parse(JSON.parse(body)).goal;
+            }
             const id = randomUUID();
             const expires = Date.now() + 120000;
             db.transaction(() => {
@@ -170,11 +184,13 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             }).immediate();
             current = id;
             const lifetime = new AbortController();
-            if (mobile && host) {
+            if (host) {
               let stage = 0;
               const activeTurn = () => !closed && current === id && !signal.aborted && valid();
-              void approve(path, (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview,
-                AbortSignal.any([signal, abort]), activeTurn), { host, mobile: true, id, lifetime: lifetime.signal }).catch(() => {
+              const confirm: Confirm = mobile
+                ? (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview, AbortSignal.any([signal, abort]), activeTurn)
+                : async (_, abort) => !!config.automaticText && !abort.aborted && activeTurn();
+              void approve(path, confirm, { host, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
                 if (!closed && current === id) cancel(db, id);
               });
             }
@@ -264,11 +280,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       protected override mobile = mobile;
       override capability() {
         const info = super.capability();
-        return info && ({ version: 1, enabled: info.enabled, ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
-          (event.type === 'super.open.request' && (subscriptions ? !event.subscriptionText || event.paidText : !event.paidText || event.subscriptionText)) ||
+          (event.type === 'super.open.request' && (event.automaticText !== config.automaticText || (subscriptions ? !event.subscriptionText || event.paidText : !event.paidText || event.subscriptionText))) ||
           (event.type === 'super.read.request' && event.query.type === 'task' && event.query.fileReport !== undefined) ||
           (event.type === 'super.command.request' &&
             ['task.retry', 'task.revise'].includes(event.command.action.type))
@@ -361,30 +377,31 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; id?: string; lifetime?: AbortSignal } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
     if (!!accounts !== ('host' in mode)) throw Error('Wrong approval mode');
-    if ('host' in mode && mode.mobile !== config.mobileApproval) throw Error('Wrong approval channel');
+    if ('host' in mode && (mode.mobile !== config.mobileApproval || mode.automatic !== config.automaticText)) throw Error('Wrong approval channel');
     if (accounts && 'host' in mode) {
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
     }
     const turn = db.query<Turn, []>("SELECT * FROM turns WHERE state='waiting'").get();
-    if (!turn || ('host' in mode && mode.mobile && turn.id !== mode.id) || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
+    if (!turn || ('host' in mode && (mode.mobile || mode.automatic) && turn.id !== mode.id) || turn.expires <= Date.now() || turnDigest(config, turn.prompt) !== turn.digest)
       throw Error('No pending turn');
     const { id, prompt, digest, expires } = turn;
     const deadline = AbortSignal.timeout(Math.max(0, expires - Date.now()));
     const beforeDispatch = 'host' in mode && mode.lifetime ? AbortSignal.any([deadline, mode.lifetime]) : deadline;
+    const dispatch = config.automaticText ? 'automatic' : config.reviewed ? 'reviewed' : 'strict';
     async function refresh(signal: AbortSignal) {
       if (!accounts || !('host' in mode)) return;
       signal.throwIfAborted();
       await mode.host.refresh(signal);
       signal.throwIfAborted();
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
-      checkAccounts(mode.host, accounts, config.reviewed);
+      checkAccounts(mode.host, accounts, dispatch);
     }
-    if (accounts) {
+    if (accounts && !config.automaticText) {
       await refresh(beforeDispatch);
       if (getTurn(db, id)?.state !== 'waiting' || Date.now() >= expires) throw Error('Approval obsolete');
     }
@@ -459,7 +476,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
           if (!db.run("UPDATE turns SET state='sending' WHERE id=? AND state='released'", [id]).changes)
             throw Error('Handoff expired');
           return true;
-        }, config.reviewed);
+        }, dispatch);
         if (result === undefined) {
           if (!db.run("UPDATE turns SET state='declined' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Turn stopped');

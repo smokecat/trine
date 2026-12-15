@@ -262,6 +262,8 @@ The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
 `TRINE_SUPER_PILOT` and separate approval for paid requests. The
 [subscription workspace](docs/SUPER_AGENT_SUBSCRIPTIONS.md) uses
 `TRINE_SUPER_SUBSCRIPTIONS` and requires a trusted host for online work.
+Manual registrations keep two approvals. With a separate automatic
+registration, submitting the task authorizes both text transfers.
 The optional briefing can read one public GitHub repository and Google
 counts. All three variables default to unset. Setting more than one
 disables the optional module.
