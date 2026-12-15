@@ -267,12 +267,27 @@ export class AgentApp {
     const links = await SessionLinksStore.load(paths.sessionLinks, { log, now });
     const records = await SessionRecordsStore.load(paths.sessionRecords, { log, now });
 
+    let superAgent: SuperApi | undefined;
+    // Outbox retries bypass the sink. Apply the same pairing check immediately
+    // before sealing each original or retried machine announcement.
+    function forDevice(id: string, event: AgentToClientEvent): AgentToClientEvent {
+      if (event.type !== 'machine.info' || !event.info.superAgent) return event;
+      const recipient = node.recipients.get(id);
+      if (recipient && superAgent?.visibleTo(recipient)) return event;
+      const { superAgent: _hidden, ...info } = event.info;
+      return { ...event, info };
+    }
+
     const emitter = new EventEmitter({
       now,
       sink: (out: OutboundEvent) => {
         outbox.remember(out);
-        if (out.to === undefined) node.publish(out.event, pushHintFor(out.event));
-        else node.publishTo(out.to, out.event, pushHintFor(out.event));
+        const hint = pushHintFor(out.event);
+        if (out.to !== undefined) node.publishTo(out.to, forDevice(out.to, out.event), hint);
+        else if (out.event.type === 'machine.info' && out.event.info.superAgent) {
+          for (const { deviceId } of node.recipients.list())
+            node.publishTo(deviceId, forDevice(deviceId, out.event), hint);
+        } else node.publish(out.event, hint);
         state.noteOutSeq(out.scope, out.event.seq);
         capabilities.observe(out.event);
       },
@@ -442,7 +457,7 @@ export class AgentApp {
       emitter,
       // 重发帧绕过了 sink，出站 seq 要在这里补记，否则 state.json 会落后于实际已用值
       publishTo: (recipient, event, hint) => {
-        const ok = node.publishTo(recipient, event, hint);
+        const ok = node.publishTo(recipient, forDevice(recipient, event), hint);
         state.noteOutSeq(event.sessionId ?? null, event.seq);
         return ok;
       },
@@ -473,7 +488,6 @@ export class AgentApp {
       log,
     });
 
-    let superAgent: SuperApi | undefined;
     if (deps.createSuperAgent) {
       try {
         superAgent = deps.createSuperAgent(sender => {

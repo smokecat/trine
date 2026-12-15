@@ -336,6 +336,19 @@ test('briefing and policy panels send revision-bound actions, never render sourc
   }
   expect(actions[0]).toEqual({ type:'brief.configure',revision:3,expectedRevision:4,enabled:false });
   expect(actions[1]).toMatchObject({ type:'conversation.create',brief:id });
+  const confirm = window.confirm;
+  let prompt = '';
+  try {
+    window.confirm = text => { prompt = text ?? ''; return false; };
+    await act(async () => root.render(<BriefingPanel source="github" subscription busy={false}
+      expectedRevision={4} send={send} rule={{ enabled:false, revision:3, next:null, history:[] }} />));
+    await act(async () => host.querySelector('button')!.click());
+    for (const text of [host.textContent, prompt]) {
+      expect(text).toContain('仅查询 GitHub');
+      expect(text).not.toMatch(/日历|邮件|Google|待办/);
+    }
+    expect(actions).toHaveLength(3);
+  } finally { window.confirm = confirm; }
   expect(actions[2]).toEqual({ type:'policy.change',revision:5,expectedRevision:4,option:'enable' });
   await act(async () => root.unmount());
   host.remove();

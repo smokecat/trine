@@ -310,7 +310,7 @@ export function Workspace({ client, machineId, online, enabled, standalone }: Pr
           {source && <summary className="cursor-pointer">模型与晨报设置</summary>}
         {state.modelPolicy && <PolicyPanel policy={state.modelPolicy} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
-        {state.briefing && <BriefingPanel subscription={!!subscription} rule={state.briefing} busy={busy} expectedRevision={state.revision}
+        {state.briefing && <BriefingPanel source={caps?.briefSource} subscription={!!subscription} rule={state.briefing} busy={busy} expectedRevision={state.revision}
           send={action => run.current(id, action)} />}
         </Secondary>}
         {source && !id && <div className="space-y-2">

@@ -72,6 +72,10 @@ export class SuperApi {
     }
   }
 
+  visibleTo(_recipient: Recipient): boolean {
+    return true;
+  }
+
   capability(): MachineInfo['superAgent'] {
     try {
       return {

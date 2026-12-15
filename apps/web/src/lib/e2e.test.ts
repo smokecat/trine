@@ -1427,6 +1427,16 @@ describe('Super Agent · Web', () => {
       const initial = await workspace.refresh();
       await workspace.command({ type: 'configure', enabled: true, expectedRevision: initial.revision });
       const enabled = await workspace.refresh();
+      const peers = new ControlledSockets();
+      const other = await newClient({ kv: new MemoryKv(), docs: new MemoryDocStore(), sockets: peers });
+      try {
+        await pair(other, peers);
+        await waitFor(() => !!other.machine('mbp')?.info, 'ordinary machine info');
+        expect(other.machine('mbp')?.info?.superAgent).toBeUndefined();
+        expect(client.machine('mbp')?.info?.superAgent?.enabled).toBe(true);
+      } finally {
+        other.stop();
+      }
       const conversationId = await workspace.command({ type: 'conversation.create', title: 'Synthetic' });
       const project = enabled.projects[0]!;
       await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,

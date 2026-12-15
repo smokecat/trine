@@ -324,9 +324,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     }
     class Pilot extends SuperApi {
       protected override mobile = mobile;
+      override visibleTo(recipient: Recipient) {
+        return identity(recipient) === config.owner;
+      }
       override capability() {
         const info = super.capability();
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        const briefSource: 'github' | 'google' | 'snapshot' =
+          config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (

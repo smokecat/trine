@@ -120,7 +120,10 @@ the intended agent. Combining it with `TRINE_SUPER_TEAM` or
 `TRINE_SUPER_PILOT` disables the optional module. Registration is separate
 from enabling the workspace on the designated device. Both endpoints must
 negotiate `subscriptionText`. Old clients cannot open the workspace.
-Re-pairing invalidates access.
+Only the registered pairing receives the workspace capability in machine
+announcements, including retransmissions. Re-pairing invalidates access.
+The briefing panel and subscription prompt describe the configured sources.
+Older agents without source metadata receive a general disclosure.
 
 ## Automatic text dispatch
 
