@@ -3,16 +3,18 @@ import { z } from 'zod';
 import { assemble, inputCeiling, capacity, type Entry, type Match, type Limits, type Preset, type Request, type Scope, type Segment, type Source } from './context.ts';
 
 export type Tier = 'fast' | 'standard' | 'deep';
+type Execution = { taskId: string; attemptId: string };
 interface Model {
   id: string; // immutable local alias for one verified version and tier
   version: string;
   tier: Tier;
   limits: Limits;
   meter?: Meter;
-  run(input: { body: string; signal: AbortSignal; maxOutputTokens?: number; reportOutputTokens?: (tokens: number) => void }): Promise<unknown>;
+  run(input: { execution?: Execution; body: string; signal: AbortSignal; maxOutputTokens?: number; reportOutputTokens?: (tokens: number) => void }): Promise<unknown>;
 }
 
 export interface Policy {
+  enqueue?(dispatch: (valid: boolean) => Promise<void>): void;
   replyOnly?: true;
   omitHistory?: true;
   models: readonly Model[];
@@ -36,6 +38,7 @@ export type Block = 'model_unavailable' | 'budget_exhausted' | 'needs_clarificat
 export type Reservation = { model: string; version: string; tier: Tier; used: number; budget: number; reason: 'initial' | 'pinned' | 'requested' | 'invalid_plan' | 'summary' };
 
 interface Decision {
+  execution?: Execution;
   policy(): Policy | undefined;
   pin?: string;
   request: Request;
@@ -86,7 +89,7 @@ async function invoke(d: Decision, model: Model, body: string, budget: number, r
   const reportOutputTokens = (tokens: number) => {
     output = output === undefined && amount(tokens) ? tokens : NaN;
   };
-  const value = await model.run({ body, signal: d.signal, ...(meter ? { maxOutputTokens: meter.maxOutputTokens, reportOutputTokens } : {}) });
+  const value = await model.run({ ...(d.execution && { execution: d.execution }), body, signal: d.signal, ...(meter ? { maxOutputTokens: meter.maxOutputTokens, reportOutputTokens } : {}) });
   d.signal.throwIfAborted();
   if (!stillAllowed(d, model, used)) return { error: 'model_unavailable' };
   // Missing usage retains the full reservation. Never read pricing or usage from model text.

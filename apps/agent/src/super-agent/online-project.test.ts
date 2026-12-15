@@ -59,7 +59,14 @@ function fixture(overlap = false) {
 
 test('three detached worktrees, immutable patch and acceptance after restart', async () => {
   const { args, git, calls, row } = fixture();
-  const report = await runProject(args);
+  const steps: string[] = [];
+  const report = await runProject({ ...args, trace: (role, engine, status) => steps.push([role,engine,status].join('/')) });
+  expect(steps).toEqual([
+    'implementation/codex/running', 'tests/gemini/running',
+    'implementation/codex/returned', 'tests/gemini/returned',
+    'review/claude/running', 'review/claude/returned',
+    'verification/local/running', 'verification/local/passed',
+  ]);
   expect(report).toContain('独立测试和 Claude 评审通过');
   expect(calls).toEqual(['codex', 'gemini', 'claude']);
   expect(git('status', '--porcelain')).toBe('');

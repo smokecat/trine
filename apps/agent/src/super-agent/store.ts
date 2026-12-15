@@ -747,9 +747,18 @@ export class SuperStore {
     }
     if (result.ok && dispatch) this.#arm();
     if (result.ok && dispatch && executors && resolve) {
-      void this.execute(result.id, executors, resolve).catch(() => {
-        // 库故障不能中断普通会话。下次打开时核对未结尝试。
-      });
+      const queued = this.task(result.id);
+      const enqueue = queued && this.policies.get(queued.fingerprint)?.enqueue;
+      const dispatchTask = async (valid: boolean) => {
+        if (this.#closed) return;
+        if (!valid) {
+          this.#claim(result.id, 'interrupted');
+          return;
+        }
+        await this.execute(result.id, executors, resolve);
+      };
+      if (enqueue) enqueue(dispatchTask);
+      else void dispatchTask(true).catch(() => {});
     }
     return result;
   }
@@ -1267,6 +1276,7 @@ export class SuperStore {
             return total === undefined ? planner : Math.min(total, planner ?? Infinity);
           };
           const decision = await decide({
+            execution: { taskId: id, attemptId: claim.attemptId },
             remainingMicros,
             policy, pin: binding.pin ?? undefined, signal: controller.signal, valid, recent: policy()?.omitHistory ? [] : recent, related, segment,
             request: { goal: claim.goal, constraints, references: required.length ? required : undefined,

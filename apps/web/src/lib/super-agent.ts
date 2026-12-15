@@ -124,6 +124,7 @@ export class SuperWorkspace {
     const { token, epoch } = open;
     if (query.type === 'task') {
       const caps = this.client.machine(this.machineId)?.info?.superAgent;
+      if (caps?.workflow && caps.automaticText) query = { ...query, workflow: true };
       if (caps?.ownership) query = { ...query, ownership: true };
       if (caps?.plannerUsage) query = { ...query, plannerUsage: true };
       if (caps?.totalUsage) query = { ...query, totalUsage: true };
@@ -131,6 +132,8 @@ export class SuperWorkspace {
     const reply = await this.#send({ type: 'super.read.request', token, epoch, query });
     if (reply.type !== 'super.read.response' || reply.epoch !== epoch ||
         reply.view.type !== query.type || reply.view.id !== query.id) throw Error('详情与请求不符');
+    if (reply.view.type === 'task' && reply.view.workflow && (query.type !== 'task' || !query.workflow))
+      throw Error('未协商任务过程');
     if (reply.view.type === 'task' && reply.view.fileReport !== undefined &&
         (query.type !== 'task' || query.fileReport !== reply.view.taskRevision)) throw Error('文件报告与请求不符');
     return reply.view;
@@ -219,6 +222,10 @@ export class SuperWorkspace {
       this.#cursor = page.cursor;
     }
     snapshot.topics = Array.from(this.#topics, ([id, title]) => ({ id, title })).reverse();
+    // Step updates do not change the task revision used for actions.
+    if (caps?.workflow) {
+      for (const [id, task] of this.#tasks) if (task.status === 'running') this.#tasks.delete(id);
+    }
     // A task may be linked to several topics. The event log indexes each ID
     // once, without loading unrelated conversation bodies or project files.
     snapshot.activity = this.#activity;

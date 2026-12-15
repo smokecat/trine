@@ -142,18 +142,45 @@ If sending fails after creation, refresh and check the topic and task
 records before submitting again. Reconnecting never initiates a new task.
 
 On desktop, Enter submits text and Shift+Enter adds a line. On mobile,
-tap the send button. For source sharing, choose **研发**, check the listed
+tap the send button. For source sharing, open **+ → 附上项目文件并请求修改**, check the listed
 files and explicitly select **发送源码并开始修改**. Switching back to text
 leaves the files out. **任务中心** pages through distinct tasks across topics
 and filters the displayed page. Linking a task shares its status without
 copying the original conversation or dispatching it again. Use **自动化**
 to manage briefings separately.
 
-In automatic mode, **发送文字**
+In automatic mode, the **发送** arrow
 authorizes both steps. OpenAI and Google receive the current task text.
 Anthropic receives the same text and both answers. No topic history,
 references or reports are added automatically. Text pasted into the task
 is shared. Recording a message alone does not send it to any model.
+
+### Concurrent input and task details
+
+The composer stays editable while results sync. Each send creates a new,
+independent task. Automatic registrations run one subscription turn at a
+time in submission order. Waiting uses the existing five-minute task
+deadline. Cancelled, expired or interrupted tasks do not start on reconnect
+or restart. An uncertain prior provider outcome still blocks subsequent
+dispatch. Older hosts may report a concurrency limit instead of queueing.
+
+When the machine advertises `workflow`, the paired client requests
+per-task records. The local registration database retains the task,
+attempt and turn IDs, role, engine, requested model or effort when known,
+start and end times, and observed status. These records contain no prompt,
+raw provider output or credentials. They follow the lifetime of the local
+registration database. The paired client reads them over the encrypted
+task channel along with the candidate digest where available. Older
+clients omit the request and older tasks may have no step records.
+A returned call alone does not establish successful review or testing.
+
+For text, Codex and Gemini prepare answers in parallel and Claude combines
+them. For registered project edits, Gemini handles implementation if its
+remaining allowance exceeds Codex's by more than 15 percentage points.
+Otherwise Codex handles implementation. Missing values use 50 for routing
+only. The other engine writes tests. Claude reviews the combined changes
+before local verification. Native hosts select a model or effort level per
+call. These choices never authorize source sharing.
 
 Before preparation and again before handoff, Trine checks the three
 subscription accounts. Automatic registrations, including existing ones

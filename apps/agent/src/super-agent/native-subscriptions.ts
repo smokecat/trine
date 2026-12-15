@@ -106,12 +106,13 @@ export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport 
       signal.throwIfAborted();
       for (const [provider, view] of next) evidence.set(provider, view);
     },
-    async invoke(provider, pin, body, signal) {
+    async invoke(provider, pin, body, signal, selected) {
       signal.throwIfAborted();
       const view = inspect(provider);
       if (view.fingerprint !== pin || view.overage === true) throw Error('Subscription unavailable');
       if (view.quota === 'exhausted') throw new QuotaRefused();
       const model = nativeModel(provider, body, view.remaining);
+      selected?.(model);
       const result = JSON.parse(await transport(provider, JSON.stringify({ op: 'invoke', pin, model, body }), signal));
       signal.throwIfAborted();
       if (view !== inspect(provider)) throw Error('Subscription changed');

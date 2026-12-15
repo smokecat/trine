@@ -1,3 +1,5 @@
+import type { SuperView } from '@trine/core';
+import type { Trace } from './subscriptions.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
@@ -16,6 +18,7 @@ import { SuperStore } from './store.ts';
 import type { Policy } from './controller.ts';
 import { openWitness, provisionWitness } from './witness-store.ts';
 
+type Step = NonNullable<Extract<SuperView, { type: 'task' }>['workflow']>['steps'][number];
 const hash = (text: string) => createHash('sha256').update(text).digest('hex');
 const identity = (r: Recipient) => hash(JSON.stringify([r.deviceId, r.boxPubKey, r.signPubKey, r.pairedAt]));
 const modelName = z.string().regex(/^claude-[a-z0-9.-]{1,40}$/);
@@ -176,6 +179,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     if (!!host !== !!(config.mobileApproval || config.automaticText)) throw Error('Wrong approval channel');
     const mobile = config.mobileApproval ? new MobileApproval() : undefined;
     const witness = openWitness(db, config.slot);
+    if (config.automaticText) db.exec(`CREATE TABLE IF NOT EXISTS workflow_steps(
+      task TEXT, attempt TEXT, turn TEXT, role TEXT, engine TEXT, started INTEGER, ended INTEGER, status TEXT, selection TEXT,
+      PRIMARY KEY(task,attempt,role))`);
     const project = {
       projectId: config.slot,
       revision: 1,
@@ -185,7 +191,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     let closed = false;
     let live: (() => boolean) | undefined;
     let current: string | undefined;
+    let tail = Promise.resolve();
     const policy: Policy = {
+      // Only explicitly submitted automatic turns can wait. Never resume one
+      // after a reconnect, restart, cancellation or expiry.
+      enqueue: config.automaticText ? dispatch => {
+        const connected = live;
+        tail = tail.then(() => dispatch(!closed && !!connected?.())).catch(() => {});
+      } : undefined,
       replyOnly: true,
       omitHistory: config.automaticText,
       maxCalls: 1,
@@ -199,7 +212,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           version: config.model,
           tier: 'standard',
           limits: { input: 16384, output: 1024, overhead: 0 },
-          async run({ body, signal }) {
+          async run({ body, signal, execution }) {
             const valid = live;
             if (!valid?.() || current) throw Error('Unavailable');
             if (config.automaticText) {
@@ -230,7 +243,21 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               const confirm: Confirm = mobile
                 ? (preview, abort) => mobile.request(stage++ ? 'share' : 'prepare', preview, AbortSignal.any([signal, abort]), activeTurn)
                 : async (_, abort) => !!config.automaticText && !abort.aborted && activeTurn();
-              void approve(path, confirm, { host, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
+              const trace: Trace | undefined = execution && config.automaticText ? (role, engine, status, selection) => {
+                if (closed || current !== id) return;
+                const { taskId, attemptId } = execution;
+                if (selection) {
+                  db.run("UPDATE workflow_steps SET selection=? WHERE task=? AND attempt=? AND turn=? AND role=? AND status='running'",
+                    [selection, taskId, attemptId, id, role]);
+                } else if (status === 'running') {
+                  db.run('INSERT INTO workflow_steps VALUES(?,?,?,?,?,?,NULL,?,NULL)',
+                    [taskId, attemptId, id, role, engine, Date.now(), status]);
+                } else {
+                  db.run("UPDATE workflow_steps SET ended=?,status=? WHERE task=? AND attempt=? AND turn=? AND role=? AND status='running'",
+                    [Date.now(), status, taskId, attemptId, id, role]);
+                }
+              } : undefined;
+              void approve(path, confirm, { host, trace, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
                 if (!closed && current === id) cancel(db, id, config.project);
               });
             }
@@ -331,7 +358,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
@@ -354,6 +381,26 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           }
         }
         const result = super.handle(event, sender);
+        if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
+            event.query.workflow && result?.type === 'super.read.response' && result.view.type === 'task') {
+          const task = store.task(result.view.id);
+          const attempt = task?.attemptId;
+          if (attempt) {
+            const rows = db.query<Step & { turn: string }, [string,string]>(
+              'SELECT turn,role,engine,started,ended,status,selection FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
+            ).all(result.view.id, attempt);
+            const first = rows[0];
+            if (first) {
+              const candidate = config.project && db.query<{candidate:string|null},[string]>(
+                'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
+              result.view.workflow = { attempt, ...(candidate && { candidate }),
+                steps: rows.map(({turn, ended, selection, ...step}) => ({
+                  ...step, ...(selection && { selection }), ...(ended != null && { ended }),
+                  status: step.status === 'running' && task.status !== 'running' ? 'interrupted' : step.status,
+                })) };
+            }
+          }
+        }
         if (config.automaticText && result?.type === 'super.open.response' && result.enabled) {
           try {
             return { ...result, ...(config.project && { sourceProject: { pin: project.fingerprint,
@@ -454,7 +501,7 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -556,8 +603,8 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         };
         const result = config.project && prompt.startsWith(projectPrefix)
           ? await runProject({ db, path, id, project: config.project, goal: prompt.slice(projectPrefix.length),
-            signal, active, handoff, host: mode.host, accounts })
-          : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch);
+            signal, active, handoff, host: mode.host, accounts, trace: mode.trace })
+          : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch, mode.trace);
         if (result === undefined) {
           if (!db.run("UPDATE turns SET state='declined' WHERE id=? AND state='sending'", [id]).changes)
             throw Error('Turn stopped');

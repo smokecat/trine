@@ -1,0 +1,125 @@
+import { Check, CircleDashed, GitBranch, LoaderCircle, TriangleAlert } from 'lucide-react';
+import type { SuperSnapshot } from '@/lib/super-agent.ts';
+
+type Task = SuperSnapshot['tasks'][number];
+type Workflow = NonNullable<Task['workflow']>;
+const roles = {
+  answer: ['独立解答', '本条消息', '与 Gemini 并行处理。'],
+  alternative: ['独立解答', '本条消息', '与 Codex 并行处理。'],
+  synthesis: ['汇总答案', '本条消息和两份回答', '两份回答返回后开始汇总。'],
+  implementation: ['修改代码', '本条需求和登记文件', '只允许修改实现文件。'],
+  tests: ['编写测试', '本条需求和登记文件', '只允许修改测试文件。'],
+  review: ['评审变更', '原始文件、需求和合并后的候选', '独立检查代码、测试和意外改动。'],
+  verification: ['运行验证', '已通过评审的候选文件', '运行登记的本地验证程序。'],
+} as const;
+const engines = { codex: 'Codex', gemini: 'Gemini', claude: 'Claude', local: '本机' };
+const states = {
+  running: '执行中',
+  returned: '已返回',
+  refused: '额度不足',
+  unknown: '结果未知',
+  passed: '已通过',
+  failed: '未通过',
+  interrupted: '已中断',
+};
+const clock = (time: number) => new Date(time).toLocaleTimeString('zh-CN', { hour12: false });
+
+export function runningSteps(task: Task) {
+  return task.workflow?.steps
+    .filter((s) => s.status === 'running')
+    .map((s) => engines[s.engine] + ' · ' + roles[s.role][0])
+    .join(' / ');
+}
+
+function Stage({ step }: { step: Workflow['steps'][number] }) {
+  const [label, input, description] = roles[step.role];
+  const working = step.status === 'running';
+  const completed = step.status === 'returned' || step.status === 'passed';
+  const Icon = working ? LoaderCircle : completed ? Check : TriangleAlert;
+  return (
+    <details className="border-border rounded-xl border px-3">
+      <summary className="flex min-h-12 cursor-pointer items-center gap-2 text-sm">
+        <Icon size={16} className={working ? 'text-brand animate-spin' : completed ? 'text-green' : 'text-amber'} />
+        <span className="flex-1">
+          {engines[step.engine]} · {label}
+        </span>
+        <span className="text-text-2 text-xs">{states[step.status]}</span>
+      </summary>
+      <div className="text-text-2 space-y-1 pb-3 text-xs leading-5">
+        <p>
+          {clock(step.started)}
+          {step.ended != null && (
+            <>
+              {' '}
+              → {clock(step.ended)} · {Math.max(0, step.ended - step.started) / 1000} 秒
+            </>
+          )}
+        </p>
+        {step.selection && (
+          <p>
+            {step.engine === 'codex' ? '推理强度' : '请求模型'} · {step.selection}
+          </p>
+        )}
+        <p>输入范围 · {input}</p>
+        <p>{description}</p>
+      </div>
+    </details>
+  );
+}
+
+export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot }) {
+  const steps = task.workflow?.steps ?? [];
+  const project = state.projects.find((p) => p.projectId === task.projectId);
+  const coding = task.goal.startsWith('[trine:develop] ');
+  const parallel = steps.filter((s) => ['answer', 'alternative', 'implementation', 'tests'].includes(s.role));
+  const later = steps.filter((s) => !parallel.includes(s));
+  return (
+    <div className="space-y-2">
+      {task.status === 'queued' ? (
+        <p className="text-text-2 flex items-center gap-2">
+          <CircleDashed size={16} />
+          已排队，尚未开始
+        </p>
+      ) : !steps.length ? (
+        <p className="text-text-2">{task.status === 'running' ? '正在等待引擎记录' : '没有可用的分步记录'}</p>
+      ) : (
+        <>
+          {!!parallel.length && (
+            <p className="text-brand flex items-center gap-2 text-xs font-medium">
+              <GitBranch size={15} />
+              并行处理
+            </p>
+          )}
+          {parallel.map((step) => (
+            <Stage key={step.role} step={step} />
+          ))}
+          {later.map((step) => (
+            <div key={step.role} className="space-y-2">
+              <p className="text-text-2 text-xs">{step.role === 'verification' ? '评审通过后' : '并行结果返回后'}</p>
+              <Stage step={step} />
+            </div>
+          ))}
+          <details className="text-text-2 text-xs leading-5">
+            <summary className="cursor-pointer py-1">为什么这样分工？</summary>
+            <p>
+              {coding
+                ? '实现与测试并行。Gemini 剩余额度比 Codex 高出 15 个百分点以上（不含 15）时负责实现，否则由 Codex 实现。未知额度按中间值参与分配。Claude 评审后再由本机验证。'
+                : '订阅协作固定由 Codex 和 Gemini 分别作答，Claude 汇总。遇到明确的额度拒绝时，可能只返回已有回答。'}
+            </p>
+          </details>
+        </>
+      )}
+      <details className="text-text-2 border-border border-t pt-2 text-xs leading-5">
+        <summary className="cursor-pointer">
+          {project?.label ?? '项目不可用'} · 环境 v{task.environmentRevision} · {task.conversationIds.length} 个关联话题
+        </summary>
+        {task.conversationIds.map((id) => (
+          <p key={id}>{state.topics.find((t) => t.id === id)?.title ?? '已归档或不可用'}</p>
+        ))}
+        <p>任务 · {task.id}</p>
+        {task.workflow && <p>执行 · {task.workflow.attempt}</p>}
+        {task.workflow?.candidate && <p>候选 · {task.workflow.candidate}</p>}
+      </details>
+    </div>
+  );
+}

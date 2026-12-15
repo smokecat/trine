@@ -1568,6 +1568,11 @@ describe('Super Agent · Web', () => {
         expectedRevision: enabled.revision, environmentRevision: project.revision, goal: 'Synthetic task' });
       await waitFor(async () => (await workspace.refresh(conversationId)).messages.some(m => m.text === 'Synthetic claude'), 'answer');
       expect(calls).toEqual(['codex','gemini','claude']);
+      const workflow = (await workspace.refresh(conversationId)).tasks[0]?.workflow;
+      expect(workflow?.steps.map(step => [step.engine, step.status])).toEqual([
+        ['codex','returned'], ['gemini','returned'], ['claude','returned'],
+      ]);
+      expect(JSON.stringify(workflow)).not.toContain('Synthetic');
       await workspace.command({ type: 'message.withdraw', ...source, sourceRevision: 2 });
       expect((await workspace.refresh(conversationId)).projectNotes).toEqual([]);
       expect(calls).toHaveLength(3);

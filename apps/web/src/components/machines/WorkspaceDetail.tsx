@@ -1,3 +1,4 @@
+import { TaskWorkflow } from './TaskWorkflow.tsx';
 import { PolicyPanel } from './PolicyPanel.tsx';
 import { BriefingPanel } from './BriefingPanel.tsx';
 import { TaskControls } from './TaskControls.tsx';
@@ -205,188 +206,198 @@ export function WorkspaceDetail({
       )}
       {panel === '待我处理' && approval && <Button onClick={() => openPanel()}>返回对话核对外发审批</Button>}
       {!tasks.length && <p>没有匹配的任务。</p>}
-      {tasks.map((task) => (
-        <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
-          <h3 className="font-medium break-words">{task.goal.replace(/^\[trine:develop\] /, '')}</h3>
-          {center &&
-            state.topics
-              .filter((topic) => task.conversationIds.includes(topic.id))
-              .map((topic) => (
-                <Button
-                  key={topic.id}
-                  variant="outline"
-                  disabled={busy}
-                  className="min-w-0"
-                  onClick={() => {
-                    openPanel();
-                    run.current(topic.id);
-                  }}
-                >
-                  <span className="truncate">查看话题 · {topic.title}</span>
-                </Button>
-              ))}
-          {panel === '任务详情' && (
-            <div className="bg-surface-2 flex gap-1 rounded-xl p-1">
-              {['编排', '活动', '产物'].map((label) => (
-                <button
-                  key={label}
-                  className="flex-1 rounded-lg py-2 aria-pressed:bg-surface aria-pressed:text-brand"
-                  aria-pressed={label === tab}
-                  onClick={() => setTab(label)}
-                >
-                  {label}
-                </button>
-              ))}
-            </div>
-          )}
-          {panel === '任务详情' && tab === '活动' ? (
-            <TaskActivity state={state} taskId={task.id} expanded />
-          ) : panel === '任务详情' && tab === '产物' ? (
-            <TaskArtifacts state={state} taskId={task.id} />
-          ) : (
-            <>
-              {panel !== '任务详情' && <TaskActivity state={state} taskId={task.id} />}
-              {panel === '任务详情' && subscription && !task.steps?.length && (
-                <p className="text-text-2">此版本未返回各引擎的分步记录。</p>
-              )}
-              {subscription && !automatic && (
-                <p className="text-text-2">每项最多三个引擎各调用一次，交接需单独批准。</p>
-              )}
-              {!subscription && task.controller && (
-                <p className="text-text-2 break-words">
-                  {paid ? '文本请求' : '主控'}
-                  {task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · {paid ? '已预留' : '已调用'}{' '}
-                  {task.controller.calls} 次
-                  {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
-                  {task.controller.maxConcurrent !== undefined && (
-                    <> · 创建时并发上限 {task.controller.maxConcurrent}</>
-                  )}
-                  {task.controller.deadline !== undefined && (
-                    <> · 截止于 {new Date(task.controller.deadline).toLocaleString()}</>
-                  )}
-                  {task.controller.last && (
-                    <>
-                      {' '}
-                      · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}（
-                      {task.controller.last.version ?? '版本未知'}） （{routes[task.controller.last.reason]}）· 输入{' '}
-                      {task.controller.last.used}/{task.controller.last.budget} 字节
-                    </>
-                  )}
-                </p>
-              )}
-              {!paid && task.controller && <TaskUsage controller={task.controller} />}
-              <p>
-                {task.reason === 'answered' ? '已回复' : statusLabel[task.status]}
-                {task.reason && task.reason !== 'answered' && ' · ' + reasonLabel[task.reason]}
-              </p>
-              {!paid && (
-                <p className="text-text-2">
-                  {task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}
-                  {!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}
-                </p>
-              )}
-              <p className="text-text-2">
-                关联 {task.conversationIds.length} 个话题 ·{' '}
-                {state.projects.find((p) => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本{' '}
-                {task.environmentRevision}
-              </p>
-              {paid && task.status === 'running' && (
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => {
-                    if (window.confirm('请求取消此任务？已发送的数据无法收回，仍可能计费。'))
-                      run.current(id, {
-                        type: 'task.cancel',
-                        taskId: task.id,
-                        taskRevision: task.taskRevision,
-                        expectedRevision: state.revision,
-                      });
-                  }}
-                >
-                  请求取消任务
-                </Button>
-              )}
-              {!paid &&
-                state.liveActions
-                  ?.filter((item) => item.taskId === task.id)
-                  .map((item) => (
-                    <div key={item.ticket} className="my-2 space-y-2 rounded-lg border p-3 break-words">
-                      <strong>{item.action === 'staging.read' ? '申请读取预发布资源' : '模拟提交审批'}</strong>
-                      <p>
-                        账号 {item.account} · 目标 {item.target}
-                      </p>
-                      <p>变更 {item.change}</p>
-                      <p>影响 {item.impact}</p>
-                      <p className="break-all text-xs">候选 SHA-256 {item.candidate}</p>
-                      <p>仅限此次 · {new Date(item.expires).toLocaleTimeString()} 失效</p>
-                      <div className="flex flex-wrap gap-2">
-                        {[false, true].map((allow) => (
-                          <Button
-                            key={String(allow)}
-                            variant="outline"
-                            disabled={busy || Date.now() >= item.expires}
-                            onClick={() => run.current(id, { type: 'live.decide', ticket: item.ticket, allow })}
-                          >
-                            {allow ? '允许一次' : '拒绝'}
-                          </Button>
-                        ))}
+      {tasks
+        .slice()
+        .sort((a, b) => {
+          if (!automatic || panel) return 0;
+          return Number(b.status === 'running') - Number(a.status === 'running');
+        })
+        .map((task) => (
+          <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
+            <h3 className="font-medium break-words">{task.goal.replace(/^\[trine:develop\] /, '')}</h3>
+            {center &&
+              state.topics
+                .filter((topic) => task.conversationIds.includes(topic.id))
+                .map((topic) => (
+                  <Button
+                    key={topic.id}
+                    variant="outline"
+                    disabled={busy}
+                    className="min-w-0"
+                    onClick={() => {
+                      openPanel();
+                      run.current(topic.id);
+                    }}
+                  >
+                    <span className="truncate">查看话题 · {topic.title}</span>
+                  </Button>
+                ))}
+            {panel === '任务详情' && (
+              <div className="bg-surface-2 flex gap-1 rounded-xl p-1">
+                {['编排', '活动', '产物'].map((label) => (
+                  <button
+                    key={label}
+                    className="flex-1 rounded-lg py-2 aria-pressed:bg-surface aria-pressed:text-brand"
+                    aria-pressed={label === tab}
+                    onClick={() => setTab(label)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
+            {panel === '任务详情' && tab === '活动' ? (
+              <TaskActivity state={state} taskId={task.id} expanded />
+            ) : panel === '任务详情' && tab === '产物' ? (
+              <TaskArtifacts state={state} taskId={task.id} />
+            ) : (
+              <>
+                {panel !== '任务详情' && !automatic && <TaskActivity state={state} taskId={task.id} />}
+                {automatic && !center && <TaskWorkflow state={state} task={task} />}
+                {subscription && !automatic && (
+                  <p className="text-text-2">每项最多三个引擎各调用一次，交接需单独批准。</p>
+                )}
+                {!subscription && task.controller && (
+                  <p className="text-text-2 break-words">
+                    {paid ? '文本请求' : '主控'}
+                    {task.controller.pin ? '固定为 ' + task.controller.pin : '自动选择'} · {paid ? '已预留' : '已调用'}{' '}
+                    {task.controller.calls} 次
+                    {task.controller.totalCalls !== undefined && <> · 含执行和验收共 {task.controller.totalCalls} 次</>}
+                    {task.controller.maxConcurrent !== undefined && (
+                      <> · 创建时并发上限 {task.controller.maxConcurrent}</>
+                    )}
+                    {task.controller.deadline !== undefined && (
+                      <> · 截止于 {new Date(task.controller.deadline).toLocaleString()}</>
+                    )}
+                    {task.controller.last && (
+                      <>
+                        {' '}
+                        · 上次{tiers[task.controller.last.tier]}档 {task.controller.last.model}（
+                        {task.controller.last.version ?? '版本未知'}） （{routes[task.controller.last.reason]}）· 输入{' '}
+                        {task.controller.last.used}/{task.controller.last.budget} 字节
+                      </>
+                    )}
+                  </p>
+                )}
+                {!paid && task.controller && <TaskUsage controller={task.controller} />}
+                {(!automatic || center || task.status !== 'queued') && (
+                  <p>
+                    {task.reason === 'answered' ? '已回复' : statusLabel[task.status]}
+                    {task.reason && task.reason !== 'answered' && ' · ' + reasonLabel[task.reason]}
+                  </p>
+                )}
+                {!paid && (
+                  <p className="text-text-2">
+                    {task.evidence.candidate ? '已有候选结果' : '暂无候选结果'}
+                    {!task.evidence.independent && task.status !== 'cancelled' && ' · 尚无通过的验收报告'}
+                  </p>
+                )}
+                {(!automatic || center) && (
+                  <p className="text-text-2">
+                    关联 {task.conversationIds.length} 个话题 ·{' '}
+                    {state.projects.find((p) => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本{' '}
+                    {task.environmentRevision}
+                  </p>
+                )}
+                {paid && (task.status === 'running' || (caps?.workflow && task.status === 'queued')) && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => {
+                      if (window.confirm('请求取消此任务？已发送的数据无法收回，仍可能计费。'))
+                        run.current(id, {
+                          type: 'task.cancel',
+                          taskId: task.id,
+                          taskRevision: task.taskRevision,
+                          expectedRevision: state.revision,
+                        });
+                    }}
+                  >
+                    {task.status === 'queued' ? '取消排队' : '请求取消任务'}
+                  </Button>
+                )}
+                {!paid &&
+                  state.liveActions
+                    ?.filter((item) => item.taskId === task.id)
+                    .map((item) => (
+                      <div key={item.ticket} className="my-2 space-y-2 rounded-lg border p-3 break-words">
+                        <strong>{item.action === 'staging.read' ? '申请读取预发布资源' : '模拟提交审批'}</strong>
+                        <p>
+                          账号 {item.account} · 目标 {item.target}
+                        </p>
+                        <p>变更 {item.change}</p>
+                        <p>影响 {item.impact}</p>
+                        <p className="break-all text-xs">候选 SHA-256 {item.candidate}</p>
+                        <p>仅限此次 · {new Date(item.expires).toLocaleTimeString()} 失效</p>
+                        <div className="flex flex-wrap gap-2">
+                          {[false, true].map((allow) => (
+                            <Button
+                              key={String(allow)}
+                              variant="outline"
+                              disabled={busy || Date.now() >= item.expires}
+                              onClick={() => run.current(id, { type: 'live.decide', ticket: item.ticket, allow })}
+                            >
+                              {allow ? '允许一次' : '拒绝'}
+                            </Button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  ))}
-              {!paid && !center && (
-                <TaskControls
-                  key={task.taskRevision}
-                  task={task}
-                  development={!!caps?.development}
-                  revision={state.revision}
-                  busy={busy}
-                  toggleReport={
-                    caps?.fileReport
-                      ? () =>
-                          run.current(
-                            id,
-                            undefined,
-                            task.fileReport === undefined ? { id: task.id, taskRevision: task.taskRevision } : null,
-                          )
-                      : undefined
-                  }
-                  send={(action) => run.current(id, action)}
-                />
-              )}
-              {center && !id && (
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={() => run.current('', { type: 'task.link', conversationId: '', taskId: task.id })}
-                >
-                  在新对话引用 · 不执行
-                </Button>
-              )}
-              <select
-                aria-label="关联到其他话题"
-                className="bg-surface border-border rounded-lg border p-2"
-                value=""
-                disabled={busy}
-                onChange={(e) =>
-                  run.current(id, { type: 'task.link', taskId: task.id, conversationId: e.target.value })
-                }
-              >
-                <option value="" disabled>
-                  关联到其他话题…
-                </option>
-                {state.topics
-                  .filter((t) => !task.conversationIds.includes(t.id))
-                  .map((t) => (
-                    <option key={t.id} value={t.id}>
-                      {t.title}
+                    ))}
+                {!paid && !center && (
+                  <TaskControls
+                    key={task.taskRevision}
+                    task={task}
+                    development={!!caps?.development}
+                    revision={state.revision}
+                    busy={busy}
+                    toggleReport={
+                      caps?.fileReport
+                        ? () =>
+                            run.current(
+                              id,
+                              undefined,
+                              task.fileReport === undefined ? { id: task.id, taskRevision: task.taskRevision } : null,
+                            )
+                        : undefined
+                    }
+                    send={(action) => run.current(id, action)}
+                  />
+                )}
+                {center && !id && (
+                  <Button
+                    variant="outline"
+                    disabled={busy}
+                    onClick={() => run.current('', { type: 'task.link', conversationId: '', taskId: task.id })}
+                  >
+                    在新对话引用 · 不执行
+                  </Button>
+                )}
+                {(!automatic || !!panel) && (
+                  <select
+                    aria-label="关联到其他话题"
+                    className="bg-surface border-border rounded-lg border p-2"
+                    value=""
+                    disabled={busy}
+                    onChange={(e) =>
+                      run.current(id, { type: 'task.link', taskId: task.id, conversationId: e.target.value })
+                    }
+                  >
+                    <option value="" disabled>
+                      关联到其他话题…
                     </option>
-                  ))}
-              </select>
-            </>
-          )}
-        </article>
-      ))}
+                    {state.topics
+                      .filter((t) => !task.conversationIds.includes(t.id))
+                      .map((t) => (
+                        <option key={t.id} value={t.id}>
+                          {t.title}
+                        </option>
+                      ))}
+                  </select>
+                )}
+              </>
+            )}
+          </article>
+        ))}
     </>
   );
 }

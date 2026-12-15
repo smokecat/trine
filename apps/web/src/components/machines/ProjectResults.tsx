@@ -9,8 +9,9 @@ const develop = '[trine:develop] ';
 const header = /^独立测试和 Claude 评审通过。原仓未修改，未合并。\n([\s\S]{1,500})\n候选 ([a-f0-9]{64})\n工作树 [a-f0-9-]{36}\n\n/;
 const interrupted = /^本地验证中断，未交付。可恢复候选 ([a-f0-9]{64})$/;
 
-export function ProjectResults({ state, disabled, expanded, panel, toggle, accept, revise }: {
+export function ProjectResults({ state, disabled, expanded, panel, toggle, accept, revise, history }: {
   state: SuperSnapshot;
+  history?: boolean;
   disabled: boolean;
   expanded?: string;
   panel: ReactNode;
@@ -26,7 +27,7 @@ export function ProjectResults({ state, disabled, expanded, panel, toggle, accep
     if (!task?.goal.startsWith(develop)) continue;
     const match = header.exec(text);
     const candidate = match?.[2] ?? interrupted.exec(text)?.[1];
-    if (candidate) results.set(candidate, {
+    if (candidate && (!task.workflow || task.workflow.candidate === candidate)) results.set(candidate, {
       goal: task.goal.slice(develop.length), summary: match?.[1], text: match ? text : undefined,
     });
   }
@@ -63,12 +64,10 @@ export function ProjectResults({ state, disabled, expanded, panel, toggle, accep
       {open && panel}
     </article>;
   }
+  if (!history) return <>{current.map(card)}</>;
   return <>
-    {current.map(card)}
-    {!!others.length && <details className="text-text-2 space-y-2 text-sm">
-      <summary className="cursor-pointer">项目的其他结果（{others.length}）</summary>
-      <p>这些结果未关联到本话题的要求，请先查看修改详情再确认。</p>
-      {others.map(card)}
-    </details>}
+    <p className="text-text-2">项目最近五份交付中未关联到本话题的记录。请先核对修改详情。</p>
+    {!others.length && <p>没有其他交付。</p>}
+    {others.map(card)}
   </>;
 }

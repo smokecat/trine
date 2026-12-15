@@ -73,7 +73,7 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
@@ -101,6 +101,17 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
   z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
+    workflow: z.strictObject({
+      attempt: id,
+      candidate: z.hash('sha256').optional(),
+      steps: z.array(z.strictObject({
+        role: z.enum(['answer','alternative','synthesis','implementation','tests','review','verification']),
+        engine: z.enum(['codex','gemini','claude','local']),
+        selection: z.enum(['low','medium','gemini-4-neon-low','gemini-4-neon-medium','haiku','sonnet']).optional(),
+        started: revision, ended: revision.optional(),
+        status: z.enum(['running','returned','refused','unknown','passed','failed','interrupted']),
+      })).max(4),
+    }).optional(),
     fileReport: z.strictObject({ scope: z.literal('file-check-v1'), review: fileRole, tests: fileRole }).nullable().optional(),
     controller: z.strictObject({
       totalUsage: z.strictObject(usageTotals).optional(),

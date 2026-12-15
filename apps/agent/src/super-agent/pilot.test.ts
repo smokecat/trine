@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -95,6 +95,12 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   }
   return {
     path, home, sender,
+    task(id: string, workflow?: true) {
+      const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
+        query: { type: "task", id, limit: 10, ...(workflow && { workflow }) } }, sender);
+      if (response?.type !== "super.read.response" || response.view.type !== "task") throw Error("task read");
+      return response.view;
+    },
     signal: () => api.signalBriefing('todos', randomUUID(), Date.now()),
     create,
     messages, open, command,
@@ -548,5 +554,52 @@ for (const outcome of [
     }
     expect(calls).toEqual(complete || outcome === 'claude refused' || outcome === 'ambiguous'
       ? ['codex', 'gemini', 'claude'] : state === 'cancelled' ? [] : ['codex', 'gemini']);
+  });
+}
+
+for (const disconnect of [false, true]) {
+  test('automatic turns expose observed stages and serialize new messages, disconnect=' + disconnect, async () => {
+    const gate = Promise.withResolvers<void>();
+    const calls: string[] = [];
+    const f = fixture(true, undefined, {
+      async refresh() {},
+      inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+        apiFallback: false, retries: true, overage: false, quota: 'available' }),
+      async invoke(provider, _, body, signal, selected) {
+        calls.push(provider);
+        if (provider === 'codex') selected?.('medium');
+        if (provider !== 'claude') await gate.promise;
+        signal.throwIfAborted();
+        return 'synthetic ' + provider;
+      },
+    }, 'automatic');
+    const first = f.create();
+    try {
+      for (let i = 0; i < 100 && calls.length < 2; i++) await Bun.sleep(20);
+      expect(calls).toEqual(['codex', 'gemini']);
+      expect(f.task(first).workflow).toBeUndefined();
+      const live = f.task(first, true).workflow!;
+      expect(live.steps.map(s => [s.engine, s.status])).toEqual([['codex','running'],['gemini','running']]);
+      expect(live.steps[0]?.selection).toBe('medium');
+      const second = f.create();
+      expect(f.task(second).status).toBe('queued');
+      if (disconnect) f.disconnect();
+      gate.resolve();
+      if (disconnect) {
+        await Bun.sleep(600);
+        expect(calls).toHaveLength(2);
+        return;
+      }
+      for (let i = 0; i < 150 && f.task(second).status !== 'waiting'; i++) await Bun.sleep(20);
+      expect(f.task(second).reason).toBe('answered');
+      expect(calls).toEqual(['codex','gemini','claude','codex','gemini','claude']);
+      const done = f.task(first, true).workflow!;
+      expect(done.attempt).toBe(live.attempt);
+      expect(done.steps.map(s => s.role)).toEqual(['answer','alternative','synthesis']);
+      expect(done.steps.every(s => s.status === 'returned' && s.ended! >= s.started)).toBe(true);
+      expect(f.task(second, true).workflow?.attempt).not.toEqual(live.attempt);
+      f.restart();
+      expect(f.task(first, true).workflow).toEqual(done);
+    } finally { gate.resolve(); }
   });
 }

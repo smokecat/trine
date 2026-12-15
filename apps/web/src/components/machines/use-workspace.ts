@@ -67,7 +67,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     // Read the existing task again. Never resubmit the recovery command.
     const timer = setTimeout(() => {
       if (document.visibilityState === 'visible') run.current();
-    }, 2500);
+    }, 1400);
     return () => clearTimeout(timer);
   }, [reportPending, busy, online, state]);
 
@@ -104,6 +104,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     let target: FileTarget | undefined;
     async function refresh(id = selected.current, action?: Action, report?: FileTarget | null) {
       if (disposed || pending) return;
+      const original = page.drafts[id ?? ''] ?? '';
       pending = true;
       setBusy(true);
       try {
@@ -158,7 +159,8 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
               setDevelop(false);
               const sent = action.conversationId;
               delete page.offsets[sent];
-              setDrafts((old) => ({ ...old, [sent]: '' }));
+              // A refresh or receipt must never erase a newer edit.
+              setDrafts((old) => old[sent] === original ? { ...old, [sent]: '' } : old);
             }
           }
         }

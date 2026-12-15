@@ -195,6 +195,8 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     await act(async () => button('加入草稿').click());
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     expect(host.textContent).not.toContain('src/calc.py');
+    expect(host.querySelector('main > .overflow-auto')?.textContent).not.toContain('项目修改 1');
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!.click());
     const panel = () => host.querySelector('[aria-label="修改详情"]');
     expect(panel()).toBeNull();
     await act(async () => button('查看修改详情').click());
@@ -208,7 +210,8 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     await act(async () => button('确认完成').click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'accept' }, goal: '2'.repeat(64) });
-    await act(async () => button("研发").click());
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="更多操作"]')!.click());
+    await act(async () => button("附上项目文件并请求修改").click());
     expect(host.textContent).toContain("src/calc.py");
     await act(async () => button("发送源码并开始修改").click());
     expect(submitted).toMatchObject({ type: 'task.create', source: { pin: '1'.repeat(64), operation: 'develop' }, goal: 'Synthetic reference' });
@@ -417,6 +420,7 @@ test('first send binds the new topic before dispatch, and a lost response never 
   const actions: import('@trine/core').SuperCommand['action'][] = [];
   const id = crypto.randomUUID();
   let created = false;
+  const gate = Promise.withResolvers<void>();
   const client = {
     connection: { status: 'open' },
     machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true, automaticText: true } } }),
@@ -434,6 +438,7 @@ test('first send binds the new topic before dispatch, and a lost response never 
         case 'super.command.request':
           actions.push(body.command.action);
           if (actions.length === 2) throw Error('missing response');
+          if (actions.length === 4) await gate.promise;
           created = true;
           return { type: 'super.command.response', result: { ok: true, id } };
       }
@@ -441,7 +446,7 @@ test('first send binds the new topic before dispatch, and a lost response never 
   } as unknown as TrineClient;
   const render = async (online: boolean) => act(async () => root.render(
     <Workspace machineId="demo" client={client} online={online} enabled standalone />));
-  const submit = async () => act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '发送文字')!.click());
+  const submit = async () => act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '发送')!.click());
   try {
     await render(true);
     const input = host.querySelector('textarea')!;
@@ -474,7 +479,21 @@ test('first send binds the new topic before dispatch, and a lost response never 
     expect(host.querySelector('textarea')!.value).toBe('Example\ntask');
     await submit();
     expect(actions[2]).toEqual(actions[1]!);
-    expect(host.querySelector('textarea')!.value).toBe('');
+    const composer = host.querySelector('textarea')!;
+    expect(composer.value).toBe('');
+    function edit(value: string) {
+      act(() => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, value);
+        composer.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    }
+    edit('Submitted');
+    await submit();
+    expect(actions).toHaveLength(4);
+    expect(composer.readOnly || composer.disabled).toBe(false);
+    edit('Draft during receipt');
+    await act(async () => gate.resolve());
+    expect(composer.value).toBe('Draft during receipt');
   } finally {
     act(() => root.unmount());
     host.remove();

@@ -3,6 +3,22 @@ import type { Accounts } from './pilot.ts';
 import type { IsolatedExecutor } from './store.ts';
 
 type Provider = keyof Accounts;
+export type Selection = 'low' | 'medium' | 'gemini-4-neon-low' | 'gemini-4-neon-medium' | 'haiku' | 'sonnet';
+export type Trace = (role: 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
+  engine: Provider | 'local', status: 'running' | 'returned' | 'refused' | 'unknown' | 'passed' | 'failed' | 'interrupted', selection?: Selection) => void;
+
+export async function observe(trace: Trace | undefined, role: Parameters<Trace>[0], engine: Provider,
+  invoke: (selected: (value: Selection) => void) => Promise<string>) {
+  trace?.(role, engine, 'running');
+  try {
+    const output = await invoke(value => trace?.(role, engine, 'running', value));
+    trace?.(role, engine, 'returned');
+    return output;
+  } catch (err) {
+    trace?.(role, engine, err instanceof QuotaRefused ? 'refused' : 'unknown');
+    throw err;
+  }
+}
 const providers = { implementation: 'codex', samples: 'gemini', integration: 'claude' } as const;
 
 // Only for a definitive provider quota refusal. Never infer from model text,
@@ -28,7 +44,7 @@ export interface SubscriptionHost {
     retries: boolean | 'unknown';
   };
   // Must atomically check the pinned identity and limits at invocation time.
-  invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal): Promise<string>;
+  invoke(provider: Provider, fingerprint: string, body: string, signal: AbortSignal, selected?: (value: Selection) => void): Promise<string>;
 }
 
 export type Dispatch = 'strict' | 'reviewed' | 'automatic';
@@ -66,7 +82,7 @@ export function preparation(prompt: string) {
 
 export async function collaborate(
   host: SubscriptionHost, accounts: Accounts, prompt: string, signal: AbortSignal,
-  active: () => boolean, handoff: (body: string) => Promise<boolean>, mode: Dispatch = 'strict',
+  active: () => boolean, handoff: (body: string) => Promise<boolean>, mode: Dispatch = 'strict', trace?: Trace,
 ) {
   const inputs = preparation(prompt);
   let declined = false;
@@ -121,7 +137,8 @@ export async function collaborate(
       }
       let answer: string;
       try {
-        answer = await host.invoke(provider, accounts[provider], body, stop);
+        answer = await observe(trace, provider === 'codex' ? 'answer' : provider === 'gemini' ? 'alternative' : 'synthesis',
+          provider, selected => host.invoke(provider, accounts[provider], body, stop, selected));
       } catch (error) {
         if (mode !== 'automatic' || !(error instanceof QuotaRefused)) throw error;
         checkForQuotaLoss();

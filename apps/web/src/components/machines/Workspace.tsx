@@ -1,3 +1,5 @@
+import { runningSteps } from './TaskWorkflow.tsx';
+import { ArrowUp, Plus, X, FolderGit2 } from 'lucide-react';
 import { ProjectResults } from './ProjectResults.tsx';
 import { suggestProject } from '../../lib/super-agent.ts';
 import { Button } from '@/components/ui/button.tsx';
@@ -54,6 +56,7 @@ export function Workspace({
     reportPending,
   } = workspace;
   const [tab, setTab] = useState('编排');
+  const [options, setOptions] = useState(false);
   if (!online)
     return (
       <div className="p-4">
@@ -67,7 +70,7 @@ export function Workspace({
   const paid = caps?.paidText || subscription;
   const approval = state?.mobileApproval;
   const id = state?.selected ?? '';
-  const draft = drafts[id] ?? '';
+  const draft = drafts[id || page.selected || ''] ?? '';
   const suggested =
     !project && automatic && state?.projects.length === 1
       ? state.projects[0]
@@ -125,6 +128,7 @@ export function Workspace({
   function openPanel(value?: Panel, index = 0) {
     const center = value === '任务中心' || value === '待我处理';
     centerPage.current = center ? index : undefined;
+    setOptions(false);
     if (value !== panel) setFilter('');
     if (value === '任务详情') setTab('编排');
     show(value);
@@ -141,6 +145,51 @@ export function Workspace({
       return [{ cursor: created?.cursor ?? 0, task }];
     }),
   ].sort((a, b) => a.cursor - b.cursor);
+  const results = (history: boolean) => (
+    <ProjectResults
+      history={history}
+      state={state}
+      disabled={busy || !target}
+      expanded={reportRequest?.candidate}
+      panel={
+        <div ref={reportPanel} role="region" aria-label="修改详情" className="bg-surface-2 min-w-0 rounded-lg p-3">
+          {reportText ? (
+            <pre className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{reportText}</pre>
+          ) : (
+            <p role="status">
+              {!reportId || reportPending
+                ? '正在读取修改详情…'
+                : reportTask?.reason
+                  ? reasonLabel[reportTask.reason]
+                  : '未能读取详情，请刷新后重试。'}
+            </p>
+          )}
+        </div>
+      }
+      toggle={(candidate, text) => {
+        if (reportRequest?.candidate === candidate) setReportRequest(undefined);
+        else if (text) setReportRequest({ candidate, text });
+        else local(candidate, 'recover');
+      }}
+      accept={(candidate) => local(candidate, 'accept')}
+      revise={(goal) => {
+        const prefix = goal + '\n\n补充要求：';
+        const value = draft.startsWith(prefix) ? draft : prefix + draft;
+        if (value.length > 8000) {
+          setDraftError('合并原要求后会超过 8000 字，请先缩短草稿。当前草稿已保留。');
+          composer.current?.focus();
+          return;
+        }
+        setDrafts({ ...drafts, [id]: value });
+        setDraftError('');
+        setRevising(id);
+        setDevelop(true);
+        setOptions(false);
+        composer.current?.focus();
+        composer.current?.scrollIntoView?.({ block: 'center' });
+      }}
+    />
+  );
   return (
     <WorkspaceFrame
       state={state}
@@ -217,7 +266,6 @@ export function Workspace({
             <div className="mt-[12vh] space-y-2 text-center">
               <img src="/icon.svg" width="44" alt="" className="mx-auto mb-4" />
               <h2 className="text-2xl font-semibold">今天想做什么？</h2>
-              <p className="text-text-2">直接写下需求，发送后自动建立话题。</p>
             </div>
           )}
           {id && (
@@ -238,39 +286,12 @@ export function Workspace({
                   归档话题
                 </Button>
               )}
-              {automatic && !!state.projectNotes?.length && (
-                <details className="text-sm">
-                  <summary className="cursor-pointer">项目记忆 · 最近 {state.projectNotes.length} 条</summary>
-                  <p className="text-text-2">跨话题可见。加入草稿会复制当前版本，之后的更正或撤回不会更改副本。</p>
-                  {state.projectNotes.map((note) => (
-                    <div key={note.cursor} className="border-border border-b py-2">
-                      <p className="text-text-2 break-words">
-                        {state.topics.find((t) => t.id === note.conversationId)?.title ?? '来源话题'} · #{note.cursor} r
-                        {note.sourceRevision}
-                      </p>
-                      <p className="max-h-36 overflow-auto whitespace-pre-wrap break-words">{note.text}</p>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy || draft.length + (draft ? 1 : 0) + note.text.length > 8192}
-                        onClick={() =>
-                          setDrafts((old) => ({ ...old, [id]: draft ? draft + '\n' + note.text : note.text }))
-                        }
-                      >
-                        加入草稿
-                      </Button>
-                    </div>
-                  ))}
-                </details>
+              {references && (
+                <button className="text-brand" onClick={() => setReferences(false)}>
+                  已筛选项目记忆 · 显示全部消息
+                </button>
               )}
-              {visibleMessages.some((m) => m.context) && (
-                <label className="text-sm">
-                  <input type="checkbox" checked={references} onChange={(e) => setReferences(e.target.checked)} />{' '}
-                  仅查看本话题的项目记忆及来源版本
-                </label>
-              )}
-
-              {timeline.map((item) => {
+              {timeline.map((item, index) => {
                 if ('task' in item) {
                   const { task } = item;
                   return (
@@ -289,7 +310,8 @@ export function Workspace({
                           : task.goal.replace(/^\[trine:develop\] /, '')}
                       <span className="text-brand mt-1 block text-xs">
                         {task.conversationIds.length > 1 && '关联任务 · '}
-                        {task.reason === 'answered' ? '已回复' : statusLabel[task.status]} · 查看详情
+                        {task.reason === 'answered' ? '已回复' : runningSteps(task) || statusLabel[task.status]} ·
+                        查看详情
                       </span>
                       {task.reason && task.reason !== 'answered' && (
                         <span className="text-text-2 text-xs">{reasonLabel[task.reason]}</span>
@@ -298,8 +320,17 @@ export function Workspace({
                   );
                 }
                 const m = item.message;
+                const previous = timeline[index - 1];
+                const replyTo = m.reply?.taskId;
+                const separated = replyTo && (!previous || !('task' in previous) || previous.task.id !== replyTo);
                 return (
                   <div key={m.cursor} className="space-y-3">
+                    {separated && replyTo && goals.has(replyTo) && (
+                      <button className="text-text-2 border-brand block max-w-full truncate border-l-2 pl-2 text-left text-xs"
+                        onClick={() => { setTaskId(replyTo); openPanel('任务详情'); }}>
+                        回复 · {goals.get(replyTo)?.replace(/^\[trine:develop\] /, '')}
+                      </button>
+                    )}
                     <div
                       className={
                         m.reply
@@ -335,58 +366,9 @@ export function Workspace({
                   </div>
                 );
               })}
-              {source && !references && (
-                <>
-                  <ProjectResults
-                    state={state}
-                    disabled={busy || !target}
-                    expanded={reportRequest?.candidate}
-                    panel={
-                      <div
-                        ref={reportPanel}
-                        role="region"
-                        aria-label="修改详情"
-                        className="bg-surface-2 min-w-0 rounded-lg p-3"
-                      >
-                        {reportText ? (
-                          <pre className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]">{reportText}</pre>
-                        ) : (
-                          <p role="status">
-                            {!reportId || reportPending
-                              ? '正在读取修改详情…'
-                              : reportTask?.reason
-                                ? reasonLabel[reportTask.reason]
-                                : '未能读取详情，请刷新后重试。'}
-                          </p>
-                        )}
-                      </div>
-                    }
-                    toggle={(candidate, text) => {
-                      if (reportRequest?.candidate === candidate) setReportRequest(undefined);
-                      else if (text) setReportRequest({ candidate, text });
-                      else local(candidate, 'recover');
-                    }}
-                    accept={(candidate) => local(candidate, 'accept')}
-                    revise={(goal) => {
-                      const prefix = goal + '\n\n补充要求：';
-                      const value = draft.startsWith(prefix) ? draft : prefix + draft;
-                      if (value.length > 8000) {
-                        setDraftError('合并原要求后会超过 8000 字，请先缩短草稿。当前草稿已保留。');
-                        composer.current?.focus();
-                        return;
-                      }
-                      setDrafts({ ...drafts, [id]: value });
-                      setDraftError('');
-                      setRevising(id);
-                      setDevelop(true);
-                      composer.current?.focus();
-                      composer.current?.scrollIntoView?.({ block: 'center' });
-                    }}
-                  />
-                </>
-              )}
+              {source && !references && <>{results(false)}</>}
 
-              {source && state.messages.some((m) => !visibleCursors.has(m.cursor)) && (
+              {source && options && state.messages.some((m) => !visibleCursors.has(m.cursor)) && (
                 <details>
                   <summary>技术记录</summary>
                   {source &&
@@ -437,13 +419,12 @@ export function Workspace({
 
         <textarea
           ref={composer}
-          className="min-h-12 resize-none text-base outline-none"
+          className="min-h-8 max-h-32 resize-none text-base outline-none [field-sizing:content]"
           aria-label="话题消息"
-          rows={2}
+          rows={1}
           maxLength={8192}
           value={draft}
-          placeholder={develop ? '描述修改要求…' : '给 Super Agent 发消息…'}
-          readOnly={busy}
+          placeholder={develop ? '描述修改要求…' : '发消息…'}
           onKeyDown={(e) => {
             if (
               e.key !== 'Enter' ||
@@ -459,46 +440,56 @@ export function Workspace({
           }}
           onChange={(e) => {
             setDraftError('');
-            setDrafts({ ...drafts, [id]: e.target.value });
+            const value = e.target.value;
+            // Topic creation can be acknowledged before the first task.
+            const key = id || page.selected || '';
+            setDrafts((old) => ({ ...old, [key]: value }));
           }}
         />
 
         <div className="flex flex-wrap items-center gap-2">
-          {source && (
-            <>
-              <Button
-                size="sm"
-                variant={develop ? 'ghost' : 'secondary'}
-                disabled={busy}
-                onClick={() => setDevelop(false)}
-              >
-                文字
-              </Button>
-              <Button
-                size="sm"
-                variant={develop ? 'secondary' : 'ghost'}
-                disabled={busy}
-                onClick={() => setDevelop(true)}
-              >
-                研发
-              </Button>
-            </>
+          {!!state.projects.length && (
+            <button
+              type="button"
+              aria-label={develop ? '移除项目文件' : '更多操作'}
+              aria-expanded={options}
+              className="hover:bg-surface-2 flex size-10 shrink-0 items-center justify-center rounded-full"
+              onClick={() => {
+                if (develop) setDevelop(false);
+                else setOptions(!options);
+              }}
+            >
+              {options || develop ? <X size={19} /> : <Plus size={20} />}
+            </button>
           )}
           {target && (
-            <span className="text-text-2 truncate text-xs">
-              {target.label} · v{target.revision}
-            </span>
+            <button
+              type="button"
+              className="text-text-2 flex min-w-0 flex-1 items-center gap-1.5 text-xs"
+              onClick={() => {
+                if (develop) setDevelop(false);
+                else setOptions(!options);
+              }}
+            >
+              <FolderGit2 size={15} className="shrink-0" />
+              <span className="truncate">
+                {target.label}
+                {develop && ' · 已选项目文件'}
+              </span>
+            </button>
           )}
-          {!develop && (
+          {(!develop || !source) && (
             <Button
               ref={send}
-              className="ml-auto"
+              className={automatic ? 'ml-auto size-10 rounded-full' : 'ml-auto'}
+              aria-label={automatic ? '发送' : undefined}
               disabled={
                 busy ||
                 !draft.trim() ||
                 (state.projects.length > 0 && (!target || (!!model && !target.models?.some((m) => m.id === model))))
               }
               onClick={() => {
+                setOptions(false);
                 if (!state.projects.length)
                   run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() });
                 else if (target)
@@ -513,11 +504,32 @@ export function Workspace({
                   });
               }}
             >
-              {!state.projects.length ? '记录消息' : automatic ? '发送文字' : '创建任务'}
+              {!state.projects.length ? (
+                '记录消息'
+              ) : automatic ? (
+                <>
+                  <ArrowUp size={19} />
+                  <span className="sr-only">发送</span>
+                </>
+              ) : (
+                '创建任务'
+              )}
             </Button>
           )}
         </div>
-        {automatic && !develop && disclosure}
+        {automatic && !develop && (
+          <div className="text-text-2 text-xs leading-5">
+            <button className="text-brand" onClick={() => setOptions(!options)}>
+              Codex + Gemini → Claude
+            </button>
+            {' · 仅本条 · 可能额外收费'}
+          </div>
+        )}
+        {automatic && !develop && state.tasks.some((t) => t.status === 'running' || t.status === 'queued') && (
+          <p className="text-text-2 text-xs">
+            {caps?.workflow ? '可继续发送，新消息将独立排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
+          </p>
+        )}
         {develop && state.sourceProject && (
           <div className="flex w-full flex-col gap-2 text-sm">
             <p>
@@ -551,8 +563,63 @@ export function Workspace({
         )}
 
         {!!state.projects.length && !develop && (
-          <details className="text-text-2 text-sm" open={!target}>
-            <summary className="cursor-pointer">项目、主控与记录</summary>
+          <div hidden={!options && !!target} className="border-border space-y-3 border-t pt-3 text-sm">
+            {source && (
+              <Button
+                variant="outline"
+                disabled={busy}
+                onClick={() => {
+                  setOptions(false);
+                  setDevelop(true);
+                }}
+              >
+                附上项目文件并请求修改
+              </Button>
+            )}
+            {automatic && disclosure}
+            {automatic && !!state.projectNotes?.length && (
+              <details className="text-sm">
+                <summary className="cursor-pointer">项目记忆 · 最近 {state.projectNotes.length} 条</summary>
+                <p className="text-text-2">跨话题可见。加入草稿会复制当前版本，之后的更正或撤回不会更改副本。</p>
+                {state.projectNotes.map((note) => (
+                  <div key={note.cursor} className="border-border border-b py-2">
+                    <p className="text-text-2 break-words">
+                      {state.topics.find((t) => t.id === note.conversationId)?.title ?? '来源话题'} · #{note.cursor} r
+                      {note.sourceRevision}
+                    </p>
+                    <p className="max-h-36 overflow-auto whitespace-pre-wrap break-words">{note.text}</p>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || draft.length + (draft ? 1 : 0) + note.text.length > 8192}
+                      onClick={() =>
+                        setDrafts((old) => ({ ...old, [id]: draft ? draft + '\n' + note.text : note.text }))
+                      }
+                    >
+                      加入草稿
+                    </Button>
+                  </div>
+                ))}
+              </details>
+            )}
+            {id && visibleMessages.some((m) => m.context) && (
+              <label className="text-sm">
+                <input type="checkbox" checked={references} onChange={(e) => setReferences(e.target.checked)} />{' '}
+                仅查看本话题的项目记忆及来源版本
+              </label>
+            )}
+
+            {id && source && (
+              <details className="space-y-3">
+                <summary>查看项目交付记录</summary>
+                {results(true)}
+              </details>
+            )}
+            {target && (
+              <p className="text-text-2">
+                关联项目 · {target.label} · 环境 v{target.revision}
+              </p>
+            )}
             <div className="flex flex-wrap gap-2">
               <Button
                 disabled={busy || !draft.trim()}
@@ -619,7 +686,7 @@ export function Workspace({
                 </select>
               )}
             </div>
-          </details>
+          </div>
         )}
       </div>
     </WorkspaceFrame>
