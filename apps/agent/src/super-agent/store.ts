@@ -350,10 +350,10 @@ export class SuperStore {
 
   briefing?: Briefing;
   #timer?: ReturnType<typeof setInterval>;
-  installBriefing(sources: BriefSources) {
+  installBriefing(sources: BriefSources, authorized = () => true) {
     if (this.briefing) throw Error('Already configured');
     const runner = this.briefing = new Briefing(this.#db, this.now, sources, () => {
-      if (this.#closed || !this.settings().enabled) return false;
+      if (this.#closed || !this.settings().enabled || !authorized()) return false;
       this.#continuity?.check();
       return true;
     });

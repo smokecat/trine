@@ -81,7 +81,9 @@ export function initializeAutomaticSubscriptions(path: string, home: string, dev
     undefined, google, options, true);
 }
 
-export async function initializeNativeSubscriptions(path: string, home: string, device: string, dailyRepo?: string, manifest?: string, host = nativeHost()) {
+export async function initializeNativeSubscriptions(path: string, home: string, device: string, dailyRepo?: string, manifest?: string,
+  host = nativeHost(), source: 'github' | 'snapshot' | 'google' = 'github') {
+  if (source !== 'github' && (!dailyRepo || !['google', 'snapshot'].includes(source))) throw Error('Invalid briefing source');
   let project: Project | undefined;
   if (manifest) {
     privatePath(manifest, false);
@@ -90,7 +92,7 @@ export async function initializeNativeSubscriptions(path: string, home: string, 
   }
   const accounts = await nativeAccounts(host, AbortSignal.timeout(30000));
   register(path, home, device, subscriptionModel, accountsSchema.parse(accounts), repository.optional().parse(dailyRepo),
-    undefined, undefined, dailyRepo ? { githubOnly: true } : {}, true, true, project);
+    undefined, source === 'google' ? true : undefined, dailyRepo && source === 'github' ? { githubOnly: true } : {}, true, true, project);
 }
 
 function register(path: string, home: string, device: string, model: string, accounts?: Accounts, dailyRepo?: string, mobileApproval?: true, google?: true, options?: MobileOptions, automaticText?: true, native?: true, project?: Project) {
@@ -303,7 +305,13 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           privatePath(file, false);
           if (lstatSync(file).size > 1024) throw Error('Invalid daily snapshot');
           return JSON.parse(readFileSync(file, 'utf8'));
-        }));
+        }), () => {
+          // Scheduled reads outlive connections, but never the registered pairing.
+          try {
+            const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
+            return book.recipients.some(r => identity(r) === config.owner);
+          } catch { return false; }
+        });
       }
       for (const row of db
         .query<{ id: string }, []>('SELECT id FROM turns WHERE ' + active + " AND state!='unknown'")

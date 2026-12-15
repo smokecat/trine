@@ -134,6 +134,9 @@ export class Briefing {
         const retry = status === 'partial' && job.attempt < 3 ? this.now() + job.attempt * 60000 : null;
         this.db.run('UPDATE brief_tasks SET status=?,calendar=?,todos=?,summary=?,retry=?,lease=NULL WHERE lease=?',
           [status,a?.text ?? null,b?.text ?? null,summary,retry,job.lease]);
+        // A terminal outage breaks continuity. Announce the next complete report
+        // even if the source counts match the last pre-outage period.
+        if (status === 'partial' && retry === null) this.db.run('UPDATE brief_rule SET mark=NULL');
         if (summary) this.db.run('UPDATE brief_rule SET mark=?', [mark]);
         if (status === 'ready' || (status === 'partial' && retry === null)) return status;
       }).immediate();

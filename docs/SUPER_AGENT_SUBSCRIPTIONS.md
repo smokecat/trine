@@ -8,9 +8,13 @@ single-provider text pilot do not acquire subscription access on upgrade.
 ## Native CLI registration
 
 On Linux with a systemd user manager, cgroup v2, bubblewrap and Python 3,
-run `bun apps/agent/src/super-agent/operator.ts init-native FILE HOME DEVICE [REPO]`
+run `bun apps/agent/src/super-agent/operator.ts init-native FILE HOME DEVICE [REPO [--snapshot|--google]]`
 from the repository. See the file and pairing requirements below. An optional
-public GitHub repository enables GitHub-only briefing. This creates a new
+public GitHub repository enables GitHub-only briefing by default. Both
+native commands accept one flag after the repository. Use `--snapshot`
+to read local counts or `--google` to pin a separate OAuth grant prepared
+before registration. See [weekday briefing](#optional-weekday-briefing).
+Omitting the repository disables briefing. This creates a new
 automatic registration. Existing registrations never acquire native access.
 Activation uses the same environment variable and device opt-in as below.
 
@@ -40,8 +44,8 @@ policy. A CLI timeout stops the entire transient service, including children.
 
 A new registration can include **one trusted Git project**. Use the same
 Linux prerequisites and private operator directory as above. Run
-`bun apps/agent/src/super-agent/operator.ts init-project FILE HOME DEVICE MANIFEST [REPO]`.
-The optional final argument is the public briefing repository. The absolute
+`bun apps/agent/src/super-agent/operator.ts init-project FILE HOME DEVICE MANIFEST [REPO [--snapshot|--google]]`.
+The optional repository and source flag work as in native CLI registration. The absolute
 manifest path must point to a private, owner-only JSON file. Provision it
 outside the checkout and agent backups. It contains these fields.
 
@@ -215,6 +219,23 @@ only after stopping the previous operator and checking all three accounts.
 Resolution does not resend a request. The API pilot's `approve` command
 cannot authorize a subscription turn.
 
+## Upgrade and rollback
+
+1. Keep the previous binaries and a consistent private backup of the agent
+   home, epoch, task database, registration, witness and any project artifacts.
+   Account for SQLite sidecars. Protect OAuth grants separately. Record the
+   current relay and agent cursors. Verify that normal messaging still works
+   with registration unset before enabling any new mode.
+2. Confirm the device identity, account pins, approved project files and
+   verifier with the owner. Never reuse a populated task store with a new
+   witness. Enable only one registration. Check a disposable project before
+   sharing real source. Unknown overage settings can incur charges.
+3. To roll back, pause briefing, disable Super Agent and drain active work.
+   Check unresolved turns before retrying anything. Remove the optional
+   registration setting before starting incompatible code. Roll back the
+   binaries with current state intact. Never restore stale cursors, pairing,
+   receipts or witness. Check ordinary sessions and reconnect before resuming.
+
 ## Optional weekday briefing
 
 A new registration can pass a fifth argument to `initializeSubscriptions`,
@@ -225,13 +246,19 @@ A registration with this new field requires a compatible agent. Older
 versions reject it. Pause the rule and drain the agent before rollback,
 preserving the registration, witness and latest task store together.
 
+The agent checks every 30 seconds while running, including when the paired
+phone is offline. On restart only the latest slot less than twelve hours
+old is eligible. The original pairing must still exist before collection
+and when saving results. A missing or unreadable pairing book suspends
+collection. Removing and re-pairing the same device does not restore access.
+
 At 09:00 Singapore time on weekdays the agent requests the ten most
 recently updated open issues and pull requests from that repository.
 GitHub sees the public repository name and source IP. The request uses
 no account credentials and follows no redirects. Only item numbers,
 types and an update digest contribute to the report.
 
-By default a trusted local collector must atomically replace a private file named
+For snapshot mode a trusted local collector must atomically replace a private file named
 by appending `.daily.json` to the registration path. It must be owned by
 the agent user, accessible only to that user and at most 1024 bytes.
 Supply a JSON object with `at` (Unix milliseconds at collection), `events`
@@ -332,8 +359,9 @@ executing generated code, applying patches or publishing changes.
 Opening a compatible briefing workspace opts that connected device into
 encrypted status notices for the current agent connection. The app shows
 a toast after a changed report is committed or when all collection attempts
-fail to produce a complete report. Unchanged periods and intermediate
-retries stay silent. The notice contains only the status, with no report
+fail to produce a complete report. After a final failure the next complete period is announced once, even
+if the data matches the last successful period. Other unchanged periods
+and intermediate retries stay silent. The notice contains only the status, with no report
 text or source data. Reopen the workspace after reconnecting and check
 history for missed updates. No OS notification or external message is sent.
 

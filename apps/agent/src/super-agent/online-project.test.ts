@@ -161,3 +161,24 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
     expect(calls).toEqual([]);
   } finally { api.close(); }
 });
+
+test('native briefing defaults to GitHub and pins Google only on explicit registration', async () => {
+  const { args, root } = fixture();
+  const home = join(root, 'phone-home');
+  mkdirSync(home, { mode: 0o700 });
+  const sender = { deviceId: 'phone', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
+  writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
+  for (const source of [undefined, 'snapshot', 'google'] as const) {
+    const path = args.path + '.' + source;
+    const register = () => initializeNativeSubscriptions(path, home, sender.deviceId, 'example/app', undefined, args.host, source);
+    if (source === 'google') await expect(register()).rejects.toThrow();
+    writeFileSync(path + '.google.json', JSON.stringify({
+      client_id: 'fixture', client_secret: 'synthetic', refresh_token: 'fixture',
+    }), { mode: 0o600 });
+    await register();
+    const { db, config } = openPilotFile(path);
+    db.close();
+    expect(config.githubOnly).toBe(source === undefined ? true : undefined);
+    expect(!!config.googlePin).toBe(source === 'google');
+  }
+});

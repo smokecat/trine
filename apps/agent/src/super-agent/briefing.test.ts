@@ -128,5 +128,14 @@ test('announce changes and exhausted retries only after commit, with no repeated
   await f.rule.tick();
   expect(reports).toEqual(['ready', 'partial']);
   expect(f.rule.view().history[0]?.retry).toBeNull();
+  f.missing(false);
+  const restarted = f.open();
+  restarted.onReport = status => reports.push(status);
+  f.advance(24);
+  await restarted.tick();
+  f.advance(24);
+  await restarted.tick();
+  expect(reports).toEqual(['ready', 'partial', 'ready']);
+  expect(f.calls()).toBe(2);
   f.db.close();
 });

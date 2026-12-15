@@ -91,7 +91,8 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
     );
   }
   return {
-    path,
+    path, home, sender,
+    signal: () => api.signalBriefing('todos', randomUUID(), Date.now()),
     create,
     messages, open, command,
     decision(ticket: string, challenge?: string, allow = true, deviceId = sender.deviceId) {
@@ -337,6 +338,19 @@ test('only explicit subscription registration offers daily sources to the pinned
   f.command({ type: 'brief.configure', enabled: false, expectedRevision: 1, revision: 1 });
   f.restart();
   expect(f.open().briefing).toMatchObject({ enabled: false, revision: 2 });
+});
+
+test('scheduled briefing authority survives disconnect but fails closed on re-pair or unreadable book', () => {
+  const f = fixture(true, 'example/app');
+  f.command({ type: 'brief.configure', enabled: true, expectedRevision: 1, revision: 0 });
+  f.disconnect();
+  const book = join(f.home, 'recipients.json');
+  writeFileSync(book, 'invalid');
+  expect(f.signal()).toBeUndefined();
+  writeFileSync(book, JSON.stringify({ v: 1, recipients: [{ ...f.sender, pairedAt: 2 }] }));
+  expect(f.signal()).toBeUndefined();
+  writeFileSync(book, JSON.stringify({ v: 1, recipients: [f.sender] }));
+  expect(f.signal()).toBeTruthy();
 });
 
 function mobileTurn(reviewed?: true) {
