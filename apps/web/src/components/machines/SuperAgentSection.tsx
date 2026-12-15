@@ -81,7 +81,7 @@ function Settings(props: Props) {
             state.enabled
               ? '停止派发并请求中止执行，保留已有话题和任务。'
               : automatic
-                ? caps?.orchestrate ? '主 Agent 使用 OpenAI，默认带入同话题最近三轮主 Agent 对话片段。任务及相关内容按需发给 OpenAI、Google 和 Anthropic。' : caps?.adaptiveText ? '仅指定设备可发送任务。简单问答交给 OpenAI，协作时还会发送给 Google 和 Anthropic。' : '仅指定设备可发送任务。发送后将自动交给 OpenAI、Google 和 Anthropic。'
+                ? caps?.orchestrate ? '主 Agent 按编排设置选择服务，默认带入同话题最近三轮主 Agent 对话片段。任务及相关内容按需发给 OpenAI、Google 和 Anthropic。' : caps?.adaptiveText ? '仅指定设备可发送任务。简单问答交给 OpenAI，协作时还会发送给 Google 和 Anthropic。' : '仅指定设备可发送任务。发送后将自动交给 OpenAI、Google 和 Anthropic。'
                 : caps?.mobileApproval
                   ? '此设备可以分两次批准外发，使用三家订阅额度。'
                   : paid

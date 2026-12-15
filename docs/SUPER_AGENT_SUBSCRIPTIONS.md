@@ -153,18 +153,35 @@ to manage briefings separately.
 
 In automatic mode, **发送** authorizes the routing mode under the draft.
 When both peers support `orchestrate`, the composer defaults to **主 Agent**.
-OpenAI receives the message and up to three recent main-agent turns
+With `plannerOrder`, open the mode button below the draft to choose Codex
+low (OpenAI), Gemini Neon low (Google) or Claude Haiku (Anthropic) as the
+default planner. Codex low remains the initial choice. Both backup slots
+start off. Set the first backup to enable the second. Clearing a slot
+removes all later entries. Each engine can appear only once. The browser
+saves these preferences separately for each machine. Each send carries
+its own ordered list, including while queued. The next send starts with
+the preferred planner again.
+
+Only definitive quota exhaustion can advance the list. The agent checks
+the next account and validates the live session before handing off.
+An identity mismatch, disallowed billing, timeout, disconnect, ambiguous
+error or malformed plan stops the turn without switching planners.
+Standbys apply only to planning, never to worker failures or project edits.
+Task details show the actual engines and refusal records. No paid API
+fallback is enabled. Older clients send the original Codex-only choice.
+
+Each planner invoked receives the message and up to three recent main-agent turns
 from the same original topic and pinned environment. At dispatch the host
 looks back at up to 12 prior non-cancelled tasks, truncating each eligible
 question to 600 characters and each valid answer to 1200. Linked tasks from
 other topics, local-rule messages, notes, reports and source operations
 are excluded. User-pasted text is part of the question.
 
-The first call uses the registered Codex model at low reasoning effort.
-It can answer, request a local progress summary, point to cancellation
+The planner can answer, request a local progress summary, point to cancellation
 controls, assign one job, run two dependent jobs or request two independent
 jobs and a merge. The host validates a closed JSON schema and permits at
-most four Trine calls per message. Malformed plans stop before delegation.
+most four Trine calls per message plus up to one extra attempt per enabled
+backup (six total with both backups). Native CLI retries may cost extra. Malformed plans stop before delegation.
 The selected Codex, Gemini or Claude workers receive the current question
 and model-written assignments, which may contain details from prior turns.
 Later steps also receive earlier results. Only the providers needed for each
@@ -174,8 +191,8 @@ after earlier work finishes. Use **查看进度** for live activity while waitin
 
 Select **仅发送本条，使用本地规则** under the mode button to exclude history
 and skip the planner for subsequent text sends in this workspace view.
-This switch resets when the workspace remounts. Clients without the new
-capability keep the previous behavior. With local rules, short questions
+This switch is saved alongside the planner order. With older agents the
+switch remains temporary. With local rules, short questions
 normally go to OpenAI (Codex) alone. Requests for cross-checks, recognized
 complex work such as comparing designs, fenced code and long messages
 (over 900 UTF-16 code units) normally use collaboration. These heuristics

@@ -44,6 +44,7 @@ import {
   type PermissionMode,
   type SessionMeta,
 } from '@trine/core/types';
+import { PlannerOrderSchema } from '@trine/core/protocol';
 import { z } from 'zod';
 import type { DocStore, KvAdapter } from './adapters.ts';
 import type { HistoryState, MachineCwd, Timeline, TimelineEntry, ToolEntry } from './reducer.ts';
@@ -128,6 +129,7 @@ export const DEFAULT_SESSION_MODEL = 'opus[1m]';
 export const DEFAULT_SESSION_PERMISSION_MODE: PermissionMode = 'bypassPermissions';
 
 export const PrefsSchema = z.object({
+  plannerDefaults: z.record(z.string(), z.object({ order: PlannerOrderSchema, singleTurn: z.boolean() })).catch({}),
   v: z.literal(1),
   theme: z.enum(['system', 'light', 'dark']),
   promptSnippets: z.array(z.string()),
@@ -239,6 +241,7 @@ export function defaultPrefs(): Prefs {
     machineStatsIntervalMs: 60_000,
     attachMaxCount: ATTACHMENTS_DEFAULT_MAX_COUNT,
     imageCompressMb: 0,
+    plannerDefaults: {},
     sidebarWidth: null,
     sidebarCollapsed: false,
     contentWidth: 'standard',

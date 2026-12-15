@@ -1220,7 +1220,7 @@ export class SuperStore {
     }
   }
 
-  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject, orchestrate?: true): Promise<boolean> {
+  async execute(id: string, executors: ReadonlyMap<string, IsolatedExecutor>, resolve: ResolveProject, orchestrate?: true | import('@trine/core').PlannerOrder): Promise<boolean> {
     if (this.#closed || !this.settings().enabled) return false;
     const task = this.task(id);
     if (task?.status !== 'queued') return false;

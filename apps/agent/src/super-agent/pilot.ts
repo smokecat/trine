@@ -1,4 +1,4 @@
-import { textRoute } from '@trine/core/protocol';
+import { PlannerOrderSchema, textRoute } from '@trine/core/protocol';
 import type { SuperView } from '@trine/core';
 import { orchestrate, planningInput, type History } from './orchestrator.ts';
 import type { Trace, Targets, Provider } from './subscriptions.ts';
@@ -233,7 +233,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             }
             const history: History | undefined = execution?.orchestrate && config.automaticText
               ? store.previousTurns(execution.taskId).filter(t => db.query(
-                  "SELECT 1 FROM workflow_steps WHERE task=? AND role='planner' AND status='returned'"
+                  "SELECT 1 FROM workflow_steps WHERE task=? AND role IN ('planner','fallback1','fallback2') AND status='returned'"
                 ).get(t.id)).slice(0, 3).reverse().map(t => ({
                   goal: t.goal, answer: t.answer,
                   status: t.answer ? '已回复' : t.status === 'running' ? '执行中' : t.status === 'queued' ? '排队中' : '未取得有效回复',
@@ -267,7 +267,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                     [Date.now(), status, taskId, attemptId, id, role]);
                 }
               } : undefined;
-              void approve(path, confirm, { host, trace, history, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
+              const order = Array.isArray(execution?.orchestrate) ? execution.orchestrate : undefined;
+              void approve(path, confirm, { host, trace, history, order, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
                 if (!closed && current === id) cancel(db, id, config.project);
               });
             }
@@ -369,7 +370,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         if (
@@ -381,6 +382,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
         if (event.type === 'super.command.request' && event.command.action.type === 'task.create') {
           const { source, directOnly, ...action } = event.command.action;
+          if (action.orchestrate !== undefined && action.orchestrate !== true && !PlannerOrderSchema.safeParse(action.orchestrate).success)
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           if (action.orchestrate && (!config.automaticText || source || directOnly || action.goal.trimStart().startsWith('[trine:')))
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           // A stale draft preview must never authorize additional recipients.
@@ -408,7 +411,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             ).all(result.view.id, attempt);
             const first = rows[0];
             if (first && (first.role !== 'direct' || event.query.adaptiveText) &&
-                (first.role !== 'planner' || event.query.orchestrate)) {
+                (first.role !== 'planner' || event.query.orchestrate) &&
+                (event.query.plannerOrder || !rows.some(row => row.role.startsWith('fallback')))) {
               const candidate = config.project && db.query<{candidate:string|null},[string]>(
                 'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
               result.view.workflow = { attempt, ...(candidate && { candidate }),
@@ -519,7 +523,7 @@ function display(value: unknown) {
   );
 }
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; history?: History } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; history?: History; order?: Provider[] } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -536,14 +540,22 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const beforeDispatch = 'host' in mode && mode.lifetime ? AbortSignal.any([deadline, mode.lifetime]) : deadline;
     const dispatch = config.automaticText ? 'automatic' : config.reviewed ? 'reviewed' : 'strict';
     const history = 'host' in mode ? mode.history : undefined;
+    const order = 'host' in mode ? mode.order : undefined;
+    const primary = order?.[0] ?? 'codex';
     const direct = !history && config.automaticText && !prompt.startsWith(projectPrefix) && textRoute(prompt) === 'direct' ? JSON.stringify({ prompt }) : undefined;
-    async function refresh(signal: AbortSignal, targets: Targets | undefined = history || direct ? 'codex' : undefined) {
+    async function refresh(signal: AbortSignal, targets: Targets | undefined = history ? primary : direct ? 'codex' : undefined) {
       if (!accounts || !('host' in mode)) return;
       signal.throwIfAborted();
       await mode.host.refresh(signal, targets);
       signal.throwIfAborted();
       if (process.env.TRINE_RECOVERY_HOLD !== undefined) throw Error('Recovery hold');
-      checkAccounts(mode.host, accounts, dispatch, targets);
+      try {
+        checkAccounts(mode.host, accounts, dispatch, targets);
+      } catch (error) {
+        // Only defer primary quota exhaustion to the planner. All other
+        // evidence failures must stop before claiming the turn.
+        if (!history || signal !== beforeDispatch || !(error instanceof QuotaRefused)) throw error;
+      }
     }
     if (accounts && !config.automaticText) {
       await refresh(beforeDispatch);
@@ -552,7 +564,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const risk = config.reviewed ? {
       warning: '逐次确认模式：额度或超额设置可能未知，CLI 可能自动重试并产生额外费用。仅在接受这些风险时批准。',
     } : undefined;
-    const preview = history ? { id, recipients: ['OpenAI'], inputs: { codex: planningInput(prompt, history) } }
+    const preview = history ? { id, recipients: order ?? [primary], inputs: { [primary]: planningInput(prompt, history) } }
       : direct ? { id, recipients: ['OpenAI'], inputs: { codex: direct } } : accounts
       ? { ...risk, id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
       : { id, model: config.model, max_tokens: 1024, prompt };
@@ -625,7 +637,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         const result = config.project && prompt.startsWith(projectPrefix)
           ? await runProject({ db, path, id, project: config.project, goal: prompt.slice(projectPrefix.length),
             signal, active, handoff, host: mode.host, accounts, trace: mode.trace })
-          : history ? await orchestrate(mode.host, accounts, prompt, history, signal, active, handoff, mode.trace)
+          : history ? await orchestrate(mode.host, accounts, prompt, history, signal, active, handoff, mode.trace, order)
           : direct ? await directAnswer(mode.host, accounts, direct, signal, active, mode.trace)
           : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch, mode.trace);
         if (result === undefined) {

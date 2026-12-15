@@ -98,3 +98,12 @@ test('the orchestrator uses low effort even with complex history', async () => {
   await host.invoke('codex', pins.codex, 'review'.repeat(200), signal, undefined, 'planner');
   expect(calls).toEqual(['low']);
 });
+
+test('planner model choices stay lightweight for all approved providers', async () => {
+  const { host, calls } = setup();
+  for (const provider of ['gemini','claude','codex'] as const) {
+    await host.refresh(signal, provider);
+    await host.invoke(provider, pins[provider], 'review'.repeat(200), signal, undefined, 'planner');
+  }
+  expect(calls).toEqual(['gemini-4-neon-low','haiku','low']);
+});

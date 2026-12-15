@@ -5,7 +5,7 @@ import type { IsolatedExecutor } from './store.ts';
 export type Provider = keyof Accounts;
 export type Targets = Provider | readonly Provider[];
 export type Selection = 'low' | 'medium' | 'gemini-4-neon-low' | 'gemini-4-neon-medium' | 'haiku' | 'sonnet';
-export type Trace = (role: 'planner' | 'worker' | 'branchA' | 'branchB' | 'refine' | 'merge' | 'direct' | 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
+export type Trace = (role: 'planner' | 'fallback1' | 'fallback2' | 'worker' | 'branchA' | 'branchB' | 'refine' | 'merge' | 'direct' | 'answer' | 'alternative' | 'synthesis' | 'implementation' | 'tests' | 'review' | 'verification',
   engine: Provider | 'local', status: 'running' | 'returned' | 'refused' | 'unknown' | 'passed' | 'failed' | 'interrupted', selection?: Selection) => void;
 
 export async function observe(trace: Trace | undefined, role: Parameters<Trace>[0], engine: Provider,

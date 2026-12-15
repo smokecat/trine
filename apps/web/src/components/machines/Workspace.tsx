@@ -1,4 +1,5 @@
-import { textRoute } from '@trine/core/protocol';
+import { plannerLabels, PlannerSettings } from './PlannerSettings.tsx';
+import { textRoute, type PlannerOrder } from '@trine/core/protocol';
 import { runningSteps } from './TaskWorkflow.tsx';
 import { ArrowUp, Plus, X, FolderGit2 } from 'lucide-react';
 import { ProjectResults } from './ProjectResults.tsx';
@@ -57,7 +58,8 @@ export function Workspace({
     reportPending,
   } = workspace;
   const [tab, setTab] = useState('编排');
-  const [singleTurn, setSingleTurn] = useState(false);
+  const [localOnly, setLocalOnly] = useState(false);
+  const [defaults, setDefaults] = useState(() => client.prefs?.plannerDefaults ?? {});
   const [options, setOptions] = useState(false);
   if (!online)
     return (
@@ -82,12 +84,26 @@ export function Workspace({
   const target = suggested ?? state?.projects.find((p) => p.projectId + '/' + p.revision === project);
   const source = state?.sourceProject;
   const adaptive = automatic && caps?.adaptiveText;
+  const prefKey = 'machine/' + machineId;
+  const saved = caps?.plannerOrder ? defaults[prefKey] : undefined;
+  const order: PlannerOrder = saved?.order ?? ['codex'];
+  const singleTurn = caps?.plannerOrder ? !!saved?.singleTurn : localOnly;
+  function savePlanner(order: PlannerOrder, singleTurn: boolean) {
+    if (!caps?.plannerOrder) return setLocalOnly(singleTurn);
+    const plannerDefaults = { ...client.prefs?.plannerDefaults, [prefKey]: { order, singleTurn } };
+    client.updatePrefs({ plannerDefaults });
+    setDefaults(plannerDefaults);
+  }
   const managed = automatic && caps?.orchestrate && !singleTurn;
   const route = !managed && adaptive && draft.trim() ? textRoute(draft) : undefined;
   const running = state?.tasks.find(t => t.status === 'running');
   const disclosure = (
     <p className="text-text-2 text-xs leading-relaxed">
-      {managed ? 'OpenAI（Codex low）读取本条及同话题最近三轮主 Agent 对话片段。按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。每条最多调用四次。' : <>
+      {managed ? <>
+        {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题最近三轮主 Agent 对话片段。
+        按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。
+        每条最多发起 {3 + order.length} 次模型调用。
+      </> : <>
       {adaptive && '本机按本条内容选择引擎。'}
       {route === 'direct' ? '本条只发给 OpenAI（Codex）。' :
         (adaptive && !route ? '简单问答只发给 OpenAI（Codex）。协作时，' : '') +
@@ -513,7 +529,7 @@ export function Workspace({
                     environmentRevision: target.revision,
                     expectedRevision: state.revision,
                     goal: draft.trim(),
-                    ...(managed && { orchestrate: true as const }),
+                    ...(managed && { orchestrate: caps?.plannerOrder ? order : true as const }),
                     ...(route === 'direct' && { directOnly: true as const }),
                   });
               }}
@@ -534,9 +550,9 @@ export function Workspace({
         {automatic && !develop && (
           <div className="text-text-2 text-xs leading-5">
             <button className="text-brand" onClick={() => setOptions(!options)}>
-              {managed ? '主 Agent · 最近 3 轮' : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
+              {managed ? '主 Agent · ' + order.map(p => plannerLabels[p]).join(' → ') : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
             </button>
-            {managed ? ' · 按需协作 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
+            {managed ? ' · 最近 3 轮 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
           </div>
         )}
         {automatic && !develop && state.tasks.some((t) => t.status === 'running' || t.status === 'queued') && (
@@ -597,9 +613,12 @@ export function Workspace({
             )}
             {automatic && caps?.orchestrate && (
               <label className="flex items-center gap-2">
-                <input type="checkbox" checked={singleTurn} onChange={e => setSingleTurn(e.target.checked)} />
+                <input type="checkbox" checked={singleTurn} onChange={e => savePlanner(order, e.target.checked)} />
                 仅发送本条，使用本地规则
               </label>
+            )}
+            {managed && caps?.plannerOrder && (
+              <PlannerSettings order={order} change={next => savePlanner(next, false)} />
             )}
             {automatic && disclosure}
             {automatic && !!state.projectNotes?.length && (

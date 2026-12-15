@@ -38,7 +38,7 @@ function parse(raw: string) {
 
 export async function orchestrate(host: SubscriptionHost, accounts: Accounts, prompt: string, history: History,
   signal: AbortSignal, active: () => boolean, release: (body: string, targets: readonly Provider[]) => Promise<boolean>,
-  trace?: Trace) {
+  trace?: Trace, order: readonly Provider[] = ['codex']) {
   function guard(provider: Provider) {
     signal.throwIfAborted();
     if (!active()) throw Error('Expired orchestration');
@@ -47,12 +47,35 @@ export async function orchestrate(host: SubscriptionHost, accounts: Accounts, pr
   async function call(role: Parameters<Trace>[0], provider: Provider, body: string) {
     guard(provider);
     const output = await observe(trace, role, provider, selected =>
-      host.invoke(provider, accounts[provider], body, signal, selected, role === 'planner' ? 'planner' : undefined));
+      host.invoke(provider, accounts[provider], body, signal, selected));
     signal.throwIfAborted();
     if (!active() || !validOutput(output)) throw Error('Invalid orchestration result');
     return output;
   }
-  const decision = parse(await call('planner', 'codex', planningInput(prompt, history)));
+  // Only a definite quota refusal authorizes a different recipient. Never
+  // repeat a worker, a malformed answer or a call with an uncertain outcome.
+  async function planTurn() {
+    const body = planningInput(prompt, history);
+    const roles = ['planner', 'fallback1', 'fallback2'] as const;
+    for (const [index, provider] of order.entries()) {
+      signal.throwIfAborted();
+      if (!active()) throw Error('Expired orchestration');
+      try {
+        const raw = await observe(trace, roles[index]!, provider, async selected => {
+          if (index && !await release(body, [provider])) throw Error('Switch stopped');
+          guard(provider);
+          return host.invoke(provider, accounts[provider], body, signal, selected, 'planner');
+        });
+        signal.throwIfAborted();
+        if (!active() || !validOutput(raw)) throw Error('Invalid orchestration result');
+        return parse(raw);
+      } catch (error) {
+        if (!(error instanceof QuotaRefused)) throw error;
+      }
+    }
+    throw new QuotaRefused();
+  }
+  const decision = await planTurn();
   if (!decision || (decision.mode === 'parallel' && decision.first.engine === decision.second.engine))
     return '主 Agent 未返回有效的分工方案，没有派发子任务。请重新描述需求。';
   if (decision.mode === 'reply') return decision.text;

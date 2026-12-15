@@ -111,7 +111,9 @@ export function nativeHost(snapshot?: () => UsageSnapshot, transport: Transport 
       const view = inspect(provider);
       if (view.fingerprint !== pin || view.overage === true) throw Error('Subscription unavailable');
       if (view.quota === 'exhausted') throw new QuotaRefused();
-      const model = purpose === 'planner' && provider === 'codex' ? 'low' : nativeModel(provider, body, view.remaining);
+      const model = purpose === 'planner'
+        ? ({ codex: 'low', gemini: 'gemini-4-neon-low', claude: 'haiku' } as const)[provider]
+        : nativeModel(provider, body, view.remaining);
       selected?.(model);
       const result = JSON.parse(await transport(provider, JSON.stringify({ op: 'invoke', pin, model, body }), signal));
       signal.throwIfAborted();

@@ -1584,13 +1584,13 @@ describe('Super Agent · Web', () => {
       const simple = (await workspace.refresh(conversationId)).tasks.find(t => t.goal === "Hello");
       expect(simple?.workflow?.steps.map(s => s.role)).toEqual(["direct"]);
       await workspace.command({ type: 'task.create', conversationId, projectId: project.projectId,
-        expectedRevision: enabled.revision, environmentRevision: project.revision, orchestrate: true, goal: 'Managed' });
+        expectedRevision: enabled.revision, environmentRevision: project.revision, orchestrate: ['gemini','codex'], goal: 'Managed' });
       await waitFor(async () => (await workspace.refresh(conversationId)).messages.some(m => m.text === 'Managed reply'), 'managed');
       const managed = (await workspace.refresh(conversationId)).tasks.find(t => t.goal === 'Managed');
       expect(managed?.workflow?.steps.map(s => s.role)).toEqual(['planner']);
       await workspace.command({ type: 'message.withdraw', ...source, sourceRevision: 2 });
       expect((await workspace.refresh(conversationId)).projectNotes).toEqual([]);
-      expect(calls).toEqual(['codex','gemini','claude','codex','codex']);
+      expect(calls).toEqual(['codex','gemini','claude','codex','gemini']);
     } finally {
       workspace.close();
       await agent.stop();

@@ -69,3 +69,11 @@ describe('layout prefs schema', () => {
     expect(parsed.sendKey).toBe('mod-enter');
   });
 });
+
+test('planner settings are scoped to a machine, unique, and disabled by default', () => {
+  const saved = { ...defaultPrefs(), plannerDefaults: { 'machine/demo': { order: ['claude','gemini'] as import('@trine/core').PlannerOrder, singleTurn: false } } };
+  expect(PrefsSchema.parse(saved).plannerDefaults).toEqual(saved.plannerDefaults);
+  saved.plannerDefaults['machine/demo'].order.push('claude');
+  expect(PrefsSchema.parse(saved).plannerDefaults).toEqual({});
+  expect(PrefsSchema.parse(defaultPrefs()).plannerDefaults).toEqual({});
+});

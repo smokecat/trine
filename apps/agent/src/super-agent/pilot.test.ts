@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true, adaptiveText: true, orchestrate: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -69,7 +69,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   command({ type: 'configure', enabled: true, expectedRevision: 0 });
   opened = open();
   const conversationId = command({ type: 'conversation.create', title: 'test' });
-  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true) =>
+  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true | import('@trine/core').PlannerOrder) =>
     command(
       {
         type: 'task.create',
@@ -97,9 +97,9 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   }
   return {
     path, home, sender,
-    task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true) {
+    task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true, plannerOrder?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
-        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate }) } }, sender);
+        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder }) } }, sender);
       if (response?.type !== "super.read.response" || response.view.type !== "task") throw Error("task read");
       return response.view;
     },
@@ -680,3 +680,57 @@ test('orchestrated chat uses only opted-in turns and negotiates planner records'
   expect(() => f.create(randomUUID(), 'conflicting modes', true, true)).toThrow('write');
   expect(() => f.create(randomUUID(), '[trine:develop] example', undefined, true)).toThrow('write');
 });
+
+test('ordered planner fallback handles preflight exhaustion, then refusal, without leaking prior local turns', async () => {
+  const calls: string[] = [];
+  const probes: string[] = [];
+  const f = fixture(true, undefined, {
+    async refresh(_, targets) { probes.push(String(targets)); },
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: provider === 'gemini' ? 'exhausted' : 'available' }),
+    async invoke(provider, _, body, signal, selected, purpose) {
+      expect(purpose).toBe('planner');
+      calls.push(provider);
+      if (provider === 'claude') throw new QuotaRefused();
+      if (JSON.parse(body).prompt === 'follow-up') expect(JSON.parse(body).history[0].answer).toBe('hello');
+      return JSON.stringify({ mode: 'reply', text: 'hello' });
+    },
+  }, 'automatic');
+  expect(() => f.create(randomUUID(), 'duplicate', undefined, ['claude','claude'])).toThrow();
+  expect(() => f.create(randomUUID(), 'empty', undefined, [])).toThrow();
+  const id = f.create(randomUUID(), 'hi', undefined, ['gemini','claude','codex']);
+  for (let i = 0; i < 120 && ['running','queued'].includes(f.task(id).status); i++) await Bun.sleep(20);
+  expect(f.task(id).reason).toBe('answered');
+  expect(probes).toEqual(['gemini','claude','codex']);
+  expect(calls).toEqual(['claude','codex']);
+  expect(f.task(id, true, true, true).workflow).toBeUndefined();
+  expect(f.task(id, true, true, true, true).workflow?.steps.map(s => [s.engine,s.role,s.status])).toEqual([
+    ['gemini','planner','refused'], ['claude','fallback1','refused'], ['codex','fallback2','returned'],
+  ]);
+  const next = f.create(randomUUID(), 'follow-up', undefined, true);
+  for (let i = 0; i < 100 && ['running','queued'].includes(f.task(next).status); i++) await Bun.sleep(20);
+  expect(f.task(next).reason).toBe('answered');
+});
+
+for (const failure of ['timeout', 'invalid plan', 'identity', 'all refused']) {
+  test('planner order stops safely on ' + failure, async () => {
+    const probes: string[] = [];
+    const calls: string[] = [];
+    const f = fixture(true, undefined, {
+      async refresh(_, targets) { probes.push(String(targets)); },
+      inspect: provider => ({ fingerprint: failure === 'identity' ? '' : accounts[provider], auth: 'subscription',
+        tools: false, apiFallback: false, retries: true, overage: false, quota: 'available' }),
+      async invoke(provider) {
+        calls.push(provider);
+        if (failure === 'timeout') throw Error('timeout');
+        if (failure === 'all refused') throw new QuotaRefused();
+        return 'not JSON';
+      },
+    }, 'automatic');
+    const id = f.create(randomUUID(), 'hi', undefined, ['claude','gemini']);
+    for (let i = 0; i < 120 && ['running','queued'].includes(f.task(id).status); i++) await Bun.sleep(20);
+    expect(probes).toEqual(failure === 'all refused' ? ['claude','gemini'] : ['claude']);
+    expect(calls).toEqual(failure === 'identity' ? [] : probes);
+    if (failure === 'all refused') expect(f.task(id).reason).not.toBe('answered');
+  });
+}
