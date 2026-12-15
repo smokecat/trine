@@ -51,3 +51,17 @@ test('older browsers without VisualViewport keep the CSS fallback', () => {
   expect(f.values.size).toBe(0);
   stop();
 });
+
+test('a zero-height viewport falls back to CSS until the page is shown again', () => {
+  const f = fixture();
+  const stop = trackVisualViewport(f.win, f.root);
+  f.viewport.height = 0;
+  f.viewport.dispatchEvent(new Event('resize'));
+  expect(f.values.size).toBe(0);
+  f.viewport.height = 740;
+  f.win.dispatchEvent(new Event('pageshow'));
+  expect(f.values.get('--app-viewport-height')).toBe('740px');
+  stop();
+  f.win.dispatchEvent(new Event('pageshow'));
+  expect(f.values.size).toBe(0);
+});

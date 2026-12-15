@@ -22,7 +22,13 @@
     <title>trine</title>
   </head>
   <body>
-    <div id="root"></div>
+    <div id="root">
+      <!-- Remain usable if the entry module or a dependency fails to download. -->
+      <main style="padding: 25vh 1.5rem; text-align: center; font: 1rem/1.6 system-ui, sans-serif">
+        <p role="status">正在加载 Trine…</p>
+        <p>若长时间没有响应，请检查网络后<a href="" style="color: inherit; text-decoration: underline">重新加载</a>。</p>
+      </main>
+    </div>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
