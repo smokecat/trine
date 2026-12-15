@@ -306,6 +306,17 @@ describe('SPA 静态托管（TRINE_WEB_DIST）', () => {
     expect(await res.text()).toContain('<title>trine</title>');
   });
 
+  test('更新后入口需重新验证，失效的模块路径不能回退到 HTML', async () => {
+    const app = appWith({ webDist: dist });
+    for (const path of ['/', '/index.html', '/s/test/session']) {
+      expect((await app.request(path)).headers.get('cache-control')).toBe('no-cache');
+    }
+    const missing = await app.request('/assets/ChatView-old.js');
+    expect(missing.status).toBe(404);
+    expect(missing.headers.get('cache-control')).toBe('no-store');
+    expect(await missing.text()).not.toContain('<title>trine</title>');
+  });
+
   test('API 路径不被 fallback 吞掉（打错路径要看得见真错误）', async () => {
     const app = appWith({ webDist: dist });
 

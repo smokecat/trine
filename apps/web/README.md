@@ -42,6 +42,12 @@ for the frontend-host trust boundary and lost-device recovery limits.
 
 The build also writes `dist/THIRD_PARTY_NOTICES.txt`; retain it with deployed assets.
 
+### 更新后打开会话
+
+手机长期停留在列表页时，更新可能使旧页面引用的会话或配对脚本失效。浏览器在线且能使用 sessionStorage 时，每个页面首次加载模块失败会在目标地址自动刷新一次，模块加载成功后重置重试标记。持续失败时可以手动重新加载或返回会话列表。旧版页面遇到此问题可直接刷新，无需清除站点数据或重新配对。
+
+自建静态托管时，入口 HTML（包括深链回退）应设置 `Cache-Control: no-cache`，缺失的 `/assets/` 文件应返回 404。内置托管已包含这些规则。
+
 ### PWA 深链
 
 支持 Launch Handler 的浏览器更新安装清单后优先复用已有窗口。客户端通过 React Router 打开同源且匹配路由的地址，保留查询参数和片段。当前地址相同的冷启动跳过导航。没有 launchQueue 时沿用浏览器默认行为。感谢 [@kizenY 提供的场景和参考实现 #7](https://github.com/smokecat/trine/issues/7)。

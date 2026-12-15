@@ -311,7 +311,10 @@ function mountWebDist(app: Hono, webDist: string): void {
     '*',
     serveStatic({
       root: webDist,
-      onFound: (_path, c) => withSecurityHeaders(c),
+      onFound: (path, c) => {
+        withSecurityHeaders(c);
+        if (path.endsWith('/index.html')) c.header('Cache-Control', 'no-cache');
+      },
     }),
   );
 
@@ -328,9 +331,15 @@ function mountWebDist(app: Hono, webDist: string): void {
     if (API_PREFIXES.some((p) => c.req.path === p || c.req.path.startsWith(`${p}/`))) {
       return next();
     }
+    // 更新后旧页面可能仍请求上一版的模块。不要把 HTML 当作脚本返回。
+    if (c.req.path.startsWith('/assets/')) {
+      c.header('Cache-Control', 'no-store');
+      return c.notFound();
+    }
     const index = Bun.file(`${webDist.replace(/\/+$/, '')}/index.html`);
     if (!(await index.exists())) return next();
     withSecurityHeaders(c);
+    c.header('Cache-Control', 'no-cache');
     c.header('content-type', 'text/html; charset=utf-8');
     return c.body(await index.arrayBuffer());
   });
