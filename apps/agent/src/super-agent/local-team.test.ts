@@ -143,7 +143,9 @@ with HTTPServer(("127.0.0.1",0), Reply) as server:
 
 linux('offline registration requires explicit approval, refuses drift and never replaces a witness', async () => {
   const f = await fixture();
-  expect(superAgentFactory(f.home, {})).toBeUndefined();
+  const notes = superAgentFactory(f.home, {})(() => 1);
+  expect(notes.notesOnly).toBe(true);
+  notes.close();
   expect(() => superAgentFactory(f.home, { TRINE_SUPER_TEAM: f.path, TRINE_SUPER_PILOT: f.path })!(() => 1)).toThrow();
   expect(f.connect).toThrow();
   const pin = f.inspect();

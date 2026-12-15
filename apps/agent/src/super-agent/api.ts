@@ -16,6 +16,9 @@ export class SuperApi {
     challenge?: { id: string; ticket: string; issued: number };
   }>();
   readonly actions?: LiveActions;
+  // Only a workspace without executors or external authority can be idle
+  // for the ordinary session repair checkpoint.
+  readonly notesOnly: boolean = false;
   protected acceptsOrchestration = false;
   protected mobile?: MobileApproval;
 
@@ -30,6 +33,8 @@ export class SuperApi {
     if (access) this.actions = access instanceof LiveActions ? access :
       new LiveActions(() => store, access, device => this.authority(device));
   }
+
+  onAccessChange?: (broadcast: () => void) => void;
 
   onBriefNotice(send: (deviceId: string, status: 'ready' | 'partial') => void) {
     if (!this.store.briefing) return;
@@ -62,6 +67,10 @@ export class SuperApi {
       return { projectId, label, revision, ...(models ? { models } : {}) };
     }));
     return { environments, summaries };
+  }
+
+  protected resolveProject(id: string): Environment | undefined {
+    return this.#catalog().environments.find(project => project.projectId === id);
   }
 
   #summaries() {
@@ -179,8 +188,7 @@ export class SuperApi {
         return { type: 'super.error', reqId, reason: 'unavailable' };
       if ((action.type === 'conversation.archive' || action.type === 'task.takeover') && !this.development)
         return { type: 'super.error', reqId, reason: 'unavailable' };
-      const result = this.store.apply(deviceId, event.command, id =>
-        this.#catalog().environments.find(project => project.projectId === id), this.executors);
+      const result = this.store.apply(deviceId, event.command, id => this.resolveProject(id), this.executors);
       return { type: 'super.command.response', reqId, result };
     } catch {
       return { type: 'super.error', reqId, reason: 'unavailable' };

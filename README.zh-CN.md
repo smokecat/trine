@@ -117,7 +117,7 @@ Claude 恢复会话时，若没有本地参数和待回退点，会尝试读取�
 
 ## 配置、开发与文档
 
-- Super Agent 默认关闭。Linux 可通过 `TRINE_SUPER_TEAM` 登记[离线研发团队](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)，三套原生 CLI 使用操作者提供的隔离本地模型服务，所有配对设备共享工作区。另有 `TRINE_SUPER_PILOT` [单设备文本试点](docs/SUPER_AGENT_PILOT.md)，付费请求需逐次本机批准。两者同时设置会停用该模块。
+- Super Agent 默认开启，可在机器设置停用。未登记执行器时，配对设备只能共享本机话题和消息，不触发模型调用。通过 `TRINE_SUPER_SUBSCRIPTIONS` 启用[订阅协作](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)后，自动模式可在本机逐台授权共享。保留原有开关和配对限制。Linux 可通过 `TRINE_SUPER_TEAM` 登记[离线研发团队](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)，三套原生 CLI 使用操作者提供的隔离本地模型服务，所有配对设备共享工作区。另有 `TRINE_SUPER_PILOT` [单设备文本试点](docs/SUPER_AGENT_PILOT.md)，付费请求需逐次本机批准。同时指定多种登记会停用该模块。
 - agent：`--server` / `TRINE_SERVER` 必填；`--home` / `TRINE_HOME` 指定状态目录，默认 `~/.trine`；`--claude-bin` 选择 CLI；`TRINE_DEFAULT_MODEL` 指定兜底模型（默认 `opus[1m]`）；`TRINE_SUPERVISED=1` 声明由 systemd 以外的服务管理器托管（允许从 trine 重启）。`TRINE_MAX_SESSIONS`（默认 10）与 `TRINE_IDLE_TIMEOUT_MS`（默认 15 分钟）控制活跃会话（有 Claude Code 子进程的会话）：名额满时先回收最久未活动的空闲会话的子进程（转录保留，下次发消息自动恢复），全都在忙才拒绝；归档会话也会顺带回收它的空闲子进程。Web 列表把这类会话标为「驻留」，并显示机器的「子进程 n/上限」。
 - 模型：可以填 Claude Code 的家族别名（`fable`、`opus`、`sonnet`、`haiku`，以及 `opus[1m]` 这类带后缀的写法），由 Claude Code 解析到该家族最新版本；也可以填具体模型 ID。Web 端的预置模型只有别名。
 - 新会话默认值：在「设置 → 新会话默认值」里按引擎设置模型、权限模式和 effort / 推理强度。Claude 初始模型和权限仍为 `opus[1m]`、`bypassPermissions`；强度默认跟随引擎自己的配置。偏好只保存在本浏览器，只用于新会话预选，不影响已有会话；Codex 模型不支持已保存的强度时回到默认。旧 agent 未声明 effort 能力时不发送该参数。不希望跳过工具审批的话，请修改默认权限。

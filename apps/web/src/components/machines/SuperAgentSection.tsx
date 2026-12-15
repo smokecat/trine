@@ -28,7 +28,7 @@ function Settings(props: Props) {
   const paid = caps?.paidText || subscription;
   return (
     <>
-      {automatic && <p className="text-text-2 text-sm">仅指定设备可发送任务。使用订阅额度，超额可能收费。</p>}
+      {automatic && <p className="text-text-2 text-sm">已授权的配对设备共享历史和开关，均可发送任务。使用订阅额度，超额可能收费。</p>}
       {subscription && !automatic && (
         <p className="text-text-2 text-sm">
           仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给
@@ -53,7 +53,7 @@ function Settings(props: Props) {
       )}
       {!paid && !caps?.development && (
         <p className="text-text-2 text-sm">
-          此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。创建任务会尝试运行本机测试执行器。记录消息不会触发执行。
+          此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。{state?.projects.length ? '创建任务会尝试运行本机测试执行器。' : '尚未配置执行器。'}记录消息不会触发执行。
         </p>
       )}
       <div className="flex items-center gap-2">

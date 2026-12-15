@@ -100,7 +100,7 @@ async function main(): Promise<void> {
   delete process.env.TRINE_AUTO_TITLE_API_KEY;
   const app = await AgentApp.create(config, { log,
     ...(provider ? { titleQueue: new TitleQueue(provider) } : {}),
-    ...(createSuperAgent ? { createSuperAgent } : {}),
+    createSuperAgent,
     ...(config.enroll ? { getInvitation: readInvitation } : {}) });
   log(
     `${color.bold('trine-agent')} machine=${app.node.machineId} name=${app.node.identity.name} ` +

@@ -115,6 +115,18 @@ is not a substitute for those controls, backups or TLS.
 
 ## Super Agent development boundary
 
+Without a registration the CLI enables a paired-device message workspace.
+Its plaintext history and epoch marker are separate from registered stores.
+Protect both with the agent home. Any paired client can read these messages
+and change the machine switch. The default workspace has no execution policy.
+Removing a registration from startup does not transfer its history.
+
+Automatic subscription sharing requires an explicit [operator grant](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)
+per additional pairing. This gives full workspace access, including existing
+history, source reports, configured actions and potential subscription costs.
+Protect the registration and grants separately from ordinary backups.
+Revocation cannot retract information already transmitted.
+
 The [text pilot](docs/SUPER_AGENT_PILOT.md) requires explicit machine registration,
 one pinned pairing and local confirmation for every external request. Only the
 operator command needs the dedicated API credential. Approval discloses the
@@ -125,7 +137,7 @@ A shared user account or simultaneous rollback of all state defeats this boundar
 Use a trusted local terminal and host.
 
 [Subscription text collaboration](docs/SUPER_AGENT_SUBSCRIPTIONS.md)
-pins a single pairing and three account fingerprints. In manual modes, the designated
+pins an initial pairing and three account fingerprints. In manual modes, the designated
 approver (a local operator by default, or the pinned device for an explicit
 mobile registration with a trusted embedded host) must
 approve the task context for OpenAI and Google, then separately approve
@@ -135,7 +147,7 @@ Strict registrations require available quota with native retries and overage
 disabled. New mobile registrations can opt into reviewed dispatch. Both
 previews then warn that quota and overage settings may be unknown and
 native retries may incur charges. Known exhaustion or enabled overage still
-blocks dispatch. A separate automatic registration lets the pinned device
+blocks dispatch. A separate automatic registration lets each authorized device
 authorize both steps by sending a task. Only the task text and preparation
 answers cross providers. No history is appended. Automatic mode tolerates
 unknown quota, unknown overage settings and native retries without prompting.
@@ -151,7 +163,7 @@ CLI tool switches, deny rules and hooks do not enforce network destinations.
 A compromised CLI or settings owner can violate these assumptions.
 
 A separate [source registration](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
-lets the designated device share the listed source bytes with all three
+lets each authorized device share the listed source bytes with all three
 providers using an explicit development action. Review the exact files
 for secrets and third-party data before registering. Input files, worktrees,
 patches and verification records remain plaintext on the host. The pinned

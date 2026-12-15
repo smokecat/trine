@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { PlannerOrderSchema, textRoute } from '@trine/core/protocol';
 import type { SuperView } from '@trine/core';
 import { orchestrate, planningInput, type History } from './orchestrator.ts';
@@ -147,6 +148,32 @@ export function openPilotFile(path: string) {
   }
 }
 
+// Grants are kept in the private registration, outside the agent backup.
+// Changing the set must not change the project fingerprint or old turn digests.
+const peersTable = 'CREATE TABLE IF NOT EXISTS workspace_peers(device TEXT PRIMARY KEY, pin TEXT NOT NULL, grantId TEXT NOT NULL)';
+
+export async function workspaceAccess(path: string, device: string, grant: boolean,
+  confirm: (pin: string) => Promise<boolean>) {
+  const { db, config } = openPilotFile(path);
+  try {
+    if (!config.automaticText) throw Error('Automatic subscription registration required');
+    db.exec(peersTable);
+    if (!grant) {
+      if (!db.run('DELETE FROM workspace_peers WHERE device=?', [device]).changes)
+        throw Error('No additional grant');
+      return;
+    }
+    const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(config.home, 'recipients.json'), 'utf8')));
+    const matches = book.recipients.filter(r => r.deviceId === device);
+    if (matches.length !== 1) throw Error('Unique pairing required');
+    const pin = identity(matches[0]!);
+    if (pin === config.owner || !await confirm(pin)) throw Error('Grant cancelled');
+    db.run('INSERT OR REPLACE INTO workspace_peers VALUES (?,?,?)', [device, pin, randomUUID()]);
+  } finally {
+    db.close();
+  }
+}
+
 type Turn = {
   id: string;
   prompt: string;
@@ -192,14 +219,28 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       label: config.project?.label ?? (config.automaticText ? '按需协作' : subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费'),
     };
     let closed = false;
-    let live: (() => boolean) | undefined;
+    if (config.automaticText) db.exec(peersTable);
+    const access = (sender: Recipient) => {
+      const pin = identity(sender);
+      if (pin === config.owner) return pin;
+      if (!config.automaticText) return;
+      try {
+        return db.query<{ grantId: string }, [string, string]>(
+          'SELECT grantId FROM workspace_peers WHERE device=? AND pin=?'
+        ).get(sender.deviceId, pin)?.grantId;
+      } catch { return; }
+    };
+    // Async work inherits the submitting pairing, including across turns
+    // queued on another device's promise. Reads never replace this authority.
+    const submission = new AsyncLocalStorage<{ device: string; valid: () => boolean }>();
+    let currentDevice: string | undefined;
     let current: string | undefined;
     let tail = Promise.resolve();
     const policy: Policy = {
       // Only explicitly submitted automatic turns can wait. Never resume one
       // after a reconnect, restart, cancellation or expiry.
       enqueue: config.automaticText ? dispatch => {
-        const connected = live;
+        const connected = submission.getStore()?.valid;
         tail = tail.then(() => dispatch(!closed && !!connected?.())).catch(() => {});
       } : undefined,
       replyOnly: true,
@@ -216,7 +257,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           tier: 'standard',
           limits: { input: 16384, output: 1024, overhead: 0 },
           async run({ body, signal, execution }) {
-            const valid = live;
+            const valid = submission.getStore()?.valid;
             if (!valid?.() || current) throw Error('Unavailable');
             if (config.automaticText) {
               // Send only the explicitly submitted goal, never the context packet.
@@ -250,6 +291,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               if (inputs) db.run('INSERT INTO input_names VALUES(?,?)', [execution!.taskId, JSON.stringify(inputs.map(i => i.name))]);
               db.run("INSERT INTO turns VALUES(?,?,?,?,'waiting',NULL,NULL)", [id, turnDigest(config, body), body, expires]);
             }).immediate();
+            currentDevice = submission.getStore()?.device;
             current = id;
             const lifetime = new AbortController();
             if (turnHost) {
@@ -309,6 +351,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               stop();
               lifetime.abort();
               mobile?.cancel();
+              currentDevice = undefined;
               current = undefined;
             }
           },
@@ -321,7 +364,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       new Map(),
       new Map([[project.fingerprint, policy]]),
       undefined,
-      witness,
+      witness, undefined, config.automaticText ? 'automatic' : undefined,
     );
     try {
       if (config.dailyRepo) {
@@ -365,19 +408,48 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       store.close();
       throw error;
     }
+    // A private execution scope reuses the registered policy without binding
+    // a chat to the source project. Never advertise it as a second project.
+    const chat = config.automaticText ? { ...project, projectId: store.watermark().epoch } : undefined;
+    let accessTimer: ReturnType<typeof setInterval> | undefined;
     class Pilot extends SuperApi {
+      override onAccessChange = (broadcast: () => void) => {
+        if (!config.automaticText) return;
+        // The operator writes grants over a separate SQLite connection.
+        // Only announcements wait for this poll. Reads and dispatch check live.
+        const grants = () => JSON.stringify(db.query('SELECT device,grantId FROM workspace_peers ORDER BY device').values());
+        let previous = grants();
+        accessTimer = setInterval(() => {
+          try {
+            const next = grants();
+            if (previous !== next) {
+              broadcast();
+              previous = next;
+            }
+          } catch { /* Retry on the next tick. */ }
+        }, 2000);
+        accessTimer.unref();
+      };
+      protected override resolveProject(id: string) {
+        return chat?.projectId === id ? chat : super.resolveProject(id);
+      }
       protected override mobile = mobile;
       protected override acceptsOrchestration = !!config.automaticText;
       override visibleTo(recipient: Recipient) {
-        return identity(recipient) === config.owner;
+        return !closed && !!access(recipient);
       }
       override capability() {
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
+        const generation = connection(sender);
+        if (closed || generation === undefined) return;
+        const grant = access(sender);
+        if (!grant) return;
+        const valid = () => !closed && generation === connection(sender) && grant === access(sender);
         if (
           (event.type === 'super.open.request' && (event.automaticText !== config.automaticText || (subscriptions ? !event.subscriptionText || event.paidText : !event.paidText || event.subscriptionText))) ||
           (event.type === 'super.read.request' && event.query.type === 'task' && event.query.fileReport !== undefined) ||
@@ -407,7 +479,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           }
         }
-        const result = super.handle(event, sender);
+        const result = submission.run({ device: sender.deviceId, valid }, () => super.handle(event, sender));
         if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
             event.query.inputFiles && result?.type === 'super.read.response' && result.view.type === 'task') {
           const row = db.query<{ names: string }, [string]>('SELECT names FROM input_names WHERE task=?').get(result.view.id);
@@ -451,13 +523,16 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         return result;
       }
       override forgetDevice(deviceId: string) {
-        mobile?.cancel();
-        if (current) cancel(db, current, config.project);
+        if (current && currentDevice === deviceId) {
+          mobile?.cancel();
+          cancel(db, current, config.project);
+        }
         super.forgetDevice(deviceId);
       }
       override close() {
         if (closed) return;
         try {
+          clearInterval(accessTimer);
           mobile?.cancel();
           super.close();
         } finally {
@@ -468,12 +543,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     }
     return new Pilot(
       store,
-      (sender) => {
-        if (identity(sender) !== config.owner) return;
-        const generation = connection(sender);
-        live = () => generation !== undefined && generation === connection(sender);
-        return generation;
-      },
+      sender => !closed && access(sender) ? connection(sender) : undefined,
       () => [project],
     );
   } catch (error) {

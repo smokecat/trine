@@ -1405,6 +1405,111 @@ describe('web lib · 扩展（ext.*）', () => {
 });
 
 describe('Super Agent · Web', () => {
+  test('automatic workspace shares replies only with granted pairings and deduplicates after reconnect', async () => {
+    const { SuperWorkspace, taskNumber } = await import('./super-agent.ts');
+    const { initializeAutomaticSubscriptions, pilotApi, workspaceAccess } = await import('@trine/agent/src/super-agent/pilot.ts');
+    const peers = new ControlledSockets();
+    const other = await newClient({ kv: new MemoryKv(), docs: new MemoryDocStore(), sockets: peers });
+    const a = new SuperWorkspace(client, 'mbp');
+    const b = new SuperWorkspace(other, 'mbp');
+    const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-shared-')));
+    const path = join(dir, 'operator.sqlite');
+    try {
+      await pair();
+      await pair(other, peers);
+      const [owner, peer] = agent.app.node.recipients.list();
+      await agent.stop();
+      const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
+      initializeAutomaticSubscriptions(path, realpathSync(home), owner!.deviceId, accounts);
+      let calls = 0;
+      let api!: ReturnType<typeof pilotApi>;
+      const start = () => startEchoAgent({
+        home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+        createSuperAgent: connection => api = pilotApi(realpathSync(home), path, connection, true, {
+          async refresh(signal) { signal.throwIfAborted(); },
+          inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'unknown', tools: false,
+            apiFallback: false, overage: 'unknown', retries: 'unknown' }),
+          async invoke() { calls++; return 'Synthetic reply'; },
+        }),
+      });
+      agent = await start();
+      await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.enabled, 'owner capability');
+      expect(api.visibleTo(peer!)).toBe(false);
+      const { revision, chatScope } = await a.refresh();
+      expect(chatScope).toBeDefined();
+      const conversationId = await a.command({ type: 'conversation.create', title: 'Shared' });
+      expect(calls).toBe(0);
+      await workspaceAccess(path, peer!.deviceId, true, async () => true);
+      expect(api.visibleTo(peer!)).toBe(true);
+      expect(api.visibleTo({ ...peer!, pairedAt: peer!.pairedAt + 1 })).toBe(false);
+      peers.current.close();
+      await waitFor(() => other.connection.status === 'backoff', 'peer offline');
+      await waitFor(() => other.connection.status === 'open' && !!other.machine('mbp')?.info?.superAgent?.enabled, 'peer online');
+      const before = await b.refresh(conversationId);
+      expect(before.topics[0]?.id).toBe(conversationId);
+      const request = { type: 'super.open.request', version: 1, automaticText: true, subscriptionText: true } as const;
+      const open = await client.request('mbp', request);
+      if (open.type !== 'super.open.response') throw Error('open failed');
+      const command = { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000, action: {
+        type: 'task.create', conversationId, projectId: chatScope!, goal: 'Hello',
+        directOnly: true, environmentRevision: 1, expectedRevision: revision,
+      } } as const;
+      type Submit = Extract<import('./outbox.ts').OutboundBody, { type: 'super.command.request' }>;
+      const send = (token: string, from = client) =>
+        from.request<Submit>('mbp', { type: 'super.command.request', token, command });
+      const first = await send(open.token);
+      if (first.type !== 'super.command.response' || !first.result.ok) throw Error('dispatch failed');
+      const taskId = first.result.id;
+      await waitFor(async () => (await b.refresh(conversationId)).messages.some(m => m.reply?.taskId === taskId), 'peer reply');
+      const shared = await b.refresh(conversationId);
+      expect(shared.tasks[0]?.projectId).toBe(chatScope);
+      expect(taskNumber(shared, taskId)).toBe('#T2');
+      const peerOpen = await other.request('mbp', request);
+      if (peerOpen.type !== 'super.open.response') throw Error('peer open failed');
+      expect(await send(peerOpen.token, other)).toMatchObject({ result: { ok: false, reason: 'conflict' } });
+      expect(shared.topics[0]?.short).toBe('#S1');
+      expect(shared.messages.map(m => m.text)).toEqual(['Synthetic reply']);
+      expect(shared.topics).toEqual((await a.refresh(conversationId)).topics);
+      await agent.stop();
+      agent = await start();
+      await waitFor(() => agent.app.node.online && !!client.machine('mbp')?.online, 'agent back');
+      const reopened = await client.request('mbp', request);
+      if (reopened.type !== 'super.open.response') throw Error('reopen failed');
+      expect(await send(reopened.token)).toMatchObject({ result: first.result });
+      expect((await b.refresh(conversationId)).tasks.map(t => t.id)).toEqual([taskId]);
+      expect(calls).toBe(1);
+      await b.command({ type: 'configure', enabled: false, expectedRevision: revision });
+      await waitFor(() => [client, other].every(c => c.machine('mbp')?.info?.superAgent?.enabled === false), 'both disabled');
+      expect((await a.refresh()).enabled).toBe(false);
+      await chat(await createSession(), 'ordinary');
+      await a.command({ type: 'configure', enabled: true, expectedRevision: revision + 1 });
+      await b.refresh();
+      const live = await other.request('mbp', request);
+      if (live.type !== 'super.open.response') throw Error('missing peer token');
+      await workspaceAccess(path, peer!.deviceId, false, async () => false);
+      expect(api.visibleTo(peer!)).toBe(false);
+      const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: crypto.randomUUID() } as const;
+      expect(api.handle({ ...base, ...request }, peer!)).toBeUndefined();
+      expect(api.handle({ ...base, type: 'super.read.request', token: live.token, epoch: live.epoch,
+        query: { type: 'messages', id: conversationId, after: 0, limit: 10 } }, peer!)).toBeUndefined();
+      expect(api.handle({ ...base, type: 'super.command.request', token: live.token, command: {
+        commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
+        action: { type: 'message.append', conversationId, text: 'Denied' },
+      } }, peer!)).toBeUndefined();
+      await waitFor(() => !other.machine('mbp')?.info?.superAgent, 'grant removed');
+      await agent.app.revokeDevice(peer!.deviceId);
+      await a.refresh(conversationId);
+      await a.command({ type: 'message.append', conversationId, text: 'After revoke' });
+      expect((await a.refresh(conversationId)).messages.at(-1)?.text).toBe('After revoke');
+    } finally {
+      a.close();
+      b.close();
+      other.stop();
+      await agent.stop();
+      await rm(dir, { recursive: true, force: true });
+    }
+  }, 20000);
+
   for (const subscription of [false, true]) test((subscription ? 'subscription' : 'paid') +
     ' text uses encrypted task routing and a separate local approval', async () => {
     const { SuperWorkspace } = await import('./super-agent.ts');

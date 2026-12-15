@@ -457,6 +457,10 @@ export class AgentApp {
       emitter,
       // 重发帧绕过了 sink，出站 seq 要在这里补记，否则 state.json 会落后于实际已用值
       publishTo: (recipient, event, hint) => {
+        if (event.type.startsWith('super.')) {
+          const paired = node.recipients.get(recipient);
+          if (!paired || !superAgent?.visibleTo(paired)) return false;
+        }
         const ok = node.publishTo(recipient, forDevice(recipient, event), hint);
         state.noteOutSeq(event.sessionId ?? null, event.seq);
         return ok;
@@ -501,6 +505,9 @@ export class AgentApp {
           refreshClaude: () => app.#planUsage.refresh(),
           engines: [app.#codex?.summary(), app.#gemini?.summary()].filter((e): e is EngineSummary => !!e),
         }));
+        superAgent.onAccessChange?.(() => {
+          if (app && !app.#stopped && node.online) app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
+        });
         superAgent.onBriefNotice((to, status) => {
           emitter.emit({ type: 'super.brief.notice', status }, null, { to });
         });
@@ -831,7 +838,7 @@ export class AgentApp {
   async stop(reason = 'agent 正在退出'): Promise<void> {
     if (this.#stopped) return;
     this.#stopped = true;
-    const quiet = !this.#superAgent && !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
+    const quiet = (!this.#superAgent || this.#superAgent.notesOnly) && !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
     try {
       this.#superAgent?.close();
     } catch {

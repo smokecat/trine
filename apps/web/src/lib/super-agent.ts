@@ -17,17 +17,25 @@ export interface SuperSnapshot {
   briefing?: Open['briefing'];
   liveActions?: Open['liveActions'];
   mobileApproval?: Open['mobileApproval'];
+  chatScope?: string;
   sourceProject?: Open['sourceProject'];
   projectNotes?: Open['projectNotes'];
   enabled: boolean;
   revision: number;
   projects: SuperProject[];
-  topics: { id: string; title: string }[];
+  topics: { id: string; title: string; short: string }[];
   selected?: string;
   messages: Message[];
   tasks: Task[];
   activity?: ReadonlyMap<string, readonly Change[]>;
   center?: { page: number; total: number; tasks: Task[] };
+}
+
+// Creation cursors are unique within the agent store epoch and survive
+// pagination, restarts and archival. Commands always use the original UUID.
+export function taskNumber(state: SuperSnapshot, id: string) {
+  const created = state.activity?.get(id)?.find(event => event.kind === 'task.create');
+  return created ? '#T' + created.cursor : '';
 }
 
 // 每个展开的机器面板独占一个实例。详情、令牌和游标不写入普通会话的持久化快照。
@@ -37,7 +45,7 @@ export class SuperWorkspace {
   #liveSession?: string;
   #liveGeneration?: number;
   #cursor = 0;
-  #topics = new Map<string, string>();
+  #topics = new Map<string, SuperSnapshot['topics'][number]>();
   #messages = new Map<string, Message[]>();
   #latestMessage = new Map<string, number>();
   #links = new Map<string, string[]>();
@@ -193,6 +201,7 @@ export class SuperWorkspace {
     this.#opened = open;
     const snapshot: SuperSnapshot = { ...(automaticText && enabled && { projectNotes: open.projectNotes, sourceProject: open.sourceProject }), ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
+    if (automaticText && caps?.unboundChat) snapshot.chatScope = epoch;
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。
     while (this.#cursor < open.cursor) {
@@ -216,13 +225,13 @@ export class SuperWorkspace {
           this.#messages.delete(objectId);
           this.#links.delete(objectId);
         }
-        if (kind === 'conversation.create') this.#topics.set(objectId, title ?? objectId);
+        if (kind === 'conversation.create') this.#topics.set(objectId, { id: objectId, title: title ?? objectId, short: '#S' + cursor });
         if (kind === 'task.create' || kind === 'task.link') this.#links.clear();
         if (kind.startsWith('task.')) this.#tasks.delete(objectId);
       }
       this.#cursor = page.cursor;
     }
-    snapshot.topics = Array.from(this.#topics, ([id, title]) => ({ id, title })).reverse();
+    snapshot.topics = Array.from(this.#topics.values()).reverse();
     // Step updates do not change the task revision used for actions.
     if (caps?.workflow) {
       for (const [id, task] of this.#tasks) if (task.status === 'running') this.#tasks.delete(id);

@@ -1,9 +1,46 @@
 # Subscription text collaboration
 
-This opt-in integration lets one paired device submit a text task under a
+This opt-in integration lets authorized paired devices submit text tasks under a
 registered dispatch policy. Linux operators can opt into the native subscription host or supply a custom `SubscriptionHost`. Setting an environment
 variable alone cannot send a request. The ordinary agent, offline team and
 single-provider text pilot do not acquire subscription access on upgrade.
+
+## Sharing access
+
+The unregistered CLI opens a message-only workspace for all current pairings.
+It stores plaintext messages under `super-notes` with a separate
+`super-notes.epoch` marker in the agent home. Keep them together in backups.
+It cannot call a model, start a briefing or read project files. Selecting
+a registration switches stores. Removing that startup setting returns to
+local messages without exposing registered history. A broken or conflicting
+registration disables the module.
+
+A fresh automatic subscription workspace starts enabled for its original
+pairing. Saved settings survive upgrades, including an explicit shutdown.
+Manual approvals, paid pilots and offline teams retain their previous
+defaults and access rules. Use machine settings to disable a workspace
+for all its authorized devices. This keeps history and requests cancellation.
+A request already sent may still incur charges.
+
+Only automatic registrations support extra grants. After normal pairing,
+verify the device ID and pairing digest on a trusted terminal. Run
+`bun apps/agent/src/super-agent/operator.ts grant FILE DEVICE` and confirm
+with `SHARE`. The additional pairing gets **full workspace access**, including
+past conversations, project reports, briefing controls, settings, subscription
+spending and the ability to submit registered source files. Source transfer
+still requires its own explicit action. Never grant an untrusted device.
+Use `bun apps/agent/src/super-agent/operator.ts ungrant FILE DEVICE` to
+remove an extra grant. Revoke the underlying device pairing to remove
+ordinary access as well. Re-pairing requires a new grant.
+
+The agent checks access on requests and while running tasks. Its two-second
+grant check refreshes the encrypted machine announcements. Revocation cannot
+erase received data. The operator database stores additional pairing digests
+and grant IDs separately from the original registration and witness.
+Rolling back to a version without sharing hides additional grants but
+leaves them on disk. Remove unwanted grants before rollback. Do not roll
+back the data files. Older clients keep the original project-scoped send
+path. The relay requires no migration.
 
 ## Native CLI registration
 
@@ -120,7 +157,7 @@ the intended agent. Combining it with `TRINE_SUPER_TEAM` or
 `TRINE_SUPER_PILOT` disables the optional module. Registration is separate
 from enabling the workspace on the designated device. Both endpoints must
 negotiate `subscriptionText`. Old clients cannot open the workspace.
-Only the registered pairing receives the workspace capability in machine
+Only authorized pairings receive the workspace capability in machine
 announcements, including retransmissions. Re-pairing invalidates access.
 The briefing panel and subscription prompt describe the configured sources.
 Older agents without source metadata receive a general disclosure.
@@ -133,13 +170,26 @@ passed to `superAgentFactory`. Set `options` to `{ githubOnly: true }` to
 use only the configured public repository. Existing registrations retain
 their manual approval policy. Never replace a registration in place.
 
-After enabling the workspace on the pinned device, switch from **会话** to
+On an authorized device, switch from **会话** to
 **Super Agent**. Start typing in **新对话**. The first submission uses up to
 48 characters of the input for the topic title. The title and topic are
 stored on the agent. Unsent drafts and reading positions stay in memory
 until reload, client replacement or a workspace generation change.
 If sending fails after creation, refresh and check the topic and task
 records before submitting again. Reconnecting never initiates a new task.
+
+New clients use **未关联项目** for automatic text if the agent advertises
+`unboundChat`. Select the registered project under **+** to use its scope.
+The planner reads recent turns only from the same topic and project scope.
+The agent still validates the execution environment. Unbound text cannot
+authorize a source action.
+
+The open workspace syncs every five seconds while visible, including during
+typing. It also refreshes on foreground and reconnect. Topic numbers
+(`#S`) and task numbers (`#T`) use their creation event positions within
+one store. Gaps are normal. Replies and reports appear in message order.
+Expand **查看过程** to inspect recorded steps. Reports outside the recent
+five remain readable in the original messages. Confirmation is optional.
 
 On desktop, Enter submits text and Shift+Enter adds a line. On mobile,
 tap the send button. For source sharing, open **+ → 附上项目文件并请求修改**, check the listed
@@ -199,7 +249,7 @@ Task details show the actual engines and refusal records. No paid API
 fallback is enabled. Older clients send the original Codex-only choice.
 
 Each planner invoked receives the message and up to three recent main-agent turns
-from the same original topic and pinned environment. At dispatch the host
+from the same original topic, project scope and pinned environment. At dispatch the host
 looks back at up to 12 prior non-cancelled tasks, truncating each eligible
 question to 600 characters and each valid answer to 1200. Linked tasks from
 other topics, local-rule messages, notes, reports and source operations
@@ -295,7 +345,7 @@ recently saved active notes for the registered project, environment version
 and fingerprint, with source topic, cursor and revision. Ordinary messages
 and briefing copies stay out of this list. Refresh to see corrections and
 withdrawals from the original topic. Notes use the existing plaintext
-message store and travel only to the registered device over the encrypted
+message store and travel only to authorized devices over the encrypted
 workspace connection.
 
 **加入草稿** copies the displayed text into the current draft. This copy

@@ -4,9 +4,9 @@ import { join } from 'node:path';
 
 // The caller holds the agent instance lock. An absent independent marker and
 // an absent directory together are indistinguishable from a first start.
-export function openStorage(home: string) {
-  const dir = join(home, 'super-agent');
-  const marker = join(home, 'super-agent.epoch');
+export function openStorage(home: string, name: 'super-agent' | 'super-notes' = 'super-agent') {
+  const dir = join(home, name);
+  const marker = join(home, name + '.epoch');
   const path = join(dir, 'state.sqlite');
   const pin = lstatSync(marker, { throwIfNoEntry: false });
   const folder = lstatSync(dir, { throwIfNoEntry: false });

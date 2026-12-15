@@ -100,14 +100,15 @@ export class SuperStore {
 
   constructor(private readonly home: string, private readonly now = Date.now, checks: ReadonlyMap<string, Checks> = new Map(),
     private readonly policies: ReadonlyMap<string, Policy> = new Map(),
-    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness, exportQuota?: ExportQuota) {
+    private readonly schedule: Schedule = scheduleAlarm, witness?: Witness, exportQuota?: ExportQuota,
+    mode?: 'notes' | 'automatic') {
     if (exportQuota !== undefined) this.#exportQuota = pinQuota(exportQuota);
     this.admissions = new Admissions(now);
     // A ticket cannot authorize a replacement pair of callbacks. Restarting
     // to install new checks invalidates all outstanding tickets.
     this.#checks = new Map(Array.from(checks, ([key, pair]) =>
       [key, Object.freeze({ instance: randomUUID(), archive: pair.archive, readEvidence: pair.readEvidence, delivery: pair.delivery, review: pair.review, tests: pair.tests, maxMicros: Object.freeze({ ...pair.maxMicros }) })]));
-    const storage = openStorage(home);
+    const storage = openStorage(home, mode === 'notes' ? 'super-notes' : 'super-agent');
     const db = this.#db = storage.db;
     this.context = new ContextJournal(db);
     try {
@@ -117,8 +118,9 @@ export class SuperStore {
         if ((version === 0) !== storage.fresh) throw Error('Invalid Super Agent initialization');
         if (version === 0) {
           db.exec(schema);
-          db.run('INSERT INTO settings VALUES (?,1,0,0)', [randomUUID()]);
+          db.run('INSERT INTO settings VALUES (?,1,?,0)', [randomUUID(), Number(!!mode)]);
         }
+        db.exec('CREATE INDEX IF NOT EXISTS command_ids ON commands(commandId)');
         const witnessed = !!db.query("SELECT 1 FROM sqlite_schema WHERE name='continuity'").get();
         if (version > 16 || version < 0 || (version === 16) !== witnessed ||
             (version !== 0 && witnessed !== !!witness)) throw Error('Unsupported Super Agent database');
@@ -488,6 +490,10 @@ export class SuperStore {
         ? { ok: true, id: prior.id, cursor: prior.cursor }
         : { ok: false, reason: 'conflict' };
       if (expiresAt <= this.now()) return { ok: false, reason: 'expired' };
+      // Existing receipts remain device-scoped. Another sender cannot reuse
+      // the same logical submission to dispatch it a second time.
+      if (db.query('SELECT 1 FROM commands WHERE commandId=?').get(commandId))
+        return { ok: false, reason: 'conflict' };
       const settings = this.settings();
       if (!settings.enabled && action.type !== 'configure') return { ok: false, reason: 'disabled' };
       let id: string = randomUUID();
@@ -775,7 +781,7 @@ export class SuperStore {
       SELECT t.id,substr(t.goal,1,600) goal,t.status,t.reason,substr(m.text,1,1200) answer
       FROM controllers current JOIN tasks self ON self.id=current.taskId
       JOIN controllers previous ON previous.topic=current.topic AND previous.rowid<current.rowid
-      JOIN tasks t ON t.id=previous.taskId AND t.fingerprint=self.fingerprint
+      JOIN tasks t ON t.id=previous.taskId AND t.fingerprint=self.fingerprint AND t.projectId=self.projectId
       LEFT JOIN planner_replies r ON r.taskId=t.id AND r.attemptId=t.attemptId AND r.invalid=0
       LEFT JOIN messages m ON m.cursor=r.cursor AND m.conversationId=current.topic
       WHERE current.taskId=? AND t.status!='cancelled'

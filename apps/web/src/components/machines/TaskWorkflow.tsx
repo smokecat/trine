@@ -131,7 +131,7 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
       )}
       <details className="text-text-2 border-border border-t pt-2 text-xs leading-5">
         <summary className="cursor-pointer">
-          {project?.label ?? '项目不可用'} · 环境 v{task.environmentRevision} · {task.conversationIds.length} 个关联话题
+          {task.projectId === state.chatScope ? '未关联项目' : project?.label ?? '项目不可用'} · 环境 v{task.environmentRevision} · {task.conversationIds.length} 个关联话题
         </summary>
         {task.conversationIds.map((id) => (
           <p key={id}>{state.topics.find((t) => t.id === id)?.title ?? '已归档或不可用'}</p>

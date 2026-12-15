@@ -254,7 +254,11 @@ the agent first shuts down the child process of the least recently active idle s
 transcript stays and it resumes on the next message); archiving a session also releases its idle child
 process. The web list marks such sessions as 驻留 and shows `子进程 n/max` for the machine.
 
-**Optional Super Agent modes.** A Linux operator can register an
+**Super Agent.** With no registration, the agent starts a shared, local
+message workspace for paired devices. It has no model or file access.
+Disable it in machine settings. Each registered mode uses separate state
+from this workspace. Existing saved switches and pairing restrictions remain
+in effect. A Linux operator can register an
 [offline development team](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
 with `TRINE_SUPER_TEAM`. It uses three isolated native CLI processes and a
 machine-supplied local provider. All paired devices share this workspace.
@@ -263,7 +267,8 @@ The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
 [subscription workspace](docs/SUPER_AGENT_SUBSCRIPTIONS.md) uses
 `TRINE_SUPER_SUBSCRIPTIONS` and requires a trusted host for online work.
 Manual registrations keep two approvals. With a separate automatic
-registration, submitting the task authorizes both text transfers. The
+registration, only authorized pairings can submit tasks. Sending a task
+authorizes the indicated transfers. See [sharing access](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access). The
 Linux native host reuses local CLI subscriptions. An optional
 [registered source project](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
 adds a separate action for sharing selected files and producing a tested Git patch.

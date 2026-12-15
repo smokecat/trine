@@ -116,10 +116,11 @@ export function WorkspaceFrame({
         />
         <div className="min-h-0 flex-1 overflow-y-auto">
           {state.topics
-            .filter((t) => t.title.toLowerCase().includes(search.trim().toLowerCase()))
+            .filter((t) => (t.short + ' ' + t.title).toLowerCase().includes(search.trim().toLowerCase()))
             .map((t) => (
               <button key={t.id} aria-pressed={t.id === state.selected} disabled={busy} onClick={() => choose(t.id)}>
                 <span className="truncate">{t.title}</span>
+                <small>{t.short}</small>
                 {page.drafts[t.id] && <small>草稿</small>}
               </button>
             ))}

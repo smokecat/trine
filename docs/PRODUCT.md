@@ -19,10 +19,10 @@ changes proposed by maintainers as well as community contributions.
 | Extensions and external tools | Workflows tied to a project, vendor or personal setup | An issue tracker panel, prompt templates for one team, desktop launchers |
 | Outside current scope | Products with a different trust model or primary purpose | Shared multi-tenant hosting, a remote shell or full IDE, model gateways and billing, general workflow orchestration |
 
-Each ordinary session keeps its engine. Super Agent is an opt-in
+Each ordinary session keeps its engine. Super Agent shares local messages across paired clients by default and can be disabled per machine. Execution is an opt-in
 exception for one owner coordinating separate tasks across engines on one
 machine. It must preserve ordinary session history and defaults. The [single-device text pilot](SUPER_AGENT_PILOT.md) requires explicit local registration and approval for each paid request. The [offline development team](SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
-requires explicit machine registration. [Subscription text collaboration](SUPER_AGENT_SUBSCRIPTIONS.md) requires a trusted host adapter and supports either two manual approvals or automatic text dispatch on a separately registered device. The Linux native host can also prepare a reviewed, independently tested patch for a registered project. Switching engines mid-session,
+requires explicit machine registration. [Subscription text collaboration](SUPER_AGENT_SUBSCRIPTIONS.md) requires a trusted host adapter and supports either two manual approvals or automatic text dispatch on explicitly authorized pairings. The Linux native host can also prepare a reviewed, independently tested patch for a registered project. Switching engines mid-session,
 dispatching work across machines and executing third-party JavaScript in the
 paired browser remain outside scope. See [security](../SECURITY.md),
 [extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).

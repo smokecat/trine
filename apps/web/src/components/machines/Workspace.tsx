@@ -1,13 +1,13 @@
 import { plannerLabels, PlannerSettings } from './PlannerSettings.tsx';
 import { textRoute, type PlannerOrder } from '@trine/core/protocol';
-import { runningSteps } from './TaskWorkflow.tsx';
+import { runningSteps, TaskWorkflow } from './TaskWorkflow.tsx';
 import { prepareInputs } from './super-inputs.ts';
 import { AttachmentStrip } from '../composer/AttachmentStrip.tsx';
 import { SnippetPicker } from '../composer/SnippetPicker.tsx';
 import { insertSnippet } from '../composer/snippet-model.ts';
 import { ArrowUp, ImagePlus, Paperclip, MessageSquareQuote, Plus, X, FolderGit2 } from 'lucide-react';
-import { ProjectResults } from './ProjectResults.tsx';
-import { suggestProject } from '../../lib/super-agent.ts';
+import { deliveries, ProjectResults } from './ProjectResults.tsx';
+import { suggestProject, taskNumber } from '../../lib/super-agent.ts';
 import { Button } from '@/components/ui/button.tsx';
 import { WorkspaceFrame, type Panel } from './WorkspaceFrame.tsx';
 import { useState, useRef } from 'react';
@@ -114,6 +114,7 @@ export function Workspace({
         ? suggestProject(state.projects, draft)
         : undefined;
   const target = suggested ?? state?.projects.find((p) => p.projectId + '/' + p.revision === project);
+  const unbound = !project && state?.chatScope;
   const source = state?.sourceProject;
   const adaptive = automatic && caps?.adaptiveText;
   const prefKey = 'machine/' + machineId;
@@ -132,7 +133,7 @@ export function Workspace({
   const disclosure = (
     <p className="text-text-2 text-xs leading-relaxed">
       {managed ? <>
-        {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题最近三轮主 Agent 对话片段。
+        {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题{state?.chatScope && '同项目范围内'}最近三轮主 Agent 对话片段。
         按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。
         每条最多发起 {3 + order.length} 次模型调用。
       </> : <>
@@ -146,15 +147,14 @@ export function Workspace({
       条件不满足时直接阻止，不再弹出审批。
     </p>
   );
-  const goals = new Map(state?.tasks.map((t) => [t.id, t.goal]));
-  const visibleMessages =
-    state?.messages.filter((m) => {
-      if (!source || !m.reply) return true;
-      const goal = goals.get(m.reply.taskId);
-      if (goal?.startsWith('[trine:develop] '))
-        return !m.text.startsWith('独立测试和 Claude 评审通过。') && !m.text.startsWith('本地验证中断，未交付。');
-      return !goal?.startsWith('[trine:');
-    }) ?? [];
+  const byTask = new Map(state?.tasks.map(t => [t.id, t]));
+  const reports = deliveries(state);
+  const cards = new Set(source?.candidates.map(c => reports.get(c.candidate)?.cursor));
+  const visibleMessages = state?.messages.filter(m => {
+    if (!source || !m.reply || m.reply.invalid) return true;
+    const goal = byTask.get(m.reply.taskId)?.goal;
+    return !goal?.startsWith('[trine:accept]') && !goal?.startsWith('[trine:recover]');
+  }) ?? [];
   const visibleCursors = new Set(visibleMessages.map((m) => m.cursor));
   function local(candidate: string, operation: 'recover' | 'accept') {
     if (id && target && source && state)
@@ -205,9 +205,11 @@ export function Workspace({
       return [{ cursor: created?.cursor ?? 0, task }];
     }),
   ].sort((a, b) => a.cursor - b.cursor);
-  const results = (history: boolean) => (
+  const results = (history: boolean, cursor?: number) => (
     <ProjectResults
       history={history}
+      cursor={cursor}
+      results={reports}
       state={state}
       disabled={busy || !target}
       expanded={reportRequest?.candidate}
@@ -278,7 +280,9 @@ export function Workspace({
         ref={reader}
         key={id}
         onScroll={(e) => {
-          page.offsets[id] = e.currentTarget.scrollTop;
+          const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
+          if (clientHeight && scrollHeight - scrollTop - clientHeight < 2) delete page.offsets[id];
+          else page.offsets[id] = scrollTop;
         }}
         className="min-h-0 flex-1 overflow-auto px-4 py-5"
       >
@@ -376,7 +380,7 @@ export function Workspace({
                       <span className="text-brand mt-1 block text-xs">
                         {task.conversationIds.length > 1 && '关联任务 · '}
                         {task.reason === 'answered' ? '已回复' : runningSteps(task) || statusLabel[task.status]} ·
-                        查看详情
+                        {taskNumber(state, task.id)} 查看详情
                       </span>
                       {task.reason && task.reason !== 'answered' && (
                         <span className="text-text-2 text-xs">{reasonLabel[task.reason]}</span>
@@ -387,13 +391,14 @@ export function Workspace({
                 const m = item.message;
                 const previous = timeline[index - 1];
                 const replyTo = m.reply?.taskId;
+                const origin = replyTo ? byTask.get(replyTo) : undefined;
                 const separated = replyTo && (!previous || !('task' in previous) || previous.task.id !== replyTo);
                 return (
                   <div key={m.cursor} className="space-y-3">
-                    {separated && replyTo && goals.has(replyTo) && (
+                    {separated && replyTo && origin && (
                       <button className="text-text-2 border-brand block max-w-full truncate border-l-2 pl-2 text-left text-xs"
                         onClick={() => { setTaskId(replyTo); openPanel('任务详情'); }}>
-                        回复 · {goals.get(replyTo)?.replace(/^\[trine:develop\] /, '')}
+                        回复 · {origin.goal.replace(/^\[trine:develop\] /, '')}
                       </button>
                     )}
                     <div
@@ -411,7 +416,15 @@ export function Workspace({
                         </span>
                       )}
                       {m.reply?.invalid && <p className="text-amber">这条回复的依据已失效，请重新核对。</p>}
-                      {m.text}
+                      {cards.has(m.cursor) ? results(false, m.cursor) : m.text}
+                      {origin?.workflow && !m.reply?.invalid && (
+                        <details className="mt-2 text-sm whitespace-normal">
+                          <summary className="text-text-2 cursor-pointer py-1">
+                            查看过程 · {taskNumber(state, origin.id)} · {origin.workflow.steps.length} 步
+                          </summary>
+                          <TaskWorkflow state={state} task={origin} />
+                        </details>
+                      )}
                       {m.context && !m.context.withdrawn && (
                         <ReferenceControls
                           key={m.context.sourceRevision}
@@ -431,7 +444,6 @@ export function Workspace({
                   </div>
                 );
               })}
-              {source && !references && <>{results(false)}</>}
 
               {source && options && state.messages.some((m) => !visibleCursors.has(m.cursor)) && (
                 <details>
@@ -482,7 +494,7 @@ export function Workspace({
           </p>
         )}
 
-        {!paid && !caps?.development && <span className="text-text-2 text-xs">配对设备共享 · 仅合成执行器</span>}
+        {!paid && !caps?.development && <span className="text-text-2 text-xs">配对设备共享 · {state.projects.length ? '仅合成执行器' : '仅记录消息，不调用模型'}</span>}
         {revising && revising === id && develop && <p>会从原项目重新生成，请保留所有要求。</p>}
         {draftError && (
           <p role="alert" className="text-red text-sm">
@@ -574,7 +586,7 @@ export function Workspace({
             >
               <FolderGit2 size={15} className="shrink-0" />
               <span className="truncate">
-                {target.label}
+                {unbound && !develop ? '未关联项目' : target.label}
                 {develop && ' · 已选项目文件'}
               </span>
             </button>
@@ -598,7 +610,7 @@ export function Workspace({
                   run.current(id, {
                     type: 'task.create',
                     conversationId: id,
-                    projectId: target.projectId,
+                    projectId: unbound || target.projectId,
                     ...(model ? { model } : target.models ? { requireController: true } : {}),
                     environmentRevision: target.revision,
                     expectedRevision: state.revision,
@@ -747,7 +759,7 @@ export function Workspace({
             )}
             {target && (
               <p className="text-text-2">
-                关联项目 · {target.label} · 环境 v{target.revision}
+                {unbound ? '执行配置' : '关联项目'} · {target.label} · 环境 v{target.revision}
               </p>
             )}
             <div className="flex flex-wrap gap-2">
@@ -760,14 +772,14 @@ export function Workspace({
               <select
                 aria-label="任务项目"
                 className="bg-surface border-border max-w-full rounded-lg border px-2"
-                value={target ? target.projectId + '/' + target.revision : ''}
+                value={state.chatScope ? project : target ? target.projectId + '/' + target.revision : ''}
                 disabled={busy}
                 onChange={(e) => {
                   setProject(e.target.value);
                   setModel('');
                 }}
               >
-                <option value="">选择项目</option>
+                <option value="">{state.chatScope ? '未关联项目' : '选择项目'}</option>
                 {state.projects.map((p) => (
                   <option key={p.projectId} value={p.projectId + '/' + p.revision}>
                     {p.label} · v{p.revision}

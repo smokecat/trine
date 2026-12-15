@@ -19,6 +19,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   let submitted: unknown;
   let permits = 0;
   let matchingReport = false;
+  let olderReport = false;
   const report = ['独立测试和 Claude 评审通过。原仓未修改，未合并。', '已修复加法。', '候选 ' + '2'.repeat(64),
     '工作树 ' + crypto.randomUUID(), '', 'diff --git a/demo b/demo'].join('\n');
   const liveTicket = 'action:' + crypto.randomUUID();
@@ -31,7 +32,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, workflow: name === 'auto' || undefined, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
         case 'super.action.request':
@@ -45,7 +46,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
           opens++;
           return { type: 'super.open.response', token, epoch, enabled, revision: 3, cursor: 2,
             ...(machine === 'auto' && { sourceProject: { pin: '1'.repeat(64), files: ['src/calc.py'],
-              candidates: [{ candidate: '2'.repeat(64), phase: 'delivered' }] }, projectNotes: [{ conversationId: id, cursor: 2, sourceRevision: 1, text: 'Synthetic reference' }] }),
+              candidates: olderReport ? [] : [{ candidate: '2'.repeat(64), phase: 'delivered' }] }, projectNotes: [{ conversationId: id, cursor: 2, sourceRevision: 1, text: 'Synthetic reference' }] }),
             ...(machine === 'dev' && { liveActions: permits ? [] : [{ ticket: liveTicket, taskId,
               action: 'staging.read', candidate: '5'.repeat(64), expires: Date.now()+60000, account: 'Reader',
               target: 'Preview', change: 'Schema', impact: 'One read' }] }),
@@ -74,6 +75,8 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
             type: 'task', id: taskId, goal: matchingReport ? '[trine:develop] Fix add' : 'Example', projectId, environmentRevision: 7,
             status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false, independent: false },
             taskRevision,
+            ...(matchingReport && { workflow: { attempt: taskId, candidate: '2'.repeat(64),
+              steps: [{ role: 'verification', status: 'passed', engine: 'local', started: 1, ended: 2 }] } }),
             ...(files && { reason: 'verification_failed', evidence: { candidate: true, independent: false, review: false, tests: false } }),
             ...(query.fileReport === taskRevision && { fileReport: { scope: 'file-check-v1',
               review: { verdict: 'checker_rejected', items: ['passed'] },
@@ -220,6 +223,9 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     matchingReport = true;
     await render('auto');
     expect(button('继续修改').closest('article')?.textContent).toContain('已修复加法。');
+    const process = Array.from(host.querySelectorAll('summary')).find(s => s.textContent?.includes('查看过程'))!;
+    await act(async () => process.click());
+    expect(process.parentElement?.textContent).toContain('运行验证');
     await act(async () => button('查看修改详情').click());
     expect(panel()?.textContent).toContain('diff --git');
     await act(async () => button('加入草稿').click());
@@ -227,6 +233,10 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value)
       .toBe('Fix add\n\n补充要求：Synthetic reference');
     expect(submitted).toBe(lastCommand);
+    olderReport = true;
+    await act(async () => button('刷新').click());
+    expect(host.querySelector('main > .overflow-auto')?.textContent).toContain('diff --git');
+    expect(button('确认完成')).toBeUndefined();
     matchingReport = false;
     enabled = false;
     expect(host.textContent).toContain('不附带历史消息或晨报');
@@ -254,17 +264,23 @@ test('standalone reading state follows machine, topic and settings generation ac
   document.body.appendChild(host);
   const root = createRoot(host);
   let revision = 1;
+  let incoming = false;
   const client = {
     connection: { status: 'open' },
     machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true } } }),
-    async request(machine: string, body: { type: string; query: { id: string } }) {
+    async request(machine: string, body: { type: string; query: { id: string; type: string } }) {
       switch (body.type) {
         case 'super.open.request':
-          return { type: 'super.open.response', token: 'token', epoch: machine, enabled: true, revision, cursor: 2 };
+          return { type: 'super.open.response', token: 'token', epoch: machine, enabled: true, revision, cursor: incoming ? 3 : 2 };
         case 'super.sync.request':
-          return { type: 'super.sync.response', epoch: machine, cursor: 2, changes: ['a', 'b'].map((id, i) =>
-            ({ kind: 'conversation.create', title: id, objectId: id, cursor: i + 1 })) };
+          const changes = ['a', 'b'].map((id, i) =>
+            ({ kind: 'conversation.create', title: id, objectId: id, cursor: i + 1 }));
+          if (incoming) changes.push({ kind: 'message.append', title: '', objectId: 'a', cursor: 3 });
+          return { type: 'super.sync.response', epoch: machine, cursor: changes.length, changes };
         case 'super.read.request':
+          if (body.query.type === 'messages') return { type: 'super.read.response', epoch: machine, view: {
+            type: 'messages', id: 'a', messages: [{ cursor: 3, text: 'Reply from A', reply: { taskId: 'demo', type: 'answer' } }],
+          } };
           return { type: 'super.read.response', epoch: machine, view: {
             type: 'conversation', id: body.query.id, taskIds: [],
           } };
@@ -305,7 +321,11 @@ test('standalone reading state follows machine, topic and settings generation ac
     expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(42);
     await render('one', false);
     expect(host.querySelector('textarea')).toBeNull();
+    incoming = true;
     await render('one');
+    expect(host.textContent).toContain('Reply from A');
+    expect(host.textContent).toContain('#S1');
+    expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(42);
     expect(host.querySelector('textarea')!.value).toBe('topic a');
     revision += 2;
     await render('');

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
 import { superAgentFactory } from './startup.ts';
 import { QuotaRefused, checkAccounts, type SubscriptionHost } from './subscriptions.ts';
-import { initializeAutomaticSubscriptions, approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
+import { workspaceAccess, initializeAutomaticSubscriptions, approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: false, version: 1, ...mode, ...(automatic ? { automaticText: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -96,7 +96,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
     );
   }
   return {
-    path, home, sender,
+    path, home, sender, api: () => api,
     task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true, plannerOrder?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
         query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder }) } }, sender);
@@ -121,6 +121,82 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
 
 const yes = async () => true;
 const ok = { answer: 'synthetic result', usage: { input_tokens: 12, output_tokens: 5 } };
+
+test('revoked queued work cannot borrow a reader connection or a later grant', async () => {
+  const gate = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(provider) {
+      calls.push(provider);
+      await gate.promise;
+      return 'Answer';
+    },
+  }, 'automatic');
+  const peer = { ...f.sender, deviceId: 'tablet', boxPubKey: 'peer', signPubKey: 'peer' };
+  writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, peer] }));
+  await workspaceAccess(f.path, peer.deviceId, true, yes);
+  const first = f.create(randomUUID(), 'Hello', true);
+  try {
+    for (let i = 0; i < 100 && !calls.length; i++) await Bun.sleep(20);
+    expect(calls).toEqual(['codex']);
+    const api = f.api();
+    const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
+    const open = api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, peer);
+    if (open?.type !== 'super.open.response') throw Error('peer open');
+    const second = api.handle({ ...base, token: open.token, type: 'super.command.request', command: {
+      commandId: randomUUID(), expiresAt: Date.now() + 60000, action: {
+        type: 'task.create', conversationId: f.task(first).conversationIds[0]!, projectId: open.epoch,
+        expectedRevision: open.revision, environmentRevision: 1, goal: 'Other', directOnly: true,
+      },
+    } }, peer);
+    if (second?.type !== 'super.command.response' || !second.result.ok) throw Error('submit');
+    const id = second.result.id;
+    expect(f.task(id).status).toBe('queued');
+    await workspaceAccess(f.path, peer.deviceId, false, yes);
+    api.forgetDevice(peer.deviceId);
+    await workspaceAccess(f.path, peer.deviceId, true, yes);
+    f.open();
+    gate.resolve();
+    for (let i = 0; i < 100 && f.task(id).status === 'queued'; i++) await Bun.sleep(20);
+    expect(f.task(first).reason).toBe('answered');
+    expect(f.task(id).reason).toBe('interrupted');
+    expect(calls).toEqual(['codex']);
+  } finally { gate.resolve(); }
+});
+
+test('default notes are isolated from registered history and preserve explicit shutdown', async () => {
+  const f = fixture();
+  await expect(workspaceAccess(f.path, 'peer', true, yes)).rejects.toThrow('Automatic');
+  const factory = superAgentFactory(f.home, {});
+  const peer = { ...f.sender, deviceId: 'peer' };
+  const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
+  const hello = { ...base, type: 'super.open.request', version: 1 } as const;
+  let api = factory(() => 1);
+  try {
+    const open = api.handle(hello, peer);
+    if (open?.type !== 'super.open.response') throw Error('open');
+    expect(open).toMatchObject({ enabled: true, cursor: 0, projects: [] });
+    expect(open.epoch).not.toBe(f.open().epoch);
+    const submit = (action: SuperCommand['action']) => api.handle({
+      ...base, type: 'super.command.request', token: open.token,
+      command: { commandId: randomUUID(), expiresAt: Date.now() + 60000, action },
+    }, peer);
+    const topic = submit({ type: 'conversation.create', title: 'Test' });
+    if (topic?.type !== 'super.command.response' || !topic.result.ok) throw Error('topic');
+    const conversationId = topic.result.id;
+    expect(submit({ type: 'message.append', conversationId, text: 'Local' })).toMatchObject({ result: { ok: true } });
+    expect(submit({ type: 'task.create', conversationId, projectId: f.open().projects![0]!.projectId,
+      environmentRevision: 1, expectedRevision: 0, goal: 'No dispatch' })).toMatchObject({ result: { ok: false } });
+    expect(submit({ type: 'configure', enabled: false, expectedRevision: 0 })).toMatchObject({ result: { ok: true } });
+    api.close();
+    api = factory(() => 1);
+    expect(api.handle(hello, f.sender)).toMatchObject({ enabled: false, revision: 1, epoch: open.epoch });
+    expect(f.open().enabled).toBe(true);
+  } finally { api.close(); }
+});
 
 test('paid text requires a fresh local confirmation, consumes once, and replays only receipts', async () => {
   const f = fixture();
@@ -670,6 +746,11 @@ test('orchestrated chat uses only opted-in turns and negotiates planner records'
   f.restart();
   await send('follow-up', true);
   expect(inputs.at(-1)?.history).toHaveLength(2);
+  const unbound = f.command({ type: 'task.create', conversationId: f.task(first).conversationIds[0]!,
+    projectId: f.open().epoch, expectedRevision: 1, environmentRevision: 1, orchestrate: true, goal: 'No project' });
+  for (let i = 0; i < 100 && ['running','queued'].includes(f.task(unbound).status); i++) await Bun.sleep(20);
+  expect(f.task(unbound).reason).toBe('answered');
+  expect(inputs.at(-1)?.history).toEqual([]);
   const other = f.command({ type: 'conversation.create', title: 'another topic' });
   f.command({ type: 'task.link', conversationId: other, taskId: second });
   const id = f.command({ type: 'task.create', conversationId: other, projectId: f.open().projects![0]!.projectId,

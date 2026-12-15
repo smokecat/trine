@@ -4,7 +4,7 @@ import { BriefingPanel } from './BriefingPanel.tsx';
 import { TaskControls } from './TaskControls.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import type { MachineInfo } from '@trine/core';
-import { taskPageSize, type SuperSnapshot } from '@/lib/super-agent.ts';
+import { taskNumber, taskPageSize, type SuperSnapshot } from '@/lib/super-agent.ts';
 import type { useWorkspace } from './use-workspace.ts';
 import type { Panel } from './WorkspaceFrame.tsx';
 type Controller = NonNullable<SuperSnapshot['tasks'][number]['controller']>;
@@ -214,7 +214,7 @@ export function WorkspaceDetail({
         })
         .map((task) => (
           <article key={task.id} className="border-border flex flex-col gap-2 rounded-xl border p-3 text-sm">
-            <h3 className="font-medium break-words">{task.goal.replace(/^\[trine:develop\] /, '')}</h3>
+            <h3 className="font-medium break-words">{taskNumber(state, task.id)} {task.goal.replace(/^\[trine:develop\] /, '')}</h3>
             {center &&
               state.topics
                 .filter((topic) => task.conversationIds.includes(topic.id))
@@ -295,7 +295,7 @@ export function WorkspaceDetail({
                 {(!automatic || center) && (
                   <p className="text-text-2">
                     关联 {task.conversationIds.length} 个话题 ·{' '}
-                    {state.projects.find((p) => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本{' '}
+                    {task.projectId === state.chatScope ? '未关联项目' : state.projects.find((p) => p.projectId === task.projectId)?.label ?? '项目不可用'} · 环境版本{' '}
                     {task.environmentRevision}
                   </p>
                 )}

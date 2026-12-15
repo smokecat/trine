@@ -208,15 +208,17 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     }
     run.current = refresh;
     void refresh();
-    const timer = setInterval(() => {
-      if (document.visibilityState === 'visible' && !document.activeElement?.matches('input, textarea, select')) {
-        void refresh();
-      }
-    }, 15000);
+    // Keep the remote timeline current while the local composer has focus.
+    const sync = () => {
+      if (document.visibilityState === 'visible') void refresh();
+    };
+    const timer = setInterval(sync, settings ? 15000 : 5000);
+    document.addEventListener('visibilitychange', sync);
     return () => {
       disposed = true;
       workspace.close();
       clearInterval(timer);
+      document.removeEventListener('visibilitychange', sync);
       run.current = () => {};
     };
   }, [client, machineId, online, enabled, page, pages, settings]);
