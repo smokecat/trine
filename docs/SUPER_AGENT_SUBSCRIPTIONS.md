@@ -237,7 +237,7 @@ default planner. Codex low remains the initial choice. Both backup slots
 start off. Set the first backup to enable the second. Clearing a slot
 removes all later entries. Each engine can appear only once. The browser
 saves these preferences separately for each machine. Each send carries
-its own ordered list, including while queued. The next send starts with
+its own ordered list, including while queued. By default each send starts with
 the preferred planner again.
 
 For an existing topic, **当前话题与项目** can pin a single planner for
@@ -246,7 +246,27 @@ planner fallback until you select **跟随机器设置**. It leaves saved prefer
 and worker selection unchanged. The pin lives in the open workspace
 component. Other windows and devices keep their own selections.
 
-Only definitive quota exhaustion can advance the list. The agent checks
+With `matterHistory`, prefix each related message with the same label,
+for example `【事项：白屏】调查登录失败`, then `【事项：销售】准备提纲`,
+then `【事项：白屏】继续`. The third turn sees the first question and its
+available reply. Use 1–48 characters inside the label after the full-width
+colon, without nested brackets or line breaks. The label remains in the
+question sent to the model. Omitting the prefix selects unlabelled history.
+Malformed prefixes beginning with `【事项：` block a managed send.
+Use the current web client and agent together. Older agents have no
+matter filter. Older clients can display labels as ordinary text.
+
+When a backup is configured, **同事项优先沿用上次主控** lets the browser
+move the most recent matching planner with a returned step to the front
+of this send's list, even if it was a backup. This is off by default.
+It uses synced tasks in creation order from the original topic, project
+and environment revision. It skips cancelled and superseded tasks.
+A page pin takes precedence. A planner absent from this browser's saved
+list cannot be promoted. Check the displayed order before sending.
+The choice is local to this browser and machine. It adds no model call.
+It makes no assumption about provider cache hits.
+
+Only definitive quota exhaustion can advance the submitted list. The agent checks
 the next account and validates the live session before handing off.
 An identity mismatch, disallowed billing, timeout, disconnect, ambiguous
 error or malformed plan stops the turn without switching planners.
@@ -256,10 +276,15 @@ fallback is enabled. Older clients send the original Codex-only choice.
 
 Each planner invoked receives the message and up to three recent main-agent turns
 from the same original topic, project scope and pinned environment. At dispatch the host
-looks back at up to 12 prior tasks excluding cancelled and replaced work, truncating each eligible
+looks back at up to 12 prior tasks in the same matter and environment
+revision, excluding cancelled and replaced work, truncating each eligible
 question to 600 characters and each valid answer to 1200. Linked tasks from
 other topics, local-rule messages, notes, reports and source operations
-are excluded. User-pasted text is part of the question.
+are excluded. User-pasted text is part of the question. The agent stores a
+SHA-256 digest of the label in the local task database alongside the usual
+task records. Earlier records remain unlabelled. The filter narrows context
+selection within a shared workspace. It does not restrict what authorized
+devices can read. Downgrading to an older agent removes the filter.
 
 The planner can answer, request a local progress summary, point to cancellation
 controls, assign one job, run two dependent jobs or request two independent
@@ -287,13 +312,13 @@ is shared. Recording a message alone does not send it to any model.
 
 ### Concurrent input and task details
 
-Automatic registrations admit four managed text turns, with at most
-three worker groups. Each registered provider account has one planner
+Automatic registrations admit five managed text turns. At most four
+groups can hold model capacity at once, including up to three worker groups. Each registered provider account has one planner
 slot and two worker slots. A parallel group reserves both worker slots
 on its respective providers together. The next decision in a conversation
-waits until the previous planner starts a worker or commits a direct reply.
-A short follow-up can run while three groups work. If the fourth turn also
-needs a worker, it waits for capacity and later messages can queue. Overlapping calls can consume subscription
+waits until the previous planner requests a worker or commits a direct reply.
+A short follow-up can run while three groups work and a fourth waits for
+a worker. Once all five turns are occupied, later messages queue. Overlapping calls can consume subscription
 quota faster. Results appear in completion order with links to their
 original requests. Local-rule sends and project operations still run
 exclusively. Manual approvals retain their existing behavior.

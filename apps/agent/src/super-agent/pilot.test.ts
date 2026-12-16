@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -101,7 +101,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
     path, home, sender, api: () => api,
     task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true, plannerOrder?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
-        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder, branchRevision: true as const }) } }, sender);
+        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder, branchRevision: true as const, matterHistory: true as const }) } }, sender);
       if (response?.type !== "super.read.response" || response.view.type !== "task") throw Error("task read");
       return response.view;
     },
@@ -760,6 +760,22 @@ test('orchestrated chat uses only opted-in turns and negotiates planner records'
   for (let i = 0; i < 100 && ['running','queued'].includes(f.task(id).status); i++) await Bun.sleep(20);
   expect(f.task(id).reason).toBe('answered');
   expect(inputs.at(-1)?.history).toEqual([]);
+  expect(() => f.create(randomUUID(), '【事项：白屏', undefined, true)).toThrow('write');
+  const tagged = await send('【事项：白屏】复现', true);
+  expect(f.task(tagged, true, true, true).workflow?.matterTopic).toBe(f.task(first).conversationIds[0]);
+  expect(inputs.at(-1)?.history).toEqual([]);
+  await send('【事项：销售】提纲', true);
+  expect(inputs.at(-1)?.history).toEqual([]);
+  f.restart();
+  await send('【事项：白屏】继续', true);
+  expect(inputs.at(-1)?.history).toEqual([{ goal: '【事项：白屏】复现', status: '已回复', answer: 'hello' }]);
+  await send('【事项：白屏】第三', true);
+  await send('【事项：白屏】第四', true);
+  await send('【事项：白屏】第五', true);
+  expect(inputs.at(-1)?.history).toHaveLength(3);
+  expect(JSON.stringify(inputs.at(-1))).not.toContain('复现');
+  await send('普通消息', true);
+  expect(JSON.stringify(inputs.at(-1))).not.toContain('事项');
   expect(() => f.create(randomUUID(), 'conflicting modes', true, true)).toThrow('write');
   expect(() => f.create(randomUUID(), '[trine:develop] example', undefined, true)).toThrow('write');
 });
@@ -819,7 +835,7 @@ for (const failure of ['timeout', 'invalid plan', 'identity', 'all refused']) {
 }
 
 test('three blocked assignments leave the same conversation available for a follow-up', async () => {
-  const gates = new Map(['白屏调查', '销售提纲', '周报'].map(goal => [goal, Promise.withResolvers<void>()]));
+  const gates = new Map(['白屏调查', '销售提纲', '周报', '等候'].map(goal => [goal, Promise.withResolvers<void>()]));
   const running: string[] = [];
   const f = fixture(true, undefined, {
     async refresh() {},
@@ -848,9 +864,11 @@ test('three blocked assignments leave the same conversation available for a foll
     await until(() => running.length === 2);
     const third = send('周报');
     await until(() => running.length === 3);
+    const fourth = send('等候');
     const progress = send('进度如何？');
     await until(() => f.task(progress).reason === 'answered');
-    expect(JSON.stringify(f.messages())).toContain('「白屏调查」 · 执行中');
+    expect(running).toHaveLength(3);
+    expect(JSON.stringify(f.messages())).toContain('「等候」 · 执行中');
     expect(JSON.stringify(f.messages())).toContain('「销售提纲」 · 执行中');
     gates.get('销售提纲')!.resolve();
     await until(() => f.task(second).reason === 'answered');
@@ -859,7 +877,9 @@ test('three blocked assignments leave the same conversation available for a foll
     await until(() => f.task(first).reason === 'answered');
     gates.get('周报')!.resolve();
     await until(() => f.task(third).reason === 'answered');
-    expect(running).toEqual(['白屏调查', '销售提纲', '周报']);
+    gates.get('等候')!.resolve();
+    await until(() => f.task(fourth).reason === 'answered');
+    expect(running).toEqual(['白屏调查', '销售提纲', '周报', '等候']);
   } finally {
     for (const gate of gates.values()) gate.resolve();
   }
@@ -995,6 +1015,8 @@ test('branch revision reuses returned A and merges only the new B', async () => 
     expect(() => amend('branchB', randomUUID())).toThrow();
     expect(() => f.create(randomUUID(), '补充', undefined, true, { taskId, attempt, branch: 'branchB' },
       [{ kind: 'text', name: 'synthetic.txt', data: 'synthetic' }])).toThrow();
+    expect(() => f.create(randomUUID(), '【事项：销售】补充', undefined, true,
+      { taskId, attempt, branch: 'branchB' })).toThrow();
     const next = amend('branchB');
     expect(() => amend('branchB')).toThrow();
     for (let i = 0; i < 100 && f.task(next).reason !== 'answered'; i++) await Bun.sleep(20);
@@ -1014,6 +1036,17 @@ test('branch revision reuses returned A and merges only the new B', async () => 
     } finally { db.close(); }
     expect(f.task(next, true, true, true).workflow?.mergeEngine).toBe('codex');
     expect(f.task(next, true, true, true).workflow?.reused).toEqual({ taskId, attempt, branch: 'branchA' });
+    const peer = { ...f.sender, deviceId: 'tablet', boxPubKey: 'peer', signPubKey: 'peer' };
+    writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, peer] }));
+    await workspaceAccess(f.path, peer.deviceId, true, yes);
+    const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
+    const open = f.api().handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, peer);
+    if (open?.type !== 'super.open.response') throw Error('peer open');
+    const read = f.api().handle({ ...base, type: 'super.read.request', token: open.token, epoch: open.epoch,
+      query: { type: 'task', id: next, limit: 10, workflow: true, orchestrate: true, branchRevision: true } }, peer);
+    if (read?.type !== 'super.read.response' || read.view.type !== 'task') throw Error('peer read');
+    expect(read.view.workflow).toEqual(f.task(next, true, true, true).workflow);
+    expect(JSON.stringify(read.view.workflow)).not.toContain('A1');
     expect(merges).toEqual([['A1', 'B2']]);
     expect(calls).toEqual(['codex','gemini','claude','claude','codex']);
   } finally {

@@ -88,7 +88,7 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), branchRevision: z.literal(true).optional(), inputFiles: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
+  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), branchRevision: z.literal(true).optional(), matterHistory: z.literal(true).optional(), inputFiles: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
@@ -119,6 +119,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     inputNames: z.array(inputName).min(1).max(4).optional(),
     workflow: z.strictObject({
       attempt: id,
+      matterTopic: id.optional(),
       mergeEngine: z.enum(['codex','gemini','claude']).optional(),
       reused: z.strictObject({ taskId: id, attempt: id, branch: z.enum(['branchA','branchB']) }).optional(),
       candidate: z.hash('sha256').optional(),

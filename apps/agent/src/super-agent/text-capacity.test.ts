@@ -21,3 +21,20 @@ test('account limits reserve both workers atomically and leave planner capacity'
   stopped.abort();
   await expect(overflow).rejects.toThrow();
 });
+
+test('a waiting turn cannot create a fifth active group across accounts', async () => {
+  const pool = new TextCapacity();
+  const signal = new AbortController().signal;
+  const active = () => true;
+  await pool.reserve('one', ['gemini'], false, signal, active);
+  await pool.reserve('two', ['claude'], false, signal, active);
+  await pool.reserve('three', ['codex'], false, signal, active);
+  await pool.reserve('four', ['codex'], true, signal, active);
+  let admitted = false;
+  const pending = pool.reserve('five', ['gemini'], true, signal, active).then(() => admitted = true);
+  await Bun.sleep(70);
+  expect(admitted).toBe(false);
+  pool.release('four');
+  await pending;
+  expect(admitted).toBe(true);
+});

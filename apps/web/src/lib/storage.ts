@@ -129,7 +129,7 @@ export const DEFAULT_SESSION_MODEL = 'opus[1m]';
 export const DEFAULT_SESSION_PERMISSION_MODE: PermissionMode = 'bypassPermissions';
 
 export const PrefsSchema = z.object({
-  plannerDefaults: z.record(z.string(), z.object({ order: PlannerOrderSchema, singleTurn: z.boolean() })).catch({}),
+  plannerDefaults: z.record(z.string(), z.object({ order: PlannerOrderSchema, singleTurn: z.boolean(), followMatter: z.boolean().optional() })).catch({}),
   v: z.literal(1),
   theme: z.enum(['system', 'light', 'dark']),
   promptSnippets: z.array(z.string()),

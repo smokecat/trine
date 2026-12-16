@@ -1,6 +1,6 @@
 import { TextCapacity } from './text-capacity.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { PlannerOrderSchema, textRoute } from '@trine/core/protocol';
+import { matterLabel, PlannerOrderSchema, textRoute } from '@trine/core/protocol';
 import type { SuperView } from '@trine/core';
 import { orchestrate, planningInput, type History, type Branch, type ParallelRun } from './orchestrator.ts';
 import type { Trace, Targets, Provider } from './subscriptions.ts';
@@ -241,11 +241,12 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     const turns = new Map<string, string>();
     // Only managed text can overlap. All other operations form exclusive
     // FIFO barriers, including project acceptance and legacy single turns.
-    const capacity = config.automaticText ? 4 : 1;
+    // Four active model groups plus one parked worker request.
+    const capacity = config.automaticText ? 5 : 1;
     const textCapacity = new TextCapacity();
     const queue: { owner: Submission; dispatch: (valid: boolean) => Promise<void> }[] = [];
     // One foreground decision per conversation. Release it as soon as
-    // a worker starts, or after committing a direct reply to history.
+    // a worker is requested, or after committing a direct reply to history.
     const planning = new Map<string, Submission>();
     let occupied = 0;
     function pump() {
@@ -388,12 +389,6 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                   db.run("UPDATE workflow_steps SET selection=? WHERE task=? AND attempt=? AND turn=? AND role=? AND status='running'",
                     [selection, taskId, attemptId, id, role]);
                 } else if (status === 'running') {
-                  const owner = submission.getStore();
-                  if (owner?.topic && planning.get(owner.topic) === owner &&
-                      !['planner', 'fallback1', 'fallback2'].includes(role)) {
-                    planning.delete(owner.topic);
-                    queueMicrotask(pump);
-                  }
                   db.run('INSERT INTO workflow_steps VALUES(?,?,?,?,?,?,NULL,?,NULL)',
                     [taskId, attemptId, id, role, engine, Date.now(), status]);
                 } else {
@@ -401,8 +396,15 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                     [Date.now(), status, taskId, attemptId, id, role]);
                 }
               } : undefined;
+              const owner = submission.getStore()!;
+              const delegated = () => {
+                if (owner.topic && planning.get(owner.topic) === owner) {
+                  planning.delete(owner.topic);
+                  queueMicrotask(pump);
+                }
+              };
               const order = Array.isArray(execution?.orchestrate) ? execution.orchestrate : undefined;
-              void approve(path, confirm, { host: turnHost, trace, history, order, parallel, textCapacity, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).finally(() => textCapacity.release(id)).catch(() => {
+              void approve(path, confirm, { host: turnHost, trace, history, order, parallel, textCapacity, delegated, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).finally(() => textCapacity.release(id)).catch(() => {
                 if (!closed && turns.has(id)) cancel(db, id, config.project);
               });
             }
@@ -530,7 +532,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         const generation = connection(sender);
@@ -550,6 +552,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           if (action.inputs && (!config.automaticText || !host?.withInputs || source || action.goal.trimStart().startsWith('[trine:')))
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           if (action.orchestrate !== undefined && action.orchestrate !== true && !PlannerOrderSchema.safeParse(action.orchestrate).success)
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+          if (action.orchestrate && action.goal.trimStart().startsWith('【事项：') && !matterLabel(action.goal))
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
           if (action.orchestrate && (!config.automaticText || source || directOnly || action.goal.trimStart().startsWith('[trine:')))
             return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
@@ -593,7 +597,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               const plan = event.query.branchRevision && db.query<{ engine: Provider }, [string,string]>(
                 "SELECT json_extract(decision, '$.merge') AS engine FROM parallel_plans WHERE task=? AND attempt=?"
               ).get(result.view.id, attempt);
+              const matterTopic = event.query.matterHistory && store.matterTopic(result.view.id);
               result.view.workflow = { attempt,
+                ...(matterTopic && { matterTopic }),
                 ...(plan && { mergeEngine: plan.engine }),
                 ...(source && { reused: { ...source, branch: source.branch === 'branchA' ? 'branchB' : 'branchA' } }),
                 ...(candidate && { candidate }),
@@ -704,7 +710,7 @@ function display(value: unknown) {
 
 class HandoffBlocked extends Error {}
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; textCapacity?: TextCapacity; parallel?: ParallelRun; history?: History; order?: Provider[] } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; textCapacity?: TextCapacity; delegated?: () => void; parallel?: ParallelRun; history?: History; order?: Provider[] } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -828,6 +834,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
             signal, active, handoff, host: mode.host, accounts, trace: mode.trace })
           : history ? await orchestrate(mode.host, accounts, prompt, history, signal, active, handoff, mode.trace, order, mode.parallel,
               async (targets, planner) => {
+                if (!planner) mode.delegated?.();
                 await mode.textCapacity?.reserve(id, targets, planner, signal, () => {
                   if (mode.blocked?.()) throw new HandoffBlocked();
                   return active();

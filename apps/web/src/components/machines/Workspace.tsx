@@ -1,5 +1,5 @@
 import { plannerLabels, PlannerSettings } from './PlannerSettings.tsx';
-import { textRoute, type PlannerOrder } from '@trine/core/protocol';
+import { matterLabel, textRoute, type PlannerOrder } from '@trine/core/protocol';
 import { runningSteps, TaskWorkflow } from './TaskWorkflow.tsx';
 import { prepareInputs } from './super-inputs.ts';
 import { AttachmentStrip } from '../composer/AttachmentStrip.tsx';
@@ -144,22 +144,32 @@ export function Workspace({
   const defaultOrder: PlannerOrder = saved?.order ?? ['codex'];
   const scope = JSON.stringify([machineId, page.generation, id, unbound || target?.projectId, target?.revision]);
   const pin = id && caps?.plannerOrder ? pins[scope] : undefined;
-  const order: PlannerOrder = pin ? [pin] : defaultOrder;
+
   const singleTurn = caps?.plannerOrder ? !!saved?.singleTurn : localOnly;
-  function savePlanner(order: PlannerOrder, singleTurn: boolean) {
+  function savePlanner(order: PlannerOrder, singleTurn: boolean, followMatter = saved?.followMatter) {
     if (!caps?.plannerOrder) return setLocalOnly(singleTurn);
-    const plannerDefaults = { ...client.prefs?.plannerDefaults, [prefKey]: { order, singleTurn } };
+    const plannerDefaults = { ...client.prefs?.plannerDefaults, [prefKey]: { order, singleTurn, ...(followMatter && { followMatter }) } };
     client.updatePrefs({ plannerDefaults });
     setDefaults(plannerDefaults);
   }
   const managed = automatic && caps?.orchestrate && !singleTurn;
+  const amendment = automatic && !develop && draft.trim().match(/^(#T[1-9]\d*|#A[1-9]\d*\.[1-9]\d*)\s+补充[：:]\s*([\s\S]*)$/);
+  const reference = amendment ? amendment[1]!.split('.') : [];
+  const prior = amendment && state?.tasks.find(t => taskNumber(state, t.id) === reference[0]!.replace('#A', '#T'));
+  const label = managed && !develop && caps?.matterHistory && matterLabel(prior ? prior.goal : draft);
+  const previous = label && state && saved?.followMatter && !pin
+    ? previousPlanner(state, label, unbound || target?.projectId, target?.revision) : undefined;
+  // A named matter may prefer a configured engine. Never add recipients.
+  const sticky = previous && defaultOrder.includes(previous) ? previous : undefined;
+  const order: PlannerOrder = pin ? [pin] : sticky
+    ? [sticky, ...defaultOrder.filter(engine => engine !== sticky)] : defaultOrder;
   const route = !managed && adaptive && draft.trim() ? textRoute(draft) : undefined;
   const running = state?.tasks.find(t => t.status === 'running');
   const branchDraft = managed && !develop && /^#A[1-9]\d*\.[1-9]\d*\s+补充[：:]/.test(draft.trim());
   const disclosure = (
     <p className="text-text-2 text-xs leading-relaxed">
       {branchDraft ? <>沿用原分工，只向指定执行者和原汇总引擎发送本条及所需交接内容。最多两次模型调用。</> : managed ? <>
-        {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题{state?.chatScope && '同项目范围内'}最近三轮主 Agent 对话片段。
+        {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题{state?.chatScope && '同项目范围内'}{caps?.matterHistory && '同事项的'}最近三轮主 Agent 对话片段。
         按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。
         每条最多发起 {3 + order.length} 次模型调用。
       </> : <>
@@ -223,9 +233,6 @@ export function Workspace({
   // Creation and reply cursors share one machine event stream. Never pair
   // replies by list position, as simultaneous tasks may finish out of order.
   const lookup = !develop && managed && draft.trim().match(/^#(T|A)([1-9]\d*)(?:\.([1-9]\d*))?(?:\s*进度(?:如何)?[？?]?)?$/);
-  const amendment = automatic && !develop && draft.trim().match(/^(#T[1-9]\d*|#A[1-9]\d*\.[1-9]\d*)\s+补充[：:]\s*([\s\S]*)$/);
-  const reference = amendment ? amendment[1]!.split('.') : [];
-  const prior = amendment && state.tasks.find(t => taskNumber(state, t.id) === reference[0]!.replace('#A', '#T'));
   const step = prior && reference[1] ? prior.workflow?.steps[Number(reference[1]) - 1] : undefined;
   const branch = step?.status === 'running' && (step.role === 'branchA' || step.role === 'branchB') ? step.role : undefined;
   const amended = prior && amendment ? prior.goal + '\n' + draft.trim() : '';
@@ -645,6 +652,10 @@ export function Workspace({
               onClick={() => {
                 setOptions(false);
                 setSnippets(false);
+                if (managed && !develop && draft.trimStart().startsWith('【事项：') && !label) {
+                  setDraftError(caps?.matterHistory ? '请使用完整的事项标记，名称限 1 至 48 字，例如【事项：白屏】。' : '请先升级主机以使用事项历史。');
+                  return;
+                }
                 if (lookup) {
                   const task = state.tasks.find(t => taskNumber(state, t.id) === '#T' + lookup[2]);
                   const step = lookup[3] ? task?.workflow?.steps[Number(lookup[3]) - 1] : undefined;
@@ -708,7 +719,7 @@ export function Workspace({
         {automatic && !develop && (
           <div className="text-text-2 text-xs leading-5">
             <button className="text-brand" onClick={() => setOptions(!options)}>
-              {branchDraft ? '沿用原分工' : managed ? '主 Agent · ' + order.map(p => plannerLabels[p]).join(' → ') : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
+              {branchDraft ? '沿用原分工' : managed ? (sticky && !pin ? '沿用主 Agent · ' : '主 Agent · ') + order.map(p => plannerLabels[p]).join(' → ') : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
             </button>
             {branchDraft ? ' · 最多两次调用 · 可能额外收费' : managed ? ' · 最近 3 轮 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
           </div>
@@ -796,6 +807,14 @@ export function Workspace({
             )}
             {managed && caps?.plannerOrder && (
               <>
+                {caps.matterHistory && <>
+                  <p>消息开头加「【事项：白屏】」可单独接续。每次使用相同标记，只参考该事项的历史。无标记时只参考无标记的历史。</p>
+                  {!pin && defaultOrder.length > 1 && <label className="flex items-center gap-2">
+                    <input type="checkbox" checked={!!saved?.followMatter}
+                      onChange={event => savePlanner(defaultOrder, false, event.target.checked)} />
+                    同事项优先沿用上次主控，允许已配置的备用引擎先收到消息
+                  </label>}
+                </>}
                 {!!id && <label className="flex flex-wrap items-center gap-2">
                   当前话题与项目
                   <select className="bg-surface-2 rounded-lg px-2 py-2" value={pin ?? ''}
@@ -999,4 +1018,23 @@ function ReferenceControls({
       </div>
     </div>
   );
+}
+
+function previousPlanner(state: import('../../lib/super-agent.ts').SuperSnapshot,
+  label: string, project: string | undefined, revision: number | undefined) {
+  let latest = 0;
+  let engine: PlannerOrder[number] | undefined;
+  for (const task of state.tasks) {
+    if (!task.workflow?.matterTopic || task.workflow.matterTopic !== state.selected ||
+        task.projectId !== project || task.environmentRevision !== revision ||
+        task.status === 'cancelled' || task.reason === 'revised' || matterLabel(task.goal) !== label) continue;
+    const step = task.workflow.steps.find(s =>
+      ['planner', 'fallback1', 'fallback2'].includes(s.role) && s.status === 'returned');
+    const cursor = state.activity?.get(task.id)?.find(e => e.kind === 'task.create')?.cursor;
+    if (step && step.engine !== 'local' && cursor && cursor > latest) {
+      latest = cursor;
+      engine = step.engine;
+    }
+  }
+  return engine;
 }

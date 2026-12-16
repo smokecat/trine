@@ -567,9 +567,11 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
   const pages = new Map([['demo', { selected: topic, drafts: {}, offsets: {} }]]);
   const actions: import('@trine/core').SuperCommand['action'][] = [];
   const client = {
+    updatePrefs() {},
+    prefs: { plannerDefaults: { 'machine/demo': { order: ['codex','claude'], singleTurn: false } } },
     connection: { status: 'open' },
     machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true,
-      automaticText: true, workflow: true, orchestrate: true, plannerOrder: true, branchRevision: true, unboundChat: true } } }),
+      automaticText: true, workflow: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, unboundChat: true } } }),
     async request(_: string, body: { type: string; query: { type: string }; command: import('@trine/core').SuperCommand }) {
       switch (body.type) {
         case 'super.open.request':
@@ -584,8 +586,8 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
           return { type: 'super.read.response', epoch, view: body.query.type === 'conversation'
             ? { type: 'conversation', id: topic, taskIds: [taskId] }
             : { type: 'task', id: taskId, conversationIds: [topic], projectId: epoch, environmentRevision: 1,
-              goal: '白屏调查', status: 'running', workflow: { attempt, mergeEngine: 'codex', steps: [
-                { role: 'planner', engine: 'codex', status: 'returned', started: 1, ended: 2 },
+              goal: '【事项：白屏】调查', status: 'running', workflow: { matterTopic: topic, attempt, mergeEngine: 'codex', steps: [
+                { role: 'planner', engine: 'claude', status: 'returned', started: 1, ended: 2 },
                 { role: 'branchA', engine: 'gemini', status: 'running', started: 3 },
                 { role: 'branchB', engine: 'claude', status: 'returned', started: 3, ended: 4 },
               ] } } };
@@ -619,9 +621,18 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
     await send('#T2 补充：弱网');
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({ type: 'task.create', projectId: epoch, conversationId: topic,
-      replaces: { taskId, attempt }, goal: '白屏调查\n#T2 补充：弱网', orchestrate: ['codex'] });
+      replaces: { taskId, attempt }, goal: '【事项：白屏】调查\n#T2 补充：弱网', orchestrate: ['codex','claude'] });
     await send('#A2.2 补充：弱网');
     expect(actions[1]).toMatchObject({ replaces: { taskId, attempt, branch: 'branchA' } });
+    act(() => [...host.querySelectorAll('button')].find(b => b.textContent?.includes('主 Agent · Codex low'))!.click());
+    act(() => [...host.querySelectorAll('label')].find(l => l.textContent?.includes('同事项优先'))!.querySelector('input')!.click());
+    await send('【事项：销售】起草');
+    await send('【事项：白屏】继续');
+    expect(actions[2]).toMatchObject({ orchestrate: ['codex','claude'] });
+    expect(actions[3]).toMatchObject({ orchestrate: ['claude','codex'] });
+    await send('【事项：白屏');
+    expect(actions).toHaveLength(4);
+    expect(input.value).toBe('【事项：白屏');
   } finally {
     act(() => root.unmount());
     host.remove();

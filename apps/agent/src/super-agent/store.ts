@@ -16,7 +16,7 @@ import { verify, type Checks } from './checks.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
 import { openStorage } from './storage.ts';
-import { SuperCommandSchema, type SuperCommand, type SuperChange, type SuperQuery, type SuperView, type SuperResult as Result } from '@trine/core/protocol';
+import { matterLabel, SuperCommandSchema, type SuperCommand, type SuperChange, type SuperQuery, type SuperView, type SuperResult as Result } from '@trine/core/protocol';
 
 function pairedRole(role: RoleReport) {
   const verdict = role.reason === 'item_failed' || role.reason === 'checker_rejected'
@@ -251,6 +251,7 @@ export class SuperStore {
         `);
         db.exec('CREATE TABLE IF NOT EXISTS takeovers(task TEXT PRIMARY KEY REFERENCES tasks, device TEXT NOT NULL)');
         db.exec('CREATE TABLE IF NOT EXISTS replacements(previous TEXT PRIMARY KEY, attempt TEXT NOT NULL, successor TEXT NOT NULL UNIQUE)');
+        db.exec('CREATE TABLE IF NOT EXISTS task_matters(taskId TEXT PRIMARY KEY REFERENCES tasks, digest TEXT NOT NULL)');
         db.exec('CREATE TABLE IF NOT EXISTS branch_revisions(successor TEXT PRIMARY KEY REFERENCES replacements(successor), branch TEXT NOT NULL)');
         if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
@@ -714,7 +715,7 @@ export class SuperStore {
                   prior.attemptId !== attempt || this.#owner(taskId) || prior.projectId !== env.projectId ||
                   prior.environmentRevision !== env.revision || prior.fingerprint !== env.fingerprint ||
                   this.#binding(taskId)?.topic !== action.conversationId ||
-                  (branch && action.inputs) ||
+                  matterLabel(prior.goal) !== matterLabel(action.goal) || (branch && action.inputs) ||
                   !this.policies.get(env.fingerprint)?.replaceable?.(taskId, attempt, branch))
                 return { ok: false, reason: 'conflict' };
               db.run("UPDATE tasks SET status='waiting',reason='revised' WHERE id=?", [taskId]);
@@ -728,6 +729,9 @@ export class SuperStore {
                     VALUES (?,?,?,?,?,'queued')`, [id, action.goal, env.projectId, env.revision, env.fingerprint]);
             if (models) {
               const policy = this.policies.get(env.fingerprint)!;
+              const label = action.orchestrate && matterLabel(action.goal);
+              if (label) db.run('INSERT INTO task_matters VALUES(?,?)',
+                [id, createHash('sha256').update(label).digest('hex')]);
               this.modelPolicy?.bind(id,action.goal,action.model);
               db.run('INSERT INTO controllers(taskId,topic,pin,catalog,callLimit,deadline,maxConcurrent,plannerLimit,totalLimit) VALUES (?,?,?,?,?,?,?,?,?)',
                 [id, action.conversationId, action.model ?? null, catalog(policy), policy.maxTotalCalls,
@@ -803,16 +807,26 @@ export class SuperStore {
   }
 
   // Use the original controller topic, never secondary task links or ordinary messages.
+  matterTopic(id: string) {
+    return this.#db.query<{ topic: string }, [string]>(
+      'SELECT topic FROM controllers JOIN task_matters USING(taskId) WHERE taskId=?'
+    ).get(id)?.topic;
+  }
+
   previousTurns(id: string) {
     return this.#db.query<{ id: string; goal: string; status: string; reason: string | null; answer: string | null }, [string]>(`
       SELECT t.id,substr(t.goal,1,600) goal,t.status,t.reason,substr(m.text,1,1200) answer
       FROM controllers current JOIN tasks self ON self.id=current.taskId
       JOIN controllers previous ON previous.topic=current.topic AND previous.rowid<current.rowid
       JOIN tasks t ON t.id=previous.taskId AND t.fingerprint=self.fingerprint AND t.projectId=self.projectId
+      LEFT JOIN task_matters a ON a.taskId=self.id
+      LEFT JOIN task_matters b ON b.taskId=t.id
       LEFT JOIN planner_replies r ON r.taskId=t.id AND r.attemptId=t.attemptId AND r.invalid=0
       LEFT JOIN messages m ON m.cursor=r.cursor AND m.conversationId=current.topic
       WHERE current.taskId=? AND t.status!='cancelled'
         AND NOT EXISTS (SELECT 1 FROM replacements WHERE previous=t.id)
+        AND t.environmentRevision=self.environmentRevision
+        AND a.digest IS b.digest
       ORDER BY previous.rowid DESC LIMIT 12`).all(id);
   }
 

@@ -15,7 +15,7 @@ export class TextCapacity {
       signal.throwIfAborted();
       if (!active()) throw Error('Expired dispatch');
       const peers = [...this.#leases.values()].filter(lease => lease.planner === planner);
-      if ((planner || peers.length < 3) && providers.every(provider =>
+      if (this.#leases.size < 4 && (planner || peers.length < 3) && providers.every(provider =>
         peers.filter(lease => lease.providers.includes(provider)).length < (planner ? 1 : 2))) {
         this.#leases.set(id, { providers, planner });
         return;

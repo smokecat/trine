@@ -9,3 +9,9 @@ export function textRoute(goal: string): 'direct' | 'requested' | 'complex' | 'l
     return 'complex';
   return text.length > 900 ? 'long' : 'direct';
 }
+
+// A leading label is part of the user's goal. Never infer a matter from
+// attachments, quoted text in the body or model output.
+export function matterLabel(goal: string): string {
+  return /^【事项：[^【】\r\n]{1,48}】/u.exec(goal.trimStart())?.[0] ?? '';
+}
