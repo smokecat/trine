@@ -374,7 +374,8 @@ export function NewSessionSheet({
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
-      <SheetContent side="bottom" className="max-h-[88dvh] overflow-y-auto min-[900px]:mx-auto min-[900px]:max-w-2xl" data-testid="new-session-sheet">
+      <SheetContent side="bottom" className="max-h-[88dvh] overflow-y-auto min-[900px]:mx-auto min-[900px]:max-w-2xl"
+        data-testid="new-session-sheet" data-task-scroll={longTask ? '' : undefined}>
         <SheetHeader>
           <SheetTitle>{longTask ? '新建长时任务' : '新建会话'}</SheetTitle>
           <SheetDescription>{longTask ? '在服务器上持续工作，离开页面后仍会运行。' : '全部字段有默认值——两击可建。'}</SheetDescription>
