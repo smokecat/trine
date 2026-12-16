@@ -1,4 +1,5 @@
 import { ModelPolicy, type Experiment } from './model-policy.ts';
+import { Watches } from './watches.ts';
 import { Briefing, type BriefSources } from './briefing.ts';
 import { ReadBlocked } from './live-actions.ts';
 import type { RoleReport } from './check-archive.ts';
@@ -353,6 +354,24 @@ export class SuperStore {
     });
   }
 
+  watches?: Watches;
+  #watchTimer?: ReturnType<typeof setInterval>;
+  installWatches(note: ConstructorParameters<typeof Watches>[2], grant: ConstructorParameters<typeof Watches>[3],
+    steps: ConstructorParameters<typeof Watches>[4]) {
+    if (this.watches) throw Error('Already configured');
+    const watches = this.watches = new Watches(this.#db, this.now, note, grant, steps);
+    const wake = () => {
+      try {
+        if (this.#closed || !this.settings().enabled) return;
+        this.#continuity?.check();
+        watches.tick();
+      } catch { /* A failed local check must leave ordinary messaging available. */ }
+    };
+    this.#watchTimer = setInterval(wake, 30000);
+    this.#watchTimer.unref();
+    wake();
+  }
+
   briefing?: Briefing;
   #timer?: ReturnType<typeof setInterval>;
   installBriefing(sources: BriefSources, authorized = () => true) {
@@ -380,6 +399,7 @@ export class SuperStore {
   close() {
     this.#closed = true;
     clearInterval(this.#timer);
+    clearInterval(this.#watchTimer);
     this.#cancelAlarm?.();
     this.#db.close();
     this.#stop();
@@ -505,6 +525,14 @@ export class SuperStore {
         case 'policy.change':
           if (action.expectedRevision !== settings.revision || !this.modelPolicy?.change(action.revision,action.option))
             return { ok: false, reason: 'conflict' };
+          id = 'settings';
+          break;
+        case 'watch.prepare':
+        case 'watch.approve':
+        case 'watch.control':
+          if (action.expectedRevision !== settings.revision || !this.watches ||
+              !db.query('SELECT 1 FROM conversations WHERE id=?').get(action.conversationId) ||
+              !this.watches.change(device, action)) return { ok: false, reason: 'conflict' };
           id = 'settings';
           break;
         case 'brief.configure':
@@ -747,6 +775,7 @@ export class SuperStore {
           break;
       }
       const cursor = this.#record(action.type === 'task.takeover' ? 'task.pause' :
+        action.type === 'watch.prepare' || action.type === 'watch.approve' || action.type === 'watch.control' ||
         action.type === 'policy.change' || action.type === 'brief.configure' || action.type === 'brief.cancel' ? 'configure' : action.type, id);
       if (action.type === 'message.append') {
         db.run('INSERT INTO messages VALUES (?,?,?)', [cursor, id, action.text]);

@@ -106,6 +106,9 @@ export function Workspace({
   const automatic = caps?.automaticText;
   const paid = caps?.paidText || subscription;
   const approval = state?.mobileApproval;
+  const watch = state?.watches?.find(w => w.conversationId === state.selected);
+  const latest = watch?.history[0];
+  const report = latest && !latest.silent && latest.version === watch?.version ? latest : undefined;
   const id = state?.selected ?? '';
   const key = id || page.selected || '';
   const draft = drafts[key] ?? '';
@@ -337,6 +340,9 @@ export function Workspace({
         className="min-h-0 flex-1 overflow-auto px-4 py-5"
       >
         <div className="mx-auto max-w-3xl space-y-4 [overflow-wrap:anywhere]">
+          {watch && (report || watch.draft) && <button className="text-brand text-left text-sm" onClick={() => openPanel('自动化')}>
+            主动任务 · {watch.draft ? '试跑待确认' : watch.active?.plan.goal + ' · ' + report?.summary + (watch.status === 'paused' ? '（已暂停）' : watch.status === 'stopped' ? '（已停止）' : '')}
+          </button>}
           {approval && (
             <section key={approval.ticket} className="border-border rounded-xl border p-3 text-sm">
               <h3 className="font-medium">

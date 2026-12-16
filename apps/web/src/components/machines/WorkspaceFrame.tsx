@@ -107,7 +107,7 @@ export function WorkspaceFrame({
         </button>
         {menu('待我处理', <Inbox />)}
         {menu('任务中心', <ListChecks />)}
-        {state.briefing && menu('自动化', <CalendarClock />)}
+        {(state.briefing || state.watches) && menu('自动化', <CalendarClock />)}
         {state.modelPolicy && menu('模型设置', <Settings2 />)}
         <input
           type="search"

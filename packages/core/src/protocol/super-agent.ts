@@ -30,6 +30,34 @@ export type SuperProject = z.infer<typeof SuperProjectsSchema>[number];
 const projectScope = { projectId: id, environmentRevision: revision };
 const source = { conversationId: id, source: z.int().positive(), sourceRevision: z.int().positive(), expectedRevision: revision };
 const target = { taskId: id, taskRevision: revision, expectedRevision: revision };
+export const ResourceNameSchema = z.string().regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u);
+const trigger = z.discriminatedUnion('mode', [
+  z.strictObject({ mode: z.literal('daily'), minute: z.int().min(0).max(1439), always: z.boolean() }),
+  z.strictObject({ mode: z.literal('change'), condition: z.enum(['any','blocked','complete']) }),
+  z.strictObject({ mode: z.literal('goal'), minute: z.int().min(0).max(1439),
+    rounds: z.int().min(1).max(100), until: z.int().positive().max(8640000000000000) }),
+]);
+export const WatchPlanSchema = z.strictObject({
+  goal: text.max(120), trigger,
+  source: z.discriminatedUnion('kind', [
+    z.strictObject({ kind: z.literal('tasks'), ids: z.array(id).min(1).max(8).refine(ids => new Set(ids).size === ids.length) }),
+    z.strictObject({ kind: z.literal('checklist'), space: ResourceNameSchema, name: ResourceNameSchema }),
+  ]),
+});
+export type WatchPlan = z.infer<typeof WatchPlanSchema>;
+const pin = z.string().regex(/^[a-f0-9]{64}$/);
+const program = z.strictObject({ plan: WatchPlanSchema, pin, trial: text.max(256) });
+export const WatchSchema = z.strictObject({
+  conversationId: id, revision, version: revision,
+  draft: program.optional(), previous: WatchPlanSchema.optional(), active: program.optional(),
+  status: z.enum(['idle','sleeping','paused','completed','stopped']),
+  reason: text.max(120).optional(), rounds: revision, next: revision.optional(),
+  history: z.array(z.strictObject({ at: revision, version: revision, summary: text.max(256),
+    cause: z.enum(['start','event','daily','deadline','retry','access']), silent: z.boolean() })).max(6),
+});
+export type Watch = z.infer<typeof WatchSchema>;
+const watchTarget = { conversationId: id, revision, expectedRevision: revision };
+
 export const SuperCommandSchema = z.strictObject({
   commandId: id,
   expiresAt: z.int().positive(),
@@ -40,6 +68,9 @@ export const SuperCommandSchema = z.strictObject({
     z.strictObject({ type: z.literal('policy.change'), revision, expectedRevision: revision,
       option: z.enum(['manual','recommend','automatic','enable','disable','clear','freeze','resume','adopt','rollback',
         'balanced','conservative','aggressive']) }),
+    z.strictObject({ type: z.literal('watch.prepare'), ...watchTarget, plan: WatchPlanSchema }),
+    z.strictObject({ type: z.literal('watch.approve'), ...watchTarget, pin }),
+    z.strictObject({ type: z.literal('watch.control'), ...watchTarget, operation: z.enum(['stop','pause','discard','remove']) }),
     z.strictObject({ type: z.literal('brief.configure'), enabled: z.boolean(), revision, expectedRevision: revision }),
     z.strictObject({ type: z.literal('brief.cancel'), id, expectedRevision: revision }),
     z.strictObject({ type: z.literal('task.takeover'), ...target, release: z.boolean() }),

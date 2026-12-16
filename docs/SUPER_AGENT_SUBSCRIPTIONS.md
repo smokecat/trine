@@ -566,11 +566,69 @@ cannot authorize a subscription turn.
    verifier with the owner. Never reuse a populated task store with a new
    witness. Enable only one registration. Check a disposable project before
    sharing real source. Unknown overage settings can incur charges.
-3. To roll back, pause briefing, disable Super Agent and drain active work.
+3. To roll back, stop follow-up rules, pause briefing, disable Super Agent and drain active work.
    Check unresolved turns before retrying anything. Remove the optional
    registration setting before starting incompatible code. Roll back the
    binaries with current state intact. Never restore stale cursors, pairing,
    receipts or witness. Check ordinary sessions and reconnect before resuming.
+
+## Local follow-up rules
+
+In an automatic subscription workspace, choose a topic, then **自动化**.
+Each topic can keep one rule. Up to twelve rules, including drafts and
+stopped rules, can be kept on a machine. A GitHub or Google registration
+is optional and remains separate. Existing users start with no rules.
+
+1. Describe the goal for display. Choose one to eight linked tasks or enter
+   the name of a saved project document as `project/name`. For a checklist,
+   use one item per line, for example `- [ ] Test offline recovery`. The
+   reader counts every matching line, including inside examples. It accepts
+   a dash or asterisk and a space, x or X inside the brackets. A checked box
+   records the document author's assertion.
+2. Choose a trigger. All times use Singapore time. The agent samples local
+   state every 30 seconds while enabled, even with the browser closed.
+   Changes between samples merge into the latest observed state. A change
+   that reverses between samples can go unseen.
+   - **每日定时** checks once a day. Choose delivery every day or on changes.
+     A missed run catches up only for the latest slot less than 12 hours old.
+   - **事件与条件** checks initially and when the selected task, step or
+     checkbox states change. Choose any change, outstanding items, or
+     completion. Outstanding tasks include waiting, cancelled and pending
+     verification states. Unchecked boxes count as outstanding.
+   - **持续跟进** checks initially, on changes and daily. The first check
+     counts toward the round limit. The rule finishes when all selected
+     results have arrived or all boxes are checked. It pauses for a blocked
+     task, three rounds without a new high in completed steps and items, or
+     the round limit. The deadline stops it even without a new event.
+3. Choose **生成并试跑**. Inspect the generated read-only plan, digest,
+   sample counts and condition tests. Confirm to activate or replace it and
+   reset the round count. The active plan keeps running during review.
+   Replacing a different plan retains its predecessor for a fresh trial.
+   To restart a paused rule, run a new trial and confirm it. Set a fresh
+   deadline for an expired goal. Stop a rule before removing its history.
+
+A text task counts as received when its final reply is recorded with a
+returned direct, worker, refinement, merge or synthesis step and no
+unresolved, interrupted or failed step. Planner-only replies, partial
+branches and source work without a verified delivery need manual review.
+This measures receipt, not answer quality. No rule executes a task again,
+approves a patch, interprets goal text as instructions or calls a model.
+Failed reads retry after one and two minutes, then pause. Changing the
+checklist items or their order requires a new trial.
+
+Reports appear in the automation panel with the last six checks and
+their program versions. The topic shows the latest non-silent result when
+the newest check warrants delivery. There is no external notification.
+The task database stores plans, the approving device and grant binding,
+evidence digests and counts in plaintext. Reports omit document contents.
+All authorized workspace devices can see and manage rules. Revoking the
+approving grant pauses its rules at the next check.
+
+Compatible clients request `watches` on the encrypted workspace channel.
+Older clients cannot manage rules. Disabling Super Agent suspends checks
+until re-enabled. Before downgrading, stop rules on the current agent.
+Keep the task database and witness together. The additional tables remain
+in place and an older agent cannot enforce or update follow-up rules.
 
 ## Optional weekday briefing
 
@@ -603,7 +661,9 @@ Supply a JSON object with `at` (Unix milliseconds at collection), `events`
 content.
 A missing, invalid, future, previous-day or over-one-hour-old snapshot
 produces a partial report. Partial reports retry after one and two minutes.
-Pausing cancels outstanding reads and retries. Subscribe again to start
+For retries of the same period, the agent reuses successful source reads
+less than five minutes old from the local task database. A failed source
+is read again. Pausing cancels outstanding reads and retries. Subscribe again to start
 a new comparison period.
 
 The agent assembles the report locally without model calls and retains

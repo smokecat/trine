@@ -42,6 +42,8 @@ export class Briefing {
       INSERT OR IGNORE INTO brief_rule VALUES(1,0,0,0,NULL);
       CREATE TABLE IF NOT EXISTS brief_tasks(id TEXT PRIMARY KEY,at INTEGER,slot INTEGER UNIQUE,status TEXT,
         calendar TEXT,todos TEXT,summary TEXT,retry INTEGER,attempt INTEGER DEFAULT 0,lease TEXT);
+      CREATE TABLE IF NOT EXISTS brief_cache(task TEXT, source TEXT, version TEXT, body TEXT, at INTEGER,
+        PRIMARY KEY(task,source));
       CREATE TABLE IF NOT EXISTS brief_signals(source TEXT,event TEXT,task TEXT REFERENCES brief_tasks,PRIMARY KEY(source,event));
     `);
   }
@@ -87,6 +89,7 @@ export class Briefing {
   private claim() {
     const now = this.now(), at = slot(now, -1);
     const rule = this.rule();
+    this.db.run('DELETE FROM brief_cache WHERE at<=? OR task IN (SELECT id FROM brief_tasks WHERE retry IS NULL)', [now-300000]);
     if (!rule.enabled) return;
     if (at > rule.since && now - at < 12 * hour)
       this.db.run("INSERT OR IGNORE INTO brief_tasks(id,at,slot,status) VALUES(?,?,?,'pending')", [randomUUID(),at,at]);
@@ -104,11 +107,15 @@ export class Briefing {
     if (!job) return;
     this.activeId = job.id;
     const control = this.active = new AbortController();
+    // Keep successful evidence only for short retries of the same period.
     const read = async (key: Source) => {
+      const cached = this.db.query<{version:string;text:string;at:number},[string,string]>(
+        'SELECT version,body AS text,at FROM brief_cache WHERE task=? AND source=?').get(job.id,key);
+      if (cached && cached.at <= this.now() && this.now() - cached.at < 300000) return cached;
       try {
         const data = await bounded(signal => this.sources[key](signal), control.signal);
         if (typeof data.version === 'string' && data.version && data.version.length <= 256 &&
-            typeof data.text === 'string' && data.text.length <= 1024) return { version: data.version, text: data.text };
+            typeof data.text === 'string' && data.text.length <= 1024) return { version: data.version, text: data.text, at: this.now() };
       } catch { /* Missing is distinct from an empty, successful response. */ }
     };
     const valid = () => !control.signal.aborted && this.available() &&
@@ -116,7 +123,7 @@ export class Briefing {
     try {
       const [a,b] = await Promise.all([read('calendar'),read('todos')]);
       if (!valid()) return;
-      const mark = createHash('sha256').update(JSON.stringify([a,b])).digest('hex');
+      const mark = createHash('sha256').update(JSON.stringify([a,b].map(item => item && ({version:item.version,text:item.text})))).digest('hex');
       const silent = !!a && !!b && this.rule().mark === mark;
       let summary: string | null = null;
       if (a && b && !silent) {
@@ -134,6 +141,10 @@ export class Briefing {
         const retry = status === 'partial' && job.attempt < 3 ? this.now() + job.attempt * 60000 : null;
         this.db.run('UPDATE brief_tasks SET status=?,calendar=?,todos=?,summary=?,retry=?,lease=NULL WHERE lease=?',
           [status,a?.text ?? null,b?.text ?? null,summary,retry,job.lease]);
+        this.db.run('DELETE FROM brief_cache WHERE task=?', [job.id]);
+        if (retry) for (const [key, item] of [['calendar',a],['todos',b]] as const) {
+          if (item) this.db.run('INSERT INTO brief_cache VALUES(?,?,?,?,?)', [job.id,key,item.version,item.text,item.at]);
+        }
         // A terminal outage breaks continuity. Announce the next complete report
         // even if the source counts match the last pre-outage period.
         if (status === 'partial' && retry === null) this.db.run('UPDATE brief_rule SET mark=NULL');

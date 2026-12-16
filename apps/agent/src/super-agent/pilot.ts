@@ -467,6 +467,13 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       witness, undefined, config.automaticText ? 'automatic' : undefined,
     );
     try {
+      if (library) store.installWatches((space, name) => library({ kind: 'note', space, name }), device => {
+        const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
+        const sender = book.recipients.find(r => r.deviceId === device);
+        return sender && access(sender);
+      }, (task, attempt) => db.query<{ role:string; status:string },[string,string]>(
+        'SELECT role,status FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
+      ).all(task, attempt));
       if (config.dailyRepo) {
         store.installBriefing(dailySources(config.dailyRepo, config.githubOnly ? undefined : async signal => {
           if (config.googlePin) {
@@ -553,7 +560,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, watches: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         const generation = connection(sender);

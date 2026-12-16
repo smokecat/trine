@@ -124,6 +124,15 @@ Removing a registration from startup does not transfer its history.
 Automatic subscription sharing requires an explicit [operator grant](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)
 per additional pairing. This gives full workspace access, including existing
 history, source reports, configured actions and potential subscription costs.
+In automatic subscription workspaces, [follow-up rules](docs/SUPER_AGENT_SUBSCRIPTIONS.md#local-follow-up-rules)
+can monitor linked task states and project checklists while clients are offline.
+The agent interprets a closed set of local reads and conditions. Approval
+binds the interpreter version, topic, plan, source scope and local report
+destination. The agent checks the approving pairing and grant on each tick.
+A trial or approval cannot add access to external paths, tools, accounts,
+model calls or external writes. Treat checklist counts as untrusted claims.
+Authorized devices can replace a rule after a fresh trial and confirmation.
+
 Automatic workspace grants also include versioned project documents and
 all Markdown under operator-approved [external roots](docs/SUPER_AGENT_SUBSCRIPTIONS.md#authorize-local-material-on-linux).
 These roots default to empty. Only grant trusted paths. Preview sends content

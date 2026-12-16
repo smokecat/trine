@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { TaskWorkflow } from './TaskWorkflow.tsx';
 import { PolicyPanel } from './PolicyPanel.tsx';
 import { BriefingPanel } from './BriefingPanel.tsx';
@@ -7,6 +8,7 @@ import type { MachineInfo } from '@trine/core';
 import { taskNumber, taskPageSize, type SuperSnapshot } from '@/lib/super-agent.ts';
 import type { useWorkspace } from './use-workspace.ts';
 import type { Panel } from './WorkspaceFrame.tsx';
+const WatchPanel = lazy(() => import('./WatchPanel.tsx'));
 type Controller = NonNullable<SuperSnapshot['tasks'][number]['controller']>;
 
 function micros(value: number | null) {
@@ -147,6 +149,9 @@ export function WorkspaceDetail({
   });
   return panel === '自动化' ? (
     <>
+      {state.watches && <Suspense fallback={<p>正在读取规则…</p>}>
+        <WatchPanel key={id} state={state} busy={busy} select={topic => run.current(topic)} send={action => run.current(id,action)} />
+      </Suspense>}
       {state.briefing && (
         <BriefingPanel
           source={caps?.briefSource}

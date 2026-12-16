@@ -638,3 +638,29 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
     host.remove();
   }
 });
+
+test('watch approval is explicit and binds the displayed topic, scope digest and revisions', async () => {
+  const { default: WatchPanel } = await import('./WatchPanel.tsx');
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const actions: unknown[] = [];
+  const conversationId = crypto.randomUUID();
+  const pin = '9'.repeat(64);
+  try {
+    await act(async () => root.render(<WatchPanel busy={false} send={action => actions.push(action)}
+      select={() => {}} state={{revision:8,selected:conversationId,enabled:true,projects:[],topics:[],messages:[],tasks:[],
+        watches:[{conversationId,status:'idle',history:[],revision:3,version:0,rounds:0,draft:{
+          pin, trial:'test passed',plan:{goal:'<img src="demo">',source:{kind:'checklist',space:'demo',name:'qa'},
+            trigger:{mode:'daily',minute:540,always:true}}}}]}}/>));
+    expect(host.querySelector('img')).toBeNull();
+    expect(host.textContent).toContain('demo/qa');
+    expect(host.textContent).toContain('09:00');
+    expect(actions).toHaveLength(0);
+    await act(async () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === '确认启用')!.click());
+    expect(actions).toEqual([{type:'watch.approve',conversationId,expectedRevision:8,revision:3,pin}]);
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+  }
+});

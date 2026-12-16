@@ -14,6 +14,7 @@ export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
 
 export interface SuperSnapshot {
   modelPolicy?: Open['modelPolicy'];
+  watches?: Open['watches'];
   briefing?: Open['briefing'];
   liveActions?: Open['liveActions'];
   mobileApproval?: Open['mobileApproval'];
@@ -200,7 +201,7 @@ export class SuperWorkspace {
     if (automaticText && (!subscriptionText || caps?.mobileApproval)) throw Error('自动派发模式冲突');
     const mobileApproval = subscriptionText && caps?.mobileApproval;
     const liveSession = mobileApproval || (caps?.liveActions && !paidText && !subscriptionText) ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.briefNotice && { briefNotice: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(automaticText && { automaticText }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
+    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.watches && { watches: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.briefNotice && { briefNotice: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(automaticText && { automaticText }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
@@ -209,7 +210,7 @@ export class SuperWorkspace {
       target = undefined;
     }
     this.#opened = open;
-    const snapshot: SuperSnapshot = { ...(automaticText && enabled && { projectNotes: open.projectNotes, sourceProject: open.sourceProject }), ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
+    const snapshot: SuperSnapshot = { ...(automaticText && enabled && { projectNotes: open.projectNotes, sourceProject: open.sourceProject }), ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, watches: open.watches, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
     if (automaticText && caps?.unboundChat) snapshot.chatScope = epoch;
 

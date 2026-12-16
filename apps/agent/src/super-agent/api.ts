@@ -134,6 +134,7 @@ export class SuperApi {
         const mobileApproval = settings.enabled && session ? this.mobile?.view() : undefined;
         const response = {
           ...(settings.enabled && event.modelPolicy && this.store.modelPolicy && { modelPolicy: this.store.modelPolicy.view() }),
+          ...(settings.enabled && event.watches && this.store.watches && { watches: this.store.watches.view() }),
           ...(settings.enabled && event.briefing && this.store.briefing && { briefing: this.store.briefing.view() }),
           ...(liveActions && { liveActions }),
           ...(mobileApproval && { mobileApproval }),

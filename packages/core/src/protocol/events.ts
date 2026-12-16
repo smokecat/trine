@@ -33,7 +33,7 @@
  * 前三步由 `assertEnvelopeBinding()` 封装，三端复用；seq 单调性需要接收方
  * 自己持有的游标，由调用方在 assert 通过后自行推进。
  */
-import { ActionPreviewSchema, SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
+import { WatchSchema, ResourceNameSchema, ActionPreviewSchema, SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
 import { SeqSchema } from './transport.ts';
 import {
@@ -108,7 +108,7 @@ const superBase = { reqId: z.string().min(1).max(128), sessionId: z.never().opti
 const superRequest = { ...c2aBase, ...superBase };
 const superResponse = { ...a2cBase, ...superBase };
 const superCursor = z.int().nonnegative();
-const resourceName = z.string().regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u);
+const resourceName = ResourceNameSchema;
 const location = z.string().min(1).max(1024).regex(/^[^\x00-\x1f]+$/);
 const note = { space: resourceName, name: resourceName };
 export const ResourceOperationSchema = z.discriminatedUnion('kind', [
@@ -133,7 +133,7 @@ const superRequests = [
     ticket: z.union([ActionPreviewSchema.shape.ticket, z.string().regex(/^subscription:[0-9a-f-]{36}$/)]), challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
   z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), briefNotice: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), automaticText: z.literal(true).optional(), mobileApproval: z.literal(true).optional() }),
+  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), watches: z.literal(true).optional(), briefing: z.literal(true).optional(), briefNotice: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), automaticText: z.literal(true).optional(), mobileApproval: z.literal(true).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
   z.strictObject({
     ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
@@ -173,6 +173,7 @@ const superResponses = [
       models: z.array(z.strictObject({ id: z.string().max(48), version: z.string().max(48),
         tier: z.enum(['fast','standard','deep']), available: z.boolean(), ceiling: superCursor })).max(12),
     }).optional(),
+    watches: z.array(WatchSchema).max(12).optional(),
     briefing: z.strictObject({
       enabled: z.boolean(), revision: superCursor, next: superCursor.nullable(),
       history: z.array(z.strictObject({

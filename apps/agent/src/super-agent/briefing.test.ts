@@ -139,3 +139,25 @@ test('announce changes and exhausted retries only after commit, with no repeated
   expect(f.calls()).toBe(2);
   f.db.close();
 });
+
+test('short retries reuse only successful reads of this period, even across restart', async () => {
+  const db = new Database(':memory:');
+  let now = Date.parse('2026-12-14T00:00Z'), reads = 0, attempts = 0;
+  const open = () => new Briefing(db, () => now, {
+    async calendar() { reads++; return {version:'a',text:'calendar'}; },
+    async todos() { if (!attempts++) throw Error(); return {version:'b',text:'todos'}; },
+    async summarize() { return 'complete'; },
+  }, () => true);
+  open().configure(0,true);
+  now += 3600000;
+  await open().tick();
+  now += 60000;
+  await open().tick();
+  expect(open().view().history[0]?.status).toBe('ready');
+  expect(reads).toBe(1);
+  now += 86400000;
+  await open().tick();
+  expect(open().view().history[0]?.status).toBe('silent');
+  expect(reads).toBe(2);
+  db.close();
+});
