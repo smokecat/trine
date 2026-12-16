@@ -1,6 +1,7 @@
 import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LONG_TASK_DEFAULTS, type LongTaskSpec, type LongTaskVerification } from '@trine/core';
@@ -44,6 +45,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   const listeners = new Set<(e: CodexGoalEvent) => void>();
   let goal: CodexGoal | null = null;
   const notices: string[] = [], writes: GoalPatch[] = [];
+  const restored: string[] = [];
   let resumes = 0, fences = 0, verified = 0;
   let workspaceAllowed = true, settingsMatch = true, writerBusy = false, locked = false, canRestore = true;
   const evidence: LongTaskVerification['results'][] = [];
@@ -68,14 +70,42 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   const checks: LongTaskVerification['status'][] = [];
   let quotaReset: () => Promise<number | undefined> = async () => now + 1000;
   let queue = Promise.resolve();
+  let failSave: string | undefined;
+  let offline = false;
+  let readError = false;
+  let failAck = false;
   function create() {
-    return new LongTasks(new TaskStore(db, 'machine'), {
+    const store = new TaskStore(db, 'machine');
+    const getRow = store.get.bind(store), loadRows = store.load.bind(store);
+    store.get = id => {
+      if (readError) throw new Error('synthetic read failure');
+      return getRow(id);
+    };
+    store.load = noticesOnly => {
+      if (readError) throw new Error('synthetic load failure');
+      return loadRows(noticesOnly);
+    };
+    const save = store.save.bind(store);
+    store.save = row => {
+      if (offline) throw new Error('synthetic outage');
+      if (notices.length && !row.notice && failAck) {
+        failAck = false;
+        throw new Error('synthetic acknowledgement error');
+      }
+      if (row.task.status === failSave) {
+        failSave = undefined;
+        throw new Error('synthetic I/O error');
+      }
+      save(row);
+    };
+    return new LongTasks(store, {
       now: () => now, authorized: () => active, session: async () => session as unknown as TaskSession,
       workspaceAllowed: async () => workspaceAllowed,
       inspect: async () => goal && { ...goal },
       settingsMatch: () => settingsMatch,
-      initialMode: () => 'workspace', restoreMode: async () => {
+      initialMode: () => 'workspace', restoreMode: async (_, mode) => {
         if (!canRestore) throw new Error('write failed');
+        restored.push(mode);
       },
       lockOffline: async () => {
         if (writerBusy) throw new Error('active writer');
@@ -83,7 +113,13 @@ function harness(options: Partial<LongTaskSpec> = {}) {
         return () => { locked = false; };
       },
       configure: async () => {}, quotaReset: () => quotaReset(), changed: () => {},
-      notice: (_, status) => { if (online) notices.push(status); return online; },
+      notice: (_, status, written) => {
+        if (online && !written.includes('peer')) {
+          notices.push(status);
+          written.push('peer');
+        }
+        return online;
+      },
       verify: async t => {
         if (!session.hasProcess && !locked) throw new Error('verification without writer');
         verified++;
@@ -104,7 +140,11 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   const get = () => service.read(id)!;
   const start = () => service.command({ action: 'start', id, sessionId, spec }, 'device');
   return {
-    id, spec, checks, notices, writes, start, get, emit, session, drain,
+    id, spec, checks, notices, writes, start, get, emit, session, drain, db, restored,
+    failWrite(status: string) { failSave = status; },
+    outage(value = true) { offline = value; },
+    readError(value = true) { readError = value; },
+    failAck() { failAck = true; },
     quota(read: typeof quotaReset) { quotaReset = read; },
     fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
     changeSettings() { settingsMatch = false; },
@@ -112,7 +152,9 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     otherWriter() { writerBusy = true; }, locked: () => locked,
     service: () => service, resumes: () => resumes, goal: () => goal!,
     elapse(ms: number) { now += ms; },
-    async restart() { service.close(); service = create(); service.recover(); await drain(); },
+    async restart(offline?: () => void) {
+      service.close(); offline?.(); service = create(); service.recover(); await drain();
+    },
     async tick(ms = 1000) { now += ms; service.tick(); await drain(); },
     async finish(tokensUsed = 10) {
       goal!.tokensUsed = tokensUsed; goal!.status = 'complete'; session.state = 'idle';
@@ -148,6 +190,278 @@ test('goal completion waits for independent checks, feeds failures back, notifie
   await h.restart(); h.connect(); h.connect();
   expect(h.notices.filter(n => n === 'passed')).toHaveLength(1);
   expect(h.resumes()).toBe(0);
+});
+
+test('a read-only ledger snapshot cannot prevent independent checks and their evidence from committing', async () => {
+  const h = harness();
+  await h.start();
+  const reader = new Database(h.db, { readonly: true });
+  const status = () => reader.query("SELECT json_extract(summary, '$.status') AS status FROM tasks").get();
+  try {
+    reader.run('BEGIN');
+    expect(status()).toEqual({ status: 'running' });
+    await h.finish();
+    expect(h.get().status).toBe('passed');
+    expect(h.verified()).toBe(1);
+    expect(status()).toEqual({ status: 'running' });
+    reader.run('COMMIT');
+    expect(status()).toEqual({ status: 'passed' });
+    await h.restart();
+    expect(h.get().verifications).toHaveLength(1);
+    expect(h.verified()).toBe(1);
+  } finally { reader.close(); }
+});
+
+test('a failed verification checkpoint never runs an unrecorded check or leaves the session busy forever', async () => {
+  const h = harness();
+  await h.start();
+  h.failWrite('verifying');
+  await h.finish();
+  await h.tick();
+  expect(h.get().status).toBe('blocked');
+  expect(h.get().reason).toContain('写入');
+  expect(h.service().busy(h.session.sessionId)).toBe(false);
+  expect(h.verified()).toBe(0);
+  expect(h.notices).toEqual(['blocked']);
+  expect((await h.control('stop')).ok).toBe(true);
+  expect(h.get().clearedAt).toBeDefined();
+});
+
+test('an older rollback-journal ledger upgrades in place and an online snapshot includes WAL evidence', async () => {
+  const h = harness();
+  await h.start();
+  await h.control('pause');
+  const paused = h.get();
+  await h.restart(() => {
+    const old = new Database(h.db);
+    try { expect(old.query('PRAGMA journal_mode=DELETE').get()).toEqual({ journal_mode: 'delete' }); }
+    finally { old.close(); }
+  });
+  expect(h.get()).toEqual(paused);
+  expect(h.resumes()).toBe(0);
+  await h.control('resume');
+  await h.finish();
+  const current = h.get();
+  expect(current.status).toBe('passed');
+  expect(current.verifications).toHaveLength(1);
+  for (const suffix of ['', '-wal', '-shm']) expect(statSync(h.db + suffix).mode & 0o077).toBe(0);
+  const copy = h.db + '.snapshot';
+  const backup = new Database(h.db);
+  try {
+    expect(backup.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' });
+    backup.run('VACUUM INTO ?', [copy]);
+  } finally { backup.close(); }
+  chmodSync(copy, 0o600);
+  const restored = new TaskStore(copy, 'machine');
+  try { expect(restored.get(h.id)?.task).toEqual(current); }
+  finally { restored.close(); }
+  const check = new Database(copy, { readonly: true });
+  try { expect(check.query('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' }); }
+  finally { check.close(); }
+});
+
+test('a lost verdict checkpoint cannot publish success, replay the check or strand the session', async () => {
+  const h = harness();
+  await h.start();
+  h.failWrite('passed');
+  await h.finish();
+  await h.tick();
+  expect(h.get().status).toBe('blocked');
+  expect(h.get().reason).toContain('写入');
+  expect(h.get().history.some(item => item.status === 'passed')).toBe(false);
+  expect(h.notices).toEqual(['blocked']);
+  await h.restart();
+  expect(h.verified()).toBe(1);
+  expect(h.get().status).toBe('blocked');
+  expect((await h.control('stop')).ok).toBe(true);
+});
+
+test('a reader of the old journal cannot hide task ownership during upgrade', async () => {
+  const h = harness();
+  await h.start();
+  await h.control('pause');
+  const reader = new Database(h.db);
+  try {
+    let previous = false;
+    await h.restart(() => {
+      reader.exec('PRAGMA journal_mode=DELETE; BEGIN;');
+      previous = !!reader.query('SELECT 1 FROM tasks').get();
+    });
+    expect(previous).toBe(true);
+    expect(h.service().owns(h.session.sessionId)).toBe(true);
+    expect(h.get().status).toBe('paused');
+    reader.exec('COMMIT');
+    expect((await h.control('resume')).ok).toBe(true);
+    expect(h.get().status).toBe('running');
+    const fresh = new Database(h.db, { readonly: true });
+    try { expect(fresh.query('PRAGMA journal_mode').get()).toEqual({ journal_mode: 'wal' }); }
+    finally { fresh.close(); }
+  } finally { reader.close(); }
+});
+
+test('notification read errors cannot escape startup or halt the timer', async () => {
+  const h = harness();
+  await h.start();
+  h.failAck();
+  await h.finish();
+  h.readError();
+  h.connect();
+  await h.tick();
+  h.readError(false);
+  await h.tick(16000);
+  await h.restart();
+  h.connect();
+  expect(h.notices).toEqual(['passed']);
+});
+
+test('the held task can still be located and paused when the ledger is unreadable', async () => {
+  const h = harness();
+  await h.start();
+  const revision = h.get().revision;
+  h.readError();
+  h.outage();
+  expect(h.service().read(h.id)?.sessionId).toBe(h.session.sessionId);
+  expect(() => h.service().read(randomUUID())).toThrow('synthetic read failure');
+  expect((await h.control('pause', revision - 1)).ok).toBe(false);
+  expect(h.goal().status).toBe('active');
+  expect((await h.control('pause', revision)).ok).toBe(false);
+  expect(h.goal().status).toBe('paused');
+  h.readError(false);
+  h.outage(false);
+  await h.tick(16000);
+  expect(h.get().status).toBe('blocked');
+});
+
+test('a transient failure saving a delivery receipt does not re-send a committed success on reconnect', async () => {
+  const h = harness();
+  await h.start();
+  h.failAck();
+  await h.finish();
+  expect(h.get().status).toBe('passed');
+  h.connect();
+  await h.restart();
+  h.connect();
+  expect(h.notices).toEqual(['passed']);
+  expect(h.verified()).toBe(1);
+});
+
+test('restoring permissions remains mandatory across a failed final checkpoint and a later explicit resume', async () => {
+  for (const manual of [false, true]) {
+    const h = harness({ engineMode: 'full', ...(manual && { checks: [] }) });
+    await h.start();
+    h.failWrite(manual ? 'accepted' : 'passed');
+    await h.finish();
+    if (manual) await h.control('accept');
+    await h.drain();
+    expect(h.get().status).toBe('blocked');
+    expect(h.restored).toEqual(['workspace']);
+    await h.restart();
+    expect((await h.control('resume')).ok).toBe(true);
+    await h.finish(50);
+    if (manual) expect((await h.control('accept')).ok).toBe(true);
+    expect(h.get().status).toBe(manual ? 'accepted' : 'passed');
+    expect(h.restored).toEqual(['workspace', 'workspace']);
+    expect((await h.control('clear')).ok).toBe(true);
+    expect(h.restored).toHaveLength(2);
+  }
+});
+
+test('a held task retries the receipt only and retains its manual review after restart', async () => {
+  const h = harness({ checks: [] });
+  await h.start();
+  h.failAck();
+  await h.finish();
+  expect(h.get().status).toBe('review');
+  await h.tick();
+  await h.restart();
+  h.connect();
+  expect(h.notices).toEqual(['review']);
+  expect((await h.control('accept')).ok).toBe(true);
+  expect(h.notices).toEqual(['review', 'passed']);
+});
+
+test('persistent write failure reports the local block, fences the native writer and retries only the checkpoint', async () => {
+  const h = harness();
+  await h.start();
+  h.outage();
+  h.emit({ type: 'started', turnId: 'one' });
+  await h.drain();
+  expect(h.get().status).toBe('blocked');
+  expect(h.get().pendingStop).toBe('pause');
+  const list = await h.service().command({ action: 'list' }, 'device');
+  expect(list.ok && list.tasks?.[0]?.status).toBe('blocked');
+  expect(h.goal().status).toBe('paused');
+  expect(h.notices).toEqual([]);
+  expect(h.service().canSend(h.session.sessionId)).toBe(false);
+  expect(h.service().busy(h.session.sessionId)).toBe(true);
+  h.outage(false);
+  await h.tick(15000);
+  expect(h.get().pendingStop).toBeUndefined();
+  expect(h.get().status).toBe('blocked');
+  expect(h.notices).toEqual(['blocked']);
+  expect(h.writes).toHaveLength(1);
+});
+
+test('a failed user stop still fences the native goal before returning and cannot auto-resume after restart', async () => {
+  for (const action of ['pause', 'cancel', 'stop'] as const) {
+    const h = harness();
+    await h.start();
+    h.outage();
+    expect((await h.control(action)).ok).toBe(false);
+    expect(h.goal()?.status).not.toBe('active');
+    expect(h.get().status).not.toBe('running');
+    expect(h.get().pendingStop).toBe(action === 'pause' ? 'pause' : 'clear');
+    h.outage(false);
+    await h.restart();
+    expect(h.resumes()).toBe(0);
+    expect(h.get().status).toBe('blocked');
+    expect(h.get().pendingStop).toBeUndefined();
+    expect(h.writes).toHaveLength(1);
+  }
+});
+
+test('loss of storage and native RPC together requires explicit review before recovery', async () => {
+  const h = harness();
+  await h.start();
+  h.outage();
+  const pause = h.session.pauseGoal;
+  h.session.pauseGoal = async () => { throw new Error('offline'); };
+  h.emit({ type: 'started', turnId: 'a' });
+  await h.drain();
+  expect(h.goal().status).toBe('active');
+  h.outage(false);
+  h.session.pauseGoal = pause;
+  await h.restart();
+  expect(h.get().status).toBe('blocked');
+  expect(h.goal().status).toBe('paused');
+  expect(h.resumes()).toBe(0);
+  expect((await h.control('resume')).ok).toBe(true);
+  await h.restart();
+  expect(h.resumes()).toBe(1);
+});
+
+test('stdout progress during an in-flight reconciliation cannot leave a verifying task without a check', async () => {
+  const h = harness();
+  await h.start();
+  const entered = Promise.withResolvers<void>();
+  const ready = Promise.withResolvers<void>();
+  h.session.reconcileGoal = async () => {
+    entered.resolve(); await ready.promise;
+    h.goal().status = 'complete';
+    return h.goal();
+  };
+  h.failWrite('running');
+  const ticking = h.tick();
+  await entered.promise;
+  h.service().observe({ type: 'assistant.done', text: 'report', dir: 'a2c', seq: 1,
+    ts: 1, sessionId: h.session.sessionId, messageId: 'one' });
+  ready.resolve();
+  await ticking;
+  await h.tick(15000);
+  expect(h.get().status).toBe('passed');
+  expect(h.get().report).toBe('report');
+  expect(h.verified()).toBe(1);
+  expect(h.service().busy(h.session.sessionId)).toBe(false);
 });
 
 test('pause survives restart, revision fences stale clients and cancellation never revives', async () => {

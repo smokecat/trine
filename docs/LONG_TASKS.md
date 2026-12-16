@@ -216,6 +216,15 @@ sensitive text. Confirm a new delegation before starting more work.
   checks, reports, change summaries and recovery details like local session history. Revoking
   the authorizing pairing stops automatic execution when the agent sees the change. Another
   paired device can review the task and explicitly resume.
+- Agent 0.33.1 enables SQLite WAL mode on existing ledgers in place. Protect the `-wal` and
+  `-shm` files and leave them in place. Use the SQLite backup API or `.backup` for live backups.
+  Copying only the main file can lose recent updates. After a write failure, check disk space,
+  permissions and the actual work before resuming.
+- On a write failure the agent tries to create an empty `long-tasks.sqlite.hold-*` file to
+  block recovery from an outdated checkpoint. Include these files in backups. Older releases
+  cannot read them. Let the current agent confirm a pause or clear and remove the markers
+  before downgrading. If storage and the native goal are both unavailable, verify actual
+  processes and files before assuming execution stopped.
 - Back up the private data, check for active work and use the
   [safe restart procedure](../apps/server/deploy/README.md#run-the-agent-as-a-service-and-restart-it-safely). Old clients
   cannot manage tasks. Older agents do not advertise them. Keep identity, pairing and permission
