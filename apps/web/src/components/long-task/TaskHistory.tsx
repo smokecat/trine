@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button.tsx';
 import { formatDateTime } from '@/lib/format.ts';
 import { newerTask } from '@/lib/long-tasks.ts';
 import { TaskBadge } from './TaskStatus.tsx';
-import { useTaskOnline } from './use-long-tasks.ts';
+import { useTaskForeground, useTaskOnline } from './use-long-tasks.ts';
 
 function merge(current: LongTaskSummary[], incoming: LongTaskSummary[]) {
   const map = new Map(current.map(t => [t.id, t]));
@@ -24,6 +24,7 @@ export function TaskHistory({ machineId, sessionId, topicId, open }: {
   const [next, setNext] = useState<number>();
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
+  useTaskForeground(online, () => setPage({}));
 
   useEffect(() => {
     if (!online) setPage({});

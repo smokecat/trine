@@ -10,7 +10,7 @@ import { newerTask } from '@/lib/long-tasks.ts';
 import { TaskStatus } from './TaskStatus.tsx';
 import { TaskAuthorization } from './TaskAuthorization.tsx';
 import { TaskEvidence } from './TaskEvidence.tsx';
-import { useTaskOnline } from './use-long-tasks.ts';
+import { useTaskForeground, useTaskOnline } from './use-long-tasks.ts';
 
 const confirmations = {
   resume: ['恢复任务', '按下方授权继续执行。请核对上次中断前的改动，避免重复操作。'],
@@ -45,6 +45,7 @@ export function TaskDetails({ machineId, id, inSession, engine, edit, onReview, 
   const [error, setError] = useState('');
   const [copied, setCopied] = useState(false);
   const lock = useRef(false);
+  useTaskForeground(online, () => setRefresh(v => v + 1));
 
   // 计量和进展走轻量广播，控制版本变化或重连时再补齐完整验收历史。
   useEffect(() => client?.on('event', (machine, event) => {
@@ -69,7 +70,7 @@ export function TaskDetails({ machineId, id, inSession, engine, edit, onReview, 
 
   const latest = live && newerTask(task, live) ? live : task;
   const stale = task?.revision !== latest?.revision;
-  const disabled = saving || !online || stale || !!latest?.pendingStop;
+  const disabled = saving || loading || !online || stale || !!latest?.pendingStop;
   const terminal = latest && isLongTaskTerminal(latest.status);
   const running = latest && ['starting', 'running', 'waiting', 'verifying', 'retrying'].includes(latest.status);
   const canResume = !running && !terminal && !latest?.pendingStop;
@@ -180,10 +181,10 @@ export function TaskDetails({ machineId, id, inSession, engine, edit, onReview, 
         </>
       )}
       {confirm && (
-        <ConfirmDialog open onOpenChange={open => { if (!open && !saving) setConfirm(undefined); }}
+        <ConfirmDialog scrollDescription open onOpenChange={open => { if (!open && !saving) setConfirm(undefined); }}
           title={confirmations[confirm.action][0] + '？'}
           confirmLabel={confirmations[confirm.action][0]}
-          busy={saving} confirmDisabled={expired || stale}
+          busy={saving} confirmDisabled={expired || stale || loading}
           destructive={['stop', 'cancel', 'clear'].includes(confirm.action) ||
             (confirm.action === 'resume' && confirm.task.spec.engineMode === 'full')}
           onConfirm={() => {

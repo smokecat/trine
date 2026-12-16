@@ -206,6 +206,9 @@ test('新建时逐项确认目录、权限和验收；同一击重复提交只�
   expect(preview).toContain('原生目标统计');
   expect(preview).toContain('完全访问也不例外');
   expect(preview).toContain('将新建');
+  const body = byId('task-confirm')!.querySelector('[data-slot="dialog-description"]')!;
+  expect(body.classList.contains('overflow-y-auto')).toBeTrue();
+  expect(body.contains(byId('task-confirm-confirm'))).toBeFalse();
   expect(preview).toContain('自动审核');
   expect(ui.calls).toHaveLength(0);
   const confirm = byId('task-confirm-confirm')!;
@@ -464,4 +467,39 @@ test('任务上传附件在异步配置返回前即绑定授权，切换任务�
   expect(JSON.parse(text)).toEqual({ task: { id, revision: 1 }, matches: false });
   act(() => { expect(take!()).toBeUndefined(); });
   expect(store.getState().attachmentDrafts['machine/session']).toHaveLength(1);
+});
+
+test('首页近期 40 项之外按游标继续核对关联目标，切回前台补拉且防止分页空转', async () => {
+  const { useLongTaskSync } = await import('./use-long-tasks.ts');
+  const active = example({ createdAt: 1 });
+  const recent = Array.from({ length: 40 }, (_, i) => example({ status: 'stopped', clearedAt: 200, createdAt: 100 - i }));
+  const held = Array.from({ length: 40 }, (_, i) => example({ status: 'passed', createdAt: 60 - i }));
+  const ui = setup(command => {
+    if (command.action !== 'list') throw new Error('unexpected command');
+    if (command.before === undefined) return { tasks: recent, next: 61 };
+    if (command.before === 61) return { tasks: held, next: 21 };
+    return { tasks: [active], next: 21 }; // 模拟错误游标
+  });
+  function Probe() { useLongTaskSync(); return null; }
+  await ui.render(<Probe />);
+  const commands: LongTaskCommand[] = [
+    { action: 'list' },
+    { action: 'list', before: 61, heldOnly: true },
+    { action: 'list', before: 21, heldOnly: true },
+  ];
+  expect(ui.actions).toEqual(commands);
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(ui.actions).toEqual([...commands, ...commands]);
+});
+
+test('同一连接从后台返回时补读详情，最终广播遗漏也能从执行中恢复到已验收', async () => {
+  let task = example();
+  const ui = setup(() => ({ task }));
+  await ui.render(<TaskSheet machineId={machineId} initialPage={{ id: task.id }} close={() => {}} />);
+  expect(byId('task-pause')).toBeTruthy();
+  task = { ...task, status: 'passed', report: '产物已就绪', revision: 2 };
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(byId('task-pause')).toBeNull();
+  expect(byId('task-details')!.textContent).toContain('产物已就绪');
+  expect(ui.actions.map(c => c.action)).toEqual(['get', 'get']);
 });

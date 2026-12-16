@@ -28,6 +28,7 @@ export function ConfirmDialog({
   destructive = true,
   busy = false,
   confirmDisabled = false,
+  scrollDescription = false,
   onConfirm,
   testId,
 }: {
@@ -40,6 +41,8 @@ export function ConfirmDialog({
   destructive?: boolean;
   busy?: boolean;
   confirmDisabled?: boolean;
+  /** 长篇授权说明独立滚动，标题和操作一直留在屏幕内。 */
+  scrollDescription?: boolean;
   onConfirm: () => void;
   testId?: string;
 }): React.JSX.Element {
@@ -48,7 +51,9 @@ export function ConfirmDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid={testId}
-        className="max-h-[90dvh] max-w-[min(28rem,calc(100vw-2rem))] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]"
+        className={scrollDescription
+          ? 'max-h-[90dvh] max-w-[calc(100vw-2rem)] grid-rows-[minmax(0,1fr)_auto] overflow-hidden sm:max-w-lg [overflow-wrap:anywhere]'
+          : 'max-w-[min(28rem,calc(100vw-2rem))]'}
         onOpenAutoFocus={() => {
           // Controlled dialogs have no Radix Trigger to restore focus to.
           returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -60,13 +65,15 @@ export function ConfirmDialog({
           }
         }}
       >
-        <DialogHeader>
+        <DialogHeader className={scrollDescription ? 'min-h-0 min-w-0' : undefined}>
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription asChild>
-            <div className="text-text-2 flex flex-col gap-1.5 text-sm">{description}</div>
+            <div tabIndex={scrollDescription ? 0 : undefined} className={scrollDescription
+              ? 'text-text-2 min-h-0 space-y-2 overflow-y-auto overscroll-contain pr-1 text-sm'
+              : 'text-text-2 flex flex-col gap-1.5 text-sm'}>{description}</div>
           </DialogDescription>
         </DialogHeader>
-        <DialogFooter>
+        <DialogFooter className={scrollDescription ? 'flex-row justify-end' : undefined}>
           <Button variant="ghost" onClick={() => onOpenChange(false)} disabled={busy}>
             {cancelLabel}
           </Button>

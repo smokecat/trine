@@ -183,7 +183,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
           <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
         </div>
       </div>
-      <ConfirmDialog open={!!preview} onOpenChange={open => { if (!open && !busy) setPreview(undefined); }}
+      <ConfirmDialog scrollDescription open={!!preview} onOpenChange={open => { if (!open && !busy) setPreview(undefined); }}
         title={edit ? '确认修改长时任务？' : '授权并启动长时任务？'}
         testId="task-confirm" confirmLabel={startLabel} busy={busy}
         destructive={spec.engineMode === 'full'} confirmDisabled={!online || unavailable || outdated || !!invalid || preview?.source !== cwd || preview?.generation !== client?.liveGeneration}
