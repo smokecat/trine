@@ -39,7 +39,7 @@ function draft(status: DraftAttachment['status'], over: Partial<DraftAttachment>
   return { id: status, file: new File(['x'], 'notes.txt'), name: 'notes.txt', size: 1, kind: 'file', status, progress: 0.5, ...over };
 }
 
-function renderComposer(value: string, attachments: Partial<ComposerAttachments>) {
+function renderComposer(value: string, attachments: Partial<ComposerAttachments>, taskInput?: 'append' | 'blocked') {
   const onSend = mock((_text: string) => {});
   const props: ComposerAttachments = {
     drafts: [],
@@ -56,7 +56,8 @@ function renderComposer(value: string, attachments: Partial<ComposerAttachments>
       onSend={onSend}
       onStop={() => {}}
       onSlashPick={() => {}}
-      running={false}
+      running={!!taskInput}
+      taskInput={taskInput}
       offlineHint={null}
       sources={{ slashCommands: [] }}
       snippets={[]}
@@ -68,6 +69,21 @@ function renderComposer(value: string, attachments: Partial<ComposerAttachments>
 }
 
 describe('输入框 · 附件', () => {
+  test('长时任务运行中显示追加而非排队，停止为暂停，验收阶段禁发', () => {
+    const active = renderComposer('追加要求', {}, 'append');
+    expect($('composer')?.getAttribute('placeholder')).toContain('追加指令');
+    expect($('send')?.getAttribute('aria-label')).toBe('追加指令');
+    expect($('stop')?.getAttribute('aria-label')).toBe('暂停长时任务');
+    act(() => ($('send') as HTMLButtonElement).click());
+    expect(active.onSend).toHaveBeenCalledWith('追加要求');
+    act(() => root?.unmount());
+    host?.remove();
+    const blocked = renderComposer('保留草稿', {}, 'blocked');
+    expect(($('send') as HTMLButtonElement).disabled).toBeTrue();
+    expect(($('composer') as HTMLTextAreaElement).value).toBe('保留草稿');
+    expect(blocked.onSend).not.toHaveBeenCalled();
+  });
+
   test('只有附件也能发；还在上传时不能发', () => {
     const done = renderComposer('', { drafts: [draft('done')], ready: true });
     const send = $('send') as HTMLButtonElement;

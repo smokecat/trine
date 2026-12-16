@@ -118,5 +118,9 @@ export function engineModeWarning(state: EngineModePickerState, modes: readonly 
 /** 新会话预选的模式：设置里选过且还在目录里的，否则目录标的默认 */
 export function initialEngineMode(modes: readonly EngineMode[], preferred: string | undefined): string | undefined {
   if (preferred !== undefined && modes.some((m) => m.id === preferred)) return preferred;
+  // 跨机器或降级后没有此档时不能把工作区授权静默扩大为完全访问。
+  if (preferred === 'workspace-auto-review' || preferred === 'workspace-unattended') {
+    return modes.find((m) => m.id === 'workspace')?.id ?? modes.find((m) => m.id === 'read-only')?.id;
+  }
   return modes.find((m) => m.default === true)?.id ?? modes[0]?.id;
 }

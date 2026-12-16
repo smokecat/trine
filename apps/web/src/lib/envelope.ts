@@ -45,6 +45,8 @@ export interface DroppedInfo {
 }
 
 export type SyncMode = 'normal' | 'backfill';
+/** 同步时 seq 高于 sync.done.upTo 的帧是同时到达的新消息。 */
+export type Delivery = 'live' | 'sync' | 'replay';
 
 export interface InboundOptions {
   /** 通过验签、结构及信封检查后，可同步启动回填，使当前帧与重放帧一起排序去重。 */
@@ -58,7 +60,8 @@ export interface InboundOptions {
     /** 调用方负责「落盘取 max」 */
     set(machineId: string, scope: string, seq: number): void;
   };
-  apply: (machineId: string, event: AgentToClientEvent) => void;
+  /** 历史回填可重建时间线，但已见过的帧不能再触发实时提醒。 */
+  apply: (machineId: string, event: AgentToClientEvent, delivery: Delivery) => void;
   onSyncProgress?: (progress: 'frame' | 'headChanged') => void;
   onDropped?: (info: DroppedInfo) => void;
   onCursorRegression?: (machineId: string, scope: string) => void;
@@ -181,7 +184,7 @@ export class Inbound {
     for (const [seq, event] of [...sync.stash].sort(([a], [b]) => a - b)) {
       if (seq > frame.upTo) break;
       sync.stash.delete(seq);
-      this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill');
+      this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill', frame.upTo);
     }
     if (this.#syncing.get(key) !== sync) return false;
     sync.committed = frame.upTo;
@@ -202,12 +205,12 @@ export class Inbound {
     this.#syncing.delete(key);
     const scope = frame.sessionId ?? '';
     for (const [seq, event] of [...sync.stash].sort(([a], [b]) => a - b)) {
-      this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill');
+      this.#deliver(frame.machineId, scope, seq, event, sync.mode === 'backfill', frame.upTo);
     }
     if (wasHead) this.options.onSyncProgress?.('headChanged');
   }
 
-  #deliver(machineId: string, scope: string, seq: number, event: AgentToClientEvent, allowBelowCursor: boolean): void {
+  #deliver(machineId: string, scope: string, seq: number, event: AgentToClientEvent, allowBelowCursor: boolean, upTo = 0): void {
     const key = scopeKey(machineId, scope || undefined);
     const cursor = this.options.cursor.get(machineId, scope);
     if (seq <= cursor && !allowBelowCursor) {
@@ -217,7 +220,7 @@ export class Inbound {
     }
     this.#regressionDrops.delete(key);
     if (seq > cursor) this.options.cursor.set(machineId, scope, seq);
-    this.options.apply(machineId, event);
+    this.options.apply(machineId, event, seq <= cursor ? 'replay' : seq <= upTo ? 'sync' : 'live');
   }
 
   #noteRegression(key: string, machineId: string, scope: string, seq: number, cursor: number): void {

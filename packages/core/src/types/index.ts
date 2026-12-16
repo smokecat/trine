@@ -659,6 +659,9 @@ export type PromptLibrary = z.infer<typeof PromptLibrarySchema>;
 
 /** 机器信息（E2E 密文内） */
 export const MachineInfoSchema = z.object({
+  longTasks: z.literal(true).optional(),
+  /** 启动能力单独探测，目录不可用时仍可查询、暂停或清除已登记任务。 */
+  longTaskStart: z.boolean().optional(),
   promptLibrary: PromptLibrarySchema.optional(),
   superAgent: z.object({
     // The open epoch doubles as the execution scope for project-free text.

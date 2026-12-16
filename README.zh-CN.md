@@ -22,8 +22,9 @@ Trine 是面向个人开发者的自托管编程智能体客户端，会话内�
 - 显示各机器上会话所用的 Claude Code 版本，并可远程更新（`claude update`）。agent 启动后不久及每 6 小时向 Claude Code 自更新所用的发布渠道（`autoUpdatesChannel`，默认 `latest`）检查一次最新版本，有新版本时机器卡上会提示；机器详情页的「检查更新」立即检查。设置了 `DISABLE_AUTOUPDATER` 或 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 时不自动检查。检查需要 agent ≥ 0.19.0。agent 0.31.0 起每个引擎卡上有「自动更新」开关（默认关，存在 agent 上，所有已配对设备同步）：检查到 Claude Code 或 Codex 有新版本时，agent 按「更新」按钮同样的方式自动更新，不重启运行中的会话，卡片上显示最近一次自动更新的结果；Claude Code 只在 agent 用的是全局 `claude` 时提供（SDK 内置版本无法更新）。
 - 更新 agent 的工作区后可以安全重启：在机器详情页操作，或运行 `trine-agent restart`（在 trine 会话里也可以）。先预检新代码，等没有会话在忙再退出，由服务管理器拉起。用其他方式重启 agent 会结束所有运行中的会话，包括执行命令的那个。需要 agent ≥ 0.18.0，且由 systemd 等服务管理器托管，见[安全重启 agent](docs/AGENT-ENROLLMENT.zh-CN.md#安全重启-agent升级后换上新代码)。
 - 机器上有已登录的 `codex` CLI 时可同时使用 Codex：新建和续接会话（包括 CLI、VS Code 里开的）、流式回复、审批、停止、排队、切换模型和权限模式、图片和文件附件、重命名和删除。
-  新建会话时选引擎，列表可按引擎筛选。Codex 新会话默认完全访问，可在设置里改。计划模式、后台任务、费用和回退时还原文件目前只有 Claude 支持。
+  新建会话时选引擎，列表可按引擎筛选。Codex 普通新会话默认完全访问，可在设置里改。计划模式、Claude 后台工具、费用和回退时还原文件目前只有 Claude 支持。
   `TRINE_ENGINES=claude` 可关闭 Codex，`TRINE_CODEX_BIN` 可指定可执行文件。需要 agent 0.21.0 或更高版本。
+- agent 0.33.0 起可新建或从已有会话启动 [Codex 长时任务](docs/LONG_TASKS.zh-CN.md)。选择权限、时限、Token 预算和检查命令，离开页面后由机器继续执行。独立验收失败时会在预算内让原会话修复，其他已配对设备可接管、暂停或查看证据。需要 Codex 支持原生目标。Persistent 和自动审核可能增加用量。本机脚本入口单独启用。
 - agent 0.23.0 起，更新和版本检查按引擎的安装方式走：Homebrew（cask 或 formula）和 apt 用包管理器，机器页显示实际执行的命令，最新版本也是该包管理器能装上的版本。apt 需要 agent 所在用户有免密 `sudo`，没有时错误信息会给出要在机器上运行的命令。
 - agent 0.22.0 起，Codex 会话还能回退对话（不还原文件，对话框会写明）、用 `/compact` 压缩、从 `/` 菜单运行 skill、选择推理强度；子 agent 的操作显示为工具卡（agent 0.26.0 起显示子 agent 的昵称、角色和状态；子 agent 发起的审批出现在父会话里，标注「来自子 agent」）。机器页每个引擎一张卡，可查看 Codex 版本并更新（`codex update`）。agent 启动后不久及每 6 小时向 GitHub 查询一次 Codex 最新版本。
 - agent 0.28.0 起，Codex 卡片上有「重启 Codex 进程」：换掉 agent 的 `codex app-server`，这台机器上 Codex 自己的常驻 daemon（`codex app-server daemon`，Codex 终端界面用的那个）在运行时一并重启。用 `codex login` 换了账号后，运行中的 Codex 进程不会重新加载登录，这时用它。有 Codex 会话在回复或有排队消息时不重启；空闲会话发下一条消息即可继续。

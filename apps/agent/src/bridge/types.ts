@@ -59,6 +59,9 @@ export interface OutboundEvent {
    * 文件头「按收件人记 seq」）。
    */
   to?: string;
+  /** Local socket write outcome for targeted sends. Never part of the frame
+   * and never a guarantee that the device displayed an OS notification. */
+  written?: boolean;
 }
 
 /** 事件消费者：网络层接入前，演示脚本/测试直接消费 */

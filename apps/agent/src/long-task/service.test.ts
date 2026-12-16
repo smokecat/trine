@@ -1,0 +1,550 @@
+import { afterEach, expect, test } from 'bun:test';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { LONG_TASK_DEFAULTS, type LongTaskSpec, type LongTaskVerification } from '@trine/core';
+import type { CodexGoal, CodexGoalEvent, GoalPatch } from '../engine/codex/goal.ts';
+import { TaskStore } from './store.ts';
+import { initialMode, returnMode } from './host.ts';
+import { LongTasks, type TaskSession } from './service.ts';
+
+const cleanup: (() => void)[] = [];
+test('handing back a session never widens an earlier or current permission profile', () => {
+  expect(returnMode('read-only', 'full')).toBe('read-only');
+  expect(returnMode('full', 'read-only')).toBe('read-only');
+  expect(returnMode('workspace', 'full')).toBe('workspace');
+  expect(returnMode('workspace', 'workspace-auto-review')).toBe('workspace');
+  expect(returnMode('workspace-auto-review', 'workspace-unattended')).toBe('workspace-unattended');
+  expect(initialMode({ started: false, engineMode: 'read-only' })).toBe('read-only');
+  expect(initialMode({ started: false, engineMode: 'workspace-unattended' })).toBe('workspace-unattended');
+  expect(initialMode({ started: false, engineMode: 'full' })).toBe('workspace');
+  expect(initialMode({ started: true, engineMode: 'workspace-auto-review' })).toBe('workspace-auto-review');
+  expect(initialMode({ started: false, engineMode: 'other' })).toBe('read-only');
+});
+afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
+function harness(options: Partial<LongTaskSpec> = {}) {
+  const cwd = mkdtempSync(join(tmpdir(), 'trine-goal-'));
+  const db = join(cwd, 'data.sqlite');
+  const id = randomUUID(), sessionId = 'codex-test';
+  let now = 1_800_000_000_000, active = true, online = true;
+  const spec: LongTaskSpec = { ...LONG_TASK_DEFAULTS, objective: 'Produce a sample', autoResume: true,
+    checks: [{ type: 'file', path: 'ready' }], ...options };
+  const listeners = new Set<(e: CodexGoalEvent) => void>();
+  let goal: CodexGoal | null = null;
+  const notices: string[] = [], writes: GoalPatch[] = [];
+  let resumes = 0, fences = 0, verified = 0;
+  let workspaceAllowed = true, settingsMatch = true, writerBusy = false, locked = false, canRestore = true;
+  const evidence: LongTaskVerification['results'][] = [];
+  const emit = (event: CodexGoalEvent) => { for (const f of listeners) f(event); };
+  const session = {
+    sessionId, state: 'idle', queueLength: 0, bgRunningCount: 0, hasProcess: true,
+    meta: () => ({ cwd }), permissions: { snapshot: () => session.state === 'waiting_permission' ? [{}] : [] },
+    observeGoal(f: (e: CodexGoalEvent) => void) { listeners.add(f); return () => listeners.delete(f); },
+    async getGoal() { return goal; }, async reconcileGoal() { return goal; },
+    async setGoal(patch: GoalPatch) {
+      writes.push(patch);
+      goal = { threadId: sessionId, objective: '', status: 'active', tokensUsed: 0, timeUsedSeconds: 0,
+        createdAt: 1, updatedAt: 1, tokenBudget: null, ...goal, ...patch };
+      return goal;
+    },
+    async recoverGoal() { resumes++; return goal; },
+    async fenceGoal() { fences++; this.state = 'idle'; },
+    async releaseEmptyGoal() { if (goal) throw Error('Goal exists'); },
+    async pauseGoal() { if (goal && goal.status === 'active') goal.status = 'paused'; this.state = 'idle'; },
+    async clearGoal() { goal = null; return true; },
+  };
+  const checks: LongTaskVerification['status'][] = [];
+  let queue = Promise.resolve();
+  function create() {
+    return new LongTasks(new TaskStore(db, 'machine'), {
+      now: () => now, authorized: () => active, session: async () => session as unknown as TaskSession,
+      workspaceAllowed: async () => workspaceAllowed,
+      inspect: async () => goal && { ...goal },
+      settingsMatch: () => settingsMatch,
+      initialMode: () => 'workspace', restoreMode: async () => {
+        if (!canRestore) throw new Error('write failed');
+      },
+      lockOffline: async () => {
+        if (writerBusy) throw new Error('active writer');
+        locked = true;
+        return () => { locked = false; };
+      },
+      configure: async () => {}, quotaReset: () => now + 1000, changed: () => {},
+      notice: (_, status) => { if (online) notices.push(status); return online; },
+      verify: async t => {
+        if (!session.hasProcess && !locked) throw new Error('verification without writer');
+        verified++;
+        const status = checks.shift() ?? 'passed';
+        return { status, startedAt: now, finishedAt: now,
+          results: evidence.shift() ?? t.spec.checks.map((_, index) => ({
+            index, durationMs: 1, output: 'test diagnostic', status, exitCode: status === 'passed' ? 0 : 1,
+          })) };
+      },
+      schedule: (_, f) => { queue = queue.then(f); },
+    });
+  }
+  let service = create();
+  cleanup.push(() => { service.close(); rmSync(cwd, { recursive: true }); });
+  async function drain() {
+    for (let i = 0; i < 10; i++) { await queue; await Promise.resolve(); }
+  }
+  const get = () => service.read(id)!;
+  const start = () => service.command({ action: 'start', id, sessionId, spec }, 'device');
+  return {
+    id, spec, checks, notices, writes, start, get, emit, session, drain,
+    fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
+    changeSettings() { settingsMatch = false; },
+    allowRestore(value: boolean) { canRestore = value; },
+    otherWriter() { writerBusy = true; }, locked: () => locked,
+    service: () => service, resumes: () => resumes, goal: () => goal!,
+    elapse(ms: number) { now += ms; },
+    async restart() { service.close(); service = create(); service.recover(); await drain(); },
+    async tick(ms = 1000) { now += ms; service.tick(); await drain(); },
+    async finish(tokensUsed = 10) {
+      goal!.tokensUsed = tokensUsed; goal!.status = 'complete'; session.state = 'idle';
+      emit({ type: 'goal', goal }); emit({ type: 'ended', status: 'completed', turnId: String(tokensUsed) });
+      await drain();
+    },
+    disconnect() { online = false; }, connect() { online = true; service.flushNotices(); },
+    revoke() { active = false; },
+    control(action: 'stop'|'pause'|'cancel'|'clear'|'resume'|'accept'|'archive', revision = get().revision) {
+      return service.command({ action, id, revision }, 'device');
+    },
+  };
+}
+
+test('goal completion waits for independent checks, feeds failures back, notifies once after reconnect', async () => {
+  const h = harness();
+  h.checks.push('failed', 'passed');
+  await h.start(); await h.start();
+  expect(h.writes.length).toBe(1);
+  h.session.state = 'running';
+  h.emit({ type: 'started', turnId: 'first' });
+  h.emit({ type: 'started', turnId: 'first' });
+  await h.drain();
+  expect(h.get().turns).toBe(1);
+  await h.finish();
+  expect(h.writes[1]?.objective).toContain('test diagnostic');
+  expect(h.get().retries).toBe(1);
+  h.disconnect();
+  await h.finish(20);
+  expect(h.get().status).toBe('passed');
+  expect(h.get().verifications.length).toBe(2);
+  await h.restart(); h.connect(); h.connect();
+  expect(h.notices.filter(n => n === 'passed')).toHaveLength(1);
+  expect(h.resumes()).toBe(0);
+});
+
+test('pause survives restart, revision fences stale clients and cancellation never revives', async () => {
+  const h = harness();
+  await h.start();
+  const old = h.get().revision;
+  await h.control('pause'); await h.restart();
+  expect(h.resumes()).toBe(0);
+  expect((await h.control('resume', old)).ok).toBe(false);
+  await h.service().command({ action: 'edit', id: h.id, revision: h.get().revision, spec: { ...h.spec, objective: 'New goal' } }, 'device');
+  await h.control('resume');
+  expect(h.goal().objective).toContain('New goal');
+  await h.control('cancel'); await h.restart();
+  expect(h.goal()).toBeNull();
+  expect(h.get().status).toBe('cancelled');
+  expect((await h.control('resume')).ok).toBe(false);
+});
+
+test('an allowed restart resumes existing native goal once without setting a second one', async () => {
+  const h = harness();
+  await h.start(); await h.restart();
+  expect(h.resumes()).toBe(1);
+  expect(h.writes.length).toBe(1);
+  h.revoke(); await h.tick();
+  expect(h.get().status).toBe('blocked');
+  expect(h.goal().status).toBe('paused');
+});
+test('agent restarts respect the shared retry and stall limits without treating recovery as progress', async () => {
+  for (const policy of [{ maxRetries: 0 }, { maxFailures: 1 }, { stallMinutes: 1 }]) {
+    const h = harness(policy);
+    await h.start();
+    h.elapse(120000);
+    await h.restart();
+    expect(h.get().status).toBe('blocked');
+    expect(h.goal().status).toBe('paused');
+    expect(h.resumes()).toBe(0);
+  }
+  const once = harness({ maxRetries: 1 });
+  await once.start();
+  const last = once.get().lastProgressAt;
+  once.elapse(10000);
+  await once.restart();
+  expect(once.get()).toMatchObject({ retries: 1, status: 'running', lastProgressAt: last });
+  await once.restart();
+  expect(once.get().status).toBe('blocked');
+  expect(once.resumes()).toBe(1);
+  const pending = harness({ maxRetries: 1 });
+  await pending.start(); pending.emit({ type: 'exit' }); await pending.drain();
+  await pending.restart(); await pending.tick(5000);
+  expect(pending.get()).toMatchObject({ retries: 1, status: 'running' });
+  expect(pending.resumes()).toBe(1);
+});
+
+test('manual review is distinct from automatic verification', async () => {
+  const h = harness({ checks: [] });
+  await h.start(); await h.finish();
+  expect(h.get().status).toBe('review');
+  await h.control('accept');
+  expect(h.get().status).toBe('accepted');
+});
+test('absolute wall clock and native token overrun fence execution', async () => {
+  const h = harness({ maxMinutes: 1 }); await h.start(); await h.tick(60000);
+  expect(h.get().status).toBe('limited');
+  const t = harness({ tokenBudget: 75 }); await t.start(); await t.finish(100);
+  expect(t.get().tokensUsed).toBe(100);
+  expect(t.get().status).toBe('limited');
+  expect(t.get().verifications).toHaveLength(0);
+});
+
+test('native limits, paused and blocked states on disk are never overridden by restart', async () => {
+  for (const [native, expected] of [
+    ['paused', 'paused'], ['blocked', 'blocked'], ['budgetLimited', 'limited'], ['usageLimited', 'limited'],
+  ] as const) {
+    const h = harness();
+    await h.start(); h.goal().status = native; await h.restart();
+    expect(h.get().status).toBe(expected);
+    expect(h.writes.length).toBe(1);
+    expect(h.resumes()).toBe(0);
+  }
+});
+
+test('subscription reset and process exit respect policy, backoff, budget and maximum attempts', async () => {
+  const h = harness({ resumeQuota: true, maxRetries: 1 });
+  await h.start();
+  h.goal().status = 'usageLimited';
+  h.emit({ type: 'goal', goal: h.goal() }); await h.drain();
+  expect(h.get().status).toBe('retrying');
+  await h.tick(900); expect(h.writes.length).toBe(1);
+  await h.tick(100); expect(h.writes.length).toBe(2);
+  h.emit({ type: 'exit' }); await h.drain();
+  expect(h.get().status).toBe('blocked');
+  const t = harness();
+  await t.start(); t.emit({ type: 'exit' }); await t.drain();
+  await t.tick(4999); expect(t.resumes()).toBe(0);
+  await t.tick(1); expect(t.resumes()).toBe(1);
+  const no = harness({ autoResume: false }); await no.start(); await no.restart();
+  expect(no.get().status).toBe('blocked'); expect(no.resumes()).toBe(0);
+});
+
+test('an uncertain goal write is fenced and reconciled, never submitted again', async () => {
+  const h = harness();
+  const set = h.session.setGoal;
+  h.session.setGoal = async patch => { await set(patch); throw new Error('timeout'); };
+  await h.start();
+  expect(h.goal().status).toBe('paused');
+  expect(h.get().status).toBe('blocked');
+  await h.restart(); expect(h.writes.length).toBe(1);
+});
+
+test('simultaneous writes with the same UUID activate one goal, stopped history is pageable', async () => {
+  const h = harness();
+  await Promise.all([h.start(), h.start()]);
+  expect(h.writes).toHaveLength(1);
+  await h.control('stop'); await h.control('archive');
+  const list = await h.service().command({ action: 'list' }, 'device');
+  expect(list.ok && list.tasks?.[0]?.archivedAt).toBeTruthy();
+  expect((await h.start()).ok).toBe(true);
+  expect(h.writes).toHaveLength(1);
+});
+
+test('native goal must still be complete when checks return and failed checks cannot be accepted manually', async () => {
+  const h = harness({ maxFailures: 2 });
+  h.checks.push('timeout', 'failed');
+  await h.start(); await h.finish(); await h.finish(20);
+  expect(h.get().status).toBe('blocked');
+  expect(h.get().failures).toBe(2);
+  expect((await h.control('accept')).ok).toBe(false);
+  expect(h.get().verifications.map(v => v.status)).toEqual(['timeout','failed']);
+});
+
+test('time without progress, missing goal, authentication failure and external writer block safely', async () => {
+  const h = harness({ stallMinutes: 1 }); await h.start(); await h.tick(61000);
+  expect(h.get().status).toBe('blocked');
+  const lost = harness(); await lost.start(); await lost.session.clearGoal(); await lost.restart();
+  expect(lost.get().status).toBe('blocked'); expect(lost.writes).toHaveLength(1);
+  const a = harness(); await a.start();
+  a.emit({ type: 'ended', status: 'failed', kind: 'auth' }); await a.drain();
+  expect(a.get().status).toBe('blocked');
+  const w = harness(); await w.start();
+  w.session.recoverGoal = async () => { throw new Error('already has an active writer'); };
+  await w.restart();
+  expect(w.get().status).toBe('blocked'); expect(w.goal().status).toBe('active');
+});
+
+test('disallowed workspaces and incomplete or contradictory command evidence cannot pass', async () => {
+  const unsafe = harness();
+  unsafe.denyWorkspace();
+  expect((await unsafe.start()).ok).toBe(false);
+  expect(unsafe.writes).toHaveLength(0);
+  for (const results of [[], [{ index: 0, status: 'passed' as const, output: '', durationMs: 1, exitCode: 1 }]]) {
+    const h = harness({ checks: [{ type: 'command', command: 'test -f ready' }] });
+    h.evidence.push(results);
+    await h.start(); await h.finish();
+    expect(h.get().status).toBe('blocked');
+    expect(h.notices).not.toContain('passed');
+  }
+});
+
+test('verification cannot start after external replacement or a changed token cap', async () => {
+  for (const change of [{ createdAt: 10 }, { tokenBudget: 1_000_000 }]) {
+    const h = harness();
+    await h.start(); Object.assign(h.goal(), { status: 'complete' }, change);
+    await h.restart();
+    expect(h.get().status).toBe('blocked');
+    expect(h.verified()).toBe(0);
+    expect(h.resumes()).toBe(0);
+  }
+});
+
+test('a stop fence interrupts known local turns when reading Goal fails and after replacement', async () => {
+  const h = harness({ maxMinutes: 1 });
+  await h.start();
+  h.session.state = 'running';
+  const read = h.session.getGoal;
+  h.session.getGoal = async () => { throw new Error('offline'); };
+  await h.tick(61000);
+  expect(h.fences()).toBe(1);
+  expect(h.get()).toMatchObject({ status: 'limited', pendingStop: 'pause' });
+  h.session.getGoal = read;
+  await h.restart();
+  expect(h.get().pendingStop).toBeUndefined();
+  expect(h.goal().status).toBe('paused');
+  const foreign = harness();
+  await foreign.start();
+  foreign.session.state = 'running';
+  foreign.goal().createdAt++;
+  await foreign.tick(16000);
+  expect(foreign.fences()).toBe(1);
+  expect(foreign.get().status).toBe('blocked');
+  await foreign.control('clear');
+  expect(foreign.get().clearedAt).toBeTruthy();
+  expect(foreign.goal().status).toBe('active');
+});
+
+test('a failed permission handoff fences a completed or externally replaced goal across restart', async () => {
+  for (const foreign of [false, true]) {
+    const h = harness({ engineMode: 'full' });
+    await h.start();
+    const sid = h.get().sessionId;
+    h.allowRestore(false);
+    if (foreign) h.goal().createdAt++;
+    else {
+      await h.finish();
+      expect(h.get().status).toBe('blocked');
+      expect(h.notices).not.toContain('passed');
+    }
+    await h.control('cancel');
+    expect(h.get().pendingStop).toBe('clear');
+    expect(h.service().canSend(sid)).toBe(false);
+    await h.restart();
+    expect(h.service().owns(sid)).toBe(true);
+    expect(h.service().canSend(sid)).toBe(false);
+    h.allowRestore(true);
+    await h.tick(16000);
+    expect(h.get().pendingStop).toBeUndefined();
+    expect(h.get().clearedAt).toBeTruthy();
+    expect(h.service().owns(sid)).toBe(false);
+    if (foreign) expect(h.goal().status).toBe('active');
+  }
+});
+
+test('an outstanding approval cannot be bypassed by process exit or a long wait', async () => {
+  for (const exit of [true, false]) {
+    const h = harness({ waitMinutes: 1 });
+    await h.start();
+    h.session.state = 'waiting_permission';
+    await h.tick(16000);
+    expect(h.get().status).toBe('waiting');
+    if (exit) { h.emit({ type: 'exit' }); await h.drain(); }
+    await h.tick(61000);
+    expect(h.get().status).toBe('blocked');
+    expect(h.resumes()).toBe(0);
+    expect(h.writes).toHaveLength(1);
+  }
+});
+
+test('mixed transient errors obey the consecutive failure limit and backoff', async () => {
+  const h = harness({ maxFailures: 2 });
+  await h.start();
+  h.emit({ type: 'exit' }); await h.drain(); await h.tick(5000);
+  expect(h.resumes()).toBe(1);
+  h.emit({ type: 'ended', status: 'failed', kind: 'other' }); await h.drain();
+  expect(h.get()).toMatchObject({ status: 'blocked', failures: 2, retries: 1 });
+  expect(h.goal().status).toBe('paused');
+});
+
+test('a retry waits for native stop confirmation, including across an Agent restart', async () => {
+  const h = harness();
+  await h.start();
+  const pause = h.session.pauseGoal;
+  h.session.state = 'running';
+  h.session.pauseGoal = async () => { h.goal().status = 'paused'; };
+  h.emit({ type: 'ended', status: 'failed', kind: 'other' }); await h.drain();
+  expect(h.get()).toMatchObject({ status: 'retrying', pendingStop: 'pause' });
+  h.session.pauseGoal = pause;
+  await h.restart();
+  expect(h.get().status).toBe('retrying');
+  await h.tick(4999);
+  expect(h.writes).toHaveLength(1);
+  await h.tick(1);
+  expect(h.writes).toHaveLength(2);
+  expect(h.get().status).toBe('running');
+});
+
+test('process loss during network and quota waits requires separate restart authorization', async () => {
+  for (const kind of ['other', 'quota'] as const) {
+    const h = harness({ autoResume: false, resumeQuota: true });
+    await h.start();
+    h.emit({ type: 'ended', status: 'failed', kind });
+    await h.drain();
+    expect(h.get().status).toBe('retrying');
+    h.session.hasProcess = false;
+    await h.tick(10000);
+    expect(h.get().status).toBe('blocked');
+    expect(h.writes).toHaveLength(1);
+  }
+});
+
+test('authorization drift blocks restart, and a repeated output loop cannot renew progress', async () => {
+  const h = harness();
+  await h.start(); h.changeSettings(); await h.restart();
+  expect(h.get().status).toBe('blocked');
+  expect(h.resumes()).toBe(0);
+  const stalled = harness({ stallMinutes: 1 });
+  await stalled.start();
+  for (let seq = 1; seq <= 7; seq++) {
+    stalled.service().observe({ type: 'assistant.done', text: 'still checking', dir: 'a2c',
+      seq, ts: seq, sessionId: stalled.session.sessionId, messageId: String(seq) });
+    await stalled.tick(10000);
+  }
+  expect(stalled.get().status).toBe('blocked');
+  expect(stalled.get().reason).toContain('进展');
+});
+
+test('successful tasks keep their binding on disk until cleared, history remains searchable', async () => {
+  const h = harness();
+  await h.start(); await h.finish(); await h.restart();
+  expect(h.service().owns(h.session.sessionId)).toBe(false);
+  expect(h.service().holds(h.session.sessionId)).toBe(true);
+  const held = () => h.service().command({ action: 'list', heldOnly: true }, 'device');
+  expect(await held()).toMatchObject({ ok: true, tasks: [{ id: h.id }] });
+  expect((await h.control('clear')).ok).toBe(true);
+  expect(await held()).toEqual({ ok: true, tasks: [] });
+  expect(h.get().status).toBe('passed');
+  expect(h.get().verifications).toHaveLength(1);
+});
+
+test('native adoption is explicit, preserves prior use, and pauses until a separate confirmed resume', async () => {
+  const h = harness();
+  const sessionId = h.session.sessionId;
+  const snapshot = async () => {
+    const result = await h.service().command({ action: 'inspect', sessionId }, 'device');
+    if (!result.ok) throw new Error(result.error);
+    return result.native;
+  };
+  const adopt = (stamp: string) => h.service().command({ action: 'start', id: h.id, sessionId, spec: h.spec, adopt: stamp }, 'device');
+  expect(await snapshot()).toBeNull();
+  await h.session.setGoal({ objective: 'Existing work', status: 'active', tokenBudget: 200 });
+  const initial = await snapshot();
+  expect((await h.start()).ok).toBe(false);
+  h.goal().tokensUsed = 50;
+  h.goal().timeUsedSeconds = 600;
+  expect((await adopt(initial!.stamp)).ok).toBe(false);
+  expect(h.goal().status).toBe('active');
+  const checked = await snapshot();
+  const original = h.session.pauseGoal;
+  h.session.pauseGoal = async () => { throw new Error('active writer'); };
+  expect((await adopt(checked!.stamp)).ok).toBe(false);
+  expect(h.get()).toBeUndefined();
+  h.session.pauseGoal = original;
+  expect((await adopt(checked!.stamp)).ok).toBe(true);
+  expect(h.get()).toMatchObject({ status: 'paused', tokensUsed: 50, timeUsedSeconds: 600 });
+  expect(h.goal()).toMatchObject({ status: 'paused', objective: 'Existing work', tokenBudget: 200 });
+  await h.restart();
+  expect(h.resumes()).toBe(0);
+  expect(h.writes).toHaveLength(1);
+  await h.control('resume');
+  expect(h.goal().objective).toContain(h.spec.objective);
+  expect(h.goal().tokenBudget).toBe(h.spec.tokenBudget);
+  expect(h.get().tokensUsed).toBe(50);
+});
+
+test('a synthetic multi-day task survives restarts and missed Goal updates without extra writes', async () => {
+  const h = harness({ maxMinutes: 3 * 24 * 60, stallMinutes: 100, tokenBudget: 500000, maxRetries: 4, maxFailures: 5 });
+  await h.start();
+  for (let hour = 1; hour <= 49; hour++) {
+    h.session.state = 'running';
+    h.emit({ type: 'started', turnId: 'hour-' + hour });
+    h.goal().timeUsedSeconds = hour * 3600;
+    h.goal().tokensUsed = hour * 1000;
+    h.service().observe({ type: 'assistant.done', text: 'Checked checkpoint ' + hour, dir: 'a2c',
+      seq: hour, ts: hour, sessionId: h.session.sessionId, messageId: String(hour) });
+    await h.tick(3600000);
+    h.session.state = 'idle';
+    if (hour % 12 === 0) await h.restart();
+    expect(h.get().status).toBe('running');
+  }
+  h.goal().status = 'complete';
+  await h.tick(16000);
+  expect(h.get()).toMatchObject({ status: 'passed', tokensUsed: 49000, turns: 49, timeUsedSeconds: 176400 });
+  expect(h.writes).toHaveLength(1);
+  expect(h.resumes()).toBe(4);
+  expect(h.get().retries).toBe(4);
+  expect(h.notices).toEqual(['passed']);
+});
+
+test('recovery from complete requires an exclusive writer through the independent check', async () => {
+  for (const otherWriter of [true, false]) {
+    const h = harness();
+    await h.start();
+    h.goal().status = 'complete';
+    h.session.hasProcess = false;
+    if (otherWriter) h.otherWriter();
+    await h.restart();
+    expect(h.get().status).toBe(otherWriter ? 'blocked' : 'passed');
+    expect(h.verified()).toBe(otherWriter ? 0 : 1);
+    expect(h.locked()).toBe(false);
+    expect(h.resumes()).toBe(0);
+  }
+});
+
+test('the final failed rule and diagnostics survive a maximum-size goal and long earlier checks', async () => {
+  const path = 'nested/'.repeat(60) + 'expected-output';
+  const hash = 'a'.repeat(64);
+  const h = harness({ objective: 'x'.repeat(2000), constraints: 'y'.repeat(1000),
+    checks: [{ type: 'command', command: 'a'.repeat(2000) }, { type: 'file', path, sha256: hash }] });
+  h.checks.push('failed');
+  h.evidence.push([
+    { index: 0, durationMs: 1, status: 'passed', exitCode: 0, output: 'ok' },
+    { index: 1, durationMs: 1, status: 'failed', output: 'x'.repeat(3000) + 'EXPECTED_FILE_MISSING' },
+  ]);
+  await h.start(); await h.finish();
+  const feedback = h.goal().objective;
+  expect(feedback.length).toBeLessThanOrEqual(4000);
+  for (const value of [h.spec.objective, h.spec.constraints, path, hash, 'EXPECTED_FILE_MISSING']) expect(feedback).toContain(value);
+});
+
+test('manual review still requires a confirmed writer and an approved workspace', async () => {
+  const h = harness({ checks: [] });
+  await h.start(); h.goal().status = 'complete'; h.session.hasProcess = false; h.otherWriter();
+  await h.restart();
+  expect(h.get().status).toBe('blocked');
+  expect((await h.control('accept')).ok).toBe(false);
+});
+
+test('quota waiting retains the loaded thread when process recovery was not authorized', async () => {
+  const h = harness({ autoResume: false, resumeQuota: true });
+  await h.start(); h.goal().status = 'usageLimited';
+  h.emit({ type: 'goal', goal: h.goal() }); await h.drain();
+  expect(h.get().status).toBe('retrying');
+  expect(h.service().busy(h.session.sessionId)).toBe(true);
+  await h.tick(1000);
+  expect(h.get().status).toBe('running');
+});

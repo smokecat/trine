@@ -22,6 +22,7 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router';
 import { trackVisualViewport } from './viewport.ts';
+import { NoticeToasts } from '@/components/banners/NoticeBanners.tsx';
 import { Toaster } from '@/components/ui/sonner.tsx';
 import { ExtDialogsHost } from '@/components/ext/ExtDialogs.tsx';
 import { TooltipProvider } from '@/components/ui/tooltip.tsx';
@@ -30,6 +31,7 @@ import { BannerStack } from '@/components/shell/BannerStack.tsx';
 import { SuperNavigation } from '@/components/machines/SuperNavigation.tsx';
 import { Sidebar } from '@/components/shell/Sidebar.tsx';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
+import { useLongTaskSync } from '@/components/long-task/use-long-tasks.ts';
 import { useSessionListAutoRefresh } from '@/components/list/use-session-refresh.ts';
 import type { StatusFilter } from '@/components/list/filtering.ts';
 import { takeOver, useRuntime, useTrine } from './runtime.ts';
@@ -136,6 +138,7 @@ export function Layout(): React.JSX.Element {
   // 会话列表的自动拉取挂在这一层，两套布局共享：PC 的 `/` 渲染的是
   // EmptyMain 不是 SessionListView，挂在视图里 PC 上就永远不会发（评审 M1）
   useSessionListAutoRefresh();
+  useLongTaskSync();
   const runtime = useRuntime();
   const leader = useTrine((s) => s.leader);
   const paired = useTrine((s) => s.paired);
@@ -205,6 +208,7 @@ export function Layout(): React.JSX.Element {
         richColors
         closeButton
       />
+      <NoticeToasts />
       <ExtDialogsHost />
     </TooltipProvider>
   );

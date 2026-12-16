@@ -2,6 +2,7 @@
  * 执行计划确认框里可编辑的「新建会话并发送」（agent 支持 planEdit 时）：引擎 / 模型 / 推理强度 /
  * 权限模式 / 首条消息。纯逻辑在 plan-edit.ts；危险模式与新建会话 sheet 一样要两击确认。
  */
+import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { useMemo, useState } from 'react';
 import type { EngineSummary } from '@trine/core';
 import { Button } from '@/components/ui/button.tsx';
@@ -141,6 +142,7 @@ export function PlanSessionEditor({
         </>
       )}
 
+      <PersistentHint engine={engine} model={draft.model} effort={draft.effort} />
       <SectionLabel>权限模式</SectionLabel>
       <div className="flex flex-wrap gap-1.5">
         {modes?.map((mode) => (
@@ -170,6 +172,7 @@ export function PlanSessionEditor({
             </Chip>
           ))}
       </div>
+      <ModeHint engine={engine} mode={draft.engineMode.value} />
       {warning !== '' && (
         <p data-testid="plan-mode-warning" className="text-red text-[11.5px]">
           {warning}

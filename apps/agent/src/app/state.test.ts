@@ -311,6 +311,27 @@ describe('配置快照', () => {
     expect((await load()).sessionParams('s')?.model).toBe('latest');
   });
 
+  test('权限交接必须确认主写，游标变化不阻塞，不得交接已被替换的设置', async () => {
+    const state = await initialize();
+    state.rememberSession('s', params);
+    await state.flushSession('s');
+    await rename(path, path + '.old');
+    await mkdir(path);
+    state.updateSession('s', { permissionMode: 'plan', engineMode: 'read-only' });
+    await expect(state.flushSession('s')).rejects.toThrow('会话设置');
+    await rm(path, { recursive: true });
+    const saving = state.flushSession('s');
+    state.noteOutSeq('other', 17);
+    await saving;
+    expect((await load()).sessionParams('s')?.engineMode).toBe('read-only');
+    const replaced = state.flushSession('s');
+    state.updateSession('s', { model: 'updated' });
+    await expect(replaced).rejects.toThrow('会话设置');
+    await state.flushSession('s');
+    expect((await load()).sessionParams('s')?.model).toBe('updated');
+    await expect(state.flushSession('missing')).rejects.toThrow('会话设置');
+  });
+
   test('删除已提交但备份失败，拒绝旧代，单独重试不改主文件', async () => {
     const state = await initialize();
     state.rememberSession('s', params);

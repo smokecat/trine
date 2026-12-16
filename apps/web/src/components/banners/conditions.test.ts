@@ -110,6 +110,17 @@ describe('notice → 展示形态', () => {
     expect(machineLevel.text).not.toContain('会话');
   });
 
+  test('受阻提示按同版本任务摘要区分自动重试、等待决定与预算上限', () => {
+    const notice = wrap({ kind: 'long_task', machineId: 'm1', sessionId: 's1', taskId: crypto.randomUUID(), outcome: 'blocked' });
+    for (const [taskStatus, label] of [
+      ['retrying', '将自动重试'], ['waiting', '等待你的决定'], ['limited', '已达上限'], ['blocked', '需要处理'],
+    ] as const) {
+      const view = noticeView({ ...notice, taskStatus }, name);
+      expect(view.text).toContain(label);
+      expect(view.actionLabel).toBe('查看任务');
+    }
+  });
+
   test('自愈放弃与机器级错误走 toast，没有一键动作', () => {
     const gaveUp = noticeView(
       wrap({ kind: 'outbox_gave_up', machineId: 'm1', scope: '', detail: '连撞 3 次' }),

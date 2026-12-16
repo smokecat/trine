@@ -93,6 +93,7 @@ export function Composer({
   onStop,
   onSlashPick,
   running,
+  taskInput,
   offlineHint,
   sources,
   snippets,
@@ -112,6 +113,8 @@ export function Composer({
   onSlashPick: (item: SlashItem) => void;
   /** running / waiting_permission：显示停止按钮，发送变「排队」语义 */
   running: boolean;
+  /** 长时任务向执行中的 Codex 追加指令，暂停和验收阶段保留草稿。 */
+  taskInput?: 'append' | 'blocked';
   /** 机器离线时的提示文案；null = 在线 */
   offlineHint: string | null;
   sources: SlashSources;
@@ -142,7 +145,9 @@ export function Composer({
   const drafts = attachments?.drafts ?? [];
   const hasPending = pending !== undefined && pending !== null && pending !== false;
   const canAttach = attachments !== undefined && attachments.disabledReason === undefined;
-  const canSend = (value.trim() !== '' || drafts.length > 0) && (attachments?.ready ?? true);
+  const sendLabel = taskInput ? '追加指令' : running ? '排队发送' : '发送';
+  const stopLabel = taskInput ? '暂停长时任务' : '停止当前任务';
+  const canSend = taskInput !== 'blocked' && (value.trim() !== '' || drafts.length > 0) && (attachments?.ready ?? true);
   const desktop = useIsDesktop();
   const touch = useMediaQuery(TOUCH_QUERY);
   const keyHint = sendKeyLabel(sendKey, touch, IS_MAC);
@@ -383,7 +388,9 @@ export function Composer({
             ),
       )}
       value={value}
-      placeholder={running ? '运行中：发送即排队，任务结束后按序发出…' : '发消息，/ 呼出命令…'}
+      placeholder={taskInput === 'append' ? '向运行中的长时任务追加指令…'
+        : taskInput === 'blocked' ? '任务暂不能追加指令，可先写草稿…'
+        : running ? '运行中：发送即排队，任务结束后按序发出…' : '发消息，/ 呼出命令…'}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={onKeyDown}
       onPaste={onPaste}
@@ -398,8 +405,8 @@ export function Composer({
       size="icon"
       variant="outline"
       data-testid="stop"
-      title="停止当前任务"
-      aria-label="停止当前任务"
+      title={stopLabel}
+      aria-label={stopLabel}
       className={cn('border-red text-red dark:border-red', desktop ? 'size-8 rounded-full' : 'size-[38px]')}
       onClick={onStop}
     >
@@ -411,8 +418,8 @@ export function Composer({
     <Button
       size="icon"
       data-testid="send"
-      title={(running ? '排队发送' : '发送') + (keyHint === null ? '' : `（${keyHint}）`)}
-      aria-label={running ? '排队发送' : '发送'}
+      title={sendLabel + (keyHint === null ? '' : `（${keyHint}）`)}
+      aria-label={sendLabel}
       className={desktop ? 'size-8 rounded-full' : 'size-[38px]'}
       disabled={!canSend}
       onClick={submit}

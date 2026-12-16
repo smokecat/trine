@@ -10,6 +10,10 @@ A useful test for a proposal is whether it helps someone check what an agent did
 make an informed decision, or continue work from another device. This applies to
 changes proposed by maintainers as well as community contributions.
 
+[Long-running Codex tasks](LONG_TASKS.md) extend an ordinary session on one machine.
+The owner chooses its authority, limits and acceptance checks. Native goals drive the work
+and the local agent verifies the result. Closing a paired browser leaves the work running.
+
 ## What belongs where?
 
 | Scope | What belongs here | Examples |

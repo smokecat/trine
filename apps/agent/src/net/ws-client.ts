@@ -91,6 +91,7 @@ export type ConnectionState =
 
 /** WebSocket 的最小接口，便于注入测试替身 */
 export interface SocketLike {
+  readonly readyState?: number;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: 'open', fn: () => void): void;
@@ -210,12 +211,33 @@ export class WsClient {
    */
   send(frame: TransportFrame): boolean {
     if (this.#state !== 'open' || !this.#socket) return false;
+    return this.#write(this.#socket, frame);
+  }
+
+  #write(socket: SocketLike, frame: TransportFrame): boolean {
+    let encoded: string;
+    try { encoded = encodeTransportFrame(frame); }
+    catch { return false; }
     try {
-      this.#socket.send(encodeTransportFrame(frame));
-      return true;
+      if (socket.readyState !== undefined && socket.readyState !== 1) throw new Error('connection lost');
+      socket.send(encoded);
+      return this.#socket === socket;
     } catch {
+      if (socket === this.#socket) this.reconnect();
       return false;
     }
+  }
+
+  /** A failed write can leave an open-looking socket without a close event.
+   * Retire it before closing so late callbacks cannot affect its successor. */
+  reconnect(): void {
+    const socket = this.#socket;
+    if (!socket || this.#stopped) return;
+    this.#socket = null;
+    this.#scheduleReconnect();
+    const reason = 'connection unavailable';
+    try { socket.close(4000, reason); } catch { /* already disconnected */ }
+    this.options.onClose?.({ code: 4000, reason });
   }
 
   async #connect(): Promise<void> {
@@ -232,6 +254,7 @@ export class WsClient {
       }
     }
 
+    if (this.#stopped) return;
     let socket: SocketLike;
     try {
       socket = (this.options.createSocket ??
@@ -246,23 +269,18 @@ export class WsClient {
     this.#socket = socket;
 
     socket.addEventListener('open', () => {
+      if (socket !== this.#socket) return;
       // hello 必须是第一帧（服务端的握手要求）
-      socket.send(
-        encodeTransportFrame({
-          type: 'hello',
-          v: 1,
-          role: 'agent',
-          deviceId: this.options.deviceId,
-          authToken: this.#token!,
-        }),
-      );
+      if (!this.#write(socket, {
+        type: 'hello', v: 1, role: 'agent', deviceId: this.options.deviceId, authToken: this.#token!,
+      })) return;
       this.#state = 'open';
-      // 连上就把退避重置，否则一次长时间断网会让之后每次抖动都从 60s 起步
-      this.#attempt = 0;
       void this.options.onOpen?.(this);
+      if (socket === this.#socket) this.#attempt = 0;
     });
 
     socket.addEventListener('message', (ev) => {
+      if (socket !== this.#socket) return;
       let frame: TransportFrame;
       try {
         frame = decodeTransportFrame(String(ev.data));
@@ -276,10 +294,12 @@ export class WsClient {
     });
 
     socket.addEventListener('error', (err) => {
+      if (socket !== this.#socket) return;
       this.options.onError?.(err);
     });
 
     socket.addEventListener('close', (ev) => {
+      if (socket !== this.#socket) return;
       this.#socket = null;
       this.options.onClose?.(ev);
       if (this.#stopped) {

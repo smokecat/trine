@@ -172,3 +172,16 @@ describe('引擎权限模式的两击确认', () => {
     return initialEngineMode(modes, preferred);
   }
 });
+
+test('旧版 Codex 缺少自动审核或无人值守时不扩大到完全访问', () => {
+  const old = [
+    { id: 'workspace', label: '工作区' },
+    { id: 'full', label: '完全访问', default: true },
+  ];
+  for (const preferred of ['workspace-unattended', 'workspace-auto-review']) {
+    expect(initialEngineMode(old, preferred)).toBe('workspace');
+    expect(initialEngineMode([...old, { id: preferred, label: '工作区新模式' }], preferred)).toBe(preferred);
+  }
+  expect(initialEngineMode(old, undefined)).toBe('full');
+  expect(initialEngineMode(old, 'full')).toBe('full');
+});

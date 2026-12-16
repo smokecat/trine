@@ -27,6 +27,7 @@ import type { RestartNotice, RestartOutcome } from '../app/restart.ts';
 
 /** daemon 暴露给控制通道的能力（生产由 AgentApp 适配，测试可替换） */
 export interface ControlHost {
+  task?(request: import('./task.ts').TaskRequest): Promise<import('@trine/core').LongTaskResult>;
   session?(request: import('./session.ts').SessionRequest): Promise<import('./session.ts').SessionReceipt>;
   status(): { machineId: string; name: string; online: boolean; devices: number };
   listDevices(): DeviceInfo[];
@@ -225,6 +226,10 @@ export class ControlServer {
 
   async #handle(conn: Connection, request: ControlRequest): Promise<void> {
     switch (request.op) {
+      case 'task':
+        if (!this.host.task) throw new Error('长任务不可用');
+        this.#send(conn, { ev: 'task.result', result: await this.host.task(request) });
+        return;
       case 'session.new':
       case 'session.send':
         if (!this.host.session) throw new Error('当前 agent 未启用本地会话命令');

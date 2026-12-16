@@ -17,6 +17,7 @@ export class FakeAppServer {
     this.spawnCount += 1;
     this.handlers = handlers;
     return {
+      lockOfflineGoal: () => () => {},
       send: (line) => {
         const message = JSON.parse(line) as { id?: number; method?: string; params?: unknown };
         this.sent.push(message);

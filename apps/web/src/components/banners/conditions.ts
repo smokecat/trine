@@ -119,6 +119,18 @@ export interface NoticeView {
 export function noticeView(notice: Notice, machineName: (machineId: string) => string): NoticeView {
   const n = notice.notice;
   switch (n.kind) {
+    case 'long_task': {
+      const blocked = notice.taskStatus === 'retrying' ? '将自动重试'
+        : notice.taskStatus === 'waiting' ? '等待你的决定'
+        : notice.taskStatus === 'limited' ? '已达上限' : '需要处理';
+      const result = { passed: '验收通过', review: '待人工验收', blocked };
+      return {
+        id: notice.id,
+        text: `${machineName(n.machineId)} · 长时任务${result[n.outcome]}`,
+        actionLabel: '查看任务',
+        placement: 'toast',
+      };
+    }
     case 'brief_report':
       return {
         id: notice.id,

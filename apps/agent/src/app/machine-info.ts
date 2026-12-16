@@ -97,7 +97,9 @@ import type {
 //   这一轮自动重发；agy update 后加载着的空闲会话也换新进程；协议不变
 // - 0.32.5 起 trine 拉起的 agy 带 AGY_CLI_DISABLE_AUTO_UPDATE=true（配额探测的交互模式会触发自更新），
 //   更新只走 agy update；可执行文件指纹变了就在起 worker 前换新进程；协议不变
-export const AGENT_VERSION = '0.32.5';
+// - 0.33.0 起支持 Codex 原生 Goal、Persistent、工作区自动审核与无人值守。
+//   longTasks 表示可管理任务，longTaskStart 表示当前能启动，旧客户端的普通会话不依赖这些字段。
+export const AGENT_VERSION = '0.33.0';
 
 export function buildMachineInfo(input: {
   name: string;

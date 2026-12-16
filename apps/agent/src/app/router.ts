@@ -95,6 +95,9 @@
  * 会话打不开时同回退一样回机器级 `not_found`。
  */
 import { randomUUID } from 'node:crypto';
+import { taskThreadMode, type LongTaskCommand, type LongTaskResult } from '@trine/core';
+import { pairingOwner } from '../long-task/host.ts';
+import type { LongTasks } from '../long-task/service.ts';
 import { getSessionMessages, type SessionMessage, type SlashCommand as SdkSlashCommand } from '@anthropic-ai/claude-agent-sdk';
 import type {
   AgentToClientEvent,
@@ -294,7 +297,7 @@ export interface RouterCodexEngine {
   history(sessionId: string): Promise<HistoryItem[]>;
   /** 斜杠菜单的内容；不抛，读不到 skills 时也有引擎自带的命令 */
   slashCommands?(cwd: string): Promise<SlashCommand[]>;
-  startThread(args: { cwd: string; model: string; engineMode?: string | undefined }): Promise<{
+  startThread(args: { cwd: string; model: string; engineMode?: string | undefined; effort?: string }): Promise<{
     threadId: string;
     model: string;
     engineMode: string;
@@ -317,6 +320,7 @@ export interface RouterEngineEntry {
 export interface RouterDeps {
   cliOrigins?: import('../control/origins.ts').CliOrigins;
   sessionControl?: boolean;
+  taskControl?: boolean;
   superAgent?: import('../super-agent/api.ts').SuperApi;
   /** Codex 引擎；不给 = 没有 Codex */
   codexEngine?: RouterCodexEngine | undefined;
@@ -515,7 +519,71 @@ export class Router {
    * 入口：把一帧挂到对应命令链上。返回的 Promise 在该帧处理完后 resolve
    * （测试与 resumeAt 用；网络回调直接忽略返回值即可，异常已在链内兜住）。
    */
+  tasks?: LongTasks;
+
+  scheduleTask(sid: string, fn: () => Promise<void>) {
+    void this.#enqueue(sid, fn);
+  }
+
+  async taskCommand(cmd: LongTaskCommand, owner: string, allowBypass = false): Promise<LongTaskResult> {
+    const tasks = this.tasks;
+    if (!tasks) return { ok: false, error: '这台机器未启用 Codex 长任务' };
+    if (cmd.action === 'list' || cmd.action === 'get') return tasks.command(cmd, owner);
+    if (cmd.action === 'inspect') {
+      if (this.#deps.flags.isDeleted(cmd.sessionId)) return { ok: false, error: '会话已删除' };
+      return tasks.command(cmd, owner);
+    }
+    const sid = cmd.action === 'start' ? cmd.sessionId : tasks.read(cmd.id)?.sessionId;
+    if (!sid) return { ok: false, error: '找不到任务' };
+    return this.#onChain(sid, async () => {
+      if (owner === 'local' && !allowBypass && (
+        ((cmd.action === 'start' || cmd.action === 'edit') && cmd.spec.engineMode === 'full') ||
+        (cmd.action === 'resume' && tasks.read(cmd.id)?.spec.engineMode === 'full')))
+        return { ok: false, error: '完全访问需要 --allow-bypass-permissions' };
+      if (cmd.action === 'start') {
+        if (owner !== 'local' && !cmd.expectedCwd) return { ok: false, error: '请先确认工作目录' };
+        if (this.#resumeTimers.has(sid) || this.#inputPrep.has(sid) || this.#deps.flags.isDeleted(sid) ||
+            this.#deps.flags.archivedAt(sid) !== undefined || this.#deps.state.pendingRewind(sid))
+          return { ok: false, error: '请先核对归档、待处理消息、回退或续跑计划' };
+        if (cmd.topicId) {
+          const capability = this.#deps.superAgent?.capability();
+          if (!capability?.enabled || !capability.automaticText)
+            return { ok: false, error: '当前 Super Agent 不支持委派' };
+        }
+      }
+      return tasks.command(cmd, owner);
+    });
+  }
+
+  async localTask(cmd: LongTaskCommand, cwd?: string, allowBypass = false): Promise<LongTaskResult> {
+    if (!this.#deps.taskControl) return { ok: false, error: '请先为 agent 设置 TRINE_LONG_TASK_CONTROL=on' };
+    if (!allowBypass && cmd.action === 'start' && cmd.spec.engineMode === 'full')
+      return { ok: false, error: '完全访问需要 --allow-bypass-permissions' };
+    if (cwd && cmd.action === 'start') {
+      return this.#onChain(MACHINE_CHAIN, async () => {
+        const task = this.tasks?.read(cmd.id);
+        if (task && task.cwd !== cwd) return { ok: false, error: '任务 ID 已被使用' };
+        const entry = this.#engines.get(CODEX_ENGINE_ID);
+        if (!entry || !this.tasks || !isAbsolute(cwd) || !(await stat(cwd)).isDirectory())
+          return { ok: false, error: 'Codex 或工作目录不可用' };
+        const { model, effort, engineMode } = cmd.spec;
+        const sessionId = task?.sessionId ?? await this.#createEngineSession(entry, cwd, model, taskThreadMode(engineMode), effort);
+        return this.taskCommand({ ...cmd, sessionId, expectedCwd: cwd }, 'local', allowBypass);
+      });
+    }
+    return this.taskCommand(cmd, 'local', allowBypass);
+  }
+
   handle(event: ClientToAgentEvent, sender: Recipient): Promise<void> {
+    if (event.type === 'longTask.request') {
+      const task = this.taskCommand(event.command, pairingOwner(sender))
+        .catch((): LongTaskResult => ({ ok: false, error: '操作未确认，请刷新' }))
+        .then(result => {
+          this.#deps.emitter.emit({ type: 'longTask.response', reqId: event.reqId, result }, null, { to: sender.deviceId });
+        });
+      this.#runBackground(task);
+      return task;
+    }
     if (EXT_TYPES.has(event.type)) {
       const task = this.#handleExt(event, sender);
       this.#runBackground(task);
@@ -530,7 +598,7 @@ export class Router {
       this.#log(`[router] 丢弃缺 sessionId 的会话级事件 type=${event.type} from=${sender.deviceId}`);
       return Promise.resolve();
     }
-    if (event.type === 'input.send') return this.#handleInput(sessionId, event, sender);
+    if (event.type === 'input.send' || event.type === 'longTask.input') return this.#handleInput(sessionId, event, sender);
     return this.#enqueue(sessionId, () => this.#handleSession(sessionId, event, sender));
   }
 
@@ -544,7 +612,7 @@ export class Router {
   /** input.send：没有附件、前面也没有在准备的 → 直接上命令链；否则走输入准备链 */
   #handleInput(
     sessionId: string,
-    event: Extract<ClientToAgentEvent, { type: 'input.send' }>,
+    event: Extract<ClientToAgentEvent, { type: 'input.send' | 'longTask.input' }>,
     sender: Recipient,
   ): Promise<void> {
     const refs = event.attachments ?? [];
@@ -574,7 +642,7 @@ export class Router {
   /** 下载落盘附件；失败回 input.rejected 并返回 undefined */
   async #prepareInput(
     sessionId: string,
-    event: Extract<ClientToAgentEvent, { type: 'input.send' }>,
+    event: Extract<ClientToAgentEvent, { type: 'input.send' | 'longTask.input' }>,
   ): Promise<PreparedInput | undefined> {
     const store = this.#deps.attachments;
     let reason: string;
@@ -669,6 +737,46 @@ export class Router {
       this.#onTombstoned(sessionId, event);
       return;
     }
+    // Attachments and parked frames may arrive after a cancel or replacement.
+    // Never reinterpret a delayed steering message as a fresh ordinary turn.
+    const binding = event.type === 'longTask.input' ? event.task : undefined;
+    const matches = this.tasks ? this.tasks.matchesInput(sessionId, binding) : !binding;
+    if (!matches && (event.type === 'input.send' || event.type === 'longTask.input' || event.type === 'run.stop')) {
+      const message = '任务已变化，请刷新后重新确认操作';
+      if (event.type !== 'run.stop') {
+        this.#prepared.delete(sessionId + '\n' + event.clientMsgId);
+        this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: message });
+      } else this.#deps.emitter.emit({ type: 'error.fatal', kind: 'config', message }, null, { to: sender.deviceId });
+      return;
+    }
+    if (event.type === 'session.delete' && this.tasks?.holds(sessionId)) {
+      this.#emitMutateResponse(event.reqId, sessionId, { ok: false, code: 'busy', message: '请先清除长时任务的原生目标' });
+      return;
+    }
+    if (this.tasks?.owns(sessionId)) {
+      const message = '该会话由长时任务管理，请在任务面板操作';
+      if (event.type === 'run.stop') return this.tasks.interrupt(sessionId);
+      if (event.type === 'session.archive' || event.type === 'session.delete') {
+        this.#emitMutateResponse(event.reqId, sessionId, { ok: false, code: 'busy', message });
+        return;
+      }
+      if (event.type === 'session.rewind' || event.type === 'session.rewind.preview') {
+        this.#deps.emitter.emit({
+          type: event.type === 'session.rewind' ? 'session.rewind.response' : 'session.rewind.preview.response',
+          reqId: event.reqId, ok: false, error: { code: 'busy', message },
+        }, null, { to: sender.deviceId });
+        return;
+      }
+      if ((event.type === 'input.send' || event.type === 'longTask.input') && !this.tasks.canSend(sessionId)) {
+        this.#prepared.delete(sessionId + '\n' + event.clientMsgId);
+        this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: message });
+        return;
+      }
+      if (['session.setModel', 'session.setEffort', 'session.setPermissionMode', 'session.setCwd', 'run.resumeAt'].includes(event.type)) {
+        this.#deps.emitter.emit({ type: 'error.fatal', kind: 'config', message }, null, { to: sender.deviceId });
+        return;
+      }
+    }
     if (SESSION_META_TYPES.has(event.type)) {
       await this.#handleMetaCommand(sessionId, event as SessionMetaEvent);
       return;
@@ -750,6 +858,7 @@ export class Router {
     }
 
     switch (event.type) {
+      case 'longTask.input':
       case 'input.send': {
         const key = `${sessionId}\n${event.clientMsgId}`;
         const prepared = this.#prepared.get(key);
@@ -797,6 +906,11 @@ export class Router {
         }
         return;
       case 'session.setPermissionMode':
+        if (this.#deps.manager.metaOf(sessionId)?.engine === CODEX_ENGINE_ID &&
+            event.engineMode !== undefined && !isCodexMode(event.engineMode)) {
+          this.#emitSession(sessionId, { type: 'error.fatal', kind: 'config', message: '不支持的 Codex 权限模式' });
+          return;
+        }
         await session.setPermissionMode(event.mode, event.engineMode);
         {
           // Codex 的 event.mode 可能只是近似值，以会话实际采用的为准
@@ -1468,7 +1582,7 @@ export class Router {
       // 到点走正常命令链，与其他命令串行
       void this.#enqueue(sessionId, async () => {
         const session = await this.resolveSession(sessionId);
-        session?.send(randomUUID(), RESUME_AT_PROMPT);
+        if (!this.tasks?.owns(sessionId)) session?.send(randomUUID(), RESUME_AT_PROMPT);
       });
     }, delay);
     this.#resumeTimers.set(sessionId, handle);
@@ -1909,7 +2023,7 @@ export class Router {
     // 引擎对不认识的模式会退回默认（完全访问）：明确给了却不认识就拒绝，不悄悄放宽
     if (engineMode !== undefined && !entry.isMode(engineMode)) throw new Error(`${entry.label} 不认识权限模式 ${engineMode}`);
     await this.#deps.manager.makeRoom();
-    const started = await entry.engine.startThread({ cwd, model, engineMode });
+    const started = await entry.engine.startThread({ cwd, model, engineMode, ...(effort && entry.id === CODEX_ENGINE_ID ? { effort } : {}) });
     const id = started.threadId;
     if (!id.trim() || this.#deps.state.sessionParams(id) || this.#deps.manager.get(id) || this.#deps.flags.isDeleted(id)) {
       throw new Error('引擎返回的会话 ID 无效或已使用');
@@ -2151,6 +2265,7 @@ export class Router {
   /** 代发一条消息（调用方已在该会话链上）：与 input.send 相同的路径 */
   async #sendNow(sessionId: string, text: string, cli?: SessionRequest): Promise<{ clientMsgId: string; queued: boolean }> {
     if (this.#deps.flags.isDeleted(sessionId)) throw new Error('会话已删除');
+    if (this.tasks?.owns(sessionId)) throw new Error('长任务只接受配对设备主动追加的消息');
     if (cli) {
       const known = this.#deps.state.sessionParams(sessionId);
       if (known?.engine && known.engine !== CLAUDE_ENGINE_ID && known.engine !== CODEX_ENGINE_ID &&

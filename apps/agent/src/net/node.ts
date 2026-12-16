@@ -152,6 +152,10 @@ export class AgentNode {
     return this.#ws?.state === 'open';
   }
 
+  reconnect(): void {
+    if (this.online) this.#ws?.reconnect();
+  }
+
   /** Authenticate before starting retries, so enrollment failures are actionable. */
   async connect(): Promise<void> {
     const wsUrl = wsEndpoint(this.options.serverUrl);
@@ -287,7 +291,11 @@ export class AgentNode {
   // 入站
   // -------------------------------------------------------------------------
 
+  /** Number of machine sync replies expected on this connection, before live task recovery. */
+  pendingMachineSync = 0;
+
   #onOpen(): void {
+    this.pendingMachineSync = 0;
     this.log(`[net] 已接入服务端 machine=${this.identity.machineId}`);
     // 重连后的补发请求：agent 要的是 client 发来的帧（c2a）。
     //
@@ -325,17 +333,18 @@ export class AgentNode {
         if (!seen.has(deviceId)) this.#sendSync(key === '' ? undefined : key, deviceId, 0);
       }
     }
-    this.options.onOpen?.();
+    if (this.online) this.options.onOpen?.();
   }
 
   #sendSync(sessionId: string | undefined, senderDeviceId: string, sinceSeq: number): void {
-    this.sendFrame({
+    const sent = this.sendFrame({
       type: 'sync.request',
       machineId: this.identity.machineId,
       ...(sessionId !== undefined ? { sessionId } : {}),
       sinceSeq,
       senderDeviceId,
     });
+    if (sent && sessionId === undefined) this.pendingMachineSync++;
   }
 
   #onFrame(frame: TransportFrame): void {

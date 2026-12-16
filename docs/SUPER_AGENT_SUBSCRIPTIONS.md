@@ -277,6 +277,17 @@ leaves the files out. Linking a task shares its status without copying the
 original conversation or dispatching it again. Use **自动化** to manage
 briefings separately.
 
+### Delegating a long-running Codex task
+
+With automatic subscription text enabled, select the flag in a topic or the action below a reply.
+Review the proposed objective, select a project directory and explicitly authorize a separate
+[long-running task](LONG_TASKS.md). Codex runs in an ordinary session under those settings.
+The read-only subscription host keeps its existing permissions. Delegation sends the selected
+text without the topic history or attachments. The topic can show progress and open the history
+of linked jobs. To review the outcome, generate a draft in the topic, inspect its evidence
+summary and send it through the usual subscription flow. This can use additional subscription
+capacity. A follow-up job needs its own authorization.
+
 ### Reading long topics
 
 With `historyPage`, opening a topic or reconnecting reads one window after

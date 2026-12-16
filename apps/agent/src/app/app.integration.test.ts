@@ -85,6 +85,8 @@ async function createApp(
     restart?: AgentAppDeps['restart'];
     claudeLatest?: AgentAppDeps['claudeLatest'];
     spawnCodexAppServer?: AgentAppDeps['spawnCodexAppServer'];
+    taskControl?: boolean;
+    codexBin?: string;
     spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
     probeGeminiQuota?: AgentAppDeps['probeGeminiQuota'];
     createSuperAgent?: AgentAppDeps['createSuperAgent'];
@@ -1255,3 +1257,340 @@ test('Super Agent startup failure leaves ordinary echo usable', async () => {
     client.close();
   }
 });
+
+test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次性完成提示', async () => {
+  const { LONG_TASK_DEFAULTS } = await import('@trine/core');
+  const id = crypto.randomUUID();
+  const cwd = await mkdtemp(join(tmpdir(), 'trine-project-'));
+  const threadId = 'codex-long-test';
+  const model = 'synthetic-model';
+  let goal: import('../engine/codex/goal.ts').CodexGoal | null = null;
+  const config = (p: unknown) => ({
+    thread: fakeThread(threadId, { cwd }), cwd, model, reasoningEffort: 'persistent', ...p as object,
+    sandbox: { type: 'workspaceWrite', networkAccess: false },
+  });
+  const fake = new FakeAppServer({
+    'account/read': () => ({ account: { type: 'chatgpt' } }),
+    'model/list': () => ({ data: [{ id: model, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'persistent' }] }] }),
+    'thread/start': config, 'thread/resume': config,
+    'thread/read': () => ({ thread: fakeThread(threadId, { cwd }) }),
+    'thread/turns/list': () => ({ data: [] }),
+    'thread/list': () => ({ data: [fakeThread(threadId, { cwd })] }),
+    'thread/goal/get': p => ({ goal: (p as { threadId: string }).threadId === threadId ? goal : null }),
+    'thread/goal/set': p => {
+      goal = { threadId, tokenBudget: 0, objective: '', status: 'active', tokensUsed: 0,
+        timeUsedSeconds: 0, createdAt: 1, updatedAt: 1, ...goal, ...p as object };
+      return { goal };
+    },
+    'thread/unsubscribe': () => ({ status: 'unsubscribed' }),
+  });
+  const notify = (method: string, params: object) =>
+    fake.handlers!.onLine(JSON.stringify({ method, params: { threadId, ...params } }));
+  const start = (n: number) => notify('turn/started', { turn: { id: 't' + n, status: 'inProgress' } });
+  const end = (n: number, done: boolean) => {
+    notify('item/completed', { item: { type: 'agentMessage', id: 'm' + n, text: 'report ' + n }, turnId: 't' + n });
+    goal!.tokensUsed = n * 10;
+    if (done) goal!.status = 'complete';
+    notify('thread/goal/updated', { goal });
+    notify('turn/completed', { turn: { id: 't' + n, status: 'completed' } });
+  };
+  await app.stop();
+  app = await createApp({ spawnCodexAppServer: fake.spawn });
+  const phone = await pairAndConnect();
+  const pc = await pairAndConnect('desktop');
+  try {
+    await waitFor(() => !!app.machineInfo().longTaskStart, '原生 Goal 探测');
+    const spec = { ...LONG_TASK_DEFAULTS, model, objective: 'Create marker', effort: 'persistent', autoResume: true,
+      checks: [{ type: 'file' as const, path: 'marker' }] };
+    send(phone, { type: 'session.create', reqId: 'new', engine: 'codex', cwd, model, effort: spec.effort,
+      engineMode: spec.engineMode, permissionMode: 'default' });
+    await waitFor(() => app.manager.has(threadId), '建会话');
+    send(phone, { type: 'longTask.request', reqId: 'wrong-cwd', command: { action: 'start', id, spec,
+      expectedCwd: join(cwd, 'other'), sessionId: threadId } });
+    await waitFor(() => eventsOf(phone).some(e => e.type === 'longTask.response' && e.reqId === 'wrong-cwd' &&
+      !e.result.ok && e.result.error.includes('目录')), '确认目录已变化');
+    expect(app.router.tasks?.read(id)).toBeUndefined();
+    send(phone, { type: 'longTask.request', reqId: 'start', command: { action: 'start', id, spec, expectedCwd: cwd, sessionId: threadId } });
+    const status = () => app.router.tasks?.read(id)?.status;
+    await waitFor(() => status() === 'running', '任务运行', 8000);
+    phone.close();
+    start(1); end(1, false); start(2);
+    const task = { id, revision: app.router.tasks!.read(id)!.revision };
+    send(pc, { type: 'input.send', sessionId: threadId, text: 'ordinary', clientMsgId: 'unbound' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'unbound'), '普通输入不进入目标');
+    await app.router.idle();
+    expect(app.manager.busyCountOf('codex')).toBe(1);
+    expect(await app.manager.reapIdle()).toEqual([]);
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'longTask.updated' && e.task.turns === 2), '第二台设备收到自主轮次');
+    end(2, true);
+    await waitFor(() => status() === 'running' && app.router.tasks?.read(id)?.retries === 1, '失败反馈', 8000);
+    expect(app.router.tasks?.read(id)?.verifications[0]?.status).toBe('failed');
+    await app.stop();
+    app = await createApp({ spawnCodexAppServer: fake.spawn });
+    await app.start();
+    await waitFor(() => fake.calls.some(c => c.method === 'thread/resume') && status() === 'running', '重启接续', 8000);
+    expect(app.router.tasks?.read(id)?.retries).toBe(2);
+    start(3);
+    // Fail once before delivery, then once between the two device writes.
+    const publish = app.node.publishTo.bind(app.node);
+    const delivered: string[] = [];
+    let attempt = 0;
+    app.node.publishTo = (to, event, hint) => {
+      if (event.type === 'longTask.notice' && event.outcome === 'passed') {
+        attempt++;
+        if (attempt === 1 || attempt === 3) return false;
+        delivered.push(to);
+      }
+      return publish(to, event, hint);
+    };
+    await writeFile(join(cwd, 'marker'), 'done');
+    end(3, true);
+    await waitFor(() => status() === 'passed', '复验通过', 8000);
+    expect(delivered).toHaveLength(0);
+    app.router.tasks!.flushNotices();
+    expect(delivered).toHaveLength(1);
+    app.router.tasks!.flushNotices();
+    app.router.tasks!.flushNotices();
+    expect(delivered.sort()).toEqual(['desktop', 'phone']);
+    app.node.publishTo = publish;
+    send(pc, { type: 'longTask.input', sessionId: threadId, task, text: 'late', clientMsgId: 'delayed' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'delayed'), '过期追加不触发新轮');
+    end(3, true);
+    await settle(100);
+    expect(fake.calls.filter(c => c.method === 'turn/start')).toHaveLength(0);
+    expect(fake.calls.filter(c => c.method === 'thread/resume')).toHaveLength(1);
+    expect(pc.ofType('relay').filter(f => f.pushHint === 'run_done')).toHaveLength(1);
+    send(pc, { type: 'longTask.request', reqId: 'view', command: { action: 'get', id } });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'longTask.response' && e.result.ok &&
+      e.result.task?.report === 'report 3' && e.result.task.verifications.length === 2), '完整证据');
+  } finally {
+    pc.close(); phone.close();
+    await rm(cwd, { recursive: true, force: true });
+  }
+}, 35000);
+
+test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在客户端离开后验收失败、跨进程修复、控制通道复核', async () => {
+  const { createIsolatedCodex } = await import('../engine/codex/isolated-cli.fixture.ts');
+  const { attachControlServer } = await import('../control/host.ts');
+  const { controlSocketPath } = await import('../control/commands.ts');
+  const { LONG_TASK_DEFAULTS } = await import('@trine/core');
+  const id = crypto.randomUUID();
+  const bin = process.env['TRINE_TEST_CODEX_BIN']!;
+  const first = Promise.withResolvers<string>();
+  const interrupted = Promise.withResolvers<string>();
+  let requests = 0, feedback = false, persistent = true;
+  const fixture = await createIsolatedCodex(bin, async ({ index, body }) => {
+    requests = index;
+    const text = JSON.stringify(body);
+    feedback ||= text.includes('MARKER_MISSING');
+    persistent &&= text.includes('<persistent_mode>');
+    switch (index) {
+      case 1: return first.promise;
+      case 2: case 6: case 8: return { goal: 'complete' };
+      case 3: return 'First report';
+      case 4: return interrupted.promise;
+      case 5: return { command: 'printf ready > marker' };
+      default: return 'Verified report';
+    }
+  });
+  const deps = { spawnCodexAppServer: fixture.spawn, taskControl: true, codexBin: bin };
+  await app.stop();
+  app = await createApp(deps);
+  const client = await pairAndConnect();
+  const desktop = await pairAndConnect('desktop');
+  const task = () => app.router.tasks?.read(id);
+  try {
+    await waitFor(() => !!app.machineInfo().longTaskStart, 'Goals', 10000);
+    const model = app.machineInfo().engines?.find(e => e.id === 'codex')?.models?.find(m => m.efforts?.includes('persistent'))?.id;
+    if (!model) throw new Error('Missing Persistent');
+    send(client, { type: 'session.create', reqId: 'new', engine: 'codex', cwd: fixture.cwd,
+      model, effort: 'persistent', engineMode: 'workspace-unattended', permissionMode: 'default' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'session.create.response'), 'session', 10000);
+    const sessionId = app.manager.activeSessionIds[0]!;
+    send(client, { type: 'longTask.request', reqId: 'job', command: { action: 'start', id, sessionId, expectedCwd: fixture.cwd, spec: {
+      ...LONG_TASK_DEFAULTS, objective: 'Make the marker', model, effort: 'persistent',
+      tokenBudget: 5000, autoResume: true, checks: [
+        { type: 'command', command: 'test -s marker || { echo MARKER_MISSING; exit 3; }' },
+        { type: 'file', path: 'marker' },
+      ],
+    } } });
+    await waitFor(() => requests === 1, 'first turn', 10000);
+    client.close();
+    first.resolve('Progress report');
+    await waitFor(() => requests >= 4 || task()?.status === 'blocked', 'repair', 15000);
+    expect(task()?.verifications[0]?.results[0]?.exitCode).toBe(3);
+    expect(feedback).toBe(true);
+    expect(app.manager.busyCountOf('codex')).toBe(1);
+    await app.stop();
+    interrupted.resolve('interrupted');
+    app = await createApp(deps);
+    await app.start();
+    await waitFor(() => ['passed','paused','blocked'].includes(task()?.status ?? ''), 'restore', 15000);
+    expect(task()?.status).toBe('passed');
+    expect(task()?.verifications.map(v => v.status)).toEqual(['failed','passed']);
+    expect(task()?.turns).toBeGreaterThanOrEqual(3);
+    expect(persistent).toBe(true);
+    await waitFor(() => desktop.ofType('relay').some(f => f.pushHint === 'run_done'), 'push');
+    expect(desktop.ofType('relay').filter(f => f.pushHint === 'run_done')).toHaveLength(1);
+    let socket = await attachControlServer(app, controlSocketPath(home));
+    try {
+      const result: string[] = [];
+      const { command } = parseSubcommand(['task','wait','--id',id,'--timeout','3'], {})!;
+      expect(await runSubcommand(command, home, {
+        interactive: false, ask: async () => null, print: s => result.push(s),
+      })).toBe(0);
+      expect(JSON.parse(result[0]!).task.report).toBe('Verified report');
+      const scriptId = crypto.randomUUID();
+      const path = join(home, 'synthetic-task.json');
+      await writeFile(path, JSON.stringify({ objective: 'Inspect the marker', model, effort: 'persistent',
+        checks: [{ type: 'file', path: 'marker' }] }));
+      const call = async (...args: string[]) => {
+        const output: string[] = [];
+        const invocation = parseSubcommand(['task', ...args, '--id', scriptId], {})!;
+        const code = await runSubcommand(invocation.command, home, {
+          interactive: false, ask: async () => null, print: line => output.push(line),
+        });
+        return { code, last: JSON.parse(output.at(-1) ?? '{}') };
+      };
+      const submit = () => call('start', '--spec', path, '--cwd', fixture.cwd);
+      const started = await submit();
+      expect(started.last.ok).toBe(true);
+      expect(started.last.task.id).toBe(scriptId);
+      expect((await submit()).last.task.sessionId).toBe(started.last.task.sessionId);
+      await socket.close();
+      const wait = call('events', '--timeout', '12');
+      await settle(300);
+      socket = await attachControlServer(app, controlSocketPath(home));
+      const end = await wait;
+      expect(end.code).toBe(0);
+      expect(end.last.task.status).toBe('passed');
+      expect(end.last.task.verifications[0].results[0].output).toContain('SHA-256');
+      expect(requests).toBe(9);
+    } finally { await socket.close(); }
+  } finally {
+    client.close(); desktop.close(); first.resolve(''); interrupted.resolve('');
+    await app.stop(); await fixture.close();
+  }
+}, 65000);
+
+test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 既有会话启动后进程丢失，从同一目标继续且不重放输入', async () => {
+  const { createIsolatedCodex } = await import('../engine/codex/isolated-cli.fixture.ts');
+  const { LONG_TASK_DEFAULTS } = await import('@trine/core');
+  const bin = process.env['TRINE_TEST_CODEX_BIN']!;
+  const id = crypto.randomUUID();
+  const interrupted = Promise.withResolvers<string>();
+  let calls = 0, spawned = 0;
+  const fixture = await createIsolatedCodex(bin, async ({ index }) => {
+    calls = index;
+    switch (index) {
+      case 1: return 'ordinary reply';
+      case 2: return interrupted.promise;
+      case 3: return { goal: 'complete' };
+      default: return 'resumed reply';
+    }
+  });
+  let kill = () => {};
+  await app.stop();
+  app = await createApp({ codexBin: bin, spawnCodexAppServer: handlers => {
+    const transport = fixture.spawn(handlers);
+    spawned++;
+    kill = transport.kill;
+    return transport;
+  } });
+  const client = await pairAndConnect();
+  const task = () => app.router.tasks?.read(id);
+  try {
+    await waitFor(() => !!app.machineInfo().longTaskStart, 'Goals', 10000);
+    send(client, { type: 'session.create', reqId: 'new', engine: 'codex', cwd: fixture.cwd,
+      model: 'default', engineMode: 'read-only', permissionMode: 'plan' });
+    await waitFor(() => app.manager.activeSessionIds.length > 0, '普通会话', 10000);
+    const sessionId = app.manager.activeSessionIds[0]!;
+    send(client, { type: 'input.send', sessionId, clientMsgId: 'ordinary', text: 'Read the sample' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'run.done' && !e.autonomous), '普通回复', 10000);
+    send(client, { type: 'longTask.request', reqId: 'convert', command: {
+      action: 'start', id, sessionId, expectedCwd: fixture.cwd, spec: {
+        ...LONG_TASK_DEFAULTS, objective: 'Check the sample', autoResume: true,
+      },
+    } });
+    await waitFor(() => calls === 2, '开始运行', 10000);
+    kill();
+    await waitFor(() => task()?.status === 'retrying', '等待退避', 5000);
+    interrupted.resolve('interrupted');
+    await waitFor(() => ['review', 'blocked'].includes(task()?.status ?? ''), '原进程重启后接续', 20000);
+    expect(task()?.status).toBe('review');
+    expect(task()?.report).toBe('resumed reply');
+    expect(task()?.sessionId).toBe(sessionId);
+    expect(task()?.retries).toBe(1);
+    expect(calls).toBe(4);
+    expect(spawned).toBe(2);
+    expect(client.ofType('relay').filter(frame => frame.pushHint === 'run_error')).toHaveLength(0);
+    send(client, { type: 'longTask.request', reqId: 'accept', command: {
+      action: 'accept', id, revision: task()!.revision,
+    } });
+    await waitFor(() => task()?.status === 'accepted', '人工验收', 3000);
+    expect(app.state.sessionParams(sessionId)?.engineMode).toBe('read-only');
+    expect(app.manager.get(sessionId)?.meta().engineMode).toBe('read-only');
+  } finally {
+    client.close(); interrupted.resolve(''); await app.stop(); await fixture.close();
+  }
+}, 65000);
+
+test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 关联原目标后从 Persistent 切回模型默认，保持验收修复能力', async () => {
+  const { createIsolatedCodex } = await import('../engine/codex/isolated-cli.fixture.ts');
+  const { LONG_TASK_DEFAULTS } = await import('@trine/core');
+  const bin = process.env['TRINE_TEST_CODEX_BIN']!;
+  const id = crypto.randomUUID();
+  const observed: { marker: boolean; effort?: string }[] = [];
+  const fixture = await createIsolatedCodex(bin, async ({ index, body }) => {
+    observed.push({ marker: JSON.stringify(body).includes('<persistent_mode>'),
+      effort: (body as { reasoning?: { effort?: string } }).reasoning?.effort });
+    if (index === 1) return 'ordinary reply';
+    if (index === 2 || index === 5) return { goal: 'complete' };
+    if (index === 3) return 'please verify';
+    if (index === 4) return { command: 'printf ready > result' };
+    return 'repaired';
+  });
+  await app.stop();
+  app = await createApp({ codexBin: bin, spawnCodexAppServer: fixture.spawn });
+  const client = await pairAndConnect();
+  const task = () => app.router.tasks?.read(id);
+  try {
+    await waitFor(() => !!app.machineInfo().longTaskStart, 'Goal 探测', 10000);
+    const entry = app.machineInfo().engines?.find(e => e.id === 'codex')?.models?.find(m =>
+      m.efforts?.includes('persistent') && m.defaultEffort && m.defaultEffort !== 'persistent');
+    if (!entry) throw new Error('Missing model');
+    const model = entry.id;
+    send(client, { type: 'session.create', reqId: 'new', engine: 'codex', cwd: fixture.cwd,
+      model, engineMode: 'workspace', permissionMode: 'default', effort: 'persistent' });
+    await waitFor(() => app.manager.activeSessionIds.length > 0, '会话', 10000);
+    const sessionId = app.manager.activeSessionIds[0]!;
+    send(client, { type: 'input.send', sessionId, clientMsgId: 'ordinary', text: 'Read the sample' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'run.done'), '普通回复', 10000);
+    const session = app.manager.get(sessionId) as import('../long-task/service.ts').TaskSession;
+    await session.setGoal({ status: 'paused', objective: 'Existing sample', tokenBudget: 1500 }, 'user');
+    send(client, { type: 'longTask.request', reqId: 'inspect', command: { action: 'inspect', sessionId } });
+    const inspection = () => eventsOf(client).find(e => e.type === 'longTask.response' && e.reqId === 'inspect');
+    await waitFor(() => !!inspection(), '读取原目标', 10000);
+    const reply = inspection();
+    if (reply?.type !== 'longTask.response' || !reply.result.ok || !reply.result.native) throw new Error('missing goal');
+    expect(reply.result.native.objective).toBe('Existing sample');
+    send(client, { type: 'longTask.request', reqId: 'adopt', command: {
+      action: 'start', id, sessionId, expectedCwd: fixture.cwd, adopt: reply.result.native.stamp,
+      spec: { ...LONG_TASK_DEFAULTS, objective: 'Produce result', model,
+        checks: [{ type: 'file', path: 'result' }] },
+    } });
+    await waitFor(() => task()?.status === 'paused', '关联暂停', 10000);
+    expect(observed).toMatchObject([{ marker: true }]);
+    send(client, { type: 'longTask.request', reqId: 'resume', command: {
+      action: 'resume', id, revision: task()!.revision,
+    } });
+    await waitFor(() => ['passed','blocked'].includes(task()?.status ?? ''), '修复结果', 20000);
+    expect(task()?.reason).toBe('独立验收通过');
+    expect(task()?.verifications.map(v => v.status)).toEqual(['failed','passed']);
+    expect(observed.slice(1)).toHaveLength(5);
+    // Historical developer items can still contain the Persistent marker.
+    expect(observed.slice(1).map(o => o.effort)).toEqual(Array(5).fill(entry.defaultEffort));
+  } finally {
+    client.close(); await app.stop(); await fixture.close();
+  }
+}, 65000);

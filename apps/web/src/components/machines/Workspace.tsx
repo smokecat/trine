@@ -1,3 +1,6 @@
+import { TaskSheet } from '@/components/long-task/TaskSheet.tsx';
+import { reviewDraft } from '@/components/long-task/task-spec.ts';
+import { TopicTask } from '@/components/long-task/TopicTask.tsx';
 import { projectRequest } from './project-request.ts';
 import { Markdown } from '@/components/chat/Markdown.tsx';
 import { lazy, Suspense } from 'react';
@@ -8,7 +11,7 @@ import { prepareInputs } from './super-inputs.ts';
 import { AttachmentStrip } from '../composer/AttachmentStrip.tsx';
 import { SnippetPicker } from '../composer/SnippetPicker.tsx';
 import { insertSnippet } from '../composer/snippet-model.ts';
-import { ArrowUp, ImagePlus, Paperclip, MessageSquareQuote, Plus, X, FolderGit2 } from 'lucide-react';
+import { ArrowUp, Flag, ImagePlus, Paperclip, MessageSquareQuote, Plus, X, FolderGit2 } from 'lucide-react';
 import { deliveries, ProjectResults } from './ProjectResults.tsx';
 import { suggestProject, taskNumber } from '../../lib/super-agent.ts';
 import { Button } from '@/components/ui/button.tsx';
@@ -68,6 +71,11 @@ export function Workspace({
     reportTask,
     reportPending,
   } = workspace;
+  const [delegation, setDelegation] = useState<{
+    scope: string; objective: string; page: 'new' | 'history' | { id: string };
+  }>();
+  const taskScope = JSON.stringify([machineId, page.generation, state?.selected]);
+  useLayoutEffect(() => setDelegation(undefined), [taskScope]);
   const [creation, setCreation] = useState<{ key: string; message: string }>();
   const [creating, setCreating] = useState(false);
   const [tab, setTab] = useState('编排');
@@ -118,6 +126,14 @@ export function Workspace({
   const id = state?.selected ?? '';
   const key = id || page.selected || '';
   const draft = drafts[key] ?? '';
+  // 只给有完整权限的订阅工作台。模型回复仅能预填，所有权限由人重新确认。
+  const canDelegate = !!(automatic && subscription && !caps?.pairedChat && !develop && client.machine(machineId)?.info?.longTasks);
+  const canStartTask = canDelegate && client.machine(machineId)?.info?.longTaskStart !== false;
+  function delegate(objective: string, page: 'new' | 'history' | { id: string } = 'new') {
+    setSnippets(false);
+    setOptions(false);
+    setDelegation({ scope: taskScope, objective, page });
+  }
   const intent = !develop && automatic ? projectRequest(draft) : undefined;
   async function createSpace(space: string, rest: string) {
     const session = workspace.session.current;
@@ -336,6 +352,7 @@ export function Workspace({
   return (
     <WorkspaceFrame
       automatic={!!automatic}
+      longTasks={canDelegate ? () => delegate('', 'history') : undefined}
       state={state}
       page={page}
       busy={busy}
@@ -366,6 +383,22 @@ export function Workspace({
         />
       }
     >
+      {canDelegate && delegation?.scope === taskScope && (
+        <TaskSheet machineId={machineId} initialPage={delegation.page} objective={delegation.objective}
+          topicId={id || undefined} close={() => setDelegation(undefined)}
+          onReview={task => {
+            const text = reviewDraft(task);
+            const combined = draft ? draft + '\n\n' + text : text;
+            setDelegation(undefined);
+            if (busy || preparing || files.length || combined.length > 8192) {
+              setDraftError('话题中有附件、请求在途或合并后超长。原草稿已保留，请处理后再生成复核草稿。');
+              return;
+            }
+            setDraftError('');
+            setDrafts(old => ({ ...old, [key]: combined }));
+            composer.current?.focus();
+          }} />
+      )}
       <div
         ref={reader}
         key={id}
@@ -551,6 +584,10 @@ export function Workspace({
                           <TaskWorkflow state={state} task={origin} />
                         </details>
                       )}
+                      {canStartTask && m.reply && !m.reply.invalid && !!m.text.trim() && !cards.has(m.cursor) && (
+                        <Button size="sm" variant="ghost" className="text-text-2 mt-1" disabled={busy}
+                          onClick={() => delegate(m.text)}><Flag />按此回复委派长时任务</Button>
+                      )}
                       {m.context && !m.context.withdrawn && !caps?.pairedChat && (
                         <ReferenceControls
                           key={m.context.sourceRevision}
@@ -604,6 +641,9 @@ export function Workspace({
           else setDraftError('当前模式不支持附件');
         }}
         className="border-border bg-surface mx-auto mb-2 flex max-h-[46%] w-[calc(100%-1.5rem)] max-w-3xl shrink-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-3 shadow-sm">
+        {canDelegate && id && (
+          <TopicTask machineId={machineId} topicId={id} open={id => delegate('', { id })} />
+        )}
         {caps?.pairedChat && !develop && (
           <details className="text-text-2 text-sm">
             <summary className="cursor-pointer">项目管理 · 仅聊天权限</summary>
@@ -715,6 +755,11 @@ export function Workspace({
             </button>
           )}
           {automatic && <>
+            {canStartTask && (
+              <button type="button" className="text-text-2 flex size-9 items-center justify-center"
+                aria-label="委派长时任务" title="委派长时任务" disabled={busy || preparing || !!files.length}
+                onClick={() => delegate(draft)}><Flag size={18} /></button>
+            )}
             {canAttach && <button type="button" className="text-text-2 flex size-9 items-center justify-center"
               aria-label="添加图片或文件" disabled={busy || preparing} onClick={() => {
                 if (picker.current) { picker.current.accept = ''; picker.current.click(); }

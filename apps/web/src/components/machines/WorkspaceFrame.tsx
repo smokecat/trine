@@ -1,5 +1,5 @@
 import { useRef, useState, type ReactNode } from 'react';
-import { CalendarClock, Inbox, ListChecks, PanelLeft, PanelRight, Plus, RefreshCw, Settings2, X } from 'lucide-react';
+import { CalendarClock, Flag, Inbox, ListChecks, PanelLeft, PanelRight, Plus, RefreshCw, Settings2, X } from 'lucide-react';
 import { useSidebarResize } from '../shell/sidebar-resize.ts';
 import type { SuperSnapshot } from '@/lib/super-agent.ts';
 import type { ReadingState } from './SuperNavigation.tsx';
@@ -18,6 +18,7 @@ export function WorkspaceFrame({
   select,
   refresh,
   topics,
+  longTasks,
   panel,
   show,
   detail,
@@ -34,6 +35,7 @@ export function WorkspaceFrame({
   select(id: string): void;
   refresh(): void;
   topics(before?: number): void;
+  longTasks?(): void;
   panel?: Panel;
   show(value?: Panel): void;
   detail: ReactNode;
@@ -109,6 +111,11 @@ export function WorkspaceFrame({
         </button>
         {menu('待我处理', <Inbox />)}
         {menu('任务中心', <ListChecks />)}
+        {longTasks && (
+          <button disabled={busy} onClick={() => { setDrawer(false); show(); longTasks(); }}>
+            <Flag />长时任务
+          </button>
+        )}
         {(state.briefing || state.watches) && menu('自动化', <CalendarClock />)}
         {state.modelPolicy && menu('模型设置', <Settings2 />)}
         <input
