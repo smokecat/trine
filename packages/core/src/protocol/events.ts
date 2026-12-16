@@ -35,6 +35,7 @@
  */
 import { WatchSchema, ResourceNameSchema, ActionPreviewSchema, SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
+import { LongTaskCommandSchema, LongTaskResultSchema, LongTaskSummarySchema } from './long-task.ts';
 import { SeqSchema } from './transport.ts';
 import {
   ATTACHMENTS_MAX_COUNT,
@@ -346,6 +347,7 @@ export const RunStateSchema = z.object({
 
 /** 完成卡（costUsd 源：SDK result message 的 total_cost_usd） */
 export const RunDoneSchema = z.object({
+  autonomous: z.literal(true).optional(),
   type: z.literal('run.done'),
   ...a2cBase,
   durationMs: z.number().int().nonnegative(),
@@ -2125,6 +2127,10 @@ export const ErrorFatalSchema = z.object({
 /** agent → client 事件帧 */
 export const AgentToClientEventSchema = z.discriminatedUnion('type', [
   ...superResponses,
+  z.strictObject({ ...superResponse, type: z.literal('longTask.response'), result: LongTaskResultSchema }),
+  z.strictObject({ ...a2cBase, type: z.literal('longTask.updated'), sessionId: z.never().optional(), task: LongTaskSummarySchema }),
+  z.strictObject({ ...a2cBase, type: z.literal('longTask.notice'), sessionId: z.string().min(1),
+    taskId: z.string().uuid(), outcome: z.enum(['passed', 'review', 'blocked']) }),
   z.strictObject({ ...a2cBase, type: z.literal('super.brief.notice'), sessionId: z.never().optional(),
     status: z.enum(['ready', 'partial']) }),
   AssistantDeltaSchema,
@@ -2195,6 +2201,7 @@ export type AgentToClientEvent = z.infer<typeof AgentToClientEventSchema>;
 /** client → agent 事件帧 */
 export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
   ...superRequests,
+  z.strictObject({ ...c2aBase, ...superBase, type: z.literal('longTask.request'), command: LongTaskCommandSchema }),
   InputSendSchema,
   InputRecallSchema,
   RunStopSchema,
