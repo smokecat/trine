@@ -266,6 +266,11 @@ export class AgentApp {
     let outbox!: Outbox;
     let state!: AgentState;
     let router!: Router;
+    let app!: AgentApp;
+    // 引擎构造时就可能完成版本探测。首次连接会广播完整快照，之前不读取尚未装配的 app。
+    const engineChanged = () => {
+      if (app?.node.online && !app.#stopped) app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
+    };
     const capabilities = new CapabilitiesCache();
     // 会话标记要在 manager 之前就位：manager 的每个 meta 出口都经它 decorate
     const flags = await SessionFlagsStore.load(paths.sessions, { log });
@@ -345,7 +350,7 @@ export class AgentApp {
             clientVersion: AGENT_VERSION,
             now,
             log,
-            onChange: () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() }),
+            onChange: engineChanged,
           });
     const geminiBin = config.geminiEnabled === true ? (Bun.which(config.geminiBin ?? GEMINI_DEFAULT_BIN) ?? undefined) : undefined;
     const injected = deps.spawnGeminiAcp;
@@ -383,7 +388,7 @@ export class AgentApp {
             ...(geminiBin === undefined || injected !== undefined ? {} : { binaryStamp: () => fileStamp(geminiBin) }),
             now,
             log,
-            onChange: () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() }),
+            onChange: engineChanged,
           });
     const externalEngines = [
       ...(codex === undefined ? [] : [{ id: CODEX_ENGINE_ID, engine: codex }]),
@@ -424,8 +429,6 @@ export class AgentApp {
       onRateLimits: (patch) => app.#planUsage.apply(patch),
     });
 
-    // app 引用要给 node 的回调用，先占个位（回调只在 connect 之后才会触发）
-    let app!: AgentApp;
     node = await AgentNode.create({
       serverUrl: config.serverUrl,
       identityPath: paths.identity,

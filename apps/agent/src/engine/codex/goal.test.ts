@@ -13,7 +13,7 @@ function initial(status: CodexGoal['status']): CodexGoal {
   return { threadId, objective: 'make a fixture', status, tokenBudget: 120, tokensUsed: 0, timeUsedSeconds: 0, createdAt: 123, updatedAt: 123 };
 }
 
-function makeSession(mode: CodexModeId = 'workspace', resume = false) {
+function makeSession(mode: CodexModeId = 'workspace', resume = false, effort?: string) {
   let goal: CodexGoal | null = null;
   let now = 1000;
   let idles = 0;
@@ -56,12 +56,23 @@ function makeSession(mode: CodexModeId = 'workspace', resume = false) {
   const events: EventBody[] = [];
   const signals: CodexGoalEvent[] = [];
   const session = engine.createSession({
-    sessionId: threadId, cwd, model, permissionMode: 'default', engineMode: mode, resume,
+    sessionId: threadId, cwd, model, permissionMode: 'default', engineMode: mode, resume, ...(effort && { effort }),
     emit: (body) => events.push(body), onIdle: () => { idles++; },
   });
   const notify = (method: string, params: Record<string, unknown>) => session.onNotification(method, { threadId, ...params });
   return {
     engine, session, server, events, signals, notify,
+    hold(method: string) {
+      const reached = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const route = server.routes[method];
+      server.routes[method] = async args => {
+        reached.resolve();
+        await gate.promise;
+        return route?.(args);
+      };
+      return { reached: reached.promise, release: gate.resolve };
+    },
     observe: () => session.observeGoal((event) => signals.push(event)),
     idles: () => idles,
     time: (value: number) => { now = value; },
@@ -72,6 +83,358 @@ function makeSession(mode: CodexModeId = 'workspace', resume = false) {
     calls: (method: string) => server.calls.filter((call) => call.method === method).map((c) => c.params),
   };
 }
+
+describe('Persistent 冷启动', () => {
+  test('并发首选、续跑和新建都共用目录，不等可选额度查询', async () => {
+    const h = makeSession('read-only', true, 'persistent');
+    const limits = h.hold('account/rateLimits/read');
+    try {
+      const refresh = h.engine.refresh();
+      const choice = h.session.setEffort('persistent');
+      const created = h.engine.startThread({ model, cwd, engineMode: 'read-only', effort: 'persistent' });
+      h.session.send('m1', 'continue');
+      h.session.send('m1', 'continue');
+      await limits.reached;
+      await Bun.sleep(1);
+      expect(h.calls('model/list')).toHaveLength(1);
+      expect(h.calls('thread/start')).toHaveLength(1);
+      expect(h.calls('thread/resume')).toHaveLength(1);
+      expect(h.calls('turn/start')).toHaveLength(1);
+      limits.release();
+      await Promise.all([refresh, choice, created]);
+    } finally { limits.release(); h.engine.dispose(); }
+  });
+
+  test('目录查不到与模型不支持分别提示，不静默改强度或载入线程', async () => {
+    for (const empty of [true, false]) {
+      const h = makeSession('read-only', true, 'persistent');
+      try {
+        h.server.routes['model/list'] = () => empty ? { data: [] } : { data: [{ id: model }] };
+        h.session.send('x', 'continue');
+        await h.engine.refresh();
+        await Bun.sleep(1);
+        const why = empty ? '无法读取' : '不支持';
+        expect(h.events.some(e => e.type === 'error.fatal' && e.message.includes(why))).toBe(true);
+        expect(h.session.effort).toBe('persistent');
+        expect(h.calls('thread/resume')).toHaveLength(0);
+        expect(h.calls('turn/start')).toHaveLength(0);
+      } finally { h.engine.dispose(); }
+    }
+  });
+
+  test('停止立即生效，目录迟到或失败都不吞下一条普通消息', async () => {
+    for (const empty of [true, false]) {
+      const h = makeSession('read-only', true, 'persistent');
+      if (empty) h.server.routes['model/list'] = () => ({ data: [] });
+      const gate = h.hold('model/list');
+      try {
+        h.session.send('cancel', 'do not run');
+        await gate.reached;
+        await h.session.stop();
+        expect(h.session.state).toBe('stopped');
+        await h.session.setEffort('medium');
+        h.session.send('next', 'next ordinary input');
+        gate.release();
+        await Bun.sleep(1);
+        expect(h.events.some(e => e.type === 'error.fatal')).toBe(false);
+        expect(h.calls('thread/resume')).toHaveLength(1);
+        expect(h.calls('turn/start')).toEqual([expect.objectContaining({ clientUserMessageId: 'next' })]);
+      } finally { gate.release(); h.engine.dispose(); }
+    }
+  });
+
+  test('等待期间换模型、权限或目录不得把新设置套在已提交的消息上', async () => {
+    for (const change of ['model', 'permission', 'cwd', 'effort']) {
+      const h = makeSession('read-only', true, 'persistent');
+      const gate = h.hold('model/list');
+      try {
+        const cliId = crypto.randomUUID();
+        h.session.send(cliId, 'test', { content: 'test', cliId, attachments: [] });
+        await gate.reached;
+        const switched = change === 'model' ? h.session.setModel('small') : undefined;
+        if (change === 'permission') await h.session.setPermissionMode('bypassPermissions', 'full');
+        if (change === 'cwd') h.session.setCwd('/other');
+        if (change === 'effort') await h.session.setEffort('medium');
+        gate.release();
+        await switched;
+        if (switched) expect(h.session.meta()).toMatchObject({ model: 'small', effort: 'low' });
+        await Bun.sleep(1);
+        expect(h.calls('thread/resume')).toHaveLength(0);
+        expect(h.calls('turn/start')).toHaveLength(0);
+        expect(h.events.some(e => e.type === 'error.fatal' && e.message.includes('重新发送'))).toBe(true);
+      } finally { gate.release(); h.engine.dispose(); }
+    }
+  });
+
+  test('排队的只读脚本消息不继承后来切换的完全访问，下一条新消息正常运行', async () => {
+    const h = makeSession('read-only');
+    try {
+      h.session.send('before', 'start');
+      await Bun.sleep(1);
+      const cliId = crypto.randomUUID();
+      h.session.send(cliId, 'test', { content: 'test', cliId, attachments: [] });
+      await h.session.setPermissionMode('bypassPermissions', 'full');
+      h.session.send('after', 'new input');
+      h.end('manual');
+      await Bun.sleep(1);
+      expect(h.calls('turn/start')).toEqual([
+        expect.objectContaining({ clientUserMessageId: 'before', sandboxPolicy: { type: 'readOnly', networkAccess: false } }),
+        expect.objectContaining({ clientUserMessageId: 'after', sandboxPolicy: { type: 'dangerFullAccess' } }),
+      ]);
+      expect(h.events.some(e => e.type === 'input.cancelled' && e.clientMsgId === cliId)).toBe(true);
+      expect(h.events.some(e => e.type === 'user.message' && e.clientMsgId === cliId)).toBe(false);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('resume 期间切模型不能被旧响应覆盖，也不能对回读出不支持的模型发 Persistent', async () => {
+    for (const switched of [true, false]) {
+      const h = makeSession('read-only', true, 'persistent');
+      if (!switched) h.server.routes['thread/resume'] = () => ({ model: 'small' });
+      const gate = h.hold('thread/resume');
+      try {
+        h.session.send('m', 'continue');
+        await gate.reached;
+        if (switched) await h.session.setModel('small');
+        gate.release();
+        await Bun.sleep(1);
+        if (switched) expect(h.session.meta()).toMatchObject({ model: 'small', effort: 'low' });
+        expect(h.calls('turn/start')).toHaveLength(0);
+        expect(h.events.some(e => e.type === 'error.fatal')).toBe(true);
+      } finally { gate.release(); h.engine.dispose(); }
+    }
+  });
+
+  test('准备中迟到的完成不代表本条消息成功，遇到活动轮不再重复发起', async () => {
+    for (const active of [true, false]) {
+      const h = makeSession('read-only', false, 'persistent');
+      const gate = h.hold('model/list');
+      try {
+        h.session.send('m', 'continue');
+        await gate.reached;
+        h.end('old');
+        h.start('old');
+        expect(h.events.some(e => e.type === 'run.done')).toBe(false);
+        if (active) h.start('other');
+        gate.release();
+        await Bun.sleep(1);
+        expect(h.calls('turn/start')).toHaveLength(active ? 0 : 1);
+        expect(h.session.ownsTurn(active ? 'other' : 'manual')).toBe(true);
+        if (active) {
+          expect(h.events.some(e => e.type === 'input.cancelled' && e.clientMsgId === 'm')).toBe(true);
+          expect(h.events.some(e => e.type === 'user.message' && e.clientMsgId === 'm')).toBe(false);
+        }
+      } finally { gate.release(); h.engine.dispose(); }
+    }
+  });
+
+  test('进程退出或重启后重新探测，不沿用上一进程的模型和目标支持', async () => {
+    for (const crash of [true, false]) {
+      const h = makeSession('read-only', true, 'persistent');
+      try {
+        await h.engine.refresh();
+        expect(h.engine.supportsGoals).toBe(true);
+        h.server.routes['model/list'] = () => ({ data: [{ id: model }] });
+        delete h.server.routes['thread/goal/get'];
+        if (crash) h.server.handlers!.onExit();
+        const ready = crash ? undefined : h.engine.restartProcess();
+        expect(h.engine.supportsGoals).toBe(false);
+        h.session.send('m', 'continue');
+        await ready;
+        await Bun.sleep(1);
+        expect(h.calls('model/list')).toHaveLength(2);
+        expect(h.calls('thread/resume')).toHaveLength(0);
+        expect(h.calls('turn/start')).toHaveLength(0);
+        expect(h.session.state).toBe('error');
+      } finally { h.engine.dispose(); }
+    }
+  });
+
+  test('上一进程未完成的刷新不能覆盖新目录，也不提前清空新进程的刷新锁', async () => {
+    const h = makeSession('read-only', true, 'persistent');
+    const first = h.hold('model/list');
+    try {
+      const stale = h.engine.refresh();
+      await first.reached;
+      h.server.routes['model/list'] = () => ({ data: [{ id: model }] });
+      const next = h.hold('model/list');
+      const fresh = h.engine.restartProcess();
+      await next.reached;
+      first.release();
+      await stale;
+      h.session.send('m', 'continue');
+      next.release();
+      await fresh;
+      await Bun.sleep(1);
+      expect(h.engine.effortsOf(model)?.efforts).toEqual([]);
+      expect(h.calls('model/list')).toHaveLength(2);
+      expect(h.calls('thread/resume')).toHaveLength(0);
+      expect(h.calls('turn/start')).toHaveLength(0);
+    } finally { first.release(); h.engine.dispose(); }
+  });
+
+  test('目录未返回时暂停，不能迟到激活或恢复原生目标', async () => {
+    for (const recover of [true, false]) {
+      const h = makeSession('read-only', true, 'persistent');
+      const gate = h.hold('model/list');
+      try {
+        if (recover) h.saved(initial('active'));
+        const pending = recover ? h.session.recoverGoal() : h.session.setGoal({ objective: 'go', status: 'active' }, 'user');
+        await gate.reached;
+        const stop = h.session.pauseGoal('user');
+        gate.release();
+        await expect(pending).rejects.toThrow('停止');
+        await stop;
+        expect(h.calls('thread/resume')).toHaveLength(0);
+        expect(h.calls('turn/start')).toHaveLength(0);
+        expect(h.calls('thread/goal/set').some(p => (p as { status: string }).status === 'active')).toBe(false);
+      } finally { gate.release(); h.engine.dispose(); }
+    }
+  });
+
+  test('读原生目标和查 skill 期间收紧权限也不会跑旧消息', async () => {
+    for (const method of ['thread/goal/get', 'skills/list']) {
+      const h = makeSession('full', true);
+      const gate = h.hold(method);
+      try {
+        h.session.send('m', '/synthetic hello');
+        await gate.reached;
+        await h.session.setPermissionMode('plan', 'read-only');
+        gate.release();
+        await Bun.sleep(1);
+        expect(h.calls('thread/resume')).toHaveLength(method === 'thread/goal/get' ? 0 : 1);
+        expect(h.calls('turn/start')).toHaveLength(0);
+        expect(h.session.meta().engineMode).toBe('read-only');
+      } finally { gate.release(); h.engine.dispose(); }
+    }
+  });
+
+  test('resume 未返回时另一轮已经结束，首个加载收尾后才发下一条', async () => {
+    const h = makeSession('read-only', true);
+    h.server.routes['thread/resume'] = () => ({ model: 'late-model' });
+    const gate = h.hold('thread/resume');
+    try {
+      h.session.send('a', 'first');
+      await gate.reached;
+      h.session.send('b', 'second');
+      h.start('other');
+      h.end('other');
+      await Bun.sleep(1);
+      expect(h.session.state).toBe('running');
+      expect(h.calls('thread/resume')).toHaveLength(1);
+      expect(h.calls('turn/start')).toHaveLength(0);
+      expect(h.idles()).toBe(0);
+      gate.release();
+      await Bun.sleep(1);
+      expect(h.calls('thread/resume')).toHaveLength(1);
+      expect(h.calls('turn/start')).toEqual([expect.objectContaining({ clientUserMessageId: 'b', model })]);
+      expect(h.session.meta().model).toBe(model);
+    } finally { gate.release(); h.engine.dispose(); }
+  });
+
+  test('准备期间只收到 active，先对账实际执行中的轮次，不发重复请求', async () => {
+    const h = makeSession('read-only', false, 'persistent');
+    const gate = h.hold('model/list');
+    try {
+      h.session.send('a', 'first');
+      await gate.reached;
+      h.server.routes['thread/turns/list'] = () => ({ data: [{ id: 'other', status: 'inProgress' }] });
+      h.notify('thread/status/changed', { status: { type: 'active' } });
+      gate.release();
+      await Bun.sleep(1);
+      expect(h.calls('thread/turns/list')).toHaveLength(1);
+      expect(h.calls('turn/start')).toHaveLength(0);
+      expect(h.session.ownsTurn('other')).toBe(true);
+      expect(h.events.some(e => e.type === 'input.cancelled' && e.clientMsgId === 'a')).toBe(true);
+    } finally { gate.release(); h.engine.dispose(); }
+  });
+
+  test('限额读取未返回时，已失败的目录查询可以重新探测', async () => {
+    const h = makeSession();
+    const gate = h.hold('account/rateLimits/read');
+    try {
+      const list = h.server.routes['model/list']!;
+      h.server.routes['model/list'] = () => { throw rpcError(-32603, 'temporary'); };
+      const first = h.engine.refresh();
+      await gate.reached;
+      expect(h.engine.supportsGoals).toBe(true);
+      h.server.routes['model/list'] = list;
+      await h.engine.ensureGoalCatalog();
+      expect(h.engine.effortsOf(model)?.efforts).toContain('persistent');
+      expect(h.calls('model/list')).toHaveLength(2);
+      gate.release();
+      await first;
+    } finally { gate.release(); h.engine.dispose(); }
+  });
+
+  test('冷启动切回默认强度时明确写入默认值，不继承旧 thread 的 Persistent', async () => {
+    const h = makeSession('read-only', true, 'persistent');
+    try {
+      await h.session.setEffort(undefined);
+      expect(h.session.effort).toBe('medium');
+      h.session.send('m', 'ordinary');
+      await Bun.sleep(1);
+      expect(h.calls('thread/resume')[0]).toMatchObject({ config: { model_reasoning_effort: 'medium' } });
+      expect(h.calls('turn/start')[0]).toMatchObject({ effort: 'medium' });
+    } finally { h.engine.dispose(); }
+  });
+
+  test('授权等待额度时复用启动中的查询', async () => {
+    const h = makeSession();
+    h.server.routes['account/rateLimits/read'] = () => ({
+      rateLimits: { primary: { usedPercent: 100, windowDurationMins: 60, resetsAt: 100 } },
+    });
+    const gate = h.hold('account/rateLimits/read');
+    try {
+      const startup = h.engine.refresh();
+      await gate.reached;
+      const lookup = h.engine.refreshLimits();
+      gate.release();
+      await Promise.all([startup, lookup]);
+      expect(h.calls('account/rateLimits/read')).toHaveLength(1);
+      expect(h.engine.summary().rateLimits?.windows[0]).toMatchObject({ percent: 100, resetsAt: 100000 });
+    } finally { gate.release(); h.engine.dispose(); }
+  });
+
+  test('active 与历史短暂不一致。停止时先保留忙碌，再中断核实到的轮次', async () => {
+    const h = makeSession('workspace', false, 'persistent');
+    const gate = h.hold('model/list');
+    try {
+      h.session.send('a', 'first');
+      await gate.reached;
+      h.server.routes['thread/read'] = () => ({ thread: { id: threadId, status: { type: 'active' } } });
+      h.notify('thread/status/changed', { status: { type: 'active' } });
+      gate.release();
+      await Bun.sleep(1);
+      await h.session.stop();
+      expect(h.session.state).toBe('running');
+      expect(h.idles()).toBe(0);
+      expect(h.calls('turn/start')).toHaveLength(0);
+      h.server.routes['thread/turns/list'] = () => ({ data: [{ id: 'real-turn', status: 'inProgress' }] });
+      await h.session.reconcileGoal();
+      expect(h.calls('turn/interrupt')).toEqual([{ threadId, turnId: 'real-turn' }]);
+      h.end('real-turn', 'interrupted');
+      expect(h.session.state).toBe('stopped');
+    } finally { gate.release(); await h.session.close(); h.engine.dispose(); }
+  });
+
+  test('对账同时发现上一轮结束和下一轮在跑，不能在其中启动排队的输入', async () => {
+    const h = makeSession();
+    try {
+      h.start('a');
+      h.session.send('wait', 'queued');
+      h.server.routes['thread/turns/list'] = () => ({
+        data: [{ id: 'b', status: 'inProgress' }, { id: 'a', status: 'completed' }],
+      });
+      await h.session.reconcileGoal();
+      expect(h.session.ownsTurn('b')).toBe(true);
+      expect(h.calls('turn/start')).toHaveLength(0);
+      expect(h.session.queueLength).toBe(1);
+      h.end('b');
+      await Bun.sleep(1);
+      expect(h.calls('turn/start')).toHaveLength(1);
+    } finally { h.engine.dispose(); }
+  });
+});
 
 describe('Codex 主动开轮', () => {
   test('连续两轮不依赖 send；轮间保持 busy；重放和迟到的旧通知不覆盖新轮', async () => {

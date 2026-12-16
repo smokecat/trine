@@ -112,6 +112,7 @@ export class AppServerClient {
   readonly #now: () => number;
   readonly #pending = new Map<number, PendingCall>();
   #transport: AppServerTransport | undefined;
+  #generation = 0;
   #ready: Promise<void> | undefined;
   #nextId = 1;
   #idleTimer: ReturnType<typeof setTimeout> | undefined;
@@ -140,10 +141,17 @@ export class AppServerClient {
     return this.#transport !== undefined;
   }
 
+  /** 包括空闲回收和升级，不能把旧进程的能力或请求带到下一进程。 */
+  get generation(): number {
+    return this.#generation;
+  }
+
   /** 已有会话 hold，调用期间不会空闲退出。进程变化则立即释放，不跨代写入。 */
   async lockOfflineGoal(threadId: string, witnesses: string[]): Promise<() => void> {
     if (this.#disposed) throw new AppServerError('app-server 客户端已关闭');
-    await this.#ensureReady();
+    const ready = this.#ensureReady();
+    await ready;
+    if (ready !== this.#ready) throw new AppServerError('Codex 进程已变化');
     const transport = this.#transport;
     if (transport?.lockOfflineGoal) return transport.lockOfflineGoal(threadId);
     if (!transport || !this.#identity) throw new AppServerError('无法确认本机 Codex 写锁');
@@ -160,7 +168,9 @@ export class AppServerClient {
     this.#inFlight += 1;
     this.#clearIdle();
     try {
-      await this.#ensureReady();
+      const ready = this.#ensureReady();
+      await ready;
+      if (ready !== this.#ready) throw new AppServerError('Codex 进程已变化');
       return await this.#request(method, params);
     } finally {
       this.#inFlight -= 1;
@@ -211,8 +221,9 @@ export class AppServerClient {
     ) {
       return Promise.reject(this.#startError);
     }
-    const ready = this.#start().catch((err: unknown) => {
+    const ready: Promise<void> = this.#start().catch((err: unknown) => {
       const error = err instanceof Error ? err : new AppServerError(String(err));
+      if (this.#ready !== ready) throw error;
       this.#startFailedAt = this.#now();
       this.#startError = error;
       this.#stop(error);
@@ -327,6 +338,7 @@ export class AppServerClient {
     this.#clearIdle();
     const transport = this.#transport;
     this.#transport = undefined;
+    if (transport !== undefined) this.#generation++;
     this.#identity = undefined;
     this.#ready = undefined;
     for (const pending of this.#pending.values()) {
