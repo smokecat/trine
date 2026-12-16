@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { LONG_TASK_DEFAULTS, type LongTaskSpec, type LongTaskVerification } from '@trine/core';
 import type { CodexGoal, CodexGoalEvent, GoalPatch } from '../engine/codex/goal.ts';
 import { TaskStore } from './store.ts';
-import { initialMode, returnMode } from './host.ts';
+import { applyTaskEffort, initialMode, returnMode } from './host.ts';
 import { LongTasks, type TaskSession } from './service.ts';
 
 const cleanup: (() => void)[] = [];
@@ -21,6 +21,17 @@ test('handing back a session never widens an earlier or current permission profi
   expect(initialMode({ started: false, engineMode: 'full' })).toBe('workspace');
   expect(initialMode({ started: true, engineMode: 'workspace-auto-review' })).toBe('workspace-auto-review');
   expect(initialMode({ started: false, engineMode: 'other' })).toBe('read-only');
+});
+test('a task requesting default effort cannot silently inherit Persistent when the catalog omits its default', async () => {
+  let effort: string | undefined = 'persistent';
+  const session = {
+    get effort() { return effort; },
+    meta: () => ({ effort: 'persistent' } as ReturnType<TaskSession['meta']>),
+    setEffort: async () => {},
+  };
+  await expect(applyTaskEffort(session, undefined, undefined)).rejects.toThrow('Persistent');
+  effort = undefined; // The thread itself can also report a previous selection.
+  await expect(applyTaskEffort(session, undefined, 'low')).rejects.toThrow('Persistent');
 });
 afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
 function harness(options: Partial<LongTaskSpec> = {}) {

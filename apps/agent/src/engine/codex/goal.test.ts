@@ -434,6 +434,25 @@ describe('Persistent 冷启动', () => {
       expect(h.calls('turn/start')).toHaveLength(1);
     } finally { h.engine.dispose(); }
   });
+
+  test('进程退出时取消已排队的消息，确认活动轮之前和之后均不留到下个进程', async () => {
+    for (const known of [false, true]) {
+      const h = makeSession();
+      try {
+        await h.engine.refresh();
+        h.notify('thread/status/changed', { status: { type: 'active' } });
+        if (known) h.start('known');
+        h.session.send('old', 'queued');
+        h.server.handlers!.onExit();
+        expect(h.session.queueLength).toBe(0);
+        expect(h.session.state).toBe('error');
+        expect(h.events.some(e => e.type === 'input.cancelled' && e.clientMsgId === 'old')).toBe(true);
+        h.session.send('new', 'new message');
+        await Bun.sleep(1);
+        expect(h.calls('turn/start')).toEqual([expect.objectContaining({ clientUserMessageId: 'new' })]);
+      } finally { h.engine.dispose(); }
+    }
+  });
 });
 
 describe('Codex 主动开轮', () => {

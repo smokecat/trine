@@ -649,6 +649,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   /** 消息按提交时的设置授权。不能把排队中的脚本或其他设备的消息带到新目录或新权限下。 */
   #settingsChanged(): void {
     this.#settingsRevision++;
+    this.#cancelQueued('会话设置已变化');
+  }
+
+  #cancelQueued(why: string): void {
     const dropped = this.#queue.clear();
     for (const { clientMsgId } of dropped) {
       this.#attachments.delete(clientMsgId);
@@ -657,7 +661,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       this.#emit({ type: 'input.cancelled', clientMsgId, reason: 'stopped' });
     }
     if (dropped.length) this.#emit({
-      type: 'error.transient', attempt: 1, reason: `会话设置已变化，${dropped.length} 条排队消息未发送，请核对后重新发送`,
+      type: 'error.transient', attempt: 1, reason: `${why}，${dropped.length} 条排队消息未发送，请核对后重新发送`,
     });
   }
 
@@ -2032,10 +2036,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
    */
   onExit(): void {
     this.#clearReconcile();
+    this.#heartbeat.stop();
     this.#unconfirmedActive = false;
     this.#settings = undefined;
     this.#loaded = false;
     this.#cancelGoalInputs();
+    this.#cancelQueued('Codex 进程已退出');
     this.#goal.emit({ type: 'exit' });
     for (const pending of [...this.#pending.values()]) this.#invalidate(pending, 'Codex 进程已退出，这个请求已失效');
     this.#procGen += 1;
@@ -2051,7 +2057,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     }
     this.#childAgents.clear();
     if (this.#running) this.#failTurn('other', 'Codex 进程意外退出，发消息可继续');
-    else if (this.#state === 'running') this.#setState('error');
+    else if (this.#state === 'running') {
+      this.#setState('error');
+      this.#continueOrIdle();
+    }
     else this.#onMeta?.(this.meta());
   }
 

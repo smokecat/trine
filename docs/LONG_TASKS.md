@@ -52,8 +52,9 @@ automatically with or without Persistent. Recheck effort after changing models.
 
 Use agent 0.33.1 or later for restart recovery. Sessions using Persistent wait for the new
 process's model catalog. If loading fails, refresh the catalog and check your settings before
-resending. In an ordinary session, changing permissions, directory, model or effort cancels
-queued messages that have yet to reach Codex. Review the new settings before resending.
+resending. In an ordinary session, a change to permissions, directory, model or effort, or a
+Codex process exit, cancels queued messages that have yet to reach Codex. Review the settings
+and session progress before resending.
 
 | Profile / `engineMode` | Model access | What can still interrupt work |
 | --- | --- | --- |
