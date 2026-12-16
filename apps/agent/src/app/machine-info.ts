@@ -100,7 +100,8 @@ import type {
 // - 0.33.0 起支持 Codex 原生 Goal、Persistent、工作区自动审核与无人值守。
 //   longTasks 表示可管理任务，longTaskStart 表示当前能启动，旧客户端的普通会话不依赖这些字段。
 // - 0.33.1 起冷启动续跑等待当前进程的模型目录，发送前复核会话设置和自主轮次；协议不变。
-export const AGENT_VERSION = '0.33.1';
+// - 0.33.2 起在写入或恢复前复核目标归属、预算和权限，协议不变。
+export const AGENT_VERSION = '0.33.2';
 
 export function buildMachineInfo(input: {
   name: string;

@@ -24,7 +24,10 @@ import type { RewindDone, RewindFailure, RewindPreview } from '../../app/rewind.
 import type { PreparedInput } from '../../bridge/attachments.ts';
 import { Heartbeat } from '../../bridge/heartbeat.ts';
 import { AppServerError } from './app-server.ts';
-import { GoalChannel, goalFrom, type CodexGoal, type CodexGoalEvent, type CodexGoalSession, type GoalOrigin, type GoalPatch } from './goal.ts';
+import {
+  GoalChannel, GoalConflictError, goalFrom, sameGoalBinding, type GoalActivation,
+  type CodexGoal, type CodexGoalEvent, type CodexGoalSession, type GoalOrigin, type GoalPatch,
+} from './goal.ts';
 import type { PendingPermissionSnapshot, PermissionVerdict } from '../../bridge/permission.ts';
 import { InputQueue } from '../../bridge/queue.ts';
 import type { SessionRuntimeMeta, StopBgTaskResult } from '../../bridge/session.ts';
@@ -314,6 +317,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   #resuming: { settled?: SessionState } | undefined;
   #unconfirmedActive = false;
   #settingsRevision = 0;
+  #settingsNotices = 0;
   #stopping = false;
   #closed = false;
   #turnStartedAt = 0;
@@ -449,7 +453,13 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (activate && this.#pending.size === 0) this.#setState('running');
     const promise = this.#controls.then(async () => {
       check();
-      return run(check);
+      try { return await run(check); }
+      catch (error) {
+        // Never issue a Goal write against a replacement, even to pause it.
+        // Interrupt our own turns and reject any that arrive late.
+        if (activate && error instanceof GoalConflictError) await this.fenceGoal().catch(() => {});
+        throw error;
+      }
     }).finally(() => {
       this.#controlling--;
       if (!this.#closed && !this.#controlling && !this.#running && !this.#activeGoal) {
@@ -477,13 +487,13 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   }
 
   /** 已加载的 thread 直接 resume 会忽略覆盖。新建未发过消息的 thread 先用 paused 目标落盘。 */
-  async #prepareGoal(patch: GoalPatch, origin: GoalOrigin, check: () => void): Promise<void> {
+  async #prepareGoal(patch: GoalPatch, origin: GoalOrigin, check: () => void, expected?: CodexGoal | null) {
     await this.#assertGoalMode();
     check();
     if (this.#running || this.#resuming || this.#unconfirmedActive || this.#pending.size || this.#childTurns.size)
       throw new AppServerError('请先暂停正在执行的任务');
-    if (this.#loaded && this.#matchesSettings(this.#settings)) return;
-    const prior = await this.#goal.read();
+    if (this.#loaded && this.#matchesSettings(this.#settings)) return expected;
+    let prior = await this.#goal.readStable(expected);
     check();
     if (prior?.status === 'active') throw new AppServerError('这个会话有活动目标，请先核对后恢复或暂停');
     if (this.#loaded) {
@@ -492,37 +502,52 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         this.#stagingGoal = true;
         try {
           const staged = await this.#goal.set({ ...patch, status: 'paused' }, origin, false);
-          if (staged.status !== 'paused') throw new AppServerError('Codex 未确认暂停目标');
+          if (staged.status !== 'paused' || staged.objective !== patch.objective ||
+              (patch.tokenBudget !== undefined && patch.tokenBudget !== staged.tokenBudget)) throw new GoalConflictError();
+          prior = staged;
         } finally { this.#stagingGoal = false; }
         check();
       }
       await this.#client.call('thread/unsubscribe', { threadId: this.sessionId });
       this.#loaded = false;
       check();
+      // Unsubscribing releases the writer. A new active goal would start
+      // immediately on resume, before the following set could reject it.
+      await this.#goal.readStable(prior);
+      check();
     }
-    await this.#ensureLoaded('inactive');
+    await this.#ensureLoaded('inactive', check);
     check();
+    return prior;
   }
 
-  setGoal(patch: GoalPatch, origin: GoalOrigin): Promise<CodexGoal> {
-    return this.#control(async (check) => {
-      await this.#prepareGoal(patch, origin, check);
+  setGoal(patch: GoalPatch, origin: GoalOrigin, guard?: GoalActivation): Promise<CodexGoal> {
+    return this.#control(async (checkSession) => {
+      const check = () => { checkSession(); guard?.check?.(); };
+      const prior = await this.#prepareGoal(patch, origin, check, guard?.expected);
+      if (prior !== undefined) await this.#goal.readStable(prior);
       check();
+      if (!this.#matchesSettings(this.#settings)) throw new AppServerError('激活前会话设置与授权不符');
       this.#goalFenced = false;
       this.#localFence = false;
       this.#stopping = false;
       const goal = await this.#goal.set(patch, origin);
+      if ((prior && prior.createdAt !== goal.createdAt) ||
+          (patch.objective !== undefined && goal.objective !== patch.objective) ||
+          (patch.tokenBudget !== undefined && goal.tokenBudget !== patch.tokenBudget)) throw new GoalConflictError();
       check();
+      if (!this.#matchesSettings(this.#settings)) throw new AppServerError('激活时会话设置与授权不符');
       return goal;
     }, true);
   }
 
   /** 已由管理器核实自动恢复授权。只续接 active，避免用 set 篡改其他写入者的目标。 */
-  recoverGoal(): Promise<CodexGoal | null> {
-    return this.#control(async (check) => {
+  recoverGoal(guard?: GoalActivation): Promise<CodexGoal | null> {
+    return this.#control(async (checkSession) => {
+      const check = () => { checkSession(); guard?.check?.(); };
       await this.#assertGoalMode();
       check();
-      const saved = await this.#goal.read();
+      const saved = await this.#goal.readStable(guard?.expected);
       check();
       if (saved?.status !== 'active') {
         this.#goal.update(saved);
@@ -532,9 +557,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       this.#goalFenced = false;
       this.#localFence = false;
       this.#stopping = false;
-      if (!this.#loaded) await this.#ensureLoaded('active');
+      if (!this.#loaded) await this.#ensureLoaded('active', check, saved);
+      const latest = await this.reconcileGoal();
+      if (!latest || !sameGoalBinding(saved, latest)) throw new GoalConflictError();
       check();
-      return this.reconcileGoal();
+      if (!this.#matchesSettings(this.#settings)) throw new AppServerError('恢复时会话设置与授权不符');
+      return latest;
     }, true);
   }
 
@@ -546,12 +574,17 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return this.#stopTurns();
   }
 
+  get needsGoalRelease(): boolean {
+    return this.#localFence || (this.#goalFenced && !!this.#goal.current);
+  }
+
   releaseEmptyGoal(): Promise<void> {
     const revision = this.#goalRevision;
     return this.#control(async (check) => {
       const checkIdle = () => {
         check();
-        if (revision !== this.#goalRevision || this.#controlling !== 1 || this.#running || this.#childTurns.size ||
+        if (revision !== this.#goalRevision || this.#controlling !== 1 || this.#running || this.#resuming ||
+            this.#unconfirmedActive || this.#childTurns.size ||
             this.#pending.size || this.#lookups.size || this.#steering || this.#queue.length ||
             this.#state === 'running' || this.#state === 'waiting_permission')
           throw new AppServerError('会话仍在执行或停止状态已变化，请稍后重试');
@@ -579,10 +612,9 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
           release = await this.#client.lockOfflineGoal(this.sessionId);
           check();
         }
-        const saved = await this.#goal.read();
+        const saved = await this.#goal.readStable();
         check();
-        if (saved && expected && (saved.threadId !== expected.threadId || saved.createdAt !== expected.createdAt ||
-            saved.objective !== expected.objective || saved.tokenBudget !== expected.tokenBudget))
+        if (saved && expected && !sameGoalBinding(saved, expected))
           throw new AppServerError('原生目标已变化，未修改目标');
         return await change(saved);
       } catch (err) {
@@ -993,12 +1025,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return catalog === undefined || catalog.efforts.includes(effort) ? effort : undefined;
   }
 
-  async #ensureLoaded(goal?: 'active' | 'inactive', check?: () => void): Promise<void> {
+  async #ensureLoaded(goal?: 'active' | 'inactive', check?: () => void, expected?: CodexGoal): Promise<void> {
     if (this.#loaded) return;
     const proc = this.#procGen;
     if (!goal) {
       // 0.178：resume 一个 active 目标就会自动开轮。普通消息和回退没有恢复授权。
-      const saved = await this.#goal.read().catch((err: unknown) => {
+      const saved = await this.#goal.readStable().catch((err: unknown) => {
         // 未提供 Goal API 或明确关闭 features.goals 的版本不会自动开轮；其他错误不能跳过检查。
         if (err instanceof AppServerError && (err.code === METHOD_NOT_FOUND ||
             (err.code === -32600 && /^goals feature is disabled$/i.test(err.message)))) return null;
@@ -1009,6 +1041,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (this.#closed || this.#procGen !== proc) throw new AppServerError('会话进程已变化');
     check?.();
     const revision = this.#settingsRevision;
+    const notices = this.#settingsNotices;
     const generation = this.#generation;
     const response = await this.#client.call('thread/resume', {
       threadId: this.sessionId,
@@ -1021,12 +1054,18 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (this.#closed || this.#procGen !== proc) throw new AppServerError('会话进程已变化');
     this.#loaded = true;
     if (!goal && generation !== this.#generation) return;
-    this.#settings = isRecord(response) ? response : undefined;
-    if (goal && !this.#matchesSettings(this.#settings)) {
+    // A settings notification may already have followed this response in
+    // the same batch, before this continuation got a chance to run.
+    const resumed = isRecord(response) ? response : undefined;
+    if (notices === this.#settingsNotices) this.#settings = resumed;
+    if (goal && (!this.#matchesSettings(resumed) || !this.#matchesSettings(this.#settings))) {
       if (goal === 'active') {
         this.#goalFenced = true;
-        try { await this.#goal.set({ status: 'paused' }, 'automatic'); }
-        finally { await this.#stopTurns(); }
+        try {
+          const saved = await this.#goal.readStable();
+          if (!saved || !expected || !sameGoalBinding(saved, expected)) throw new GoalConflictError();
+          if (saved.status === 'active') await this.#goal.set({ status: 'paused' }, 'automatic');
+        } finally { await this.#stopTurns(); }
       }
       throw new AppServerError('Codex 实际权限、目录、模型或推理强度与任务授权不符，已阻止执行');
     }
@@ -1081,10 +1120,13 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         return;
       case 'thread/settings/updated': {
         const settings = params['threadSettings'];
+        this.#settingsNotices++;
         this.#settings = isRecord(settings) ? settings : undefined;
         if (this.#activeGoal && !this.#matchesSettings(this.#settings)) {
+          // The last goal notification is not authorization to pause it.
+          // Stop local work now. The task owner checks the binding before writing.
+          void this.fenceGoal().catch(() => {});
           this.#blocked('Codex 执行设置已变化，请核对任务授权');
-          void this.pauseGoal('automatic').catch(() => {});
         }
         return;
       }

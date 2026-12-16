@@ -61,7 +61,7 @@ export function TaskSheet({ machineId, session, topicId, objective, initialPage,
           <SheetTitle>{title}</SheetTitle>
           <SheetDescription className="truncate text-xs">{machine?.name} · {context}</SheetDescription>
         </SheetHeader>
-        <div className="min-h-0 min-w-0 space-y-4 overflow-y-auto px-4 pt-3 pb-6 [overflow-wrap:anywhere]"
+        <div data-task-scroll="" className="min-h-0 min-w-0 space-y-4 overflow-y-auto px-4 pt-3 pb-6 [overflow-wrap:anywhere]"
           key={detail ?? (edit ? 'edit-' + edit.id : String(page))}>
           {!online && <p role="status" className="text-amber text-xs">已断线，重新连接后同步最新状态。当前操作不会排队。</p>}
           {online && startUnavailable && page === 'history' && (

@@ -7,6 +7,7 @@ import { PushSetting } from '@/components/PushSetting.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { Textarea } from '@/components/ui/textarea.tsx';
 import { TaskExecution, TaskLimits } from './TaskOptions.tsx';
+import { useTaskKeyboard } from './use-task-keyboard.ts';
 import { TaskChecks } from './TaskChecks.tsx';
 import { TaskAuthorization } from './TaskAuthorization.tsx';
 import { useLatestTask, useTaskOnline } from './use-long-tasks.ts';
@@ -34,6 +35,7 @@ interface Preview {
 }
 
 export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, edit, onSuccess, onCancel }: Props) {
+  const form = useTaskKeyboard();
   const client = useClient();
   const machine = useTrine(s => s.machines[machineId]);
   const online = useTaskOnline(machineId);
@@ -161,7 +163,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
   const startLabel = edit ? '保存修改' : native ? '关联原生目标并暂停' : '启动长时任务';
   const confirmLabel = edit ? '保存修改' : preview?.native ? '关联原生目标并暂停' : '启动长时任务';
   return (
-    <section className="min-w-0 space-y-4 text-sm [overflow-wrap:anywhere]" data-testid="task-form">
+    <section ref={form} className="min-w-0 space-y-4 text-sm [overflow-wrap:anywhere]" data-testid="task-form">
       <div className="bg-brand-soft text-brand-ink flex items-start gap-2 rounded-xl p-3 text-xs leading-relaxed">
         <Flag className="mt-0.5 size-3.5 shrink-0" aria-hidden />
         {edit ? '修改后保持暂停，恢复时按新设置执行。截止时间从首次启动计算，已用额度仍会计入预算。'

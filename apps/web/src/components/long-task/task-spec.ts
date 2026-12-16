@@ -40,7 +40,7 @@ export function newTaskSpec(
 
 export function specError(spec: LongTaskSpec, engine: EngineSummary): string {
   if (!engine.available || !engine.capabilities.interactive) return '当前 Codex 不可用，请检查机器连接和登录状态。';
-  if (!spec.objective.trim()) return '请填写最终目标。';
+  if (!/[^\s\u0085]/.test(spec.objective)) return '请填写最终目标。';
   if (spec.objective.length + spec.constraints.length > 3000 || spec.constraints.length > 2000) {
     return '目标和约束合计最多 3000 字符，约束最多 2000 字符。';
   }

@@ -1447,6 +1447,30 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
     send(pc, { type: 'longTask.request', reqId: 'view', command: { action: 'get', id } });
     await waitFor(() => eventsOf(pc).some(e => e.type === 'longTask.response' && e.result.ok &&
       e.result.task?.report === 'report 3' && e.result.task.verifications.length === 2), '完整证据');
+    // The old task is unlinked first. Only the other client can clear its
+    // replacement, and its cleared notification might never arrive.
+    goal = { ...goal!, createdAt: 2, objective: 'external', status: 'paused' };
+    fake.routes['turn/start'] = () => ({ turn: { id: 'ordinary' } });
+    const writes = () => fake.calls.filter(c => c.method === 'thread/goal/set' || c.method === 'thread/goal/clear');
+    const prior = writes().length;
+    send(pc, { type: 'longTask.request', reqId: 'unlink', command: {
+      action: 'clear', id, revision: app.router.tasks!.read(id)!.revision,
+    } });
+    await waitFor(() => !!app.router.tasks?.read(id)?.clearedAt, '解除原任务关联');
+    send(pc, { type: 'input.send', sessionId: threadId, text: 'before', clientMsgId: 'before' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'before'), '其他目标仍在');
+    expect(fake.calls.filter(c => c.method === 'turn/start')).toHaveLength(0);
+    goal = null;
+    send(pc, { type: 'longTask.input', sessionId: threadId, task, text: 'late', clientMsgId: 'detached' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'detached'), '脱离后仍拒绝旧消息');
+    const before = fake.calls.filter(c => c.method === 'thread/goal/get').length;
+    send(pc, { type: 'input.send', sessionId: threadId, text: 'again', clientMsgId: 'after' });
+    await waitFor(() => fake.calls.some(c => c.method === 'turn/start') ||
+      eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'after'), '恢复普通会话');
+    expect(fake.calls.filter(c => c.method === 'turn/start')).toHaveLength(1);
+    expect(fake.calls.filter(c => c.method === 'thread/goal/get').length).toBeGreaterThan(before);
+    expect(writes()).toHaveLength(prior);
+    notify('turn/completed', { turn: { id: 'ordinary', status: 'completed' } });
   } finally {
     pc.close(); phone.close();
     await rm(cwd, { recursive: true, force: true });
@@ -1466,7 +1490,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
   const fixture = await createIsolatedCodex(bin, async ({ index, body }) => {
     requests = index;
     const text = JSON.stringify(body);
-    feedback ||= text.includes('MARKER_MISSING');
+    feedback ||= text.includes('独立验收未通过') && text.includes('退出码 3') && text.includes('MARKER_MISSING');
     persistent &&= text.includes('<persistent_mode>');
     switch (index) {
       case 1: return first.promise;
@@ -1492,7 +1516,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
     await waitFor(() => eventsOf(client).some(e => e.type === 'session.create.response'), 'session', 10000);
     const sessionId = app.manager.activeSessionIds[0]!;
     send(client, { type: 'longTask.request', reqId: 'job', command: { action: 'start', id, sessionId, expectedCwd: fixture.cwd, spec: {
-      ...LONG_TASK_DEFAULTS, objective: 'Make the marker', model, effort: 'persistent',
+      ...LONG_TASK_DEFAULTS, objective: '\u0085  Make the marker', model, effort: 'persistent',
       tokenBudget: 5000, autoResume: true, checks: [
         { type: 'command', command: 'test -s marker || { echo MARKER_MISSING; exit 3; }' },
         { type: 'file', path: 'marker' },
@@ -1660,8 +1684,8 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 关联原目标
     expect(reply.result.native.objective).toBe('Existing sample');
     send(client, { type: 'longTask.request', reqId: 'adopt', command: {
       action: 'start', id, sessionId, expectedCwd: fixture.cwd, adopt: reply.result.native.stamp,
-      spec: { ...LONG_TASK_DEFAULTS, objective: 'Produce result', model,
-        checks: [{ type: 'file', path: 'result' }] },
+      spec: { ...LONG_TASK_DEFAULTS, objective: '  Produce result', model,
+        checks: [{ type: 'command', command: 'test -s result\n' }, { type: 'file', path: 'result' }] },
     } });
     await waitFor(() => task()?.status === 'paused', '关联暂停', 10000);
     expect(observed).toMatchObject([{ marker: true }]);
@@ -1671,6 +1695,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 关联原目标
     await waitFor(() => ['passed','blocked'].includes(task()?.status ?? ''), '修复结果', 20000);
     expect(task()?.reason).toBe('独立验收通过');
     expect(task()?.verifications.map(v => v.status)).toEqual(['failed','passed']);
+    expect(task()?.verifications[0]?.results[0]).toMatchObject({ exitCode: 1, output: '' });
     expect(observed.slice(1)).toHaveLength(5);
     // Historical developer items can still contain the Persistent marker.
     expect(observed.slice(1).map(o => o.effort)).toEqual(Array(5).fill(entry.defaultEffort));

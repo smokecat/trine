@@ -161,6 +161,7 @@ async function fill(node: Element | null, value: string) {
 }
 
 test('权限和推理能力按当前机器核对，超限时不截断目标或静默扩大访问', () => {
+  expect(specError({ ...initial, objective: '\u0085 \n' }, engine)).toContain('请填写最终目标');
   expect(newTaskSpec(engine, { mode: 'full' }).engineMode).toBe('workspace-unattended');
   expect(newTaskSpec(engine, { mode: 'read-only' }).engineMode).toBe('read-only');
   expect(newTaskSpec(engine, { model: 'basic', effort: 'persistent' }).effort).toBeUndefined();
@@ -711,3 +712,107 @@ test('前台提醒区分受阻、待验收和通过，点击直达对应任务�
   expect(document.querySelector('[data-testid="task-details"] a')?.getAttribute('href')).toBe('/s/machine/session');
   toast.dismiss(id);
 });
+
+for (const origin of ['new', 'existing'] as const) {
+  test(`${origin} 长时表单在键盘缩小可视区域后只滚动当前输入的容器`, async () => {
+    const ui = setup(() => ({ native: null }));
+    const original = Object.getOwnPropertyDescriptor(window, 'visualViewport');
+    const media = window.matchMedia;
+    const viewport = Object.assign(document.createDocumentFragment(), { height: 740, offsetTop: 0, scale: 1 });
+    const frame = () => new Promise<void>(resolve => requestAnimationFrame(() => resolve()));
+    Object.defineProperty(window, 'visualViewport', { configurable: true, value: viewport });
+    window.matchMedia = query => {
+      const result = media.call(window, query);
+      if (query === '(pointer: coarse)' || query === '(orientation: landscape)')
+        Object.defineProperty(result, 'matches', { value: true });
+      return result;
+    };
+    try {
+      if (origin === 'new') {
+        await ui.render(<NewSessionSheet open onOpenChange={() => {}} />);
+        await click(byId('ns-long-task'));
+      } else {
+        await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+      }
+      const input = byId('task-objective')!;
+      const outer = byId(origin === 'new' ? 'new-session-sheet' : 'task-sheet')!;
+      const scroll = origin === 'new' ? outer : outer.querySelector<HTMLElement>('.overflow-y-auto')!;
+      const top = origin === 'new' ? 171 : 240;
+      let bottom = 728;
+      let height = 96;
+      const box = (top: number, end: number) => ({ top, bottom: end, height: end - top }) as DOMRect;
+      scroll.getBoundingClientRect = () => box(top, bottom);
+      input.getBoundingClientRect = () => {
+        const y = 437 - scroll.scrollTop;
+        return box(y, y + Math.min(height, parseFloat(input.style.maxHeight) || height));
+      };
+      await act(async () => input.focus());
+      await frame();
+      expect(scroll.scrollTop).toBe(0);
+      // Safari can pan as it resizes. The sheet can extend behind the keyboard toolbar.
+      Object.assign(viewport, { height: 377, offsetTop: 211 });
+      bottom = 503;
+      viewport.dispatchEvent(new Event('resize'));
+      await frame();
+      expect(input.getBoundingClientRect().bottom).toBeLessThanOrEqual(377);
+      expect(input.getBoundingClientRect().top).toBeGreaterThanOrEqual(top);
+      if (origin === 'existing') expect(outer.scrollTop).toBe(0);
+      const position = scroll.scrollTop;
+      viewport.dispatchEvent(new Event('resize'));
+      await frame();
+      expect(scroll.scrollTop).toBe(position);
+      // A long, auto-growing textarea must allow internal caret scrolling.
+      height = 256;
+      await fill(input, 'long objective '.repeat(90));
+      await frame();
+      expect(input.getBoundingClientRect().bottom).toBeLessThanOrEqual(377);
+      expect(input.getBoundingClientRect().top).toBeGreaterThanOrEqual(top);
+      expect(input.style.maxHeight).not.toBe('');
+      scroll.scrollTop = 0;
+      viewport.scale = 1.5;
+      viewport.dispatchEvent(new Event('resize'));
+      await frame();
+      expect(scroll.scrollTop).toBe(0);
+      expect(input.style.maxHeight).toBe('');
+      viewport.scale = 1;
+      // During a rotation Safari can temporarily report a negative height.
+      const { toast } = await import('sonner');
+      const hint = () => toast.getToasts().find(t => t.id === 'task-keyboard-space');
+      viewport.height = -12;
+      viewport.dispatchEvent(new Event('resize'));
+      await frame();
+      viewport.height = 377;
+      viewport.dispatchEvent(new Event('resize'));
+      await frame();
+      await Bun.sleep(560);
+      expect(document.activeElement === input).toBe(true);
+      expect(hint()).toBeUndefined();
+      // Reduce margins when the visible scroll area still fits one full line.
+      viewport.height = top + 48;
+      viewport.dispatchEvent(new Event('resize'));
+      await frame();
+      expect(input.getBoundingClientRect().height).toBeGreaterThanOrEqual(44);
+      expect(input.getBoundingClientRect().bottom).toBeLessThanOrEqual(viewport.height);
+      // With the tab bar and software keyboard there may be no room for a line.
+      viewport.height = origin === 'new' ? -12 : top + 40;
+      viewport.dispatchEvent(new Event('resize'));
+      await act(async () => {
+        await frame();
+        await Bun.sleep(220);
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await Bun.sleep(380);
+      });
+      expect(document.activeElement === input).toBe(false);
+      const message = hint();
+      expect(message && 'title' in message && message.title).toContain('竖屏');
+      toast.dismiss('task-keyboard-space');
+      expect(input.value).toBe('long objective '.repeat(90));
+      expect(input.style.maxHeight).toBe('');
+      expect(ui.actions).toEqual(origin === 'existing' ? [{ action: 'inspect', sessionId }] : []);
+    } finally {
+      window.matchMedia = media;
+      if (original) Object.defineProperty(window, 'visualViewport', original);
+      else Reflect.deleteProperty(window, 'visualViewport');
+    }
+  });
+}

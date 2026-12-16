@@ -16,6 +16,27 @@ export interface CodexGoal {
 export type GoalOrigin = 'user' | 'automatic';
 export type GoalPatch = Partial<Pick<CodexGoal, 'objective' | 'status' | 'tokenBudget'>>;
 
+/** null means the caller approved an empty thread. Absence is never a wildcard for tasks. */
+export interface GoalActivation {
+  expected: CodexGoal | null;
+  check?(): void;
+}
+
+export class GoalConflictError extends AppServerError {
+  constructor() { super('原生目标已变化，未取得执行权，请核对当前目标'); }
+}
+
+export function sameGoalBinding(a: CodexGoal, b: CodexGoal) {
+  return a.threadId === b.threadId && a.createdAt === b.createdAt &&
+    a.objective === b.objective && a.tokenBudget === b.tokenBudget;
+}
+
+function sameSnapshot(a: CodexGoal | null | undefined, b: CodexGoal | null) {
+  if (!a || !b) return a === b;
+  return sameGoalBinding(a, b) && a.status === b.status && a.updatedAt === b.updatedAt &&
+    a.tokensUsed === b.tokensUsed && a.timeUsedSeconds === b.timeUsedSeconds;
+}
+
 export type CodexGoalEvent =
   | { type: 'goal'; goal: CodexGoal | null }
   | { type: 'started'; turnId: string }
@@ -39,8 +60,8 @@ export interface CodexGoalSession {
   pauseGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<void>;
   clearGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<boolean>;
   /** 必须先核实目标、预算、授权和唯一写入者。 */
-  setGoal(patch: GoalPatch, origin: GoalOrigin): Promise<CodexGoal>;
-  recoverGoal(): Promise<CodexGoal | null>;
+  setGoal(patch: GoalPatch, origin: GoalOrigin, guard?: GoalActivation): Promise<CodexGoal>;
+  recoverGoal(guard?: GoalActivation): Promise<CodexGoal | null>;
   /** 对账通知丢失，不主动恢复 thread。 */
   reconcileGoal(): Promise<CodexGoal | null>;
   observeGoal(handler: (event: CodexGoalEvent) => void): () => void;
@@ -118,6 +139,19 @@ export class GoalChannel {
     return goalFrom(await this.#client.call('thread/goal/get', { threadId: this.#threadId }), this.#threadId);
   }
 
+  /** A notification may have invalidated the RPC while its own recheck is
+   * still pending. Never use the old cached value to authorize a write. */
+  async readStable(expected?: CodexGoal | null): Promise<CodexGoal | null> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const before = this.#revision;
+      const goal = await this.read();
+      if (before !== this.#revision) continue;
+      if (expected !== undefined && !sameSnapshot(goal, expected)) throw new GoalConflictError();
+      return goal;
+    }
+    throw new AppServerError('暂时无法核实原生目标，请稍后重试');
+  }
+
   /** 新通知需补读时也先作废先前的读请求，迟到的空结果不能解除一条刚出现的目标。 */
   recheck(): void {
     this.#revision++;
@@ -152,8 +186,8 @@ export class GoalChannel {
     if (!goal) throw new AppServerError('Codex 未保存目标');
     if (!publish) return goal;
     if (before === this.#revision) this.update(goal);
-    else if (JSON.stringify(this.#value) !== JSON.stringify(goal)) await this.sync();
-    if (!this.#value) throw new AppServerError('Codex 目标已被清除');
+    else if (!sameSnapshot(this.#value, goal)) this.update(await this.readStable());
+    if (!this.#value || !sameGoalBinding(this.#value, goal)) throw new GoalConflictError();
     return this.#value;
   }
 

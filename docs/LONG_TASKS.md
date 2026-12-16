@@ -23,6 +23,10 @@ project and a short deadline.
 6. Open the status strip in the session for progress, blockers and evidence. The machine page
    lists current and previous tasks.
 
+On a phone, the form scrolls the focused field above the keyboard. If a landscape keyboard
+leaves less than a line of space, Trine closes the keyboard. Rotate to portrait and tap the
+field to continue. The text stays in the open form.
+
 Before closing the browser, check notifications on the task form or active task details.
 Enable system notifications, grant browser permission and unmute the session on each device
 that should receive alerts. You can also manage them under **Settings → Devices and connection**.
@@ -50,7 +54,7 @@ model catalog supplies reasoning efforts. Persistent is available in ordinary an
 sessions on compatible models and may increase usage. A native goal starts follow-up turns
 automatically with or without Persistent. Recheck effort after changing models.
 
-Use agent 0.33.1 or later for restart recovery. Sessions using Persistent wait for the new
+Use agent 0.33.2 or later. Sessions using Persistent wait for the new
 process's model catalog. If loading fails, refresh the catalog and check your settings before
 resending. In an ordinary session, a change to permissions, directory, model or effort, or a
 Codex process exit, cancels queued messages that have yet to reach Codex. Review the settings
@@ -75,6 +79,11 @@ If a session already has a native goal, inspect its status, elapsed time and con
 confirming **Link and pause**. This preserves usage. New settings and the new objective take
 effect on confirmed resume. If another client owns the thread or its goal changed, check the
 original client first. Only one writer can own a thread at a time.
+
+If Trine reports that the native goal changed owners, check the other client and any work
+already done. Stop the detached task to unlink its history. Trine leaves the replacement
+goal alone. To manage that goal here, review it and explicitly link and pause it before
+resuming. Recheck the permissions, budget and remaining work.
 
 ## Verification
 
@@ -225,6 +234,11 @@ sensitive text. Confirm a new delegation before starting more work.
   cannot read them. Let the current agent confirm a pause or clear and remove the markers
   before downgrading. If storage and the native goal are both unavailable, verify actual
   processes and files before assuming execution stopped.
+- Agent 0.33.2 records the previous native budget and submission state while a goal change
+  is pending. Resolve edits and retries before downgrading. Earlier agents cannot read these
+  pending records. An older edit with an unknown previous budget can require manual review
+  after upgrade. Trine trims outer whitespace in the text it sends to Codex. Saved checks
+  and the commands the agent runs are unchanged.
 - Back up the private data, check for active work and use the
   [safe restart procedure](../apps/server/deploy/README.md#run-the-agent-as-a-service-and-restart-it-safely). Old clients
   cannot manage tasks. Older agents do not advertise them. Keep identity, pairing and permission
