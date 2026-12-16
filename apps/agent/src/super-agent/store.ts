@@ -1172,9 +1172,27 @@ export class SuperStore {
     return this.#db.query<{device:string}, [string]>('SELECT device FROM takeovers WHERE task=?').get(id)?.device;
   }
 
-  read(query: SuperQuery, device?: string): SuperView | undefined {
+  read(query: SuperQuery, device?: string, live: string[] = []): SuperView | undefined {
     const { id, limit } = query;
     const db = this.#db;
+    if (query.type === 'taskPage') {
+      if (id !== this.watermark().epoch) return;
+      // Filter before paging. Links and retries never create a second entry.
+      // Return IDs only, so every detail still goes through delivery validation.
+      const pending = query.filter === 'pending';
+      const match = pending ? `(t.status='waiting' AND coalesce(t.reason,'') NOT IN ('answered','revised'))
+        OR t.status='verifying' OR t.id IN (SELECT value FROM json_each(?))
+        OR EXISTS (SELECT 1 FROM reports WHERE taskId=t.id AND ticket IS NOT NULL AND expiresAt IS NOT NULL)`
+        : 't.status=?';
+      const value = pending ? JSON.stringify(live) : query.filter;
+      const from = `FROM tasks t WHERE ${match}`;
+      const total = db.query<{ n: number }, [string]>(`SELECT count(*) n ${from}`).get(value)!.n;
+      const rows = db.query<{ id: string }, [string, number, number]>(
+        `SELECT t.id ${from} ORDER BY (SELECT cursor FROM events WHERE objectId=t.id AND kind='task.create') DESC
+         LIMIT ? OFFSET ?`
+      ).all(value, limit, query.offset);
+      return { type: 'taskPage', id, total, taskIds: rows.map(row => row.id) };
+    }
     if (query.type === 'task') {
       const task = this.task(id);
       if (!task) return;

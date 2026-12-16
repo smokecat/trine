@@ -1,3 +1,4 @@
+import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -42,7 +43,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, resources: true, watches: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: automatic, version: 1, taskPage: true, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, resources: true, watches: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -1156,4 +1157,50 @@ test('automatic watches share reports, deduplicate approval and follow the appro
   expect(f.open().watches?.[0]?.status).toBe('paused');
   expect(f.api().handle({...hello,watches:true},peer)).toBeUndefined();
   expect(calls).toBe(0);
+});
+
+test('automatic planner sends only three bounded excerpts after 10k turns and restart', async () => {
+  const bodies: string[] = [];
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: false, overage: false, quota: 'available' }),
+    async invoke(_, __, body) {
+      bodies.push(body);
+      return JSON.stringify({ mode: 'reply', text: '答'.repeat(1300) });
+    },
+  }, 'automatic');
+  const send = async (prompt: string) => {
+    const id = f.create(randomUUID(), prompt, undefined, true);
+    for (let i = 0; i < 150 && ['queued', 'running'].includes(f.task(id).status); i++) await Bun.sleep(20);
+    expect(f.task(id).reason).toBe('answered');
+    return id;
+  };
+  const question = '【事项：同一事项】' + '问'.repeat(700);
+  const first = await send(question);
+  await send(question);
+  await send(question);
+  await send(question);
+  // Bulk load unrelated turns between the last relevant reply and a follow-up.
+  // Exercise the actual SQLite history window without making 10k fake calls.
+  {
+    using db = new Database(join(f.home, 'super-agent', 'state.sqlite'));
+    db.transaction(() => {
+      const insert = db.query(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status,reason)
+        SELECT ?,'unrelated',projectId,environmentRevision,fingerprint,'waiting','answered' FROM tasks WHERE id=?`);
+      const bind = db.query('INSERT INTO controllers(taskId,topic) VALUES(?,?)');
+      for (let i = 0; i < 10000; i++) {
+        const id = randomUUID();
+        insert.run(id, first);
+        bind.run(id, f.conversationId);
+      }
+    })();
+  }
+  f.restart();
+  await send(question);
+  expect(bodies).toHaveLength(5);
+  expect(bodies[4]).toBe(bodies[3]!);
+  expect(JSON.parse(bodies[4]!).history).toEqual(Array.from({ length: 3 }, () => ({
+    goal: question.slice(0, 600), answer: '答'.repeat(1200), status: '已回复',
+  })));
 });

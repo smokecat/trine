@@ -1463,6 +1463,9 @@ describe('Super Agent · Web', () => {
       await waitFor(async () => (await b.refresh(conversationId)).messages.some(m => m.reply?.taskId === taskId), 'peer reply');
       const shared = await b.refresh(conversationId);
       expect(shared.tasks[0]?.projectId).toBe(chatScope);
+      expect(other.machine('mbp')?.info?.superAgent?.taskPage).toBe(true);
+      expect((await b.refresh('', undefined, 0, 'pending')).center?.total).toBe(0);
+      expect((await b.refresh('', undefined, 0, 'waiting')).center?.tasks.map(t => t.id)).toEqual([taskId]);
       expect(taskNumber(shared, taskId)).toBe('#T2');
       const peerOpen = await other.request('mbp', request);
       if (peerOpen.type !== 'super.open.response') throw Error('peer open failed');
@@ -1490,6 +1493,8 @@ describe('Super Agent · Web', () => {
       expect(api.visibleTo(peer!)).toBe(false);
       const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: crypto.randomUUID() } as const;
       expect(api.handle({ ...base, ...request }, peer!)).toBeUndefined();
+      expect(api.handle({ ...base, type: 'super.read.request', token: live.token, epoch: live.epoch,
+        query: { type: 'taskPage', id: live.epoch, filter: 'waiting', offset: 0, limit: 10 } }, peer!)).toBeUndefined();
       expect(api.handle({ ...base, type: 'super.read.request', token: live.token, epoch: live.epoch,
         query: { type: 'messages', id: conversationId, after: 0, limit: 10 } }, peer!)).toBeUndefined();
       expect(api.handle({ ...base, type: 'super.command.request', token: live.token, command: {

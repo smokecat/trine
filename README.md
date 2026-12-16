@@ -272,6 +272,9 @@ authorizes the indicated transfers. See [sharing access](docs/SUPER_AGENT_SUBSCR
 Linux native host reuses local CLI subscriptions. An optional
 [registered source project](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
 adds a separate action for sharing selected files and producing a tested Git patch.
+Use [任务中心 and 待我处理](docs/SUPER_AGENT_SUBSCRIPTIONS.md#finding-work-across-topics)
+to find work across topics. Before changing versions, check the
+[upgrade and rollback steps](docs/SUPER_AGENT_SUBSCRIPTIONS.md#upgrade-and-rollback).
 The optional briefing can read one public GitHub repository and Google
 counts. All three variables default to unset. Setting more than one
 disables the optional module.

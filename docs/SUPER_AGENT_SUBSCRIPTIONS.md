@@ -261,10 +261,27 @@ five remain readable in the original messages. Confirmation is optional.
 On desktop, Enter submits text and Shift+Enter adds a line. On mobile,
 tap the send button. For source sharing, open **+ → 附上项目文件并请求修改**, check the listed
 files and explicitly select **发送源码并开始修改**. Switching back to text
-leaves the files out. **任务中心** pages through distinct tasks across topics
-and filters the displayed page. Linking a task shares its status without
-copying the original conversation or dispatching it again. Use **自动化**
-to manage briefings separately.
+leaves the files out. Linking a task shares its status without copying the
+original conversation or dispatching it again. Use **自动化** to manage
+briefings separately.
+
+### Finding work across topics
+
+Open **任务中心** to browse ten tasks per page, newest first. With
+`taskPage`, changing the status filter searches all topics and returns
+to the first matching page. **待我处理** includes outstanding approvals,
+tasks awaiting verification and work waiting for intervention. It skips
+ordinary answered turns and superseded attempts, even though both use
+the stored waiting status. A task linked to two topics appears once.
+Follow the topic link to see the discussion. On a phone, open the
+navigation drawer to find **待我处理** and close details to resume typing.
+
+The agent returns a count and task IDs over the encrypted connection.
+The client reads individual task details with the same access checks as
+before. No model calls are needed. Results reflect the latest refresh.
+If another device handles work, tasks can move between pages. With an
+older agent the client filters only the displayed page. Check subsequent
+pages for older requests.
 
 ### Pictures, files and saved prompts
 
@@ -352,6 +369,16 @@ SHA-256 digest of the label in the local task database alongside the usual
 task records. Earlier records remain unlabelled. The filter narrows context
 selection within a shared workspace. It does not restrict what authorized
 devices can read. Downgrading to an older agent removes the filter.
+
+The three-turn limit bounds the excerpts sent per planning attempt.
+It does not cap the entire request, cumulative usage, or the time to
+open a long topic. The current message, instructions and optional files
+also count toward provider input. Each fallback can receive the same
+context. Workers may receive assignments and prior outputs. For a
+one-off request that should omit history, select **仅发送本条**.
+The web client still synchronizes the event log and loads the selected
+topic's tasks and messages. A cold reconnect can take longer on a large
+workspace.
 
 The planner can answer, request a local progress summary, point to cancellation
 controls, assign one job, run two dependent jobs or request two independent
@@ -557,20 +584,56 @@ cannot authorize a subscription turn.
 
 ## Upgrade and rollback
 
-1. Keep the previous binaries and a consistent private backup of the agent
-   home, epoch, task database, registration, witness and any project artifacts.
-   Account for SQLite sidecars. Protect OAuth grants separately. Record the
-   current relay and agent cursors. Verify that normal messaging still works
-   with registration unset before enabling any new mode.
-2. Confirm the device identity, account pins, approved project files and
-   verifier with the owner. Never reuse a populated task store with a new
-   witness. Enable only one registration. Check a disposable project before
-   sharing real source. Unknown overage settings can incur charges.
-3. To roll back, stop follow-up rules, pause briefing, disable Super Agent and drain active work.
-   Check unresolved turns before retrying anything. Remove the optional
-   registration setting before starting incompatible code. Roll back the
-   binaries with current state intact. Never restore stale cursors, pairing,
-   receipts or witness. Check ordinary sessions and reconnect before resuming.
+### Before upgrading
+
+1. Record the current versions, startup settings, pairings, enabled state,
+   relay and agent cursors, and a known task number and result. Keep the
+   previous binaries and web build. Drain active work, including ordinary
+   sessions. Resolve uncertain requests only after checking their outcomes.
+2. With writers stopped, take a consistent private backup including SQLite
+   sidecars. Preserve the agent home, both workspace directories and epoch
+   markers if present, project artifacts, and the operator database with
+   its independent witness. Protect the operator database and OAuth grants
+   separately. Never supply a fresh witness for populated state.
+3. Confirm the owner pairing, extra grants, account pins, project files,
+   verifier and resource roots. Use a disposable project for new source
+   sharing. Unknown overage settings can incur charges.
+
+### After upgrading
+
+Keep the existing registration and enable only one mode. Opening an
+existing witnessed v16 store adds tables and indexes in place. It retains
+the epoch, command receipts, saved switch and original pairing. Historical
+turns have no retroactive step trace or matter label. New automatic stores
+start enabled. With no registration a separate local message workspace
+starts enabled on first use for all paired devices.
+
+Reconnect clients to refresh capabilities. Verify an ordinary session,
+the saved workspace switch, the original pairing and a historical result
+before sending new work. Check task numbers within the same epoch. Never
+re-submit an old message to check that it arrived. Confirm the next
+briefing and active rules with the owner. The relay needs no schema change.
+
+### Rolling back
+
+1. While the current agent is available, stop local follow-up rules, pause
+   briefing and remove any unwanted additional grants. Older agents can
+   leave grants and rules dormant on disk. They may be effective again on
+   a later upgrade.
+2. Disable the registered workspace, drain all work and stop its writer.
+   Preserve the latest data, including unknown outcomes. Remove incompatible
+   registration and resource settings from startup before using older code.
+   An agent that supports local messages may expose that separate workspace
+   when the registration is unset. Check its switch and pairing scope too.
+3. Restore the previous binaries and web build. Keep current databases,
+   markers, pairing records, receipts, cursors and witness together. Never
+   downgrade by restoring a stale snapshot or editing the schema version.
+   If a store cannot open, keep its registration offline and return to the
+   compatible agent for recovery.
+4. Reconnect and verify ordinary messaging. Before resuming registered
+   work, check the saved switch, history and any unresolved calls. Older
+   agents may lack matter filtering, extra pairing controls or local rules.
+   Keep dispatch disabled if those restrictions are required.
 
 ## Local follow-up rules
 

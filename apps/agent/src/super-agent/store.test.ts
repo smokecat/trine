@@ -3595,3 +3595,25 @@ test('a failed worker inspection cannot hide peer drift or revive old grants aft
   admit(peer, 'samples');
   expect((await next())?.output).toBe('integrated');
 });
+
+test('task center filters across topics before paging and deduplicates linked and live work', async () => {
+  const { id, create } = setup();
+  await execute(id);
+  const other = accepted(topic());
+  accepted(command({ type: 'task.link', taskId: id, conversationId: other }));
+  if (create.action.type !== 'task.create') throw Error('fixture');
+  const ids = [];
+  for (let i = 0; i < 12; i++) ids.push(accepted(command({ ...create.action, conversationId: other })));
+  const epoch = store.watermark().epoch;
+  const query = { type: 'taskPage', id: epoch, filter: 'pending', limit: 10, offset: 0 } as const;
+  expect(SuperQuerySchema.safeParse({ ...query, filter: 'invalid' }).success).toBe(false);
+  expect(SuperQuerySchema.safeParse({ ...query, limit: 101 }).success).toBe(false);
+  expect(store.read({ ...query, id: randomUUID() })).toBeUndefined();
+  expect(SuperViewSchema.parse(store.read(SuperQuerySchema.parse(query)))).toEqual({
+    type: 'taskPage', id: epoch, total: 1, taskIds: [id],
+  });
+  expect(store.read(query, device, [id, ids[2]!])).toMatchObject({ total: 2, taskIds: [ids[2], id] });
+  expect(store.read({ ...query, filter: 'queued', offset: 10 })).toMatchObject({
+    total: 12, taskIds: [ids[1], ids[0]],
+  });
+});

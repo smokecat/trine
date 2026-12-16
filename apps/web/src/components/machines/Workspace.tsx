@@ -39,6 +39,7 @@ export function Workspace({
     panel,
     show,
     centerPage,
+    filter,
     setFilter,
     setTaskId,
     send,
@@ -227,11 +228,11 @@ export function Workspace({
       </div>
     );
 
-  function openPanel(value?: Panel, index = 0) {
+  function openPanel(value?: Panel, index = 0, status: typeof filter = value === panel ? filter : '') {
     const center = value === '任务中心' || value === '待我处理';
-    centerPage.current = center ? index : undefined;
+    centerPage.current = center ? { index, filter: value === '待我处理' ? 'pending' : status } : undefined;
     setOptions(false);
-    if (value !== panel) setFilter('');
+    setFilter(status);
     if (value === '任务详情') setTab('编排');
     show(value);
     if (center) run.current();

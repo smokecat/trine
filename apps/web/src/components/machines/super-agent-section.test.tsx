@@ -529,14 +529,21 @@ test('task center pages unique task IDs from events without reading unrelated me
     kind: 'task.create', objectId: String(i), cursor: i + 1, at: i + 1,
   }));
   changes.push({ kind: 'task.link', objectId: '0', cursor: 12, at: 22 });
+  let taskPage = false;
   const read: string[] = [];
   const client = {
     connection: { status: 'open' },
-    machine: () => ({ online: true, info: { superAgent: { version: 1 } } }),
-    async request(_: string, body: { type: string; query: { type: string; id: string } }) {
+    machine: () => ({ online: true, info: { superAgent: { version: 1, taskPage } } }),
+    async request(_: string, body: { type: string; query: import('@trine/core').SuperQuery }) {
       if (body.type === 'super.open.request') return { type: 'super.open.response', token: 'token', epoch: 'test',
         enabled: true, revision: 1, cursor: changes.length };
       if (body.type === 'super.sync.request') return { type: 'super.sync.response', epoch: 'test', changes, cursor: changes.length };
+      if (body.query.type === 'taskPage') {
+        expect(body.query).toEqual({ type: 'taskPage', id: 'test', filter: 'pending', limit: 10, offset: 0 });
+        return { type: 'super.read.response', epoch: 'test', view: {
+          type: 'taskPage', id: 'test', total: 1, taskIds: ['0'],
+        } };
+      }
       expect(body.query.type).toBe('task');
       read.push(body.query.id);
       return { type: 'super.read.response', epoch: 'test', view: { ...body.query, conversationIds: ['a', 'b'] } };
@@ -546,12 +553,17 @@ test('task center pages unique task IDs from events without reading unrelated me
   try {
     expect((await workspace.refresh('')).tasks).toEqual([]);
     expect(read).toHaveLength(0);
-    const first = await workspace.refresh('', undefined, 0);
+    const first = await workspace.refresh('', undefined, 0, 'pending');
     expect(first.center?.total).toBe(11);
     expect(first.center?.tasks).toHaveLength(10);
     expect(first.activity?.get('0')?.map(event => event.at)).toEqual([1, 22]);
     const second = await workspace.refresh('', undefined, 1);
     expect(second.center?.tasks.map(task => task.id)).toEqual(['0']);
+    expect(read).toHaveLength(11);
+    taskPage = true;
+    const filtered = await workspace.refresh('', undefined, 0, 'pending');
+    expect(filtered.center?.total).toBe(1);
+    expect(filtered.center?.tasks.map(task => task.id)).toEqual(['0']);
     expect(read).toHaveLength(11);
   } finally {
     workspace.close();

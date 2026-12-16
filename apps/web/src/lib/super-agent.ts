@@ -7,6 +7,7 @@ type WithoutRequestId<T> = T extends Body ? Omit<T, 'reqId'> : never;
 type Open = Extract<AgentToClientEvent, { type: 'super.open.response' }>;
 type Task = Extract<SuperView, { type: 'task' }>;
 type Change = Extract<AgentToClientEvent, { type: 'super.sync.response' }>['changes'][number];
+export type CenterFilter = Extract<SuperQuery, { type: 'taskPage' }>['filter'] | '';
 export const taskPageSize = 10;
 type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 
@@ -185,7 +186,7 @@ export class SuperWorkspace {
     }
   }
 
-  async refresh(selected?: string, target?: FileTarget, centerPage?: number): Promise<SuperSnapshot> {
+  async refresh(selected?: string, target?: FileTarget, centerPage?: number, filter: CenterFilter = ''): Promise<SuperSnapshot> {
     const caps = this.client.machine(this.machineId)?.info?.superAgent;
     const paidText = caps?.paidText;
     const subscriptionText = caps?.subscriptionText;
@@ -251,16 +252,25 @@ export class SuperWorkspace {
     // once, without loading unrelated conversation bodies or project files.
     snapshot.activity = this.#activity;
     if (centerPage !== undefined) {
-      const ids = Array.from(this.#activity.keys()).reverse();
       const start = centerPage * taskPageSize;
+      let ids: string[];
+      let total = this.#activity.size;
+      if (filter && caps?.taskPage) {
+        const view = await this.#read(open, { type: 'taskPage', id: epoch, filter, offset: start, limit: taskPageSize });
+        if (view.type !== 'taskPage') throw Error('任务页无效');
+        total = view.total;
+        ids = view.taskIds;
+      } else {
+        ids = Array.from(this.#activity.keys()).reverse().slice(start, start + taskPageSize);
+      }
       const tasks: Task[] = [];
-      for (const taskId of ids.slice(start, start + taskPageSize)) {
+      for (const taskId of ids) {
         if (!this.#tasks.has(taskId)) await this.#relations(open, 'task', taskId);
         const task = this.#tasks.get(taskId)!;
         tasks.push(task);
         if (task.ownership === 'draining') this.#tasks.delete(taskId);
       }
-      snapshot.center = { page: centerPage, total: ids.length, tasks };
+      snapshot.center = { page: centerPage, total, tasks };
     }
     const id = selected === '' ? undefined : selected && this.#topics.has(selected) ? selected : snapshot.topics[0]?.id;
     if (!id) return snapshot;

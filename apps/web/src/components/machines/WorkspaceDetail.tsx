@@ -5,7 +5,7 @@ import { BriefingPanel } from './BriefingPanel.tsx';
 import { TaskControls } from './TaskControls.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import type { MachineInfo } from '@trine/core';
-import { taskNumber, taskPageSize, type SuperSnapshot } from '@/lib/super-agent.ts';
+import { taskNumber, taskPageSize, type CenterFilter, type SuperSnapshot } from '@/lib/super-agent.ts';
 import type { useWorkspace } from './use-workspace.ts';
 import type { Panel } from './WorkspaceFrame.tsx';
 const WatchPanel = lazy(() => import('./WatchPanel.tsx'));
@@ -126,9 +126,9 @@ export function WorkspaceDetail({
   caps: MachineInfo['superAgent'];
   tab: string;
   setTab(value: string): void;
-  openPanel(value?: Panel, index?: number): void;
+  openPanel(value?: Panel, index?: number, filter?: CenterFilter): void;
 }) {
-  const { busy, run, panel, filter, setFilter, taskId } = workspace;
+  const { busy, run, panel, filter, taskId } = workspace;
   const id = state.selected ?? '';
   const subscription = caps?.subscriptionText;
   const automatic = caps?.automaticText;
@@ -179,7 +179,7 @@ export function WorkspaceDetail({
       {center ? (
         <>
           <p className="text-text-2">
-            全部话题 · 共 {center.total} 项 · 第 {center.page + 1} 页
+            全部话题 · {caps?.taskPage && (filter || panel === '待我处理') ? '匹配' : '共'} {center.total} 项 · 第 {center.page + 1} 页
           </p>
           <div className="flex flex-wrap items-center gap-2">
             <Button variant="outline" disabled={busy || !center.page} onClick={() => openPanel(panel, center.page - 1)}>
@@ -194,12 +194,13 @@ export function WorkspaceDetail({
             </Button>
             {panel === '任务中心' && (
               <select
-                aria-label="筛选本页状态"
+                disabled={busy}
+                aria-label={caps?.taskPage ? '筛选全部话题状态' : '筛选本页状态'}
                 className="bg-surface"
                 value={filter}
-                onChange={(e) => setFilter(e.target.value)}
+                onChange={(e) => openPanel(panel, caps?.taskPage ? 0 : center.page, e.target.value as CenterFilter)}
               >
-                <option value="">本页全部状态</option>
+                <option value="">{caps?.taskPage ? '全部状态' : '本页全部状态'}</option>
                 {Object.entries(statusLabel).map(([key, value]) => (
                   <option key={key} value={key}>
                     {value}
@@ -212,6 +213,7 @@ export function WorkspaceDetail({
       ) : (
         <p className="text-text-2">当前话题 · {tasks.length} 项</p>
       )}
+      {center && panel === '待我处理' && !caps?.taskPage && <p>旧版主机仅筛选本页，请翻页查看其他待办。</p>}
       {panel === '待我处理' && approval && <Button onClick={() => openPanel()}>返回对话核对外发审批</Button>}
       {!tasks.length && <p>没有匹配的任务。</p>}
       {tasks

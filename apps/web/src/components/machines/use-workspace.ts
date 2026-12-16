@@ -2,7 +2,7 @@ import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
 import { useContext, useLayoutEffect, useEffect, useRef, useState } from 'react';
 import type { SuperCommand } from '@trine/core';
 import type { TrineClient } from '@/lib/client.ts';
-import { SuperWorkspace, type FileTarget, type SuperSnapshot } from '@/lib/super-agent.ts';
+import { SuperWorkspace, type CenterFilter, type FileTarget, type SuperSnapshot } from '@/lib/super-agent.ts';
 import type { Panel } from './WorkspaceFrame.tsx';
 export interface Props {
   machineId: string;
@@ -25,8 +25,8 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
 
   const [develop, setDevelop] = useState(false);
   const [panel, show] = useState<Panel>();
-  const centerPage = useRef<number | undefined>(undefined);
-  const [filter, setFilter] = useState('');
+  const centerPage = useRef<{ index: number; filter: CenterFilter } | undefined>(undefined);
+  const [filter, setFilter] = useState<CenterFilter>('');
   const [taskId, setTaskId] = useState('');
   const send = useRef<HTMLButtonElement>(null);
   const [inputs, setInputs] = useState<NonNullable<ReadingState['inputs']>>(page.inputs ?? {});
@@ -175,7 +175,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
           }
         }
         if (report !== undefined) target = report ?? undefined;
-        const next = await workspace.refresh(id, target, centerPage.current);
+        const next = await workspace.refresh(id, target, centerPage.current?.index, centerPage.current?.filter);
         if (!next.tasks.some((task) => task.fileReport !== undefined)) target = undefined;
         if (disposed) return;
         if (!next.enabled || (page.generation && page.generation !== workspace.generation)) reset();

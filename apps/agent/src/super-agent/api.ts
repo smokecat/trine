@@ -96,7 +96,7 @@ export class SuperApi {
         ...(this.store.modelPolicy && { modelPolicy: true as const }),
         ...(this.store.briefing && { briefing: true as const, briefNotice: true as const }),
         ...(this.development && { ownership: true as const }),
-        plannerUsage: true, totalUsage: true, fileReport: true,
+        plannerUsage: true, totalUsage: true, fileReport: true, taskPage: true,
       } as const;
     } catch {
       return undefined;
@@ -182,7 +182,9 @@ export class SuperApi {
         if (!this.store.settings().enabled) return { type: 'super.error', reqId, reason: 'disabled' };
         const head = this.store.watermark();
         if (event.epoch !== head.epoch) return { type: 'super.error', reqId, reason: 'reopen' };
-        const view = this.store.read(event.query, deviceId);
+        const live = event.query.type === 'taskPage' && event.query.filter === 'pending' && opened.session
+          ? this.actions?.list().filter(action => opened.offered.has(action.ticket)).map(action => action.taskId) : undefined;
+        const view = this.store.read(event.query, deviceId, live);
         if (this.development && view?.type === 'task' && view.controller?.totalUsage)
           view.controller.totalUsage.synthetic = false;
         if (!view) return { type: 'super.error', reqId, reason: 'unavailable' };

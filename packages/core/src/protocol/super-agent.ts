@@ -116,11 +116,14 @@ export const SuperChangeSchema = z.strictObject({
 });
 export type SuperChange = z.infer<typeof SuperChangeSchema>;
 
+const taskStatus = z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']);
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
   z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), branchRevision: z.literal(true).optional(), matterHistory: z.literal(true).optional(), inputFiles: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
   z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
+  z.strictObject({ type: z.literal('taskPage'), id, offset: revision, limit: z.int().min(1).max(100),
+    filter: z.union([taskStatus, z.literal('pending')]) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
 
@@ -184,7 +187,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     })).max(3).optional(),
     previous: z.strictObject({ revision, review: z.boolean(), tests: z.boolean() }).optional(),
     approval: z.strictObject({ ticket: id, expiresAt: revision }).optional(),
-    status: z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']),
+    status: taskStatus,
     reason: z.enum(['disabled', 'read_denied', 'read_expired', 'read_unknown', 'interrupted', 'environment_changed', 'execution_failed', 'executor_unavailable',
       'deadline_exceeded', 'concurrency_limit', 'budget_exhausted', 'model_unavailable', 'answered', 'needs_clarification', 'paused', 'reference_changed', 'revised', 'denied', 'verification_failed']).nullable(),
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
@@ -198,6 +201,7 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
       reply: z.strictObject({ taskId: id, type: z.enum(['answer', 'clarify']), invalid: z.boolean() }).optional(),
     })).max(10),
   }),
+  z.strictObject({ type: z.literal('taskPage'), id, total: revision, taskIds: z.array(id).max(100) }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;
 
