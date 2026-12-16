@@ -124,6 +124,12 @@ Removing a registration from startup does not transfer its history.
 Automatic subscription sharing requires an explicit [operator grant](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)
 per additional pairing. This gives full workspace access, including existing
 history, source reports, configured actions and potential subscription costs.
+Automatic workspace grants also include versioned project documents and
+all Markdown under operator-approved [external roots](docs/SUPER_AGENT_SUBSCRIPTIONS.md#authorize-local-material-on-linux).
+These roots default to empty. Only grant trusted paths. Preview sends content
+to the requesting device, which can copy it or submit it to subscription
+providers. No filesystem isolation protects against a malicious local user
+with write access to trusted state.
 Protect the registration and grants separately from ordinary backups.
 Revocation cannot retract information already transmitted.
 
@@ -357,7 +363,7 @@ The same runner supports explicitly registered offline team roles and
 machine-pinned verification programs. A trusted host must restrict all mounts,
 enforce the registered identity and protect signer keys. Development-mode
 clients can approve a designated staging read for a candidate through the
-encrypted machine protocol. No paired device can supply a command or path.
+encrypted machine protocol. No paired device can supply a command or path for that staging read.
 The trial commit action stays local to tests.
 Tests can inject synthetic planning callbacks per environment. Paired devices
 see local model aliases, synthetic version labels, tiers, input byte counts

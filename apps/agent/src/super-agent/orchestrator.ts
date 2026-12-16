@@ -18,6 +18,7 @@ type Parallel = Extract<z.infer<typeof plan>, { mode: 'parallel' }>;
 export type Branch = 'branchA' | 'branchB';
 export type ParallelRun = {
   reuse?: { decision: Parallel; branch: Branch; output: string };
+  stopped?(branch: Branch): boolean;
   save(decision: Parallel): void;
   returned(branch: Branch, output: string): void;
 };
@@ -117,13 +118,16 @@ export async function orchestrate(host: SubscriptionHost, accounts: Accounts, pr
     const results = await Promise.allSettled(branches.map(async b => {
       if (run?.reuse?.branch === b.role) return run.reuse.output;
       const output = await call(b.role, b.engine, b.body);
+      if (run?.stopped?.(b.role)) return;
       run?.returned(b.role, output);
       return output;
     }));
     for (const result of results)
       if (result.status === 'rejected' && !(result.reason instanceof QuotaRefused)) throw result.reason;
-    const outputs = results.flatMap(result => result.status === 'fulfilled' ? [result.value] : []);
+    const outputs = results.flatMap(result => result.status === 'fulfilled' && result.value ? [result.value] : []);
     if (!outputs.length) throw new QuotaRefused();
+    if (outputs.length === 1 && branches.some(b => run?.stopped?.(b.role)))
+      return ('已停止指定分支，以下为另一分支的未汇总结果。\n' + outputs[0]).slice(0,8192);
     if (run?.reuse && outputs.length !== 2) throw new QuotaRefused();
     if (outputs.length === 1) return ('部分引擎额度不足，以下为未汇总的结果。\n' + outputs[0]).slice(0, 8192);
     const body = request({ engine: decision.merge, task: 'Reconcile both results and answer the user.' }, outputs);

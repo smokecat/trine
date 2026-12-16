@@ -1,3 +1,4 @@
+import { lazy, Suspense } from 'react';
 import { plannerLabels, PlannerSettings } from './PlannerSettings.tsx';
 import { matterLabel, textRoute, type PlannerOrder } from '@trine/core/protocol';
 import { runningSteps, TaskWorkflow } from './TaskWorkflow.tsx';
@@ -13,6 +14,8 @@ import { WorkspaceFrame, type Panel } from './WorkspaceFrame.tsx';
 import { useState, useRef, useLayoutEffect } from 'react';
 import { WorkspaceDetail, statusLabel, reasonLabel, tiers } from './WorkspaceDetail.tsx';
 import { useWorkspace, type Props, type Action } from './use-workspace.ts';
+
+const ResourcePanel = lazy(() => import('./ResourcePanel.tsx'));
 
 export function Workspace({
   client,
@@ -108,7 +111,7 @@ export function Workspace({
   const draft = drafts[key] ?? '';
   const files = inputs[key] ?? [];
   const canAttach = !!(automatic && caps?.inputFiles && !develop && state?.projects.length);
-  async function addFiles(list: FileList) {
+  async function addFiles(list: FileList | File[]) {
     if (!list.length || !canAttach || preparing || busy) return;
     setPreparing(true);
     setDraftError('');
@@ -519,6 +522,9 @@ export function Workspace({
           else setDraftError('当前模式不支持附件');
         }}
         className="border-border bg-surface mx-auto mb-2 flex max-h-[46%] w-[calc(100%-1.5rem)] max-w-3xl shrink-0 flex-col gap-2 overflow-y-auto rounded-2xl border p-3 shadow-sm">
+        {caps?.resources && state?.enabled && workspace.session.current && !develop &&
+          <Suspense fallback={null}><ResourcePanel key={machineId + '/' + page.generation + '/' + key} session={workspace.session.current}
+            state={state} draft={draft} attach={canAttach && !busy && !preparing ? file => void addFiles([file]) : undefined} /></Suspense>}
         {subscription && !automatic && (
           <p className="text-text-2 text-sm">
             仅指定设备可用。创建任务后 2 分钟内在{caps?.mobileApproval ? '此设备' : '本机'}批准，任务和上下文才会发送给

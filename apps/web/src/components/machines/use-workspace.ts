@@ -17,6 +17,7 @@ type Run = (selected?: string, action?: Action, report?: FileTarget | null) => v
 export function useWorkspace({ client, machineId, online, enabled }: Props, settings: boolean, standalone = true) {
   const pages = useContext(ReadingContext);
   const [page] = useState<ReadingState>(() => (!settings && pages?.get(machineId)) || { drafts: {}, offsets: {} });
+  const session = useRef<SuperWorkspace | null>(null);
   const reader = useRef<HTMLDivElement>(null);
   const [state, setState] = useState<SuperSnapshot>();
   const [error, setError] = useState('');
@@ -102,6 +103,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     setError('');
     if (!online) return;
     const workspace = new SuperWorkspace(client, machineId);
+    session.current = workspace;
     let disposed = false;
     let pending = false;
     let target: FileTarget | undefined;
@@ -216,6 +218,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     document.addEventListener('visibilitychange', sync);
     return () => {
       disposed = true;
+      session.current = null;
       workspace.close();
       clearInterval(timer);
       document.removeEventListener('visibilitychange', sync);
@@ -225,7 +228,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
 
   return {
     page,
-    reader,
+    session, reader,
     state,
     error,
     busy,

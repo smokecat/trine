@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, resources: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -108,6 +108,11 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
     signal: () => api.signalBriefing('todos', randomUUID(), Date.now()),
     create,
     messages, open, command,
+    resource(operation: import('@trine/core/protocol').ResourceOperation) {
+      const result = api.handle({...base, type:'super.resource.request', token:opened.token, epoch:opened.epoch,
+        expires:Date.now()+30000, operation}, sender);
+      if (result?.type === 'super.resource.response') return result.result;
+    },
     decision(ticket: string, challenge?: string, allow = true, deviceId = sender.deviceId) {
       return api.handle({ ...base, type: 'super.action.request', ticket, token: opened.token,
         ...(challenge && { challenge, allow }) }, { ...sender, deviceId });
@@ -1077,8 +1082,35 @@ test('attachment-derived branch evidence cannot be reused by a text amendment', 
     expect(workflow.steps.find(s => s.role === 'branchA')?.status).toBe('returned');
     expect(() => f.create(randomUUID(), '补充', undefined, true,
       { taskId, attempt: workflow.attempt, branch: 'branchB' })).toThrow();
+    const stop = {kind:'stop',task:taskId,attempt:workflow.attempt,branch:'branchB'} as const;
+    expect(f.resource({...stop,attempt:randomUUID()})).toBeNull();
+    expect(f.resource(stop)).toEqual({});
+    expect(f.resource(stop)).toBeNull();
     gate.resolve();
     for (let i = 0; i < 100 && f.task(taskId).reason !== 'answered'; i++) await Bun.sleep(20);
+    expect(f.task(taskId,true,true,true).workflow?.steps.map(s => s.status)).toEqual(['returned','returned','interrupted']);
+    expect(JSON.stringify(f.messages())).toContain('未汇总结果');
     expect(f.task(taskId).reason).toBe('answered');
   } finally { gate.resolve(); }
+});
+
+test('project documents persist without a repository, conversation or provider call and require a live grant', () => {
+  let calls = 0;
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({fingerprint:accounts[provider], auth:'subscription', tools:false,
+      apiFallback:false, retries:true, overage:false, quota:'available'}),
+    async invoke() { calls++; throw Error('unexpected invocation'); },
+  }, 'automatic');
+  const save = {kind:'save',space:'demo',name:'plan',version:0,text:'offline'} as const;
+  expect(f.resource({kind:'catalog'})).toEqual({items:[],notes:[]});
+  expect(f.resource(save)).toEqual({version:1,text:'offline'});
+  f.restart();
+  expect(f.resource({...save,text:'overwrite'})).toBeNull();
+  expect(f.resource({kind:'note',space:'demo',name:'plan'})).toEqual({version:1,text:'offline'});
+  expect(f.resource({kind:'document',root:f.home,name:'AGENTS.md'})).toBeNull();
+  expect(JSON.stringify(f.messages())).not.toContain('offline');
+  f.disconnect();
+  expect(f.resource({...save,version:1})).toBeUndefined();
+  expect(calls).toBe(0);
 });

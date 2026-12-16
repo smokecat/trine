@@ -42,6 +42,73 @@ leaves them on disk. Remove unwanted grants before rollback. Do not roll
 back the data files. Older clients keep the original project-scoped send
 path. The relay requires no migration.
 
+## Local handoffs and project documents
+
+Automatic registrations expose **本机接续与项目空间** in the composer.
+The document editor works without a Git project. Enter a project and a
+document separated by a slash, for example `sales/plan`. Open the latest
+version, edit it or load an answer from this topic, then explicitly save.
+All authorized workspace devices can read and update these documents.
+The operator database retains each version in plaintext. A stale save
+cannot overwrite a newer one. Copy unsaved changes before reloading or
+leaving the topic. After a disconnect, check the saved version before
+trying again. Reopen the panel to refresh the first 256 document names.
+Other documents remain accessible by exact name.
+
+### Authorize local material on Linux
+
+External access starts empty. Run
+`bun apps/agent/src/super-agent/operator.ts resources FILE [PATH...]`
+on the agent machine to print suggested JSON. This lists existing global
+instruction files and skills directories, resolves aliases and includes
+the supplied paths. It grants no access. Remove unwanted entries, check
+every canonical target and give the resulting JSON to the agent in
+`TRINE_SUPER_RESOURCES` on its next start. The `registration` must exactly
+match `TRINE_SUPER_SUBSCRIPTIONS`. The `roots` array accepts up to 64
+absolute canonical directory or Markdown file paths. Remove the variable
+and restart to revoke all external reads. A malformed configuration or
+missing root can prevent the workspace from opening.
+
+**Every workspace pairing can read Markdown under each listed directory**,
+including hidden and untracked material. Prefer individual files or narrow
+directories. Never list a home directory, credential store or untrusted
+writable tree. Review the existing pairing grants before enabling access.
+A directory grant permits relative Markdown names. Child symlinks and
+hard-linked files are rejected. Select a file directly to share a single
+resolved global rule. The index lists project instructions and skill names.
+A skill body loads only when selected. Store additional Super Agent rules
+and skills as project documents and attach them the same way.
+
+Choose an approved path or include a unique configured path in a draft
+to preselect it when opening the panel. For a handoff, enter the task
+slug and choose **只读预览**. The agent reads the level-two 接续指引 section
+of the task README under the repository's private tasks directory.
+It honors a single repository-local `marginalia.dir` directory name,
+ignores Git includes and checks the reverse pointer for linked worktrees.
+Both the main and linked checkout must be listed. For a Markdown file
+enter its relative name ending in `.md`. Reads are bounded to 64 KiB
+and 16,384 characters. The preview goes to the requesting device only.
+No instructions, tools or commands run from this content.
+
+**加入本轮附件** takes a snapshot for the draft. Repeat to use multiple
+projects. Sending the draft shares those snapshots with every provider
+participating in that turn under the existing attachment limits. Use
+single-provider routing when required. Paths typed in the message itself
+are also sent. Review the draft before sending. Attachment names include
+a source identifier or project and version. Answers may quote inputs and
+be included in future history. The isolated subscription processes receive
+no new mounts. External directories remain read-only. Repository changes
+still require the separate pinned development workflow.
+
+While two independent text branches run, the same panel can stop one
+branch by task, attempt and role. An outstanding call drains and can still
+incur charges. Its answer is discarded and the surviving result is shown
+without merging. Use task cancellation for the whole group. Uncertain
+invocations still require operator review. Restart never resumes a writer
+or repeats a provider call. Older versions ignore the document table and
+resource configuration. Preserve the current database and witness together
+when rolling back.
+
 ## Native CLI registration
 
 On Linux with a systemd user manager, cgroup v2, bubblewrap and Python 3,

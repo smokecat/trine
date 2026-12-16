@@ -20,6 +20,7 @@ export class SuperApi {
   // for the ordinary session repair checkpoint.
   readonly notesOnly: boolean = false;
   protected acceptsOrchestration = false;
+  protected resource?: (op: import('@trine/core/protocol').ResourceOperation) => import('@trine/core/protocol').ResourceResult;
   protected mobile?: MobileApproval;
 
   constructor(
@@ -147,6 +148,16 @@ export class SuperApi {
       const opened = this.#opened.get(deviceId);
       if (!opened || opened.generation !== generation || opened.token !== event.token || opened.key !== key) {
         return { type: 'super.error', reqId, reason: 'reopen' };
+      }
+      if (event.type === 'super.resource.request') {
+        const now = Date.now();
+        if (!this.resource || !this.store.settings().enabled || event.epoch !== this.store.watermark().epoch ||
+            event.expires <= now || event.expires > now + 60000)
+          return { type: 'super.error', reqId, reason: 'unavailable' };
+        this.store.checkContinuity();
+        let result = null;
+        try { result = this.resource(event.operation); } catch { /* Never expose filesystem errors. */ }
+        return { type: 'super.resource.response', reqId, epoch: event.epoch, result };
       }
       if (event.type === 'super.action.request') {
         const previous = opened.challenge;

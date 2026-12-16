@@ -22,6 +22,6 @@ export function superAgentFactory(home: string, env: NodeJS.ProcessEnv, host?: S
     if ([team, pilot, subscriptions].filter(Boolean).length !== 1) throw Error('Conflicting Super Agent registrations');
     if (subscriptions && !host && !['claude', 'codex', 'gemini'].every(p => parseEngines(env.TRINE_ENGINES).includes(p)))
       throw Error('Subscription engines disabled');
-    return team ? localTeamApi(home, team, connection) : pilotApi(home, (subscriptions || pilot)!, connection, !!subscriptions, host, usage);
+    return team ? localTeamApi(home, team, connection) : pilotApi(home, (subscriptions || pilot)!, connection, !!subscriptions, host, usage, env.TRINE_SUPER_RESOURCES);
   };
 }

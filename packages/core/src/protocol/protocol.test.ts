@@ -1457,3 +1457,13 @@ test('live approval has its own direction, ticket domain and paired challenge fi
     expect(E2eEventSchema.safeParse({ ...decision, ...patch }).success).toBe(false);
   }
 });
+
+test('workspace materials use machine scope and separate local reads from writes', () => {
+  const operation = {kind:'handoff',root:'/synthetic',name:'demo'};
+  const request = {type:'super.resource.request',token:crypto.randomUUID(),epoch:crypto.randomUUID(),
+    ts, seq:1, dir:'c2a', reqId:'preview', expires:ts+30000, operation};
+  expect(ClientToAgentEventSchema.safeParse(request).success).toBe(true);
+  for (const patch of [{sessionId:'chat'},{dir:'a2c'},{operation:{...operation,write:true}},
+    {operation:{...operation,name:'../task'}},{operation:{kind:'save',space:'demo',name:'plan',text:'oops'}}])
+    expect(E2eEventSchema.safeParse({...request,...patch}).success).toBe(false);
+});

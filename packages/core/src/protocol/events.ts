@@ -108,7 +108,27 @@ const superBase = { reqId: z.string().min(1).max(128), sessionId: z.never().opti
 const superRequest = { ...c2aBase, ...superBase };
 const superResponse = { ...a2cBase, ...superBase };
 const superCursor = z.int().nonnegative();
+const resourceName = z.string().regex(/^[\p{L}\p{N}_-][\p{L}\p{N}_.-]{0,79}$/u);
+const location = z.string().min(1).max(1024).regex(/^[^\x00-\x1f]+$/);
+const note = { space: resourceName, name: resourceName };
+export const ResourceOperationSchema = z.discriminatedUnion('kind', [
+  z.strictObject({ kind: z.literal('catalog') }),
+  z.strictObject({ kind: z.literal('index'), root: location }),
+  z.strictObject({ kind: z.literal('handoff'), root: location, name: resourceName }),
+  z.strictObject({ kind: z.literal('document'), root: location, name: location }),
+  z.strictObject({ kind: z.literal('note'), ...note }),
+  z.strictObject({ kind: z.literal('save'), ...note, version: superCursor, text: z.string().min(1).max(16384) }),
+  z.strictObject({ kind: z.literal('stop'), task: z.uuid(), attempt: z.uuid(), branch: z.enum(['branchA','branchB']) }),
+]);
+export type ResourceOperation = z.infer<typeof ResourceOperationSchema>;
+export const ResourceResultSchema = z.strictObject({
+  items: z.array(location).max(256).optional(), notes: z.array(location).max(256).optional(),
+  text: z.string().max(16384).optional(), version: superCursor.optional(), identity: location.optional(),
+});
+export type ResourceResult = z.infer<typeof ResourceResultSchema>;
 const superRequests = [
+  z.strictObject({ ...superRequest, type: z.literal('super.resource.request'), token: z.uuid(), epoch: z.uuid(),
+    expires: superCursor, operation: ResourceOperationSchema }),
   z.strictObject({ ...superRequest, type: z.literal('super.action.request'), token: z.uuid(),
     ticket: z.union([ActionPreviewSchema.shape.ticket, z.string().regex(/^subscription:[0-9a-f-]{36}$/)]), challenge: z.uuid().optional(), allow: z.boolean().optional() })
     .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
@@ -121,6 +141,7 @@ const superRequests = [
   }),
 ] as const;
 const superResponses = [
+  z.strictObject({ ...superResponse, type: z.literal('super.resource.response'), epoch: z.uuid(), result: ResourceResultSchema.nullable() }),
   z.strictObject({ ...superResponse, type: z.literal('super.action.response'), challenge: z.uuid().optional(),
     accepted: z.boolean().optional() }).refine(v => (v.accepted === undefined) !== (v.challenge === undefined)),
   z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),

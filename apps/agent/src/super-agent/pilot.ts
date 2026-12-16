@@ -1,3 +1,4 @@
+import { resources } from './resources.ts';
 import { TextCapacity } from './text-capacity.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { matterLabel, PlannerOrderSchema, textRoute } from '@trine/core/protocol';
@@ -201,7 +202,7 @@ function cancel(db: Database, id: string, project?: Project) {
   );
 }
 
-export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false, host?: SubscriptionHost, usage?: Parameters<typeof nativeHost>[0]) {
+export function pilotApi(home: string, path: string, connection: ConstructorParameters<typeof SuperApi>[1], subscriptions = false, host?: SubscriptionHost, usage?: Parameters<typeof nativeHost>[0], resourceConfig?: string) {
   const { db, config } = openPilotFile(path);
   try {
     if (subscriptions !== !!config.accounts || home !== config.home) throw Error('Wrong pilot home');
@@ -278,6 +279,10 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     // Keep plaintext only until the turn settles. A queued revision takes
     // its own snapshot while the store still holds the replacement lock.
     type Evidence = { decision: Parameters<ParallelRun['save']>[0] } & Partial<Record<Branch, string>>;
+    const library = config.automaticText && resources(db, resourceConfig
+      ? z.strictObject({ registration:z.literal(path), roots:z.array(z.string().startsWith('/')).max(64) })
+          .parse(JSON.parse(resourceConfig)).roots : []);
+    const stops = new Map<string, Set<Branch>>();
     const evidence = new Map<string, Evidence>();
     const policy: Policy = {
       enqueue: config.automaticText ? dispatch => {
@@ -335,9 +340,12 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             const reuse = revision ? submission.getStore()?.reuse : undefined;
             if (revision && (!reuse || inputs)) throw Error('Missing branch evidence');
             // Attachment-bearing assignments never enter the reusable evidence store.
-            const parallel: ParallelRun | undefined = execution?.orchestrate && !inputs ? {
+            const parallel: ParallelRun | undefined = execution?.orchestrate ? {
+              stopped: branch => !!stops.get(execution.attemptId)?.has(branch),
               reuse,
               save(decision) {
+                stops.set(execution.attemptId, new Set());
+                if (inputs) return;
                 const job = ({ engine, task }: typeof decision.first) => ({ engine, digest: hash(task) });
                 const plan = { ...decision, first: job(decision.first), second: job(decision.second) };
                 evidence.set(execution.attemptId, { decision, ...(reuse && { [reuse.branch]: reuse.output }) });
@@ -393,7 +401,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                     [taskId, attemptId, id, role, engine, Date.now(), status]);
                 } else {
                   db.run("UPDATE workflow_steps SET ended=?,status=? WHERE task=? AND attempt=? AND turn=? AND role=? AND status='running'",
-                    [Date.now(), status, taskId, attemptId, id, role]);
+                    [Date.now(), status === 'returned' && stops.get(attemptId)?.has(role as Branch) ? 'interrupted' : status,
+                    taskId, attemptId, id, role]);
                 }
               } : undefined;
               const owner = submission.getStore()!;
@@ -441,6 +450,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               stop();
               lifetime.abort();
               mobile?.cancel();
+              if (execution) stops.delete(execution.attemptId);
               if (execution) evidence.delete(execution.attemptId);
               turns.delete(id);
             }
@@ -523,6 +533,17 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       protected override resolveProject(id: string) {
         return chat?.projectId === id ? chat : super.resolveProject(id);
       }
+      protected override resource: SuperApi['resource'] = library ? op => {
+        if (op.kind !== 'stop') return library(op);
+        const {task,attempt,branch} = op;
+        const pending = stops.get(attempt);
+        const current = store.task(task);
+        if (!pending || pending.size || current?.attemptId !== attempt || current.status !== 'running' ||
+            !db.query("SELECT 1 FROM workflow_steps WHERE task=? AND attempt=? AND role=? AND status='running'")
+              .get(task,attempt,branch)) throw Error('Stale branch');
+        pending.add(branch);
+        return {};
+      } : undefined;
       protected override mobile = mobile;
       protected override acceptsOrchestration = !!config.automaticText;
       override visibleTo(recipient: Recipient) {
@@ -532,7 +553,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         const generation = connection(sender);

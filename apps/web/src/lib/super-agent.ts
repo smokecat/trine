@@ -96,6 +96,16 @@ export class SuperWorkspace {
     return reply;
   }
 
+  async resource(operation: import('@trine/core/protocol').ResourceOperation) {
+    const opened = this.#opened;
+    if (!opened?.enabled || this.client.liveGeneration !== this.#liveGeneration) throw Error('请重新连接');
+    const {token, epoch} = opened;
+    const reply = await this.#send({type:'super.resource.request',token,epoch,operation,expires:Date.now()+30000});
+    if (reply.type !== 'super.resource.response' || !reply.result || reply.epoch !== epoch ||
+        this.#opened?.token !== token) throw Error('资料不可用或版本已变化，请重新读取');
+    return reply.result;
+  }
+
   async decide(ticket: string, allow: boolean) {
     const open = this.#opened;
     const mobile = open?.mobileApproval?.ticket === ticket;

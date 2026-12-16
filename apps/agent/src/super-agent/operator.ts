@@ -1,3 +1,6 @@
+import { existsSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { workspaceAccess, approveTurn, claudeText, initializePilot, initializeNativeSubscriptions, reviewTurns } from './pilot.ts';
 
@@ -21,9 +24,16 @@ function briefingArgs(offset: number) {
 }
 
 try {
-  if ((command === 'grant' || command === 'ungrant') && path && argument && !device) {
+  if (command === 'resources' && path) {
+    // Print suggestions for review only. Never enroll directories on discovery.
+    const defaults = ['.agents/AGENTS.md', '.claude/CLAUDE.md', '.codex/AGENTS.md', '.gemini/GEMINI.md',
+      '.agents/skills', '.claude/skills', '.codex/skills', '.gemini/skills']
+      .map(name => join(homedir(), name)).filter(file => existsSync(file));
+    const roots = [...new Set([...defaults, ...process.argv.slice(4)].map(file => realpathSync.native(file)))];
+    console.log(JSON.stringify({ registration: path, roots }, null, 2));
+  } else if ((command === 'grant' || command === 'ungrant') && path && argument && !device) {
     await workspaceAccess(path, argument, command === 'grant', pin => confirm(
-      '配对摘要 ' + pin + '\n将向该配对共享全部历史、项目交付、晨报和开关，允许发送订阅任务和已登记源码，可能产生费用。', 'SHARE'));
+      '配对摘要 ' + pin + '\n将向该配对共享全部历史、项目空间、已授权路径下的 Markdown 和接续记录、项目交付、晨报和开关，允许发送订阅任务和已登记源码，可能产生费用。', 'SHARE'));
     console.log(command === 'grant' ? '已授权该配对。' : '已移除额外授权。');
   } else if (command === 'init-project' && path && argument && device && model) {
     const { repo, source } = briefingArgs(7);
@@ -54,7 +64,7 @@ try {
     if (await confirm('请确认旧进程已退出，且已核对服务商账单和调用结果。', 'REVIEWED'))
       console.table(reviewTurns(path, argument));
   } else {
-    console.error('grant FILE DEVICE | ungrant FILE DEVICE | init-project FILE HOME DEVICE MANIFEST [REPO [--google|--snapshot]] | projects FILE | init-native FILE HOME DEVICE [REPO [--google|--snapshot]] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
+    console.error('resources FILE [PATH...] | grant FILE DEVICE | ungrant FILE DEVICE | init-project FILE HOME DEVICE MANIFEST [REPO [--google|--snapshot]] | projects FILE | init-native FILE HOME DEVICE [REPO [--google|--snapshot]] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
     process.exitCode = 2;
   }
 } catch {

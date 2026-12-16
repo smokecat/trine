@@ -135,7 +135,7 @@ export class Outbox {
       dir: 'c2a',
     } as ClientToAgentEvent;
     // A live decision has no offline queue or sequence-repair replay.
-    if (event.type === 'super.action.request') {
+    if (event.type === 'super.action.request' || event.type === 'super.resource.request') {
       if (this.#queue.length || !this.options.transmit(this.#frameFor(machineId, event))) {
         throw Error('审批连接已中断，请重新查看操作');
       }

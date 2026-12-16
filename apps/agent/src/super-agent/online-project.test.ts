@@ -189,3 +189,29 @@ test('native briefing defaults to GitHub and pins Google only on explicit regist
     expect(!!config.googlePin).toBe(source === 'google');
   }
 });
+
+for (const interrupt of ['user edit','stop','plan change'] as const) {
+  test('isolated preparation fences late writes on ' + interrupt, async () => {
+    const { args, root, calls } = fixture();
+    const controller = new AbortController();
+    const pending = Promise.withResolvers<void>();
+    const invoke = args.host.invoke;
+    let active = true;
+    args.host.invoke = async (...input) => {
+      const output = await invoke(...input);
+      await pending.promise;
+      return output;
+    };
+    const work = runProject({...args, signal:controller.signal, active:() => active});
+    expect(calls).toHaveLength(2);
+    if (interrupt === 'stop') controller.abort();
+    if (interrupt === 'plan change') active = false;
+    const original = join(root,'calc.py');
+    if (interrupt === 'user edit') writeFileSync(original,'concurrent edit');
+    pending.resolve();
+    await expect(work).rejects.toThrow();
+    expect(readFileSync(original,'utf8')).toBe(interrupt === 'user edit' ? 'concurrent edit' : 'def add(a,b): return a-b\n');
+    expect(calls).toHaveLength(2);
+    expect(() => readFileSync(join(args.path + '.work-' + args.id,'candidate.patch'))).toThrow();
+  });
+}
