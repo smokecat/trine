@@ -155,9 +155,10 @@ export function Workspace({
   const managed = automatic && caps?.orchestrate && !singleTurn;
   const route = !managed && adaptive && draft.trim() ? textRoute(draft) : undefined;
   const running = state?.tasks.find(t => t.status === 'running');
+  const branchDraft = managed && !develop && /^#A[1-9]\d*\.[1-9]\d*\s+补充[：:]/.test(draft.trim());
   const disclosure = (
     <p className="text-text-2 text-xs leading-relaxed">
-      {managed ? <>
+      {branchDraft ? <>沿用原分工，只向指定执行者和原汇总引擎发送本条及所需交接内容。最多两次模型调用。</> : managed ? <>
         {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题{state?.chatScope && '同项目范围内'}最近三轮主 Agent 对话片段。
         按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。
         每条最多发起 {3 + order.length} 次模型调用。
@@ -222,8 +223,11 @@ export function Workspace({
   // Creation and reply cursors share one machine event stream. Never pair
   // replies by list position, as simultaneous tasks may finish out of order.
   const lookup = !develop && managed && draft.trim().match(/^#(T|A)([1-9]\d*)(?:\.([1-9]\d*))?(?:\s*进度(?:如何)?[？?]?)?$/);
-  const amendment = automatic && !develop && draft.trim().match(/^(#T[1-9]\d*)\s+补充[：:]\s*([\s\S]*)$/);
-  const prior = amendment && state.tasks.find(t => taskNumber(state, t.id) === amendment[1]);
+  const amendment = automatic && !develop && draft.trim().match(/^(#T[1-9]\d*|#A[1-9]\d*\.[1-9]\d*)\s+补充[：:]\s*([\s\S]*)$/);
+  const reference = amendment ? amendment[1]!.split('.') : [];
+  const prior = amendment && state.tasks.find(t => taskNumber(state, t.id) === reference[0]!.replace('#A', '#T'));
+  const step = prior && reference[1] ? prior.workflow?.steps[Number(reference[1]) - 1] : undefined;
+  const branch = step?.status === 'running' && (step.role === 'branchA' || step.role === 'branchB') ? step.role : undefined;
   const amended = prior && amendment ? prior.goal + '\n' + draft.trim() : '';
   const timeline = [
     ...visibleMessages.filter((m) => !references || m.context).map((message) => ({ cursor: message.cursor, message })),
@@ -657,6 +661,12 @@ export function Workspace({
                   setDraftError('请使用单个任务编号，例如 #T2 补充：仅在弱网下复现。');
                   return;
                 }
+                if (reference[1] && (!caps?.branchRevision || !branch || !prior || !prior.workflow?.mergeEngine || prior.inputNames?.length || files.length ||
+                    !(prior.workflow?.reused || prior.workflow?.steps.some(s =>
+                      s.role === (branch === 'branchA' ? 'branchB' : 'branchA') && s.status === 'returned')))) {
+                  setDraftError('只能补充仍在执行的并行分支，另一支须已返回，且两次请求都不能有附件。');
+                  return;
+                }
                 if (amendment && (!prior || !managed || prior.status !== 'running' || !prior.workflow ||
                     !prior.workflow.steps.some(s => s.status === 'running' && ['branchA','branchB','worker','refine','merge'].includes(s.role)) ||
                     prior.projectId !== (unbound || target?.projectId) || !amendment[2] || amended.length > 8192 ||
@@ -674,7 +684,7 @@ export function Workspace({
                     ...(model ? { model } : target.models ? { requireController: true } : {}),
                     environmentRevision: target.revision,
                     expectedRevision: state.revision,
-                    ...(prior && prior.workflow && { replaces: { taskId: prior.id, attempt: prior.workflow.attempt } }),
+                    ...(prior && prior.workflow && { replaces: { taskId: prior.id, attempt: prior.workflow.attempt, ...(branch && { branch }) } }),
                     goal: amended || draft.trim() || '请分析所附内容。',
                     ...(files.length && { inputs: files.map(f => f.input) }),
                     ...(managed && { orchestrate: caps?.plannerOrder ? order : true as const }),
@@ -698,14 +708,17 @@ export function Workspace({
         {automatic && !develop && (
           <div className="text-text-2 text-xs leading-5">
             <button className="text-brand" onClick={() => setOptions(!options)}>
-              {managed ? '主 Agent · ' + order.map(p => plannerLabels[p]).join(' → ') : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
+              {branchDraft ? '沿用原分工' : managed ? '主 Agent · ' + order.map(p => plannerLabels[p]).join(' → ') : route === 'direct' ? 'Codex · 单引擎' : adaptive && !route ? '自动选择引擎' : 'Codex + Gemini → Claude'}
             </button>
-            {managed ? ' · 最近 3 轮 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
+            {branchDraft ? ' · 最多两次调用 · 可能额外收费' : managed ? ' · 最近 3 轮 · 可能额外收费' : ' · 仅本条 · 可能额外收费'}
           </div>
         )}
         {lookup && <p className="text-text-2 text-xs">查看本话题内的任务进度，不调用模型。</p>}
         {amendment && <p className="text-amber text-xs">
-          将合并原要求，重新派发 {amendment[1]}。旧结果不再交付，原附件不会重发，已发起的调用仍可能计费。
+          {reference[1] ? (prior && prior.workflow?.mergeEngine && branch && step ?
+            '只重做 ' + amendment[1] + '（' + step.engine + '），复用另一支的结果，交给 ' + prior.workflow.mergeEngine + ' 汇总。' :
+            '请选择可重做的在途并行分支。') :
+            '将合并原要求，重新派发 ' + amendment[1] + '。原附件不会重发。'}旧结果不再交付，已发起的调用仍可能计费。
         </p>}
         {automatic && !develop && state.tasks.some((t) => t.status === 'running' || t.status === 'queued') && (
           <p className="text-text-2 text-xs">
@@ -714,7 +727,8 @@ export function Workspace({
                 {runningSteps(running) || '执行中'} · 查看进度
               </button>
             )}
-            {managed ? '可继续追问。用 #T编号 补充：新要求 调整在途任务。' : caps?.workflow ? '可继续发送，新消息将排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
+            {managed && caps?.branchRevision && running?.workflow?.mergeEngine ?
+              '用 #A步骤号 补充：新要求 只重做在途分支，另一支须已返回。' : managed ? '可继续追问。用 #T编号 补充：新要求 调整在途任务。' : caps?.workflow ? '可继续发送，新消息将排队。' : '可继续输入。旧版主机忙时可能拒绝新任务。'}
           </p>
         )}
         {develop && state.sourceProject && (

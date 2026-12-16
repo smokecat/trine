@@ -14,7 +14,7 @@ interface Model {
 }
 
 export interface Policy {
-  replaceable?(task: string, attempt: string): boolean;
+  replaceable?(task: string, attempt: string, branch?: 'branchA' | 'branchB'): boolean;
   enqueue?(dispatch: (valid: boolean) => Promise<void>): void;
   replyOnly?: true;
   omitHistory?: true;

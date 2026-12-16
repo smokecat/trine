@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { orchestrate } from './orchestrator.ts';
+import { orchestrate, type ParallelRun } from './orchestrator.ts';
 import { QuotaRefused, type Provider, type SubscriptionHost } from './subscriptions.ts';
 
 const accounts = { codex: 'a', gemini: 'b', claude: 'c' };
@@ -21,9 +21,9 @@ function fixture(plan: unknown, worker: (p: Provider) => Promise<string> = async
       return worker(p);
     },
   };
-  const run = (allow = true) => orchestrate(host, accounts, 'example',
+  const run = (allow = true, revision?: ParallelRun) => orchestrate(host, accounts, 'example',
     [{ goal: 'earlier', answer: 'answer', status: '已回复' }], new AbortController().signal, () => true,
-    async (_, targets) => { releases.push([...targets]); return allow; });
+    async (_, targets) => { releases.push([...targets]); return allow; }, undefined, undefined, revision);
   return { run, calls, releases };
 }
 
@@ -62,4 +62,18 @@ test('invalid plans, denied handoff and mixed failures cannot expand disclosure'
   const failure = fixture(parallel, async p => { throw p === 'gemini' ? new QuotaRefused() : Error('unknown'); });
   await expect(failure.run()).rejects.toThrow('unknown');
   expect(failure.calls).not.toContain('claude');
+});
+
+test('a reused B is never delivered alone on A refusal or unknown outcome', async () => {
+  const revision: ParallelRun = {
+    reuse: { branch: 'branchB', output: 'codex', decision: { mode: 'parallel', merge: 'claude',
+      first: { engine: 'gemini', task: 'explore' }, second: { engine: 'codex', task: 'verify' } } },
+    save() {}, returned() {},
+  };
+  for (const error of [new QuotaRefused(), Error('unknown')]) {
+    const f = fixture(parallel, async () => { throw error; });
+    await expect(f.run(true, revision)).rejects.toThrow(error.message);
+    expect(f.calls).toEqual(['gemini']);
+    expect(f.releases).toEqual([['gemini']]);
+  }
 });

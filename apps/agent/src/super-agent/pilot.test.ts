@@ -42,7 +42,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: automatic, version: 1, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -69,7 +69,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   command({ type: 'configure', enabled: true, expectedRevision: 0 });
   opened = open();
   const conversationId = command({ type: 'conversation.create', title: 'test' });
-  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true | import('@trine/core').PlannerOrder, replaces?: { taskId: string; attempt: string }) =>
+  const create = (commandId = randomUUID(), goal = automatic ? '交叉验证 synthetic' : '解释 synthetic', directOnly?: true, orchestrate?: true | import('@trine/core').PlannerOrder, replaces?: { taskId: string; attempt: string; branch?: 'branchA' | 'branchB' }, inputs?: import('@trine/core').SuperInputs) =>
     command(
       {
         type: 'task.create',
@@ -77,6 +77,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
         ...(directOnly && { directOnly }),
         ...(orchestrate && { orchestrate }),
         ...(replaces && { replaces }),
+        ...(inputs && { inputs }),
         conversationId,
         projectId: opened.projects![0]!.projectId,
         environmentRevision: 1,
@@ -100,7 +101,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
     path, home, sender, api: () => api,
     task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true, plannerOrder?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
-        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder }) } }, sender);
+        query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder, branchRevision: true as const }) } }, sender);
       if (response?.type !== "super.read.response" || response.view.type !== "task") throw Error("task read");
       return response.view;
     },
@@ -817,8 +818,8 @@ for (const failure of ['timeout', 'invalid plan', 'identity', 'all refused']) {
   });
 }
 
-test('two blocked assignments leave the same conversation available for a follow-up', async () => {
-  const gates = new Map(['白屏调查', '销售提纲'].map(goal => [goal, Promise.withResolvers<void>()]));
+test('three blocked assignments leave the same conversation available for a follow-up', async () => {
+  const gates = new Map(['白屏调查', '销售提纲', '周报'].map(goal => [goal, Promise.withResolvers<void>()]));
   const running: string[] = [];
   const f = fixture(true, undefined, {
     async refresh() {},
@@ -827,7 +828,7 @@ test('two blocked assignments leave the same conversation available for a follow
     async invoke(_, __, body, signal, selected, purpose) {
       const { prompt } = JSON.parse(body);
       if (purpose === 'planner') return JSON.stringify(gates.has(prompt)
-        ? { mode: 'delegate', first: { engine: 'gemini', task: prompt } }
+        ? { mode: 'delegate', first: { engine: prompt === '周报' ? 'claude' : 'gemini', task: prompt } }
         : { mode: 'progress' });
       running.push(prompt);
       await gates.get(prompt)!.promise;
@@ -845,6 +846,8 @@ test('two blocked assignments leave the same conversation available for a follow
     await until(() => running.length === 1);
     const second = send('销售提纲');
     await until(() => running.length === 2);
+    const third = send('周报');
+    await until(() => running.length === 3);
     const progress = send('进度如何？');
     await until(() => f.task(progress).reason === 'answered');
     expect(JSON.stringify(f.messages())).toContain('「白屏调查」 · 执行中');
@@ -854,7 +857,9 @@ test('two blocked assignments leave the same conversation available for a follow
     expect(f.task(first).status).toBe('running');
     gates.get('白屏调查')!.resolve();
     await until(() => f.task(first).reason === 'answered');
-    expect(running).toEqual(['白屏调查', '销售提纲']);
+    gates.get('周报')!.resolve();
+    await until(() => f.task(third).reason === 'answered');
+    expect(running).toEqual(['白屏调查', '销售提纲', '周报']);
   } finally {
     for (const gate of gates.values()) gate.resolve();
   }
@@ -953,5 +958,94 @@ test('concurrent peers see the same handoff and revocation only stops its own tu
     for (let i = 0; i < 50 && ['running','queued'].includes(f.task(next).status); i++) await Bun.sleep(20);
     expect(f.task(next).reason).toBe('execution_failed');
     expect(running.size).toBe(2);
+  } finally { gate.resolve(); }
+});
+
+test('branch revision reuses returned A and merges only the new B', async () => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const calls: string[] = [];
+  const merges: string[][] = [];
+  const f = fixture(true, undefined, {
+    withInputs() { return this; },
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(provider, _, body, signal, selected, purpose) {
+      calls.push(provider);
+      if (purpose === 'planner') return JSON.stringify({ mode: 'parallel', merge: 'codex',
+        first: { engine: 'gemini', task: 'A' }, second: { engine: 'claude', task: 'B' } });
+      const { previous, prompt } = JSON.parse(body);
+      if (previous) { merges.push(previous); return previous.join('+'); }
+      if (provider === 'gemini') return 'A1';
+      if (prompt.includes('弱网')) return 'B2';
+      started.resolve();
+      await gate.promise;
+      return 'B1';
+    },
+  }, 'automatic');
+  try {
+    const taskId = f.create(randomUUID(), '白屏调查', undefined, true);
+    await started.promise;
+    await Bun.sleep(10);
+    const attempt = f.task(taskId, true, true, true).workflow!.attempt;
+    const amend = (branch: 'branchA' | 'branchB', version: string = attempt) =>
+      f.create(randomUUID(), '白屏调查\n#A2.3 补充：弱网', undefined, true, { taskId, attempt: version, branch });
+    expect(() => amend('branchA')).toThrow();
+    expect(() => amend('branchB', randomUUID())).toThrow();
+    expect(() => f.create(randomUUID(), '补充', undefined, true, { taskId, attempt, branch: 'branchB' },
+      [{ kind: 'text', name: 'synthetic.txt', data: 'synthetic' }])).toThrow();
+    const next = amend('branchB');
+    expect(() => amend('branchB')).toThrow();
+    for (let i = 0; i < 100 && f.task(next).reason !== 'answered'; i++) await Bun.sleep(20);
+    expect(f.task(next).reason).toBe('answered');
+    gate.resolve();
+    await Bun.sleep(350);
+    f.restart();
+    const { db } = openPilotFile(f.path);
+    try {
+      const rows = db.query<{ branchA: string; branchB: string }, []>(
+        'SELECT branchA,branchB FROM parallel_plans ORDER BY rowid'
+      ).all();
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.branchA).toMatch(/^[a-f0-9]{64}$/);
+      expect(rows[0]!.branchA).toBe(rows[1]!.branchA);
+      expect(rows[0]!.branchB).not.toBe(rows[1]!.branchB);
+    } finally { db.close(); }
+    expect(f.task(next, true, true, true).workflow?.mergeEngine).toBe('codex');
+    expect(f.task(next, true, true, true).workflow?.reused).toEqual({ taskId, attempt, branch: 'branchA' });
+    expect(merges).toEqual([['A1', 'B2']]);
+    expect(calls).toEqual(['codex','gemini','claude','claude','codex']);
+  } finally {
+    gate.resolve();
+  }
+});
+
+test('attachment-derived branch evidence cannot be reused by a text amendment', async () => {
+  const gate = Promise.withResolvers<void>();
+  const started = Promise.withResolvers<void>();
+  const f = fixture(true, undefined, {
+    withInputs() { return this; },
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(provider, _, body, signal, selected, purpose) {
+      if (purpose === 'planner') return JSON.stringify({ mode: 'parallel', merge: 'codex',
+        first: { engine: 'gemini', task: 'A' }, second: { engine: 'claude', task: 'B' } });
+      if (provider === 'claude') { started.resolve(); await gate.promise; }
+      return 'synthetic';
+    },
+  }, 'automatic');
+  try {
+    const taskId = f.create(randomUUID(), '分析', undefined, true, undefined,
+      [{ kind: 'text', name: 'synthetic.txt', data: 'synthetic' }]);
+    await started.promise;
+    const workflow = f.task(taskId, true, true, true).workflow!;
+    expect(workflow.steps.find(s => s.role === 'branchA')?.status).toBe('returned');
+    expect(() => f.create(randomUUID(), '补充', undefined, true,
+      { taskId, attempt: workflow.attempt, branch: 'branchB' })).toThrow();
+    gate.resolve();
+    for (let i = 0; i < 100 && f.task(taskId).reason !== 'answered'; i++) await Bun.sleep(20);
+    expect(f.task(taskId).reason).toBe('answered');
   } finally { gate.resolve(); }
 });

@@ -569,7 +569,7 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
   const client = {
     connection: { status: 'open' },
     machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, subscriptionText: true,
-      automaticText: true, workflow: true, orchestrate: true, plannerOrder: true, unboundChat: true } } }),
+      automaticText: true, workflow: true, orchestrate: true, plannerOrder: true, branchRevision: true, unboundChat: true } } }),
     async request(_: string, body: { type: string; query: { type: string }; command: import('@trine/core').SuperCommand }) {
       switch (body.type) {
         case 'super.open.request':
@@ -584,9 +584,10 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
           return { type: 'super.read.response', epoch, view: body.query.type === 'conversation'
             ? { type: 'conversation', id: topic, taskIds: [taskId] }
             : { type: 'task', id: taskId, conversationIds: [topic], projectId: epoch, environmentRevision: 1,
-              goal: '白屏调查', status: 'running', workflow: { attempt, steps: [
+              goal: '白屏调查', status: 'running', workflow: { attempt, mergeEngine: 'codex', steps: [
                 { role: 'planner', engine: 'codex', status: 'returned', started: 1, ended: 2 },
-                { role: 'worker', engine: 'gemini', status: 'running', started: 3 },
+                { role: 'branchA', engine: 'gemini', status: 'running', started: 3 },
+                { role: 'branchB', engine: 'claude', status: 'returned', started: 3, ended: 4 },
               ] } } };
         case 'super.command.request':
           actions.push(body.command.action);
@@ -609,6 +610,8 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
     await send('#A2.2 进度如何？');
     expect(host.querySelector<HTMLDetailsElement>('.sa-detail [data-step="#A2.2"]')?.open).toBe(true);
     expect(host.textContent).toContain('上游 · #A2.1');
+    await send('#A2.3 补充：弱网');
+    expect(input.value).toBe('#A2.3 补充：弱网');
     await send('#T9 补充：弱网');
     expect(input.value).toBe('#T9 补充：弱网');
     await send('#T2 补充：#T3 弱网');
@@ -617,6 +620,8 @@ test('task numbers open observed handoffs locally and amendments bind the exact 
     expect(actions).toHaveLength(1);
     expect(actions[0]).toMatchObject({ type: 'task.create', projectId: epoch, conversationId: topic,
       replaces: { taskId, attempt }, goal: '白屏调查\n#T2 补充：弱网', orchestrate: ['codex'] });
+    await send('#A2.2 补充：弱网');
+    expect(actions[1]).toMatchObject({ replaces: { taskId, attempt, branch: 'branchA' } });
   } finally {
     act(() => root.unmount());
     host.remove();

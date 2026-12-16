@@ -1,7 +1,8 @@
+import { TextCapacity } from './text-capacity.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { PlannerOrderSchema, textRoute } from '@trine/core/protocol';
 import type { SuperView } from '@trine/core';
-import { orchestrate, planningInput, type History } from './orchestrator.ts';
+import { orchestrate, planningInput, type History, type Branch, type ParallelRun } from './orchestrator.ts';
 import type { Trace, Targets, Provider } from './subscriptions.ts';
 import { Database } from 'bun:sqlite';
 import { createHash, randomUUID } from 'node:crypto';
@@ -211,6 +212,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     if (config.automaticText) db.exec(`CREATE TABLE IF NOT EXISTS workflow_steps(
       task TEXT, attempt TEXT, turn TEXT, role TEXT, engine TEXT, started INTEGER, ended INTEGER, status TEXT, selection TEXT,
       PRIMARY KEY(task,attempt,role));
+      CREATE TABLE IF NOT EXISTS parallel_plans(
+        task TEXT, attempt TEXT, decision TEXT NOT NULL, branchA TEXT, branchB TEXT,
+        PRIMARY KEY(task,attempt));
       CREATE TABLE IF NOT EXISTS input_names(task TEXT PRIMARY KEY, names TEXT NOT NULL)`);
     const project = {
       projectId: config.slot,
@@ -232,12 +236,13 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     };
     // Async work inherits the submitting pairing, including across turns
     // waiting for another device's work. Reads never replace this authority.
-    type Submission = { device: string; valid: () => boolean; topic?: string };
+    type Submission = { device: string; valid: () => boolean; topic?: string; reuse?: ParallelRun['reuse'] };
     const submission = new AsyncLocalStorage<Submission>();
     const turns = new Map<string, string>();
     // Only managed text can overlap. All other operations form exclusive
     // FIFO barriers, including project acceptance and legacy single turns.
-    const capacity = config.automaticText ? 3 : 1;
+    const capacity = config.automaticText ? 4 : 1;
+    const textCapacity = new TextCapacity();
     const queue: { owner: Submission; dispatch: (valid: boolean) => Promise<void> }[] = [];
     // One foreground decision per conversation. Release it as soon as
     // a worker starts, or after committing a direct reply to history.
@@ -269,14 +274,29 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         }).catch(() => {});
       }
     }
+    // Keep plaintext only until the turn settles. A queued revision takes
+    // its own snapshot while the store still holds the replacement lock.
+    type Evidence = { decision: Parameters<ParallelRun['save']>[0] } & Partial<Record<Branch, string>>;
+    const evidence = new Map<string, Evidence>();
     const policy: Policy = {
       enqueue: config.automaticText ? dispatch => {
         queue.push({ owner: submission.getStore()!, dispatch });
         queueMicrotask(pump);
       } : undefined,
-      replaceable: config.automaticText ? (task, attempt) => !!db.query(
-        "SELECT 1 FROM workflow_steps WHERE task=? AND attempt=? AND role IN ('worker','branchA','branchB','refine','merge') AND status='running'"
-      ).get(task, attempt) : undefined,
+      replaceable: config.automaticText ? (task, attempt, branch) => {
+        if (!branch) return !!db.query(
+          "SELECT 1 FROM workflow_steps WHERE task=? AND attempt=? AND role IN ('worker','branchA','branchB','refine','merge') AND status='running'"
+        ).get(task, attempt);
+        const owner = submission.getStore();
+        const saved = evidence.get(attempt);
+        const other = branch === 'branchA' ? 'branchB' : 'branchA';
+        const output = saved?.[other];
+        if (!owner || !saved || !output || !db.query(
+          "SELECT 1 FROM workflow_steps WHERE task=? AND attempt=? AND role=? AND status='running' AND NOT EXISTS (SELECT 1 FROM turns WHERE state='unknown')"
+        ).get(task, attempt, branch)) return false;
+        owner.reuse = { branch: other, output, decision: saved.decision };
+        return true;
+      } : undefined,
       replyOnly: true,
       omitHistory: config.automaticText,
       maxCalls: 1,
@@ -310,8 +330,33 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             const inputs = execution?.inputs;
             const turnHost = inputs ? host?.withInputs?.(inputs) : host?.fork?.() ?? host;
             if (inputs && (!turnHost || !config.automaticText || body.startsWith('[trine:'))) throw Error('Unsupported inputs');
+            const revision = execution?.orchestrate && store.branchRevision(execution.taskId);
+            const reuse = revision ? submission.getStore()?.reuse : undefined;
+            if (revision && (!reuse || inputs)) throw Error('Missing branch evidence');
+            // Attachment-bearing assignments never enter the reusable evidence store.
+            const parallel: ParallelRun | undefined = execution?.orchestrate && !inputs ? {
+              reuse,
+              save(decision) {
+                const job = ({ engine, task }: typeof decision.first) => ({ engine, digest: hash(task) });
+                const plan = { ...decision, first: job(decision.first), second: job(decision.second) };
+                evidence.set(execution.attemptId, { decision, ...(reuse && { [reuse.branch]: reuse.output }) });
+                db.run('INSERT INTO parallel_plans VALUES(?,?,?,?,?)', [
+                  execution.taskId, execution.attemptId, JSON.stringify(plan),
+                  reuse?.branch === 'branchA' ? hash(reuse.output) : null,
+                  reuse?.branch === 'branchB' ? hash(reuse.output) : null,
+                ]);
+              },
+              returned(branch, output) {
+                if (closed || signal.aborted || !valid()) return;
+                const saved = evidence.get(execution.attemptId);
+                if (!saved) return;
+                saved[branch] = output;
+                db.run(`UPDATE parallel_plans SET ${branch}=? WHERE task=? AND attempt=?`,
+                  [hash(output), execution.taskId, execution.attemptId]);
+              },
+            } : undefined;
             const history: History | undefined = execution?.orchestrate && config.automaticText
-              ? store.previousTurns(execution.taskId).filter(t => db.query(
+              ? store.previousTurns(execution.taskId).filter(t => store.branchRevision(t.id) || db.query(
                   "SELECT 1 FROM workflow_steps WHERE task=? AND role IN ('planner','fallback1','fallback2') AND status='returned'"
                 ).get(t.id)).slice(0, 3).reverse().map(t => ({
                   goal: t.goal, answer: t.answer,
@@ -357,7 +402,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 }
               } : undefined;
               const order = Array.isArray(execution?.orchestrate) ? execution.orchestrate : undefined;
-              void approve(path, confirm, { host: turnHost, trace, history, order, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).catch(() => {
+              void approve(path, confirm, { host: turnHost, trace, history, order, parallel, textCapacity, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).finally(() => textCapacity.release(id)).catch(() => {
                 if (!closed && turns.has(id)) cancel(db, id, config.project);
               });
             }
@@ -394,6 +439,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
               stop();
               lifetime.abort();
               mobile?.cancel();
+              if (execution) evidence.delete(execution.attemptId);
               turns.delete(id);
             }
           },
@@ -484,7 +530,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         const generation = connection(sender);
@@ -543,7 +589,14 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 (event.query.plannerOrder || !rows.some(row => row.role.startsWith('fallback')))) {
               const candidate = config.project && db.query<{candidate:string|null},[string]>(
                 'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
-              result.view.workflow = { attempt, ...(candidate && { candidate }),
+              const source = event.query.branchRevision && store.branchRevision(result.view.id);
+              const plan = event.query.branchRevision && db.query<{ engine: Provider }, [string,string]>(
+                "SELECT json_extract(decision, '$.merge') AS engine FROM parallel_plans WHERE task=? AND attempt=?"
+              ).get(result.view.id, attempt);
+              result.view.workflow = { attempt,
+                ...(plan && { mergeEngine: plan.engine }),
+                ...(source && { reused: { ...source, branch: source.branch === 'branchA' ? 'branchB' : 'branchA' } }),
+                ...(candidate && { candidate }),
                 steps: rows.map(({turn, ended, selection, ...step}) => ({
                   ...step, ...(selection && { selection }), ...(ended != null && { ended }),
                   status: step.status === 'running' && task.status !== 'running' ? 'interrupted' : step.status,
@@ -651,7 +704,7 @@ function display(value: unknown) {
 
 class HandoffBlocked extends Error {}
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; history?: History; order?: Provider[] } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; textCapacity?: TextCapacity; parallel?: ParallelRun; history?: History; order?: Provider[] } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -670,7 +723,9 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const dispatch = config.automaticText ? 'automatic' : config.reviewed ? 'reviewed' : 'strict';
     const history = 'host' in mode ? mode.history : undefined;
     const order = 'host' in mode ? mode.order : undefined;
-    const primary = order?.[0] ?? 'codex';
+    const reuse = 'host' in mode && mode.parallel?.reuse;
+    const primary = reuse ? (reuse.branch === 'branchA' ? reuse.decision.second : reuse.decision.first).engine
+      : order?.[0] ?? 'codex';
     const direct = !history && config.automaticText && !prompt.startsWith(projectPrefix) && textRoute(prompt) === 'direct' ? JSON.stringify({ prompt }) : undefined;
     async function refresh(signal: AbortSignal, targets: Targets | undefined = history ? primary : direct ? 'codex' : undefined) {
       if (!accounts || !('host' in mode)) return;
@@ -693,7 +748,8 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
     const risk = config.reviewed ? {
       warning: '逐次确认模式：额度或超额设置可能未知，CLI 可能自动重试并产生额外费用。仅在接受这些风险时批准。',
     } : undefined;
-    const preview = history ? { id, recipients: order ?? [primary], inputs: { [primary]: planningInput(prompt, history) } }
+    const preview = reuse ? { id, recipients: [primary], prompt, reused: reuse.branch }
+      : history ? { id, recipients: order ?? [primary], inputs: { [primary]: planningInput(prompt, history) } }
       : direct ? { id, recipients: ['OpenAI'], inputs: { codex: direct } } : accounts
       ? { ...risk, id, accounts, recipients: ['OpenAI', 'Google'], inputs: preparation(prompt) }
       : { id, model: config.model, max_tokens: 1024, prompt };
@@ -770,7 +826,14 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
         const result = config.project && prompt.startsWith(projectPrefix)
           ? await runProject({ db, path, id, project: config.project, goal: prompt.slice(projectPrefix.length),
             signal, active, handoff, host: mode.host, accounts, trace: mode.trace })
-          : history ? await orchestrate(mode.host, accounts, prompt, history, signal, active, handoff, mode.trace, order)
+          : history ? await orchestrate(mode.host, accounts, prompt, history, signal, active, handoff, mode.trace, order, mode.parallel,
+              async (targets, planner) => {
+                await mode.textCapacity?.reserve(id, targets, planner, signal, () => {
+                  if (mode.blocked?.()) throw new HandoffBlocked();
+                  return active();
+                });
+                if (mode.blocked?.()) throw new HandoffBlocked();
+              })
           : direct ? await directAnswer(mode.host, accounts, direct, signal, active, mode.trace)
           : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch, mode.trace);
         if (result === undefined) {

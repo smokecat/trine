@@ -154,8 +154,13 @@ same topic and project scope with the selected planner and any authorized
 quota fallback. Worker assignments can include context from those turns.
 Each participating provider can receive the attachments selected for
 this send. A replacement resubmits the original request text with the
-amendment. Previously issued calls can still incur charges. Up to three
-managed tasks can overlap, each with independent account evidence and
+amendment. An explicit parallel step amendment can reuse a returned
+sibling answer with the same merge provider only within the original
+topic and project scope. Neither turn may include attachments. Branch
+answers are held in memory for reuse. Assignment and result hashes
+remain in the registration database. Previously issued calls can still
+incur charges. Up to four managed text turns can overlap, including at
+most three worker groups, each with independent account evidence and
 the original submitting connection and pairing. Automatic mode tolerates
 unknown quota, unknown overage settings and native retries without prompting.
 The agent cannot independently verify host declarations.

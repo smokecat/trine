@@ -287,11 +287,13 @@ is shared. Recording a message alone does not send it to any model.
 
 ### Concurrent input and task details
 
-Automatic registrations can run up to three managed text tasks at once.
-The next decision in the same conversation waits until the previous
-planner starts a worker or its direct reply is committed. A follow-up can
-therefore run during two outstanding assignments. Each assignment can
-use two providers in parallel. Overlapping calls can consume subscription
+Automatic registrations admit four managed text turns, with at most
+three worker groups. Each registered provider account has one planner
+slot and two worker slots. A parallel group reserves both worker slots
+on its respective providers together. The next decision in a conversation
+waits until the previous planner starts a worker or commits a direct reply.
+A short follow-up can run while three groups work. If the fourth turn also
+needs a worker, it waits for capacity and later messages can queue. Overlapping calls can consume subscription
 quota faster. Results appear in completion order with links to their
 original requests. Local-rule sends and project operations still run
 exclusively. Manual approvals retain their existing behavior.
@@ -318,6 +320,17 @@ Only newly attached files accompany it. Verify the displayed planner and
 project before sending. This replaces the whole assignment, including any
 pending review, and may incur a new set of calls. Other tasks keep running.
 
+When both ends support `branchRevision`, use a running parallel step
+number instead, for example `#A12.3 补充：只在弱网发生`. Check the worker
+and merge engine shown before sending. The sibling must already have
+returned, and neither request may have attachments. This creates a new
+task without calling a planner or sending recent history. The original
+worker receives its assignment and amended prompt. The original merge
+engine receives that prompt, the new answer and the retained sibling
+answer. This can consume two more model calls. A refused replacement
+worker cannot deliver the unchanged sibling alone. Use a whole-task
+amendment when both assignments need to change.
+
 The agent checks the original task and attempt IDs and records the
 replacement atomically with the new request. An old call can finish but
 cannot publish its reply or start a later review. A failed replacement
@@ -327,6 +340,15 @@ Upgrade the agent and web client together for amendments. Existing tasks
 and approval settings are retained. The local store adds a table linking
 the previous task and attempt to the new task. Older agents continue
 to serialize text requests and cannot process replacement commands.
+
+For attachment-free parallel plans the registration database records
+the attempt, provider roles and SHA-256 digests of assignments and
+validated branch answers. The workspace stores the replacement target
+role alongside the task and attempt link. Task details can show the
+source of a retained branch and the planned merge provider. Plaintext
+intermediate answers for reuse live only in memory during execution
+and pending revisions. Restart preserves provenance and does not replay
+calls or restore reusable answers.
 
 When the machine advertises `workflow`, the paired client requests
 per-task records. The local registration database retains the task,

@@ -87,6 +87,8 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
   const coding = task.goal.startsWith('[trine:develop] ');
   const planners = steps.filter(s => s.role === 'planner' || s.role.startsWith('fallback'));
   const planner = planners.at(-1);
+  const reused = task.workflow?.reused;
+  const source = reused && [taskNumber(state, reused.taskId), reused.branch === 'branchA' ? '子任务一' : '子任务二'].join(' ');
   const parallel = steps.filter((s) => ['branchA', 'branchB', 'answer', 'alternative', 'implementation', 'tests'].includes(s.role));
   function upstream(step: Step) {
     if (planners.includes(step)) return planners.slice(0, planners.indexOf(step)).slice(-1);
@@ -97,7 +99,7 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
   }
   const stage = (step: Step) => (
     <Stage key={step.role} step={step} number={number(step)}
-      from={upstream(step).map(number).join('、')}
+      from={[...upstream(step).map(number), ...(step.role === 'merge' && source ? [source] : [])].join('、')}
       to={steps.filter(s => upstream(s).includes(step)).map(number).join('、')} />
   );
   const later = steps.filter((s) => !planners.includes(s) && !parallel.includes(s));
@@ -117,7 +119,7 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
           {!!parallel.length && (
             <p className="text-brand flex items-center gap-2 text-xs font-medium">
               <GitBranch size={15} />
-              并行处理
+              {source ? '局部重做 · 复用 ' + source : '并行处理'}
             </p>
           )}
           {parallel.map(stage)}
@@ -134,7 +136,7 @@ export function TaskWorkflow({ task, state }: { task: Task; state: SuperSnapshot
             <summary className="cursor-pointer py-1">为什么这样分工？</summary>
             <p>
               {planners.length > 1 && '编排引擎额度不足，已按备用顺序切换。'}
-              {planner ? (parallel.length ? '主 Agent 将工作拆成两个可以独立执行的子任务。' :
+              {source ? '保留已返回的分支，只重做指定分支，再交给原汇总引擎。' : planner ? (parallel.length ? '主 Agent 将工作拆成两个可以独立执行的子任务。' :
                 steps.some(s => s.role === 'refine') ? '后一步需要前一步的结果，因此依次执行。' :
                 later.length > 0 ? '主 Agent 选择了一个引擎处理这条需求。' :
                 '尚未派发子任务。简单问题和追问可以直接回复。') :

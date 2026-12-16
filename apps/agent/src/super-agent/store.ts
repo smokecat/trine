@@ -251,6 +251,7 @@ export class SuperStore {
         `);
         db.exec('CREATE TABLE IF NOT EXISTS takeovers(task TEXT PRIMARY KEY REFERENCES tasks, device TEXT NOT NULL)');
         db.exec('CREATE TABLE IF NOT EXISTS replacements(previous TEXT PRIMARY KEY, attempt TEXT NOT NULL, successor TEXT NOT NULL UNIQUE)');
+        db.exec('CREATE TABLE IF NOT EXISTS branch_revisions(successor TEXT PRIMARY KEY REFERENCES replacements(successor), branch TEXT NOT NULL)');
         if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -707,18 +708,20 @@ export class SuperStore {
             // old attempt in the same transaction as creation and the receipt.
             // Let already dispatched calls settle to retain their outcome.
             if (action.replaces) {
-              const { taskId, attempt } = action.replaces;
+              const { taskId, attempt, branch } = action.replaces;
               const prior = this.task(taskId);
               if (!action.orchestrate || action.source || !models || prior?.status !== 'running' ||
                   prior.attemptId !== attempt || this.#owner(taskId) || prior.projectId !== env.projectId ||
                   prior.environmentRevision !== env.revision || prior.fingerprint !== env.fingerprint ||
                   this.#binding(taskId)?.topic !== action.conversationId ||
-                  !this.policies.get(env.fingerprint)?.replaceable?.(taskId, attempt))
+                  (branch && action.inputs) ||
+                  !this.policies.get(env.fingerprint)?.replaceable?.(taskId, attempt, branch))
                 return { ok: false, reason: 'conflict' };
               db.run("UPDATE tasks SET status='waiting',reason='revised' WHERE id=?", [taskId]);
               this.#archive(prior);
               this.#record('task.waiting', taskId);
               db.run('INSERT INTO replacements VALUES(?,?,?)', [taskId, attempt, id]);
+              if (branch) db.run('INSERT INTO branch_revisions VALUES(?,?)', [id, branch]);
             }
             dispatch = true;
             db.run(`INSERT INTO tasks(id,goal,projectId,environmentRevision,fingerprint,status)
@@ -791,6 +794,12 @@ export class SuperStore {
   task(id: string) {
     return this.#db.query<Task, [string]>(`SELECT tasks.*, implementation, samples, (SELECT MAX(cursor) FROM events WHERE objectId=tasks.id) AS taskRevision
       FROM tasks LEFT JOIN teams ON teams.taskId=tasks.id WHERE tasks.id=?`).get(id);
+  }
+
+  branchRevision(id: string) {
+    return this.#db.query<{ taskId: string; attempt: string; branch: 'branchA' | 'branchB' }, [string]>(
+      'SELECT previous AS taskId, attempt, branch FROM replacements JOIN branch_revisions USING(successor) WHERE successor=?'
+    ).get(id);
   }
 
   // Use the original controller topic, never secondary task links or ordinary messages.
