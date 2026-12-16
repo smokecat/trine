@@ -740,6 +740,8 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
       return { ...next, state: event.state, heartbeat: event.state === 'running' || event.state === 'waiting_permission' ? next.heartbeat : null };
     }
     case 'run.done':
+      // 自主 turn 结束既不等于目标完成，也不等于通过验收。仍推进同步游标。
+      if (event.autonomous) return withEntries(tl, tl.entries, seq);
       // 本地斜杠命令（/usage 等）不调模型：0 轮、0 工具的完成卡只是噪音，命令卡本身就是结果
       if (event.turns === 0 && event.toolCount === 0 && lastIsCommandOutput(tl.entries)) return withEntries(tl, tl.entries, seq);
       return appendOnce(tl, {
@@ -825,6 +827,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
       );
     }
     // 会话级但不进时间线：交给 client 的 request() 关联 / capabilities 缓存
+    case 'longTask.notice':
     case 'session.status.response':
     case 'mcp.status.response':
     // 历史页由 client.loadHistory 按 reqId 关联后经 mergeHistory 合并；这里只推进游标
@@ -861,6 +864,8 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'machine.engine.restart.response':
     case 'machine.engine.autoupdate.response':
     case 'machine.usage.response':
+    case 'longTask.response':
+    case 'longTask.updated':
     case 'super.brief.notice':
     case 'super.resource.response':
     case 'super.action.response':

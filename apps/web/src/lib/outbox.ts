@@ -134,10 +134,10 @@ export class Outbox {
       seq: this.#takeSeq(machineId, scope),
       dir: 'c2a',
     } as ClientToAgentEvent;
-    // A live decision has no offline queue or sequence-repair replay.
-    if (event.type === 'super.action.request' || event.type === 'super.resource.request') {
+    // A live decision or task command has no offline queue or sequence-repair replay.
+    if (event.type === 'super.action.request' || event.type === 'super.resource.request' || event.type === 'longTask.request') {
       if (this.#queue.length || !this.options.transmit(this.#frameFor(machineId, event))) {
-        throw Error('审批连接已中断，请重新查看操作');
+        throw Error(event.type === 'longTask.request' ? '连接尚未就绪，长时任务操作未发送。' : '审批连接已中断，请重新查看操作');
       }
       return event;
     }

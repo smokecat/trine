@@ -663,3 +663,11 @@ test('CLI 标签在实时和历史消息上一致', () => {
   const replay = mergeHistory(emptyTimeline(), { items: [{ kind: 'user', id: 'id', text: 'x', origin: 'cli', ts: 1 }], hasMore: false });
   for (const timeline of [live, replay]) expect(timeline.entries[0]).toMatchObject({ origin: 'cli' });
 });
+
+test('自主轮次只推进游标，普通完成卡不变', () => {
+  const done = { type: 'run.done', ...S, durationMs: 5000, costUsd: 0, toolCount: 2, permissionCount: 0, turns: 1 } as const;
+  const tl = apply(emptyTimeline(), ev({ ...done, autonomous: true }, 1), ev({ ...done, autonomous: true }, 2));
+  expect(tl.entries).toHaveLength(0);
+  expect(tl.lastAppliedSeq).toBe(2);
+  expect(apply(tl, ev(done, 3)).entries.at(-1)?.kind).toBe('run_done');
+});

@@ -4,6 +4,7 @@
  * 用 vanilla `createStore` 而不是 React 版 `create`：store 可以在 bun test 里
  * 不带 React 构造与断言；React 侧用 `useStore(store, selector)` 订阅。
  */
+import { latestBySession } from '../lib/long-tasks.ts';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import type { TrineClient } from '../lib/client.ts';
 import type { LeaderElector } from '../lib/leader.ts';
@@ -22,6 +23,7 @@ export function createTrineStore(): TrineStore {
     paired: false,
     serverUrl: null,
     sessions: {},
+    longTasks: {},
     capabilities: {},
     syncing: {},
     timelines: {},
@@ -63,6 +65,7 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
       paired: client.isPaired,
       serverUrl: client.peer?.serverUrl ?? null,
       sessions,
+      longTasks: {},
       timelines,
       capabilities,
       prefs: client.prefs,
@@ -83,6 +86,11 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
     client.on('capabilities', (machineId, sessionId, caps) =>
       store.setState((s) => ({ capabilities: { ...s.capabilities, [timelineKey(machineId, sessionId)]: caps } })),
     ),
+    client.on('event', (machineId, event) => {
+      const tasks = event.type === 'longTask.updated' ? [event.task]
+        : event.type === 'longTask.response' && event.result.ok ? event.result.tasks : undefined;
+      if (tasks?.length) store.setState(s => ({ longTasks: latestBySession(s.longTasks, machineId, tasks) }));
+    }),
     client.on('prefs', (prefs) => store.setState({ prefs })),
     // 撤回来编辑的消息放回输入框：输入框里已有字就放在前面，不覆盖用户正在写的
     client.on('restoreDraft', (machineId, sessionId, text) =>
@@ -101,7 +109,8 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
         const { [key]: _draft, ...drafts } = s.drafts;
         const { [key]: _attachments, ...attachmentDrafts } = s.attachmentDrafts;
         const { [key]: _sync, ...syncing } = s.syncing;
-        return { timelines, capabilities, drafts, attachmentDrafts, syncing };
+        const { [key]: _task, ...longTasks } = s.longTasks;
+        return { timelines, capabilities, drafts, attachmentDrafts, syncing, longTasks };
       }),
     ),
     client.on('notice', (notice) => {

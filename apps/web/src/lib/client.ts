@@ -38,6 +38,8 @@ import type {
   FsDeniedReason,
   FsErrorCode,
   FsFile,
+  LongTaskCommand,
+  LongTaskResult,
   PermissionMode,
   RewindErrorCode,
   RewindMode,
@@ -534,7 +536,7 @@ export class TrineClient {
     this.push.close();
     this.#connection?.stop();
     this.#connection = null;
-    this.#endSuperRequests();
+    this.#endLiveRequests();
     this.#deferredBackfills.clear();
     this.#unfinished.clear();
     this.#resetSyncing();
@@ -629,7 +631,7 @@ export class TrineClient {
         this.#onOpen();
       },
       onFrame: (frame) => this.#onFrame(frame),
-      onClose: () => { this.push.close(); this.#endSuperRequests(); this.#resetSyncing(); },
+      onClose: () => { this.push.close(); this.#endLiveRequests(); this.#resetSyncing(); },
       onStatus: (snapshot) => {
         this.#connectionSnapshot = snapshot;
         this.#emit('connection', snapshot);
@@ -655,14 +657,14 @@ export class TrineClient {
     this.#emitQueue();
   }
 
-  #endSuperRequests(): void {
+  #endLiveRequests(): void {
     let changed = false;
     for (const [id, pending] of this.#pending) {
       if (!pending.connectionBound) continue;
       this.#pending.delete(id);
       this.deps.clock.clearTimeout(pending.timer);
       if (this.#outbox.forgetSuperRequest(pending.machineId, id)) changed = true;
-      pending.reject(new Error('Super Agent 连接已断开，请刷新并核对操作结果'));
+      pending.reject(new Error('连接已断开，请刷新并核对操作结果'));
     }
     if (changed) this.#emitQueue();
   }
@@ -1423,8 +1425,8 @@ export class TrineClient {
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return Promise.reject(new Error(`机器 ${machineId} 未配对`));
     if (machine.online === false) return Promise.reject(new Error(`机器 ${machine.name} 离线，请求未发送`));
-    const connectionBound = (body as { type: string }).type.startsWith('super.');
-    if (connectionBound && !this.#connection?.isOpen) return Promise.reject(new Error('Super Agent 连接已断开'));
+    const connectionBound = body.type.startsWith('super.') || body.type === 'longTask.request';
+    if (connectionBound && !this.#connection?.isOpen) return Promise.reject(new Error('连接已断开'));
     const reqId = body.reqId ?? this.#uuid();
     if (this.#pending.has(reqId)) return Promise.reject(new Error('请求 ID 正在使用'));
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs;
@@ -1449,6 +1451,22 @@ export class TrineClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /** 长时任务只能在线提交。断线后先重新读取记录，不能重新发出操作。 */
+  async longTask(machineId: string, command: LongTaskCommand): Promise<Extract<LongTaskResult, { ok: true }>> {
+    const machine = this.machine(machineId);
+    if (!machine?.info?.longTasks) throw new Error('这台机器尚不支持长时任务，请检查 Agent 和 Codex 版本。');
+    if (machine.online !== true || !this.#connection?.isOpen) throw new Error('连接已断开，操作未发送。');
+    const res = await this.request<Extract<OutboundBody, { type: 'longTask.request' }>>(
+      machineId, { type: 'longTask.request', command }, { timeoutMs: 45_000 },
+    );
+    if (res.type !== 'longTask.response') throw new Error('未收到长时任务回执，请刷新后核对。');
+    if (!res.result.ok) throw new Error(res.result.error);
+    if (command.action === 'list' ? !res.result.tasks : res.result.task?.id !== command.id) {
+      throw new Error('长时任务回执不完整，请刷新后核对。');
+    }
+    return res.result;
   }
 
   async replacePrompts(machineId: string, revision: string, items: string[]): Promise<void> {

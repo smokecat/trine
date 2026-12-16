@@ -1542,3 +1542,26 @@ test('reconnect requests every machine and the open timeline before cached backg
   expect(Object.keys(client.syncing)).toEqual(['first/a', 'mbp/b']);
   client.stop();
 });
+
+test('长时任务只向支持该能力的在线 Agent 发出，断线后不复活旧请求', async () => {
+  const h = await connected();
+  const socket = h.sockets.last;
+  const action = () => h.client.longTask('mbp', { action: 'list' });
+  await expect(action()).rejects.toThrow('尚不支持');
+  socket.emitMessage(h.a2c({ type: 'machine.info', info: {
+    name: 'agent', platform: 'linux', osVersion: '1', agentVersion: '1', claudeVersion: '1',
+    activeSessionCount: 0, longTasks: true,
+  } }, 1));
+  await expect(action()).rejects.toThrow('断开');
+  socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 5 });
+  const result = action();
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u1', result: { ok: true, tasks: [] } }, 2));
+  expect(await result).toEqual({ ok: true, tasks: [] });
+  const lost = action();
+  socket.emitClose(1011);
+  await expect(lost).rejects.toThrow('核对');
+  await h.clock.advance(1000);
+  h.sockets.last.emitOpen();
+  expect(h.sockets.last.sentFrames.filter(f => f.type === 'relay')).toHaveLength(0);
+  h.client.stop();
+});

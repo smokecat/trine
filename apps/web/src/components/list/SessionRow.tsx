@@ -25,6 +25,8 @@
  * `selected` 只管样式；点击怎么解释（Ctrl/Cmd/Shift 点、选择模式下的普通点）由
  * SessionList 的 `onLinkClick` 决定——它 preventDefault 就不导航。
  */
+import { useLatestTask } from '@/components/long-task/use-long-tasks.ts';
+import { taskLabels } from '@/lib/long-tasks.ts';
 import { NavLink } from 'react-router';
 import { BlocksIcon, CheckIcon, PinIcon } from 'lucide-react';
 import type { SessionMeta } from '@trine/core';
@@ -75,6 +77,7 @@ export function SessionRow({
   /** 卡片链接的点击（多选用；preventDefault 即不导航） */
   onLinkClick?: (event: React.MouseEvent<HTMLAnchorElement>) => void;
 }): React.JSX.Element {
+  const task = useLatestTask(machineId, meta.sessionId);
   const compact = variant === 'compact';
   const attn = meta.state === 'waiting_permission';
   const prefix = lastEventPrefix(meta.state);
@@ -145,6 +148,11 @@ export function SessionRow({
             attn ? 'text-amber' : 'text-text-2',
           )}
         >
+          {task && !task.archivedAt && (
+            <span data-testid="session-long-task" className="text-brand-ink shrink-0 text-[11.5px]">
+              长时 · {taskLabels[task.status]}
+            </span>
+          )}
           {prefix !== '' && <span aria-hidden>{prefix}</span>}
           <span className="min-w-0 flex-1 truncate">
             {meta.lastEvent === undefined || meta.lastEvent === ''
