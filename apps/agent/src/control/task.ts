@@ -85,7 +85,8 @@ export function parseTask(args: readonly string[]): { command: TaskInvocation; h
     if (!path) throw new Error('需要 --spec JSON 文件');
     let raw;
     try { raw = JSON.parse(boundedFile(path)); } catch { throw new Error('无法读取任务 JSON 文件'); }
-    const parsed = LongTaskSpecSchema.safeParse({ ...LONG_TASK_DEFAULTS, ...raw });
+    // Editing must not silently drop an existing check or reset a budget.
+    const parsed = LongTaskSpecSchema.safeParse(action === 'edit' ? raw : { ...LONG_TASK_DEFAULTS, ...raw });
     if (!parsed.success) throw new Error('无效的任务设置：' + parsed.error.issues.map(i => i.path.join('.')).join(', '));
     spec = parsed.data;
     if (spec.engineMode === 'full' && !allowBypass) throw new Error('完全访问需要 --allow-bypass-permissions');
@@ -139,12 +140,13 @@ export async function runTask(invocation: TaskInvocation, client: Pick<ControlCl
     }
     disconnectedAt = 0;
     if (response?.ev !== 'task.result') {
-      print(JSON.stringify({ ok: false, error: response?.ev === 'error' ? response.message : '控制连接中断，请按任务 ID 核对' }));
+      print(JSON.stringify({ ok: false, ...('id' in request.command && { id: request.command.id }),
+        error: response?.ev === 'error' ? response.message : '控制连接中断，请核对 Agent 和任务 ID' }));
       return 1;
     }
     const result = response.result;
     if (!result.ok || !watch || !result.task) {
-      print(JSON.stringify(result));
+      print(JSON.stringify(!result.ok && request.command.action === 'start' ? { ...result, id: request.command.id } : result));
       return result.ok ? 0 : 1;
     }
     const t = result.task;

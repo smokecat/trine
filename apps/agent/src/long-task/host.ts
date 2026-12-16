@@ -6,7 +6,8 @@ import type { AgentState } from '../app/state.ts';
 import type { EventEmitter } from '../bridge/emitter.ts';
 import type { CodexEngine } from '../engine/codex/engine.ts';
 import { goalFrom } from '../engine/codex/goal.ts';
-import { legacyFromMode } from '../engine/codex/modes.ts';
+import { isCodexMode, legacyFromMode, type CodexModeId } from '../engine/codex/modes.ts';
+import type { SessionManager } from '../bridge/manager.ts';
 import type { AgentNode } from '../net/node.ts';
 import type { Recipient } from '../net/recipients.ts';
 import { LongTasks, type TaskSession } from './service.ts';
@@ -17,22 +18,47 @@ export function pairingOwner(r: Recipient) {
   return createHash('sha256').update(JSON.stringify([r.deviceId, r.pairedAt, r.boxPubKey, r.signPubKey])).digest('hex');
 }
 
+/** Only tighten the permission mode when handing the session back. Never
+ * restore a previous full/automatic grant over a narrower user selection. */
+export function returnMode(initial: CodexModeId, current: CodexModeId): CodexModeId {
+  const order: CodexModeId[] = ['read-only', 'workspace-unattended', 'workspace', 'workspace-auto-review', 'full'];
+  return order.indexOf(initial) < order.indexOf(current) ? initial : current;
+}
+
+/** A new task can open a thread with temporary privileges. An empty existing
+ * thread can already have a more restrictive selection, which must survive. */
+export function initialMode(saved?: { started?: boolean; engineMode?: string }): CodexModeId {
+  const mode = isCodexMode(saved?.engineMode) ? saved.engineMode : 'read-only';
+  return saved?.started === false ? returnMode('workspace', mode) : mode;
+}
+
 export function createTasks(deps: {
   config: AgentConfig; node: AgentNode; state: AgentState; codex: CodexEngine;
-  router: Router; emitter: EventEmitter; now: () => number;
+  router: Router; manager: SessionManager; emitter: EventEmitter; now: () => number;
 }) {
   const { config, node, state, codex, router, emitter, now } = deps;
   const verifier = { trineHome: config.home, codexBin: Bun.which(config.codexBin ?? 'codex') ?? undefined };
   return new LongTasks(new TaskStore(join(config.home, 'long-tasks.sqlite'), node.machineId), {
     now,
+    initialMode: id => initialMode(state.sessionParams(id)),
+    async restoreMode(id, initial) {
+      const saved = state.sessionParams(id);
+      if (saved?.engine !== 'codex') throw new Error('无法核对会话权限');
+      const mode = returnMode(initial, isCodexMode(saved.engineMode) ? saved.engineMode : 'read-only');
+      const legacy = legacyFromMode(mode);
+      await deps.manager.get(id)?.setPermissionMode(legacy, mode);
+      state.updateSession(id, { engineMode: mode, permissionMode: legacy });
+      await state.flush();
+    },
     async inspect(threadId) {
       return goalFrom(await codex.call('thread/goal/get', { threadId }), threadId);
     },
     workspaceAllowed: cwd => taskWorkspaceAllowed({ cwd, ...verifier }),
-    settingsMatch(task) {
+    lockOffline: id => codex.lockOfflineGoal(id),
+    settingsMatch(task, appliedEffort) {
       const saved = state.sessionParams(task.sessionId), { spec } = task;
       return saved?.engine === 'codex' && saved.started === true && saved.cwd === task.cwd &&
-        saved.model === spec.model && saved.effort === spec.effort && saved.engineMode === spec.engineMode &&
+        saved.model === spec.model && saved.effort === appliedEffort && saved.engineMode === spec.engineMode &&
         saved.permissionMode === legacyFromMode(spec.engineMode) && !state.pendingRewind(task.sessionId);
     },
     schedule: (sid, fn) => router.scheduleTask(sid, fn),
@@ -75,7 +101,8 @@ export function createTasks(deps: {
     changed: task => emitter.emit({ type: 'longTask.updated', task }, null),
     notice(task, outcome) {
       if (!node.online || !node.recipients.size) return false;
-      emitter.emit({ type: 'longTask.notice', taskId: task.id, outcome }, task.sessionId);
+      emitter.emit({ type: 'longTask.notice', taskId: task.id, outcome,
+        revision: task.revision, reason: task.reason }, task.sessionId);
       return true;
     },
   });

@@ -16,6 +16,7 @@ test('task start reads bounded JSON, requires explicit full access and honors su
     const { command } = parseTask([...args, '--allow-bypass-permissions']);
     expect(command.request.command).toMatchObject({ id, spec: { engineMode: 'full', autoResume: false } });
     expect(() => parseTask(['resume', '--id', id])).toThrow();
+    expect(() => parseTask(['edit', '--id', id, '--revision', '1', '--spec', file])).toThrow('checks');
     expect(parseTask(['pause', '--id', id, '--revision', '3']).command.request.command)
       .toEqual({ action: 'pause', id, revision: 3 });
   } finally { rmSync(cwd, { recursive: true }); }
@@ -44,6 +45,19 @@ test('local writes require a one-use authorization bound to the exact action and
       expect(consumeTaskAuthorization(home, signed)).toBe(true);
       expect(consumeTaskAuthorization(home, signed)).toBe(false);
     });
+  } finally { rmSync(home, { recursive: true }); }
+});
+
+test('an ambiguous start response includes the generated ID for reconciliation', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'task-response-'));
+  try {
+    const path = join(home, 'spec');
+    writeFileSync(path, JSON.stringify({ objective: 'check' }));
+    const { command } = parseTask(['start', '--cwd', home, '--spec', path]);
+    const output: string[] = [];
+    expect(await runTask(command, { request: async () => null }, line => output.push(line))).toBe(1);
+    const request = command.request.command;
+    expect(request.action === 'start' && JSON.parse(output[0]!).id === request.id).toBe(true);
   } finally { rmSync(home, { recursive: true }); }
 });
 

@@ -6,9 +6,22 @@ import { join } from 'node:path';
 import { LONG_TASK_DEFAULTS, type LongTaskSpec, type LongTaskVerification } from '@trine/core';
 import type { CodexGoal, CodexGoalEvent, GoalPatch } from '../engine/codex/goal.ts';
 import { TaskStore } from './store.ts';
+import { initialMode, returnMode } from './host.ts';
 import { LongTasks, type TaskSession } from './service.ts';
 
 const cleanup: (() => void)[] = [];
+test('handing back a session never widens an earlier or current permission profile', () => {
+  expect(returnMode('read-only', 'full')).toBe('read-only');
+  expect(returnMode('full', 'read-only')).toBe('read-only');
+  expect(returnMode('workspace', 'full')).toBe('workspace');
+  expect(returnMode('workspace', 'workspace-auto-review')).toBe('workspace');
+  expect(returnMode('workspace-auto-review', 'workspace-unattended')).toBe('workspace-unattended');
+  expect(initialMode({ started: false, engineMode: 'read-only' })).toBe('read-only');
+  expect(initialMode({ started: false, engineMode: 'workspace-unattended' })).toBe('workspace-unattended');
+  expect(initialMode({ started: false, engineMode: 'full' })).toBe('workspace');
+  expect(initialMode({ started: true, engineMode: 'workspace-auto-review' })).toBe('workspace-auto-review');
+  expect(initialMode({ started: false, engineMode: 'other' })).toBe('read-only');
+});
 afterEach(() => { while (cleanup.length) cleanup.pop()!(); });
 function harness(options: Partial<LongTaskSpec> = {}) {
   const cwd = mkdtempSync(join(tmpdir(), 'trine-goal-'));
@@ -21,7 +34,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   let goal: CodexGoal | null = null;
   const notices: string[] = [], writes: GoalPatch[] = [];
   let resumes = 0, fences = 0, verified = 0;
-  let workspaceAllowed = true, settingsMatch = true;
+  let workspaceAllowed = true, settingsMatch = true, writerBusy = false, locked = false;
   const evidence: LongTaskVerification['results'][] = [];
   const emit = (event: CodexGoalEvent) => { for (const f of listeners) f(event); };
   const session = {
@@ -37,6 +50,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     },
     async recoverGoal() { resumes++; return goal; },
     async fenceGoal() { fences++; this.state = 'idle'; },
+    async releaseEmptyGoal() { if (goal) throw Error('Goal exists'); },
     async pauseGoal() { if (goal && goal.status === 'active') goal.status = 'paused'; this.state = 'idle'; },
     async clearGoal() { goal = null; return true; },
   };
@@ -48,9 +62,16 @@ function harness(options: Partial<LongTaskSpec> = {}) {
       workspaceAllowed: async () => workspaceAllowed,
       inspect: async () => goal && { ...goal },
       settingsMatch: () => settingsMatch,
+      initialMode: () => 'workspace', restoreMode: async () => {},
+      lockOffline: async () => {
+        if (writerBusy) throw new Error('active writer');
+        locked = true;
+        return () => { locked = false; };
+      },
       configure: async () => {}, quotaReset: () => now + 1000, changed: () => {},
       notice: (_, status) => { if (online) notices.push(status); return online; },
       verify: async t => {
+        if (!session.hasProcess && !locked) throw new Error('verification without writer');
         verified++;
         const status = checks.shift() ?? 'passed';
         return { status, startedAt: now, finishedAt: now,
@@ -72,6 +93,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     id, spec, checks, notices, writes, start, get, emit, session, drain,
     fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
     changeSettings() { settingsMatch = false; },
+    otherWriter() { writerBusy = true; }, locked: () => locked,
     service: () => service, resumes: () => resumes, goal: () => goal!,
     async restart() { service.close(); service = create(); service.recover(); await drain(); },
     async tick(ms = 1000) { now += ms; service.tick(); await drain(); },
@@ -418,4 +440,53 @@ test('a synthetic multi-day task survives restarts and missed Goal updates witho
   expect(h.writes).toHaveLength(1);
   expect(h.resumes()).toBe(4);
   expect(h.notices).toEqual(['passed']);
+});
+
+test('recovery from complete requires an exclusive writer through the independent check', async () => {
+  for (const otherWriter of [true, false]) {
+    const h = harness();
+    await h.start();
+    h.goal().status = 'complete';
+    h.session.hasProcess = false;
+    if (otherWriter) h.otherWriter();
+    await h.restart();
+    expect(h.get().status).toBe(otherWriter ? 'blocked' : 'passed');
+    expect(h.verified()).toBe(otherWriter ? 0 : 1);
+    expect(h.locked()).toBe(false);
+    expect(h.resumes()).toBe(0);
+  }
+});
+
+test('the final failed rule and diagnostics survive a maximum-size goal and long earlier checks', async () => {
+  const path = 'nested/'.repeat(60) + 'expected-output';
+  const hash = 'a'.repeat(64);
+  const h = harness({ objective: 'x'.repeat(2000), constraints: 'y'.repeat(1000),
+    checks: [{ type: 'command', command: 'a'.repeat(2000) }, { type: 'file', path, sha256: hash }] });
+  h.checks.push('failed');
+  h.evidence.push([
+    { index: 0, durationMs: 1, status: 'passed', exitCode: 0, output: 'ok' },
+    { index: 1, durationMs: 1, status: 'failed', output: 'x'.repeat(3000) + 'EXPECTED_FILE_MISSING' },
+  ]);
+  await h.start(); await h.finish();
+  const feedback = h.goal().objective;
+  expect(feedback.length).toBeLessThanOrEqual(4000);
+  for (const value of [h.spec.objective, h.spec.constraints, path, hash, 'EXPECTED_FILE_MISSING']) expect(feedback).toContain(value);
+});
+
+test('manual review still requires a confirmed writer and an approved workspace', async () => {
+  const h = harness({ checks: [] });
+  await h.start(); h.goal().status = 'complete'; h.session.hasProcess = false; h.otherWriter();
+  await h.restart();
+  expect(h.get().status).toBe('blocked');
+  expect((await h.control('accept')).ok).toBe(false);
+});
+
+test('quota waiting retains the loaded thread when process recovery was not authorized', async () => {
+  const h = harness({ autoResume: false, resumeQuota: true });
+  await h.start(); h.goal().status = 'usageLimited';
+  h.emit({ type: 'goal', goal: h.goal() }); await h.drain();
+  expect(h.get().status).toBe('retrying');
+  expect(h.service().busy(h.session.sessionId)).toBe(true);
+  await h.tick(1000);
+  expect(h.get().status).toBe('running');
 });

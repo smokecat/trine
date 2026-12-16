@@ -2117,6 +2117,7 @@ export const ErrorTransientSchema = z.object({
 export const ErrorFatalSchema = z.object({
   type: z.literal('error.fatal'),
   ...a2cBase,
+  autonomous: z.literal(true).optional(),
   kind: z.enum(['quota', 'auth', 'config', 'other']),
   message: z.string(),
   /** 额度重置时间，支撑「xx:xx 后自动续跑」按钮（→ run.resumeAt） */
@@ -2133,6 +2134,7 @@ export const AgentToClientEventSchema = z.discriminatedUnion('type', [
   z.strictObject({ ...superResponse, type: z.literal('longTask.response'), result: LongTaskResultSchema }),
   z.strictObject({ ...a2cBase, type: z.literal('longTask.updated'), sessionId: z.never().optional(), task: LongTaskSummarySchema }),
   z.strictObject({ ...a2cBase, type: z.literal('longTask.notice'), sessionId: z.string().min(1),
+    revision: z.number().int().nonnegative().optional(), reason: z.string().max(500).optional(),
     taskId: z.string().uuid(), outcome: z.enum(['passed', 'review', 'blocked']) }),
   z.strictObject({ ...a2cBase, type: z.literal('super.brief.notice'), sessionId: z.never().optional(),
     status: z.enum(['ready', 'partial']) }),

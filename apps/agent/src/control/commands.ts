@@ -97,7 +97,9 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
         },
       }, line => io.print(line));
     } catch {
-      io.print(JSON.stringify({ ok: false, error: '无法连接或未获本机任务授权，请按 ID 核对' }));
+      const request = command.request.command;
+      io.print(JSON.stringify({ ok: false, ...('id' in request && { id: request.id }),
+        error: '无法连接或未获本机任务授权，请按 ID 核对' }));
       return 1;
     } finally { (connection as ControlClient | null)?.close(); }
   }

@@ -307,7 +307,7 @@ export function pushHintFor(event: AgentToClientEvent): PushHint | undefined {
     case 'run.done':
       return event.autonomous ? undefined : 'run_done';
     case 'error.fatal':
-      return 'run_error';
+      return event.autonomous ? undefined : 'run_error';
     default:
       return undefined;
   }

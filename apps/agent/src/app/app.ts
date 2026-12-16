@@ -286,7 +286,8 @@ export class AgentApp {
     const emitter = new EventEmitter({
       now,
       sink: (out: OutboundEvent) => {
-        if (out.event.type === 'run.done' && out.scope && router?.tasks?.owns(out.scope))
+        if ((out.event.type === 'run.done' || out.event.type === 'error.fatal') &&
+            out.scope && router?.tasks?.owns(out.scope))
           out = { ...out, event: { ...out.event, autonomous: true } };
         // A buffered reply belongs to the pairing and grant at first delivery.
         if (out.to !== undefined && out.event.type.startsWith('super.')) {
@@ -619,7 +620,7 @@ export class AgentApp {
     void gemini?.refresh();
     if (codex) {
       try {
-        router.tasks = createTasks({ config, node, state, codex, router, emitter, now });
+        router.tasks = createTasks({ config, node, state, codex, router, manager, emitter, now });
       } catch {
         log('[long-task] 长任务存储不可用，已停止加载任务');
       }

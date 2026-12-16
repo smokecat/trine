@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { closeSync, constants, fstatSync, openSync } from 'node:fs';
 import { z } from 'zod';
-import { LongTaskSchema, type LongTask, type LongTaskCommand, type LongTaskSummary } from '@trine/core';
+import { LongTaskSchema, LongTaskSpecSchema, type LongTask, type LongTaskCommand, type LongTaskSummary } from '@trine/core';
 
 const stored = z.strictObject({
   task: LongTaskSchema,
@@ -12,6 +12,8 @@ const stored = z.strictObject({
   baseCommit: z.string().optional(),
   objective: z.string(),
   goalCreatedAt: z.number().int().nonnegative().optional(),
+  appliedEffort: z.string().min(1).max(64).optional(),
+  returnMode: LongTaskSpecSchema.shape.engineMode.optional(),
   pendingObjective: z.string().optional(),
   pendingStop: z.enum(['pause', 'clear']).optional(),
   waitingSince: z.number().optional(),
