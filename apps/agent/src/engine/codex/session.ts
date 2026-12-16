@@ -120,6 +120,9 @@ export interface CodexSessionOptions {
   resume: boolean;
   client: CodexSessionClient;
   initialSettings?: Rec | undefined;
+  /** Require the acknowledged settings before sending a managed prompt. */
+  strictSettings?: boolean;
+  onTokenUsage?: (usage: unknown) => void;
   emit: (body: EventBody) => void;
   onMeta?: ((meta: SessionRuntimeMeta) => void) | undefined;
   onIdle?: (() => void) | undefined;
@@ -342,7 +345,18 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   #interrupting: string | undefined;
   #turnRevision = 0;
 
+  readonly #strictSettings: boolean;
+  #strictConflict = false;
+  // A complete turn can arrive in the same transport batch as turn/start.
+  // Wait for the RPC reply before trusting the turn ID of the notifications.
+  #strictPending?: { completed?: Rec };
+  #strictModel?: string;
+  #strictEffort?: string;
+  readonly #onTokenUsage: CodexSessionOptions['onTokenUsage'];
+
   constructor(options: CodexSessionOptions) {
+    this.#strictSettings = options.strictSettings === true;
+    this.#onTokenUsage = options.onTokenUsage;
     this.sessionId = options.sessionId;
     this.#client = options.client;
     this.#emit = options.emit;
@@ -359,6 +373,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     this.#effort = options.effort === 'persistent' ? options.effort : this.#supportedEffort(options.effort);
     this.#loaded = !options.resume;
     this.#settings = options.initialSettings;
+    if (this.#strictSettings && !options.resume) this.#pinSettings(options.initialSettings);
     this.#goal = new GoalChannel(this.sessionId, this.#client, (goal) => this.#goalChanged(goal));
     this.#lastActivityAt = this.#now();
     this.#client.attach(this.sessionId, this);
@@ -471,8 +486,25 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return promise;
   }
 
+  // The controller uses a fresh connection for each turn. Even a later valid
+  // notification cannot erase a period spent with a different authorization.
+  #pinSettings(settings: Rec | undefined): void {
+    this.#strictModel = str(settings?.['model']);
+    this.#strictEffort = str(settings?.['reasoningEffort'] ?? settings?.['effort']);
+    if (!this.#strictModel || !this.#matchesSettings(settings)) this.#strictConflict = true;
+  }
+
   #matchesSettings(settings: Rec | undefined): boolean {
+    if (this.#strictSettings && (this.#strictConflict ||
+        (this.#strictModel && settings?.['model'] !== this.#strictModel) ||
+        (this.#strictEffort && (settings?.['reasoningEffort'] ?? settings?.['effort']) !== this.#strictEffort))) return false;
     if (!settings || !this.#mode || modeFromThreadResponse(settings) !== this.#mode) return false;
+    if (this.#strictSettings) {
+      for (const sandbox of [settings['sandbox'], settings['sandboxPolicy']]) {
+        if (sandbox !== undefined && (!isRecord(sandbox) || sandbox['type'] !== 'readOnly' || sandbox['networkAccess'] !== false))
+          return false;
+      }
+    }
     const reviewer = settings['approvalsReviewer'];
     if (this.#mode === 'workspace-auto-review' ? reviewer !== 'auto_review' && reviewer !== 'guardian_subagent' : reviewer !== 'user') return false;
     if (settings['cwd'] !== this.#cwd) return false;
@@ -958,6 +990,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
           return;
         }
       }
+      if (this.#strictSettings && !this.#matchesSettings(this.#settings))
+        throw new AppServerError('主控会话设置未确认，已阻止执行');
       // 回显才是发送确认。准备失败的输入发 cancelled，让网页能以新 ID 重试。
       this.#preparing = undefined;
       this.#hasTurn = true;
@@ -978,7 +1012,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         if (this.#stopping) await this.#interrupt();
         return;
       }
-      this.#settings = undefined; // 普通轮可能覆盖 thread 设置。下次开目标前重新验证。
+      if (!this.#strictSettings) this.#settings = undefined; // 普通轮可能覆盖 thread 设置。下次开目标前重新验证。
+      if (this.#strictSettings) this.#strictPending = {};
       const result = await this.#client.call('turn/start', {
         threadId: this.sessionId,
         clientUserMessageId: next.clientMsgId,
@@ -991,7 +1026,14 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       if (stale()) return;
       const turn = isRecord(result) ? result['turn'] : undefined;
       const id = isRecord(turn) ? str(turn['id']) : undefined;
+      if (this.#strictSettings && (!id || (this.#turnId !== undefined && id !== this.#turnId)))
+        throw new AppServerError('主控轮次身份未确认');
       if (id !== undefined) this.#turnStarted(id);
+      if (this.#strictPending) {
+        const { completed } = this.#strictPending;
+        this.#strictPending = undefined;
+        if (completed) this.#turnCompleted(completed);
+      }
     } catch (err) {
       // 这一轮已经结束了（比如进程退出时已报过），迟到的异常不能算到下一轮头上
       if (stale()) return;
@@ -1057,8 +1099,11 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     // A settings notification may already have followed this response in
     // the same batch, before this continuation got a chance to run.
     const resumed = isRecord(response) ? response : undefined;
+    if (this.#strictSettings && (!isRecord(resumed?.['thread']) || resumed['thread']['id'] !== this.sessionId))
+      throw new AppServerError('主控会话身份未确认');
+    if (this.#strictSettings) this.#pinSettings(resumed);
     if (notices === this.#settingsNotices) this.#settings = resumed;
-    if (goal && (!this.#matchesSettings(resumed) || !this.#matchesSettings(this.#settings))) {
+    if ((goal || this.#strictSettings) && (!this.#matchesSettings(resumed) || !this.#matchesSettings(this.#settings))) {
       if (goal === 'active') {
         this.#goalFenced = true;
         try {
@@ -1093,6 +1138,9 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       if (method === 'thread/goal/updated') this.#goal.recheck();
       return;
     }
+    // A stale item can look like a tool request. Never interpret it as a managed reply.
+    if (this.#strictSettings && method.startsWith('item/') &&
+        (!this.#running || this.#preparing !== undefined || !turnId || this.#turnId !== turnId)) return;
     if (turnId && this.#activeGoal && !this.#running && method.startsWith('item/')) this.#turnStarted(turnId);
     switch (method) {
       case 'item/autoApprovalReview/started':
@@ -1122,6 +1170,14 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         const settings = params['threadSettings'];
         this.#settingsNotices++;
         this.#settings = isRecord(settings) ? settings : undefined;
+        if (this.#strictSettings && !this.#matchesSettings(this.#settings)) {
+          this.#strictConflict = true;
+          if (this.#running && this.#preparing === undefined) {
+            void this.#stopTurns().catch(() => {});
+            this.#emit({ type: 'error.fatal', kind: 'config', message: '主控执行设置已变化，本轮已中止' });
+          }
+          return;
+        }
         if (this.#activeGoal && !this.#matchesSettings(this.#settings)) {
           // The last goal notification is not authorization to pause it.
           // Stop local work now. The task owner checks the binding before writing.
@@ -1162,6 +1218,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         this.#itemCompleted(params['item']);
         return;
       case 'thread/tokenUsage/updated':
+        if (this.#running && this.#preparing === undefined && this.#turnId && params['turnId'] === this.#turnId)
+          this.#onTokenUsage?.(params['tokenUsage']);
         this.#tokenUsage(params['tokenUsage']);
         return;
       case 'error': {
@@ -1500,6 +1558,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     const id = str(item['id']);
     if (id === undefined) return;
     if (item['type'] === 'agentMessage') {
+      if (this.#strictSettings && item['phase'] === 'commentary') return;
       this.#touch();
       this.#heartbeat.noteActivity();
       this.#emit({ type: 'assistant.done', messageId: id, text: str(item['text']) ?? '' });
@@ -1557,6 +1616,14 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (id !== undefined) this.#turnId ??= id;
     const ended = this.#turnId;
     const status = turn['status'];
+    if (this.#strictSettings && !this.#matchesSettings(this.#settings)) {
+      this.#failTurn('config', '主控执行设置未确认');
+      return;
+    }
+    if (this.#strictPending && status === 'completed') {
+      this.#strictPending.completed = turn;
+      return;
+    }
     if (status === 'failed') {
       const error = turn['error'];
       this.#failTurn(
@@ -1730,6 +1797,15 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       case 'mcpServer/elicitation/request':
       case 'item/tool/requestUserInput': {
         const mcp = method === 'mcpServer/elicitation/request';
+        if (!mcp && this.#strictSettings && this.#running && !childThreadId &&
+            turnId && turnId === this.#turnId && params['threadId'] === this.sessionId &&
+            (params['isBlocking'] === true ||
+              (params['isBlocking'] === false && params['autoResolutionMs'] === null))) {
+          // No approval options. Only the private controller can return an answer.
+          this.#request(origin, id, 'CodexUserInput', { questions: params['questions'] },
+            [], reply, () => ({ answers: {} }));
+          return true;
+        }
         const result = mcp ? { action: 'decline', content: null, _meta: null } : { answers: {} };
         this.#remember(key, result);
         reply(result);
@@ -1819,6 +1895,19 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     this.#setState('waiting_permission');
     // 同状态下新增挂起项也要广播 meta（waitingFor）
     this.#onMeta?.(this.meta());
+  }
+
+  /** This channel cannot grant permissions, even for a matching request ID. */
+  respondUserInput(requestId: string, answers: Record<string, { answers: string[] }>): boolean {
+    const pending = this.#pending.get(requestId);
+    if (!this.#strictSettings || !this.#running || this.#closed || this.#goalFenced ||
+        pending?.toolName !== 'CodexUserInput' || pending.turnId !== this.#turnId) return false;
+    this.#pending.delete(requestId);
+    const result = { answers };
+    this.#remember(pending.key, result);
+    pending.reply(result);
+    this.#afterPendingChanged();
+    return true;
   }
 
   respondPermission(verdict: PermissionVerdict): boolean {

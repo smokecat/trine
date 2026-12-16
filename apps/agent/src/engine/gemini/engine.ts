@@ -17,6 +17,7 @@ import { GEMINI_DEFAULT_MODEL, GEMINI_ENGINE_ID } from './ids.ts';
 import { acpModeOf, DEFAULT_GEMINI_MODE, GEMINI_MODES, isGeminiMode, legacyFromMode, processOf, type GeminiProcess } from './modes.ts';
 import {
   configValue,
+  confirmsConfig,
   errorKindOf,
   GeminiSession,
   SESSION_NOT_FOUND,
@@ -130,6 +131,9 @@ export type GeminiClient = Pick<AcpClient, 'call' | 'notify' | 'dispose'> &
   Partial<Pick<AcpClient, 'hold' | 'release' | 'recycle' | 'retireStale' | 'restart' | 'agentVersion'>>;
 
 export interface GeminiEngineOptions {
+  /** Dedicated controller process only. Settings can arrive before the
+   * await continuation that binds the new session to this engine. */
+  captureStartupSettings?: boolean;
   /** 每个进程的 spawn；不给的进程用不了（调用时报错） */
   spawn?: Partial<Record<GeminiProcessName, SpawnAcp>>;
   /** 直接给客户端（测试） */
@@ -182,7 +186,10 @@ export class GeminiEngine implements GeminiSessionClient {
   #onTitle: ((sessionId: string, title: string) => void) | undefined;
   #refreshing: Promise<void> | undefined;
 
+  #startupSettings?: Rec[];
+
   constructor(options: GeminiEngineOptions) {
+    if (options.captureStartupSettings) this.#startupSettings = [];
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
     this.#onChange = options.onChange ?? (() => {});
@@ -345,6 +352,9 @@ export class GeminiEngine implements GeminiSessionClient {
     const update = params['update'];
     if (sessionId === undefined || !isRecord(update)) return;
     const kind = update['sessionUpdate'];
+    if (this.#startupSettings && (kind === 'config_option_update' || kind === 'current_mode_update')) {
+      if (this.#startupSettings.length <= 32) this.#startupSettings.push({ sessionId, update });
+    }
     if (kind === 'available_commands_update') {
       const commands = commandsFrom(update);
       if (commands.length > 0) this.#commands = commands;
@@ -408,10 +418,11 @@ export class GeminiEngine implements GeminiSessionClient {
    * 模式设不上就报错，不悄悄换成别的模式。
    */
   async startThread(args: {
+    strictSettings?: boolean;
     cwd: string;
     model: string;
     engineMode?: string | undefined;
-  }): Promise<{ threadId: string; model: string; engineMode: string; permissionMode: PermissionMode }> {
+  }): Promise<{ threadId: string; model: string; engineMode: string; permissionMode: PermissionMode; initialEffort?: string }> {
     const mode = isGeminiMode(args.engineMode) ? args.engineMode : DEFAULT_GEMINI_MODE;
     const where = processOf(mode);
     let result: unknown;
@@ -426,9 +437,18 @@ export class GeminiEngine implements GeminiSessionClient {
     this.noteSessionResponse(result);
     const modes = isRecord(result) ? result['modes'] : undefined;
     const close = () => this.#clients[where].call('session/close', { sessionId }).catch(() => {});
-    if (!isRecord(modes) || str(modes['currentModeId']) !== acpModeOf(mode)) {
+    const initialMode = isRecord(modes) ? str(modes['currentModeId']) : undefined;
+    if (args.strictSettings && (!initialMode || !confirmsConfig(result, GEMINI_DEFAULT_MODEL, initialMode))) {
+      await close();
+      throw new Error('agy 未确认初始配置');
+    }
+    if (initialMode !== acpModeOf(mode)) {
       try {
-        await this.#clients[where].call('session/set_mode', { sessionId, modeId: acpModeOf(mode) });
+        if (args.strictSettings) this.#checkStartupStep(sessionId, result, initialMode!);
+        const applied = await this.#clients[where].call('session/set_mode', { sessionId, modeId: acpModeOf(mode) });
+        if (args.strictSettings && isRecord(applied) && 'configOptions' in applied &&
+            !confirmsConfig(applied, configValue(result, 'model')!, acpModeOf(mode), configValue(result, 'thought_level')))
+          throw new Error('agy 未确认权限模式');
       } catch (err) {
         await close();
         throw new Error(`agy 不能切到权限模式 ${mode}：${err instanceof Error ? err.message : String(err)}`);
@@ -437,18 +457,45 @@ export class GeminiEngine implements GeminiSessionClient {
     let model = configValue(result, 'model') ?? GEMINI_DEFAULT_MODEL;
     if (args.model !== '' && args.model !== GEMINI_DEFAULT_MODEL && args.model !== model) {
       try {
-        await this.#clients[where].call('session/set_config_option', { sessionId, configId: 'model', value: args.model });
+        if (args.strictSettings) this.#checkStartupStep(sessionId, result, acpModeOf(mode));
+        const applied = await this.#clients[where].call('session/set_config_option', { sessionId, configId: 'model', value: args.model });
+        result = applied;
+        if (args.strictSettings && !confirmsConfig(applied, args.model, acpModeOf(mode)))
+          throw new Error('模型设置未获确认');
       } catch (err) {
         await close();
         throw new Error(`agy 不能切到模型 ${args.model}：${err instanceof Error ? err.message : String(err)}`);
       }
       model = args.model;
     }
-    return { threadId: sessionId, model, engineMode: mode, permissionMode: legacyFromMode(mode) };
+    return { threadId: sessionId, model, engineMode: mode, permissionMode: legacyFromMode(mode),
+      ...(args.strictSettings && { initialEffort: configValue(result, 'thought_level') }) };
   }
 
-  createSession(args: CreateSessionArgs): GeminiSession {
-    return new GeminiSession({
+  // A legitimate mode change can report the old model before the subsequent
+  // model switch. Check each batch against its own configuration snapshot.
+  #checkStartupStep(sessionId: string, response: unknown, mode: string): void {
+    const updates = this.#startupSettings;
+    if (!updates) return;
+    if (updates.length > 32) throw new Error('主控启动时设置事件过多');
+    const model = configValue(response, 'model')!;
+    const effort = configValue(response, 'thought_level');
+    for (const item of updates.splice(0)) {
+      const update = item['update'];
+      if (item['sessionId'] !== sessionId || !isRecord(update)) continue;
+      if (update['sessionUpdate'] === 'current_mode_update'
+          ? update['currentModeId'] !== mode
+          : !confirmsConfig(update, model, mode, effort)) throw new Error('agy 启动设置不一致');
+    }
+  }
+
+  createSession(args: CreateSessionArgs & { strictSettings?: boolean; initialEffort?: string }): GeminiSession {
+    const startup = this.#startupSettings;
+    this.#startupSettings = undefined;
+    if (args.strictSettings && startup && startup.length > 32) throw new Error('主控启动时设置事件过多');
+    const session = new GeminiSession({
+      initialEffort: args.initialEffort,
+      strictSettings: args.strictSettings,
       sessionId: args.sessionId,
       cwd: args.cwd,
       model: args.model,
@@ -464,6 +511,13 @@ export class GeminiEngine implements GeminiSessionClient {
       log: this.#log,
       now: this.#now,
     });
+    if (startup && args.strictSettings) {
+      for (const item of startup) {
+        const update = item['update'];
+        if (item['sessionId'] === args.sessionId && isRecord(update)) session.onUpdate(update);
+      }
+    }
+    return session;
   }
 
   /** 斜杠菜单：agy 报来的命令和 skill（还没建过会话时先取一次目录） */

@@ -138,6 +138,20 @@ Protect both with the agent home. Any paired client can read these messages
 and change the machine switch. The default workspace has no execution policy.
 Removing a registration from startup does not transfer its history.
 
+The optional [native controller](docs/NATIVE_SUPER_AGENT.md) adds authority
+to a local message or automatic subscription workspace only with a private
+`TRINE_SUPER_NATIVE` grant. Every current and future paired device can see
+the native ledger, request model calls, answer questions and approve actions.
+Review all pairings and configured roots. A controller can send material
+to its provider and selected reviewers. Prose instructions and model
+reviews are untrusted. Enforce boundaries with machine confirmation rules,
+read-only requests, dedicated profiles and minimal file grants. SSH grants
+allow a fixed reader under an existing trusted alias. Separate long-task
+permission can enable local writes under the ordinary Codex account.
+Protect plaintext native history, audit records, engine profiles and
+project data in the agent home. Check and pause ongoing long tasks
+separately before disabling or rolling back the controller.
+
 In automatic subscription mode **every current and future paired device**
 can see existing topics, messages and task results, change the shared switch
 and send tasks that consume subscription quota and may incur charges.

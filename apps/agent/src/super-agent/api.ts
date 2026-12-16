@@ -1,3 +1,7 @@
+import { digest } from './native-ledger.ts';
+import { pairingOwner } from '../long-task/host.ts';
+import { NativeWorkspace, type NativeSetup } from './native-workspace.ts';
+import { diagnostic } from './native-controller.ts';
 import type { MobileApproval } from './mobile-approval.ts';
 import { LiveActions, type ReadAccess } from './live-actions.ts';
 import { randomUUID } from 'node:crypto';
@@ -34,6 +38,17 @@ export class SuperApi {
     if (access) this.actions = access instanceof LiveActions ? access :
       new LiveActions(() => store, access, device => this.authority(device));
   }
+
+  private native?: NativeWorkspace;
+
+  installNative(setup: NativeSetup) {
+    if (this.native || (!this.notesOnly && !this.capability()?.automaticText))
+      throw Error('Incompatible Super Agent registration');
+    this.native = new NativeWorkspace(setup, this.store.watermark().epoch, () => this.store.settings().enabled);
+  }
+
+  get nativeEnabled() { return this.native?.valid() === true; }
+  get nativeBusy() { return this.native?.controller.busy ?? 0; }
 
   onBriefNotice(send: (deviceId: string, status: 'ready' | 'partial') => void) {
     if (!this.store.briefing) return;
@@ -98,6 +113,7 @@ export class SuperApi {
     try {
       return {
         version: 1, enabled: this.store.settings().enabled,
+        ...(this.nativeEnabled && { nativeController: true as const }),
         ...(this.development && { development: this.development }),
         ...(this.actions && { liveActions: true as const }),
         ...(this.store.modelPolicy && { modelPolicy: true as const }),
@@ -111,10 +127,13 @@ export class SuperApi {
   }
 
   forgetDevice(deviceId: string) {
+    const opened = this.#opened.get(deviceId);
+    if (opened) this.native?.controller.revoke(pairingOwner(opened.sender));
     this.#opened.delete(deviceId);
   }
 
   close() {
+    this.native?.close();
     this.#opened.clear();
     this.actions?.ledger.close();
     this.store.close();
@@ -156,6 +175,31 @@ export class SuperApi {
       const opened = this.#opened.get(deviceId);
       if (!opened || opened.generation !== generation || opened.token !== event.token || opened.key !== key) {
         return { type: 'super.error', reqId, reason: 'reopen' };
+      }
+      if (event.type === 'super.native.request') {
+        const { epoch, settingsRevision, operation } = event;
+        const valid = () => {
+          const current = this.#opened.get(deviceId);
+          return current?.token === opened.token && current.key === key && this.connection(sender) === generation &&
+            this.store.settings().revision === settingsRevision && this.visibleTo(sender);
+        };
+        if (!this.native || !this.store.settings().enabled || !valid() || epoch !== this.store.watermark().epoch ||
+            !this.store.read({ type: 'conversation', id: operation.topicId, limit: 1 }))
+          return { type: 'super.error', reqId, reason: 'unavailable' };
+        this.store.checkContinuity();
+        try {
+          const view = this.native.controller.handle(operation, pairingOwner(sender), valid);
+          // Avoid repeatedly retaining large unchanged encrypted snapshots on
+          // the relay while a paired client is following progress.
+          if (operation.type === 'view') {
+            const stamp = digest(view);
+            return { type: 'super.native.response', reqId, epoch, digest: stamp,
+              ...(event.known !== stamp && { view }) };
+          }
+          return { type: 'super.native.response', reqId, epoch, view };
+        } catch (error) {
+          return { type: 'super.native.response', reqId, epoch, error: diagnostic(error) };
+        }
       }
       if (event.type === 'super.resource.request') {
         const now = Date.now();
@@ -212,6 +256,7 @@ export class SuperApi {
       if ((action.type === 'conversation.archive' || action.type === 'task.takeover') && !this.development)
         return { type: 'super.error', reqId, reason: 'unavailable' };
       const result = this.store.apply(deviceId, event.command, id => this.resolveProject(id), this.executors);
+      if (action.type === 'configure') this.native?.controller.tick();
       return { type: 'super.command.response', reqId, result };
     } catch {
       return { type: 'super.error', reqId, reason: 'unavailable' };

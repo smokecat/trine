@@ -195,6 +195,7 @@ const MACHINE_CHAIN = '';
 
 /** 机器级事件类型：按类型而不是按 sessionId 有无判定，client 多带了 sessionId 也不当会话级处理 */
 const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
+  'super.native.request',
   'super.resource.request',
   'super.action.request',
   'super.open.request',
@@ -525,7 +526,43 @@ export class Router {
     void this.#enqueue(sid, fn);
   }
 
-  async taskCommand(cmd: LongTaskCommand, owner: string, allowBypass = false): Promise<LongTaskResult> {
+  /** The native controller never impersonates the local CLI. Its authority
+   * follows both the pairing and the persisted project delegation. */
+  nativeAuthorized?: (owner: string) => boolean;
+
+  async nativeTask(cmd: LongTaskCommand, owner: string, cwd: string | undefined,
+    guard: (sessionId?: string) => void): Promise<LongTaskResult> {
+    const tasks = this.tasks;
+    if (!tasks || !('id' in cmd) || !owner.startsWith('native:') || !owner.endsWith(':' + cmd.id) ||
+        !this.nativeAuthorized?.(owner))
+      return { ok: false, error: '委派未授权或长任务服务不可用' };
+    if (cmd.action !== 'start') return this.taskCommand(cmd, owner, false, guard);
+    const entry = this.#engines.get(CODEX_ENGINE_ID);
+    if (!entry || !cwd || !isAbsolute(cwd) || !cmd.topicId || cmd.adopt)
+      return { ok: false, error: '请核对 Codex 支持、项目目录与委派范围' };
+    const session = await this.#onChain(MACHINE_CHAIN, async () => {
+      guard();
+      const error = await tasks.nativePreflight(owner, cwd, cmd.id, cmd.spec);
+      if (error) return { error };
+      guard();
+      if (tasks.read(cmd.id)) return { error: '委派编号已存在，请查询原任务' };
+      const { model, effort, engineMode } = cmd.spec;
+      const id = await this.#createEngineSession(entry, cwd, model, taskThreadMode(engineMode), effort);
+      return { id };
+    });
+    if (!session.id) return { ok: false, error: session.error ?? '无法分配会话' };
+    guard(session.id);
+    try {
+      return await this.taskCommand({ ...cmd, sessionId: session.id, expectedCwd: cwd }, owner, false, guard);
+    } catch (error) {
+      // The session chain may reject a stale authority before submission.
+      // Only release that reservation if the actual ledger confirms absence.
+      if (!tasks.read(cmd.id)) return { ok: false, error: '委派未提交，请核对授权或工作区' };
+      throw error;
+    }
+  }
+
+  async taskCommand(cmd: LongTaskCommand, owner: string, allowBypass = false, guard?: () => void): Promise<LongTaskResult> {
     const tasks = this.tasks;
     if (!tasks) return { ok: false, error: '这台机器未启用 Codex 长任务' };
     if (cmd.action === 'list' || cmd.action === 'get') return tasks.command(cmd, owner);
@@ -536,6 +573,7 @@ export class Router {
     const sid = cmd.action === 'start' ? cmd.sessionId : tasks.read(cmd.id)?.sessionId;
     if (!sid) return { ok: false, error: '找不到任务' };
     return this.#onChain(sid, async () => {
+      guard?.();
       if (owner === 'local' && !allowBypass && (
         ((cmd.action === 'start' || cmd.action === 'edit') && cmd.spec.engineMode === 'full') ||
         (cmd.action === 'resume' && tasks.read(cmd.id)?.spec.engineMode === 'full')))
@@ -545,7 +583,7 @@ export class Router {
         if (this.#resumeTimers.has(sid) || this.#inputPrep.has(sid) || this.#deps.flags.isDeleted(sid) ||
             this.#deps.flags.archivedAt(sid) !== undefined || this.#deps.state.pendingRewind(sid))
           return { ok: false, error: '请先核对归档、待处理消息、回退或续跑计划' };
-        if (cmd.topicId) {
+        if (cmd.topicId && !(guard && owner.startsWith('native:'))) {
           const capability = this.#deps.superAgent?.capability();
           if (!capability?.enabled || !capability.automaticText)
             return { ok: false, error: '当前 Super Agent 不支持委派' };
@@ -1802,6 +1840,7 @@ export class Router {
   async #handleMachine(event: ClientToAgentEvent, sender: Recipient): Promise<void> {
     const { manager, cwdStore } = this.#deps;
     switch (event.type) {
+      case 'super.native.request':
       case 'super.resource.request':
       case 'super.action.request':
       case 'super.open.request':

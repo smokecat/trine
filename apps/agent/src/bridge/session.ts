@@ -182,6 +182,12 @@ export interface ClaudeSessionOptions {
   onFirstSuccess?: (text: string) => void;
   initialCostUsd?: number;
   onCost?: (total: number) => void;
+  /** Optional managed preflight. A failed check must not push the prompt. */
+  beforePrompt?: (query: Query) => Promise<void>;
+  /** Observe changes to effective CLI settings on managed sessions. */
+  onSettings?: (message: Extract<SDKMessage, { type: 'system'; subtype: 'init' | 'status' }>) => void;
+  /** Inspect the SDK receipt before run.done, which is also emitted for failed results. */
+  onResult?: (message: Extract<SDKMessage, { type: 'result' }>) => void;
   /** 会话 id：新建时由调用方生成 UUID，resume 时用历史 id */
   sessionId: string;
   cwd: string;
@@ -320,6 +326,9 @@ export class ClaudeSession implements EngineSession {
   #state: SessionState = 'idle';
   #costUsd: number;
   readonly #onCost: ClaudeSessionOptions['onCost'];
+  readonly #beforePrompt: ClaudeSessionOptions['beforePrompt'];
+  readonly #onSettings: ClaudeSessionOptions['onSettings'];
+  readonly #onResult: ClaudeSessionOptions['onResult'];
   #costWarningLogged = false;
   #lastActivityAt: number;
   #closed = false;
@@ -389,6 +398,9 @@ export class ClaudeSession implements EngineSession {
     this.sessionId = options.sessionId;
     this.#costUsd = options.initialCostUsd ?? 0;
     this.#onCost = options.onCost;
+    this.#onSettings = options.onSettings;
+    this.#onResult = options.onResult;
+    this.#beforePrompt = options.beforePrompt;
     this.#cwd = options.cwd;
     this.#model = options.model;
     this.#permissionMode = options.permissionMode;
@@ -1059,6 +1071,11 @@ export class ClaudeSession implements EngineSession {
         if (this.#closed || this.#stopped || this.#query !== q) return;
       }
     }
+    if (this.#beforePrompt && this.#query) {
+      const active = this.#query;
+      await this.#beforePrompt(active);
+      if (this.#closed || this.#stopped || this.#query !== active) return;
+    }
     const push = this.#pushInput;
     if (push === undefined) throw new Error('输入流未就绪');
 
@@ -1247,6 +1264,12 @@ export class ClaudeSession implements EngineSession {
     if (userMessageUuidOf(message) !== undefined) this.#stampsSeen = true;
     if (this.#rewindQuery !== undefined && (isReplyFrame(message) || message.type === 'result')) this.#rewindApplied();
 
+    // Managed replies may feed a tool dispatcher. Older, unstamped results
+    // remain usable by ordinary sessions but cannot establish this binding.
+    if (message.type === 'system' && (message.subtype === 'init' || message.subtype === 'status'))
+      this.#onSettings?.(message);
+    if (message.type === 'result' && this.#inflight?.clientMsgId && this.#round?.kind !== 'spontaneous' &&
+        userMessageUuidOf(message) === this.#inflight.uuid) this.#onResult?.(message);
     let bodies: EventBody[] = [];
     try {
       bodies = translateMessage(message, {

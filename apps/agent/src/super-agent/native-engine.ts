@@ -1,0 +1,383 @@
+import { randomUUID } from 'node:crypto';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { z } from 'zod';
+import { ClaudeSession } from '../bridge/session.ts';
+import type { EventBody } from '../bridge/types.ts';
+import type { EngineSession } from '../engine/types.ts';
+import { claudeEffort } from '../engine/claude.ts';
+import { CodexSession } from '../engine/codex/session.ts';
+import { CodexEngine } from '../engine/codex/engine.ts';
+import { spawnCodexAppServer, type SpawnAppServer } from '../engine/codex/app-server.ts';
+import { GeminiEngine } from '../engine/gemini/engine.ts';
+import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
+import { restrictedCodex, nativeProfile } from './native-engine-profile.ts';
+import { NativeToolError } from './native-tool.ts';
+
+export type NativeEngineId = 'codex' | 'claude' | 'gemini';
+export type NativeQuota = 'available' | 'unknown' | 'exhausted' | 'unavailable';
+
+export interface NativeEngineCall {
+  engine: NativeEngineId;
+  model: string;
+  effort?: string;
+  sessionId?: string;
+  /** Stable for a controller topic/project, unique for each independent worker. */
+  scope?: string;
+  prompt: string;
+  signal: AbortSignal;
+  bind: (id: string) => void;
+  progress: (message: string) => void;
+  ask: (question: string) => Promise<string>;
+}
+
+export interface NativeEngineResult {
+  text: string;
+  tokens?: number;
+  costUsd?: number;
+}
+
+export interface NativeEngine {
+  run(call: NativeEngineCall): Promise<NativeEngineResult>;
+  quota(engine: NativeEngineId): NativeQuota;
+  close?(): void;
+}
+
+export interface NativeEngineOptions {
+  home: string;
+  codexBin?: string;
+  geminiBin?: string;
+  claudeBin?: string;
+  // Transport injection keeps tests off real accounts without mocking session behavior.
+  spawnCodex?: SpawnAppServer;
+  spawnGemini?: SpawnAcp;
+  queryClaude?: typeof query;
+}
+
+type RateWindow = { percent: number; resetsAt?: number };
+const count = z.number().int().nonnegative();
+const tokenSnapshot = z.object({
+  last: z.object({ totalTokens: count }),
+  total: z.object({ totalTokens: count }),
+});
+const codexForm = z.object({
+  questions: z.array(z.object({
+    id: z.string().min(1), header: z.string(), question: z.string().min(1),
+    isSecret: z.literal(false),
+    options: z.array(z.object({ label: z.string(), description: z.string() })).nullable(),
+  })).min(1),
+});
+const form = z.object({
+  questions: z.array(z.object({
+    question: z.string().min(1), multiSelect: z.boolean(),
+    options: z.array(z.object({ label: z.string() })),
+  })).min(1),
+});
+
+const interrupted = '原生主控已停止，本轮结果未确认';
+const failed = '原生主控未返回完整结果，请核对登录、模型、推理强度和会话状态';
+
+/**
+ * One native process per call. The private thread is the continuation handle.
+ * It never enters SessionManager, a session broadcast, or an ordinary CLI home.
+ * Tools are dispatched by the caller only after a successful terminal receipt.
+ */
+export class NativeEngineHost implements NativeEngine {
+  readonly #closed = new AbortController();
+  readonly #active = new Set<string>();
+  readonly #rates = new Map<NativeEngineId, Map<string, RateWindow & { at: number }>>();
+
+  constructor(private readonly options: NativeEngineOptions) {}
+
+  close() {
+    this.#closed.abort();
+  }
+
+  #note(engine: NativeEngineId, key: string, window: RateWindow) {
+    const rates = this.#rates.get(engine) ?? new Map();
+    rates.set(key, { ...window, at: Date.now() });
+    this.#rates.set(engine, rates);
+  }
+
+  quota(engine: NativeEngineId): NativeQuota {
+    if (this.#closed.signal.aborted || !this.options[`${engine}Bin`]) return 'unavailable';
+    let known = false;
+    const now = Date.now();
+    for (const w of this.#rates.get(engine)?.values() ?? []) {
+      if (w.resetsAt !== undefined && w.resetsAt <= now) continue;
+      const recent = now - w.at < 60_000;
+      if (w.percent >= 100 && (recent || w.resetsAt !== undefined)) return 'exhausted';
+      if (recent) known = true;
+    }
+    return known ? 'available' : 'unknown';
+  }
+
+  #check(engine: NativeEngineId, signal: AbortSignal) {
+    if (signal.aborted) throw new NativeToolError(interrupted);
+    const quota = this.quota(engine);
+    if (quota === 'exhausted') throw new NativeToolError('主控额度已耗尽，请等待重置或核对后切换引擎');
+    if (quota === 'unavailable') throw new NativeToolError('主控引擎不可用，请检查本机授权和安装');
+  }
+
+  async run(call: NativeEngineCall): Promise<NativeEngineResult> {
+    const { engine, prompt, model, effort } = call;
+    const signal = AbortSignal.any([call.signal, this.#closed.signal]);
+    this.#check(engine, signal);
+    const bin = this.options[`${engine}Bin`]!;
+    const completion = Promise.withResolvers<NativeEngineResult>();
+    // Engine startup can still be pending when cancellation wins.
+    void completion.promise.catch(() => {});
+    let native: CodexEngine | GeminiEngine | undefined;
+    let session: EngineSession | undefined;
+    let catalog: Awaited<ReturnType<typeof restrictedCodex>> | undefined;
+    let lock: string | undefined;
+    let done = false;
+    let text = '';
+    let tokens: number | undefined;
+    let total = -1;
+    let responding: string | undefined;
+    let announced = false;
+    const fail = (message: string) => {
+      if (done) return;
+      done = true;
+      completion.reject(new NativeToolError(message));
+    };
+    const stop = () => {
+      fail(interrupted);
+      void session?.stop().catch(() => {});
+      native?.dispose();
+    };
+    signal.addEventListener('abort', stop, { once: true });
+    const answer = async (requestId: string, input: unknown) => {
+      if (session instanceof CodexSession) {
+        const { questions } = codexForm.parse(input);
+        if (new Set(questions.map(q => q.id)).size !== questions.length) return fail(failed);
+        const answers: Record<string, { answers: string[] }> = Object.create(null);
+        for (const q of questions) {
+          if (done || responding !== requestId || signal.aborted) return;
+          const options = q.options?.map(o => [o.label, o.description].filter(Boolean).join(' — ')) ?? [];
+          const question = [q.header, q.question, ...options].filter(Boolean).join('\n');
+          answers[q.id] = { answers: [await call.ask(question)] };
+        }
+        if (done || responding !== requestId || signal.aborted) return;
+        responding = undefined;
+        if (!session.respondUserInput(requestId, answers)) fail('原生提问已过期，请核对后继续');
+        return;
+      }
+      const parsed = form.parse(input);
+      const answers: Record<string, string> = Object.create(null);
+      for (const q of parsed.questions) {
+        if (done || responding !== requestId || signal.aborted) return;
+        const suffix = q.multiSelect ? '（多选，用英文逗号和空格分隔）' : '';
+        answers[q.question] = await call.ask([q.question + suffix, ...q.options.map(o => o.label)].join('\n'));
+      }
+      if (done || responding !== requestId || signal.aborted) return;
+      responding = undefined;
+      if (!session?.respondPermission({ requestId, verdict: 'allow', updatedInput: { answers } }))
+        fail('原生提问已过期，请核对后继续');
+    };
+    const emit = (event: EventBody) => {
+      if (done || signal.aborted) return;
+      try {
+        switch (event.type) {
+          case 'assistant.delta':
+          case 'thinking.start':
+            if (!announced) call.progress('正在生成回复');
+            announced = true;
+            break;
+          case 'assistant.done':
+            if (engine !== 'claude') text = event.text;
+            break;
+          case 'tool.start':
+            if (engine !== 'gemini' || event.toolName !== 'AskUserQuestion')
+              fail('检测到主控以外的原生工具调用，请核对隔离设置与执行结果');
+            break;
+          case 'permission.request':
+            // No native permission request, including an MCP form, grants tool authority.
+            if (!responding && (
+              (engine === 'gemini' && event.toolName === 'AskUserQuestion' && !event.options) ||
+              (engine === 'codex' && event.toolName === 'CodexUserInput' && !event.options?.length)
+            )) {
+              responding = event.requestId;
+              void answer(event.requestId, event.input).catch(() => fail('原生提问未完成'));
+            } else {
+              session?.respondPermission({ requestId: event.requestId, verdict: 'deny' });
+              fail('已拒绝主控以外的工具权限申请');
+            }
+            break;
+          case 'permission.invalidated':
+            if (responding === event.requestId) fail('原生提问已失效');
+            break;
+          case 'error.fatal':
+            if (event.kind === 'quota') this.#note(engine, 'rejected', { percent: 100, resetsAt: event.retryAt });
+            fail(event.kind === 'quota' ? '主控额度不足，请稍后重试' :
+              event.kind === 'auth' ? '主控专用账户未登录或已过期' : failed);
+            break;
+          case 'error.transient':
+          case 'input.cancelled':
+            fail(failed);
+            break;
+          case 'run.state':
+            if (event.state === 'stopped') fail(interrupted);
+            break;
+          case 'run.done':
+            if (responding || !text.trim()) return fail(failed);
+            done = true;
+            completion.resolve({
+              text,
+              ...(tokens === undefined ? {} : { tokens }),
+              ...(event.costUnknown ? {} : { costUsd: event.costUsd }),
+            });
+        }
+      } catch {
+        fail(failed);
+      }
+    };
+
+    try {
+      const profile = nativeProfile(this.options.home, engine, bin, call.scope);
+      const args = { cwd: profile.cwd, model, effort, emit, permissionMode: 'plan' as const,
+        resume: call.sessionId !== undefined, log: () => {} };
+      let id = call.sessionId;
+      if (engine === 'codex') {
+        if (!this.options.spawnCodex) catalog = await restrictedCodex(bin, profile, signal);
+        this.#check(engine, signal);
+        const codex = new CodexEngine({
+          captureStartupSettings: true,
+          spawn: this.options.spawnCodex ?? spawnCodexAppServer(bin, { ...profile, args: catalog!.args }),
+          onChange: () => {
+            for (const w of codex.summary().rateLimits?.windows ?? []) this.#note(engine, w.id, w);
+          },
+        });
+        native = codex;
+        await codex.refresh();
+        this.#check(engine, signal);
+        if (!codex.summary().available) throw new NativeToolError('Codex 主控未就绪，请核对专用登录和 CLI 配置');
+        const metadata = codex.effortsOf(model);
+        if (!metadata) throw new NativeToolError('所选模型不在 Codex 受限目录中，未发送请求');
+        if (effort && !metadata.efforts.includes(effort))
+          throw new NativeToolError('Codex 模型未声明支持所选推理强度，请调整设置');
+        const engineMode = 'read-only';
+        id ??= (await codex.startThread({ ...args, engineMode })).threadId;
+        session = codex.createSession({ ...args, sessionId: id, engineMode, strictSettings: true,
+          onTokenUsage: raw => {
+            const snapshot = tokenSnapshot.safeParse(raw);
+            if (!snapshot.success || snapshot.data.total.totalTokens <= total) return;
+            total = snapshot.data.total.totalTokens;
+            tokens = (tokens ?? 0) + snapshot.data.last.totalTokens;
+          },
+        });
+      } else if (engine === 'gemini') {
+        const gemini = new GeminiEngine({ captureStartupSettings: true, spawn: {
+          main: this.options.spawnGemini ?? spawnGeminiAcp(bin, ['--disable-telemetry'], profile),
+        } });
+        native = gemini;
+        const engineMode = 'plan';
+        const fresh = id ? undefined : await gemini.startThread({ ...args, engineMode, strictSettings: true });
+        id ??= fresh!.threadId;
+        session = gemini.createSession({
+          ...args, model: fresh?.model ?? model, initialEffort: fresh?.initialEffort,
+          sessionId: id, engineMode, strictSettings: true,
+        });
+      } else {
+        id ??= randomUUID();
+        const start = this.options.queryClaude ?? query;
+        let requested: ReturnType<typeof claudeEffort>;
+        try { requested = claudeEffort(effort); }
+        catch { throw new NativeToolError('Claude 不支持该推理强度，请调整设置'); }
+        const models = new Set([model]);
+        let selected: string | undefined;
+        let applied: string | null | undefined;
+        const observeEffort = (level: string | null | undefined) => {
+          if (level === undefined) return;
+          if ((requested && requested !== level) || (applied !== undefined && applied !== level))
+            fail('Claude 实际推理强度与请求不符，已拒绝使用该回复');
+          applied = level;
+        };
+        session = new ClaudeSession({
+          ...args,
+          sessionId: id, pathToClaudeCodeExecutable: bin, effort: requested,
+          beforePrompt: requested || model !== 'default' ? async q => {
+            const catalog = await q.supportedModels().catch(() => []);
+            const entry = catalog.find(m => m.value === model || m.resolvedModel === model);
+            if (entry?.resolvedModel) models.add(entry.resolvedModel);
+            if (requested && (!entry?.supportedEffortLevels?.includes(requested) || entry.supportsEffort === false)) {
+              fail('Claude 无法确认所选模型支持该强度，请指定模型或调整推理强度');
+              throw new Error('Unsupported effort');
+            }
+          } : undefined,
+          queryFn: ({ prompt, options }) => start({ prompt, options: {
+            ...options, model: model === 'default' ? undefined : model, env: profile.env, tools: [], plugins: [], strictMcpConfig: true,
+            settingSources: [], allowDangerouslySkipPermissions: false, enableFileCheckpointing: false,
+            hooks: { Stop: [{ hooks: [async input => {
+              if (input.permission_mode && input.permission_mode !== 'plan') fail(failed);
+              observeEffort(input.effort?.level);
+              return {};
+            }] }] },
+            extraArgs: { 'disable-slash-commands': null, 'safe-mode': null, restricted: null },
+          } }),
+          onSettings: message => {
+            if (message.session_id !== id || (message.permissionMode !== undefined && message.permissionMode !== 'plan'))
+              return fail(failed);
+            if (message.subtype !== 'init') return;
+            if (message.cwd !== profile.cwd || message.permissionMode !== 'plan' || message.tools?.length !== 0 ||
+                message.mcp_servers?.length !== 0 || message.plugins?.length || !message.model ||
+                (selected && selected !== message.model) || (model !== 'default' && !models.has(message.model)))
+              return fail(failed);
+            selected = message.model;
+            observeEffort(message.effort);
+          },
+          onResult: result => {
+            if (result.subtype !== 'success' || result.is_error !== false || result.stop_reason !== 'end_turn' ||
+                result.session_id !== id || result.permission_denials?.length !== 0 || typeof result.result !== 'string')
+              return fail(failed);
+            if (requested && !applied) {
+              try { call.progress('Claude 未回报实际推理强度，无法核实是否降档'); }
+              catch { return fail(failed); }
+            }
+            text = result.result;
+            const u = result.usage;
+            if (!u) return;
+            const n = u.input_tokens + u.output_tokens + (u.cache_creation_input_tokens ?? 0) + (u.cache_read_input_tokens ?? 0);
+            if (Number.isSafeInteger(n) && n >= 0) tokens = n;
+          },
+          onRateLimits: patch => {
+            if (patch.fiveHour) this.#note(engine, 'fiveHour', patch.fiveHour);
+            if (patch.sevenDay) this.#note(engine, 'sevenDay', patch.sevenDay);
+          },
+        });
+      }
+      this.#check(engine, signal);
+      const key = engine + ':' + id;
+      if (this.#active.has(key)) throw new NativeToolError('主控会话正在执行其他请求');
+      lock = key;
+      this.#active.add(key);
+      call.bind(id);
+      this.#check(engine, signal);
+      // The prompt can contain tool receipts or model-generated worker instructions.
+      // Never give an internal message Claude's human-input origin.
+      const message = engine === 'claude' ? { content: prompt, attachments: [], cliId: randomUUID() } : undefined;
+      if (session.send(randomUUID(), prompt, message).duplicate) throw new NativeToolError('拒绝重复执行主控请求');
+      const result = await completion.promise;
+      if (signal.aborted) throw new NativeToolError(interrupted);
+      return result;
+    } catch (error) {
+      if (signal.aborted) throw new NativeToolError(interrupted);
+      throw error instanceof NativeToolError ? error : new NativeToolError(failed);
+    } finally {
+      done = true;
+      signal.removeEventListener('abort', stop);
+      // On success, give the native writer time to release the thread before
+      // the next controller turn tries to resume it on a fresh connection.
+      const closing = session?.close().catch(() => {});
+      if (closing && native && !signal.aborted) {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        await Promise.race([closing, new Promise<void>(resolve => { timer = setTimeout(resolve, 1_500); })]);
+        clearTimeout(timer);
+      }
+      native?.dispose();
+      await closing;
+      if (lock) this.#active.delete(lock);
+      catalog?.close();
+    }
+  }
+}

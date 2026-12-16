@@ -1,0 +1,204 @@
+import type { Database } from 'bun:sqlite';
+import { createHash } from 'node:crypto';
+import type { NativeEvent, NativeView } from '@trine/core';
+import { NativeToolError } from './native-tool.ts';
+
+export type Run = NonNullable<NativeView['run']> & {
+  topicId: string;
+  projectId?: string;
+  owner: string;
+  grant: string;
+  sessionId?: string;
+  deadline: number;
+  /** Preserve the operation namespace on explicit recovery. */
+  origin: string;
+};
+
+export function digest(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value, (_, v) => {
+    if (!v || typeof v !== 'object' || Array.isArray(v)) return v;
+    return Object.fromEntries(Object.keys(v).sort().map(k => [k, v[k]]));
+  })).digest('hex');
+}
+
+type Data = { data: string };
+export function clip(text: string, limit = 32768) {
+  if (text.length <= limit) return text;
+  return text.slice(0, limit - 1).replace(/[\uD800-\uDBFF]$/, '') + '…';
+}
+
+/** One writer per agent home. Durable intent precedes dispatch. Restart never
+ * guesses that an external effect failed or replays a missing model response. */
+export class NativeLedger {
+  constructor(readonly db: Database, private now: () => number) {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS native_runs (
+        seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, topic TEXT NOT NULL,
+        project TEXT NOT NULL, live INTEGER NOT NULL, data TEXT NOT NULL
+      );
+      CREATE UNIQUE INDEX IF NOT EXISTS native_busy ON native_runs(topic) WHERE live=1;
+      CREATE INDEX IF NOT EXISTS native_scope ON native_runs(topic,project,seq);
+      CREATE TABLE IF NOT EXISTS native_events (
+        seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES native_runs(id), data TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS native_by_run ON native_events(run,seq);
+      CREATE TABLE IF NOT EXISTS native_commands (
+        id TEXT PRIMARY KEY, digest TEXT NOT NULL, run TEXT NOT NULL REFERENCES native_runs(id)
+      );
+      CREATE TABLE IF NOT EXISTS native_decisions (
+        ticket TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES native_runs(id),
+        kind TEXT NOT NULL, approver TEXT NOT NULL, questionDigest TEXT NOT NULL,
+        command TEXT NOT NULL REFERENCES native_commands(id), at INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS native_calls (
+        origin TEXT NOT NULL, id TEXT NOT NULL, fingerprint TEXT NOT NULL,
+        effect TEXT NOT NULL, result TEXT, PRIMARY KEY(origin,id)
+      );
+      CREATE TABLE IF NOT EXISTS native_sessions (
+        engine TEXT NOT NULL, id TEXT NOT NULL, topic TEXT NOT NULL, project TEXT NOT NULL,
+        PRIMARY KEY(engine,id)
+      );
+      CREATE TABLE IF NOT EXISTS native_retired_sessions (
+        engine TEXT NOT NULL, id TEXT NOT NULL, run TEXT NOT NULL REFERENCES native_runs(id),
+        PRIMARY KEY(engine,id), FOREIGN KEY(engine,id) REFERENCES native_sessions(engine,id)
+      );
+    `);
+    db.transaction(() => {
+      for (const row of db.query<Data, []>('SELECT data FROM native_runs WHERE live=1').all()) {
+        const run: Run = JSON.parse(row.data);
+        run.status = 'blocked';
+        delete run.pending;
+        delete run.sessionId;
+        this.event(run, 'blocked', '主控进程中断。旧审批失效，请核对工具回执与长任务后继续。');
+      }
+    })();
+  }
+
+  save(run: Run) {
+    this.db.run(`INSERT INTO native_runs(id,topic,project,live,data) VALUES (?,?,?,?,?)
+      ON CONFLICT(id) DO UPDATE SET project=excluded.project,live=excluded.live,data=excluded.data`,
+      [run.id,run.topicId,run.projectId ?? '',Number(run.status === 'running' || run.status === 'waiting'),JSON.stringify(run)]);
+  }
+
+  claimWorker(run: Run, engine: string, id: string) {
+    if (!id || !this.db.run('INSERT OR IGNORE INTO native_sessions VALUES(?,?,?,?)',
+        [engine,id,run.topicId,run.projectId ?? '']).changes)
+      throw new NativeToolError('独立分析必须使用全新会话');
+  }
+
+  resumable(run: Run) {
+    if (!run.sessionId) return false;
+    return !!this.db.query(`SELECT 1 FROM native_sessions s
+      WHERE s.engine=? AND s.id=? AND s.topic=? AND s.project=?
+      AND NOT EXISTS (SELECT 1 FROM native_retired_sessions r WHERE r.engine=s.engine AND r.id=s.id)`)
+      .get(run.controller.engine,run.sessionId,run.topicId,run.projectId ?? '');
+  }
+
+  bindSession(run: Run, id: string) {
+    if (!id || (run.sessionId && run.sessionId !== id)) throw new NativeToolError('原生会话身份不匹配');
+    const args: [string,string] = [run.controller.engine,id];
+    if (!run.sessionId) {
+      if (this.db.query('SELECT 1 FROM native_sessions WHERE engine=? AND id=?').get(...args))
+        throw new NativeToolError('会话已被占用，已阻止重复绑定');
+      this.db.run('INSERT INTO native_sessions VALUES(?,?,?,?)',[...args,run.topicId,run.projectId ?? '']);
+      run.sessionId = id;
+      this.save(run);
+    } else if (!this.resumable(run)) throw new NativeToolError('会话范围已变化');
+  }
+
+  bindProject(run: Run, id: string) {
+    if (run.projectId) throw new NativeToolError('话题已绑定项目');
+    // This run moves to the new project. The previous unbound run may
+    // still point to the same thread, which now contains the new request.
+    // Retire it in the project transaction while keeping its audit trail.
+    if (run.sessionId) this.db.run('INSERT INTO native_retired_sessions VALUES(?,?,?)',
+      [run.controller.engine,run.sessionId,run.id]);
+    delete run.sessionId;
+    run.projectId = id;
+    this.save(run);
+  }
+
+  last(topic: string, project?: string, latest = false) {
+    const row = latest
+      ? this.db.query<Data,[string]>('SELECT data FROM native_runs WHERE topic=? ORDER BY seq DESC LIMIT 1').get(topic)
+      : this.db.query<Data,[string,string]>('SELECT data FROM native_runs WHERE topic=? AND project=? ORDER BY seq DESC LIMIT 1').get(topic,project ?? '');
+    return row ? JSON.parse(row.data) as Run : undefined;
+  }
+
+  delivery(commandId: string, topic: string, owner: string) {
+    const row = this.db.query<Data,[string,string]>(
+      'SELECT r.data FROM native_commands c JOIN native_runs r ON r.id=c.run WHERE c.id=? AND r.topic=?')
+      .get(commandId,topic);
+    const run = row && JSON.parse(row.data) as Run;
+    return {commandId,checkedAt:this.now(),...(run && run.owner === owner && {runId:run.id,projectId:run.projectId})};
+  }
+
+  replay(id: string, hash: string) {
+    const row = this.db.query<{ digest:string; data:string },[string]>(
+      'SELECT c.digest,r.data FROM native_commands c JOIN native_runs r ON r.id=c.run WHERE c.id=?').get(id);
+    if (!row) return;
+    if (row.digest !== hash) throw new NativeToolError('请求编号已用于其他操作');
+    return JSON.parse(row.data) as Run;
+  }
+
+  command(id: string, hash: string, run: Run) {
+    this.db.run('INSERT INTO native_commands VALUES(?,?,?)', [id,hash,run.id]);
+  }
+
+  decision(run: Run, pending: NonNullable<Run['pending']>, approver: string, command: string) {
+    this.db.run('INSERT INTO native_decisions VALUES (?,?,?,?,?,?,?)',
+      [pending.ticket,run.id,pending.kind,approver,digest(pending.question),command,this.now()]);
+  }
+
+  event(run: Run, kind: NativeEvent['kind'], text: string, detail: Partial<Pick<NativeEvent,'engine'|'tokens'|'costUsd'>> = {}) {
+    this.db.transaction(() => {
+      this.save(run);
+      this.db.run('INSERT INTO native_events(run,data) VALUES(?,?)',[run.id, JSON.stringify({
+        at:this.now(),runId:run.id,engine:run.controller.engine,kind,text:clip(text,65536),...detail,
+      })]);
+    })();
+  }
+
+  revision(topic: string) {
+    return this.db.query<{ n:number },[string]>(`SELECT coalesce(max(e.seq),0) n FROM native_events e
+      JOIN native_runs r ON r.id=e.run WHERE r.topic=?`).get(topic)!.n;
+  }
+
+  page(topic: string, project?: string, before = Number.MAX_SAFE_INTEGER) {
+    const rows = this.db.query<Data & { seq:number },[string,string,number]>(`SELECT e.seq,e.data
+      FROM native_events e JOIN native_runs r ON r.id=e.run
+      WHERE r.topic=? AND r.project=? AND e.seq<? ORDER BY e.seq DESC LIMIT 101`)
+      .all(topic,project ?? '',before);
+    const events: NativeEvent[] = [];
+    let bytes = 0;
+    for (const row of rows) {
+      bytes += Buffer.byteLength(row.data);
+      if ((events.length && bytes > 180000) || events.length >= 100) break;
+      events.push({seq:row.seq,...JSON.parse(row.data)});
+    }
+    return { events:events.reverse(), more:rows.length > events.length };
+  }
+
+  previous(run: Run, id: string, fingerprint: string, effect: string) {
+    const row = this.db.query<{ fingerprint:string; result:string|null },[string,string]>(
+      'SELECT fingerprint,result FROM native_calls WHERE origin=? AND id=?').get(run.origin,run.id + ':' + id);
+    if (row && row.fingerprint !== fingerprint) throw new NativeToolError('调用编号冲突，请核对回执');
+    if (effect === 'write' || effect === 'delegate') {
+      const prior = this.db.query<{id:string;result:string|null},[string,string]>(
+        'SELECT id,result FROM native_calls WHERE origin=? AND fingerprint=? LIMIT 1').get(run.origin,fingerprint);
+      if (prior) {
+        if (prior.result === null) throw new NativeToolError('操作结果未确认，请先查询实际状态，禁止重投');
+        return {result:prior.result,sameRun:prior.id.startsWith(run.id + ':')};
+      }
+    }
+    if (row?.result) return {result:row.result,sameRun:true};
+  }
+
+  claim(run: Run, id: string, fingerprint: string, effect: string) {
+    this.db.run('INSERT INTO native_calls VALUES(?,?,?,?,NULL)',[run.origin,run.id + ':' + id,fingerprint,effect]);
+  }
+
+  settle(run: Run, id: string, result: string) {
+    this.db.run('UPDATE native_calls SET result=? WHERE origin=? AND id=? AND result IS NULL',[result,run.origin,run.id + ':' + id]);
+  }
+}

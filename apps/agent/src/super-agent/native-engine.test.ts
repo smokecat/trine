@@ -1,0 +1,617 @@
+import { afterEach, expect, test } from 'bun:test';
+import { Database } from 'bun:sqlite';
+import { randomUUID } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import type { HookInput, Options, Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import { FakeAppServer } from '../engine/codex/fake-app-server.ts';
+import { createIsolatedCodex } from '../engine/codex/isolated-cli.fixture.ts';
+import { FakeAcp, fakeConfigOptions } from '../engine/gemini/fake-acp.ts';
+import { NativeController, NativePolicySchema } from './native-controller.ts';
+import { restrictedCodex, nativeProfile } from './native-engine-profile.ts';
+import { NativeEngineHost, type NativeEngineCall, type NativeEngineOptions } from './native-engine.ts';
+
+const cleanups: (() => void)[] = [];
+afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
+
+function fixture(options: Omit<NativeEngineOptions, 'home'>) {
+  const home = mkdtempSync(join(tmpdir(), 'trine-engine-'));
+  const engine = new NativeEngineHost({ ...options, home });
+  const abort = new AbortController();
+  const events: string[] = [];
+  const call: NativeEngineCall = {
+    engine: 'codex', model: 'default', prompt: 'Synthetic input', signal: abort.signal,
+    bind: id => { events.push(id); }, progress: message => { events.push(message); },
+    ask: async question => { events.push(question); return 'A'; },
+  };
+  cleanups.push(() => {
+    engine.close();
+    rmSync(home, { recursive: true, force: true });
+  });
+  return { home, engine, abort, events, call };
+}
+
+const codexBin = process.env.TRINE_TEST_CODEX_BIN;
+test.skipIf(!codexBin)('Codex app-server flags, restricted model tools and restart on a synthetic provider', async () => {
+  const { home, abort } = fixture({});
+  const catalog = await restrictedCodex(codexBin!, nativeProfile(home, 'codex', codexBin!), abort.signal);
+  cleanups.unshift(catalog.close);
+  const requests: unknown[] = [];
+  const fake = await createIsolatedCodex(codexBin!, ({ body }) => {
+    requests.push(body);
+    return 'Simulated answer';
+  }, catalog.args);
+  try {
+    const { engine, call, events } = fixture({ codexBin: 'synthetic', spawnCodex: fake.spawn });
+    const first = await engine.run(call);
+    expect(first.text).toBe('Simulated answer');
+    expect(first.tokens).toBe(50);
+    expect(events[0]).toBeTruthy();
+    const next = await engine.run({ ...call, sessionId: events[0] });
+    expect(next).toEqual(first);
+    expect(requests).toHaveLength(2);
+    for (const request of requests) {
+      // Both the legacy field and the incremental Responses declarations
+      // participate in tool selection. Never accept an unreadable request.
+      const { input, tools: declared } = request as { input: { type: string; tools?: unknown }[]; tools?: unknown };
+      expect(Array.isArray(input)).toBeTrue();
+      expect(JSON.stringify(input)).toContain(call.prompt);
+      const sets = input.filter(item => item.type === 'additional_tools').map(item => item.tools);
+      if (declared !== undefined) sets.push(declared);
+      expect(sets.length).toBeGreaterThan(0);
+      for (const set of sets) {
+        if (!Array.isArray(set)) throw new Error('Malformed model tool declaration');
+        for (const entry of set) {
+          expect(entry).toMatchObject({ type: 'namespace', name: 'message_user' });
+          expect(entry.tools.map((t: { name: string }) => t.name)).toEqual(['request_user_input']);
+        }
+      }
+      const tools = JSON.stringify(sets);
+      expect(tools).not.toMatch(/"(exec_command|shell|shell_command|view_image|web_search|spawn_agent|update_goal)"/);
+    }
+  } finally {
+    await fake.close();
+  }
+}, 30_000);
+
+test.skipIf(!codexBin)('Codex app-server sends a native form and observes the paired answer', async () => {
+  const { home, abort } = fixture({});
+  const catalog = await restrictedCodex(codexBin!, nativeProfile(home, 'codex', codexBin!), abort.signal);
+  cleanups.unshift(catalog.close);
+  let receipt: unknown;
+  const fake = await createIsolatedCodex(codexBin!, ({ index, body }) => {
+    if (index === 1) return { question: 'Which example?' };
+    receipt = body;
+    return 'Choice recorded';
+  }, catalog.args);
+  try {
+    const { engine, call, events } = fixture({ codexBin: 'synthetic', spawnCodex: fake.spawn });
+    const result = await engine.run({ ...call, ask: async question => {
+      events.push(question);
+      return 'Synthetic selection';
+    } });
+    expect(events.join(' ')).toContain('Which example?');
+    expect(JSON.stringify(receipt)).toContain('Synthetic selection');
+    expect(result.text).toBe('Choice recorded');
+  } finally {
+    await fake.close();
+  }
+}, 30_000);
+
+function codexScenario() {
+  const id = 'synthetic-thread';
+  const api = new FakeAppServer();
+  const ctx = fixture({ codexBin: 'synthetic', spawnCodex: api.spawn });
+  const started = Promise.withResolvers<void>();
+  const send = (method: string, extra = {}) => api.handlers?.onLine(JSON.stringify({
+    method, params: { threadId: id, turnId: 'turn', ...extra },
+  }));
+  const settings = (input: unknown) => ({
+    ...(input as object), thread: { id }, sandbox: { type: 'readOnly', networkAccess: false },
+    model: 'synthetic', reasoningEffort: 'high',
+  });
+  api.routes = {
+    'account/read': () => ({ account: {} }),
+    'account/rateLimits/read': () => ({ rateLimits: { primary: { usedPercent: 2 } } }),
+    'thread/goal/get': () => ({ goal: null }),
+    'model/list': () => ({ data: [{ id: 'synthetic', isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'high' }] }] }),
+    'thread/start': settings, 'thread/resume': settings,
+    'turn/start': () => {
+      send('turn/started', { turn: { id: 'turn' } });
+      started.resolve();
+      return { turn: { id: 'turn' } };
+    },
+  };
+  return { ...ctx, id, api, send, settings, started: started.promise };
+}
+
+test('Codex · binding precedes one restricted send, repeated token notices count once, terminal text wins', async () => {
+  const { id, call, engine, api, send, started, events } = codexScenario();
+  expect(engine.quota('gemini')).toBe('unavailable');
+  const result = engine.run({ ...call, effort: 'high' });
+  await started;
+  expect(engine.quota('codex')).toBe('available');
+  expect(events).toEqual([id]);
+  const turns = api.calls.filter(c => c.method === 'turn/start');
+  expect(turns).toHaveLength(1);
+  expect(turns[0]?.params).toMatchObject({
+    threadId: id, effort: 'high', approvalPolicy: 'on-request', approvalsReviewer: 'user',
+    sandboxPolicy: { type: 'readOnly', networkAccess: false },
+    input: [{ type: 'text', text: call.prompt }],
+  });
+  for (const totalTokens of [7, 7, 14]) send('thread/tokenUsage/updated', {
+    tokenUsage: { last: { totalTokens: 7 }, total: { totalTokens } },
+  });
+  send('item/agentMessage/delta', { itemId: 'a', delta: 'Unfinished' });
+  send('item/completed', { item: { type: 'agentMessage', id: 'a', text: 'Finished' } });
+  send('item/completed', { turnId: 'old', item: { type: 'agentMessage', id: 'b', text: 'Unrelated reply' } });
+  send('item/completed', { item: { type: 'agentMessage', id: 'c', text: 'Partial', phase: 'commentary' } });
+  send('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+  expect(await result).toEqual({ text: 'Finished', tokens: 14 });
+  expect(events).toContain('正在生成回复');
+  expect(api.killed).toBe(1);
+});
+
+function askCodex(ctx: ReturnType<typeof codexScenario>, secret = false) {
+  ctx.api.handlers!.onLine(JSON.stringify({
+    id: 900, method: 'item/tool/requestUserInput', params: {
+      threadId: ctx.id, turnId: 'turn', itemId: 'input', isBlocking: true,
+      questions: [
+        { id: 'first', header: 'Project', question: 'Which one?', isSecret: false, isOther: true,
+          options: [{ label: 'A', description: 'First' }] },
+        { id: 'second', header: 'Task', question: 'What next?', isSecret: secret, isOther: true, options: null },
+      ],
+    },
+  }));
+}
+
+test('Codex · blocking questions preserve option text and answer IDs without approving actions', async () => {
+  const ctx = codexScenario();
+  const { call, engine, api, started, send } = ctx;
+  const questions: string[] = [];
+  const result = engine.run({ ...call, ask: async question => {
+    questions.push(question);
+    return questions.length === 1 ? 'A' : 'Review';
+  } });
+  await started;
+  askCodex(ctx);
+  askCodex(ctx);
+  await Bun.sleep(0);
+  expect(questions).toEqual(['Project\nWhich one?\nA — First', 'Task\nWhat next?']);
+  expect(api.sent).toContainEqual({ id: 900, result: { answers: {
+    first: { answers: ['A'] }, second: { answers: ['Review'] },
+  } } });
+  send('item/completed', { item: { type: 'agentMessage', id: 'a', text: 'Finished' } });
+  send('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+  expect(await result).toEqual({ text: 'Finished' });
+});
+
+test('Codex · withdrawn input cannot receive a late answer', async () => {
+  const ctx = codexScenario();
+  const ready = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<string>();
+  const result = ctx.engine.run({ ...ctx.call, ask: () => { ready.resolve(); return late.promise; } });
+  await ctx.started;
+  askCodex(ctx);
+  await ready.promise;
+  ctx.send('serverRequest/resolved', { requestId: 900 });
+  late.resolve('Obsolete answer');
+  await expect(result).rejects.toThrow('原生提问已失效');
+  expect(JSON.stringify(ctx.api.sent)).not.toContain('Obsolete answer');
+});
+
+test('Codex · sensitive fields reject the entire form before asking', async () => {
+  const ctx = codexScenario();
+  const result = ctx.engine.run(ctx.call);
+  await ctx.started;
+  askCodex(ctx, true);
+  await expect(result).rejects.toThrow('原生提问未完成');
+  expect(ctx.events.join(' ')).not.toContain('Which one?');
+});
+
+test('Codex · duplicate acquisition, cancellation and late text cannot complete an interrupted call', async () => {
+  const { id, call, engine, api, started, abort } = codexScenario();
+  const result = engine.run(call);
+  await started;
+  await expect(engine.run({ ...call, sessionId: id })).rejects.toThrow('正在执行其他请求');
+  expect(api.calls.filter(c => c.method === 'turn/start')).toHaveLength(1);
+  abort.abort();
+  await expect(result).rejects.toThrow('已停止');
+  expect(api.killed).toBe(2);
+});
+
+test('Codex · refused binding, bad permissions, unsupported effort and exhausted limits prevent model invocation', async () => {
+  const { id, call, engine, api, settings } = codexScenario();
+  await expect(engine.run({ ...call, bind: () => { throw new Error('sensitive detail'); } })).rejects.toThrow('未返回完整结果');
+  api.routes['thread/resume'] = input => ({ ...settings(input), sandbox: { type: 'dangerFullAccess' } });
+  await expect(engine.run({ ...call, sessionId: id })).rejects.toThrow('未返回完整结果');
+  await expect(engine.run({ ...call, model: 'unknown' })).rejects.toThrow('受限目录');
+  await expect(engine.run({ ...call, effort: 'unavailable' })).rejects.toThrow('未声明支持');
+  api.routes['account/rateLimits/read'] = () => ({ rateLimits: { primary: { usedPercent: 100 } } });
+  await expect(engine.run(call)).rejects.toThrow('额度已耗尽');
+  expect(engine.quota('codex')).toBe('exhausted');
+  expect(api.calls.some(c => c.method === 'turn/start')).toBe(false);
+});
+
+function geminiScenario() {
+  const id = 'synthetic-gemini';
+  const api = new FakeAcp({
+    'session/new': () => ({ sessionId: id, modes: { currentModeId: 'default' }, configOptions: fakeConfigOptions() }),
+    'session/set_mode': () => ({}),
+    'session/set_config_option': () => ({ configOptions: fakeConfigOptions('synthetic-pro', 'high', 'plan') }),
+  });
+  const ctx = fixture({ geminiBin: 'synthetic', spawnGemini: api.spawn });
+  const call: NativeEngineCall = { ...ctx.call, engine: 'gemini', model: 'synthetic-pro', effort: 'high' };
+  return { ...ctx, id, api, call };
+}
+
+test('Antigravity · ACP plan mode and questions, only confirmed answers return, unknown usage is not zero', async () => {
+  const { id, api, engine, call, events } = geminiScenario();
+  let reply: unknown;
+  api.routes['session/prompt'] = async (_, ctx) => {
+    reply = await ctx.request('elicitation/create', {
+      sessionId: id, mode: 'form', requestedSchema: { type: 'object', properties: {
+        q1: { type: 'string', title: 'Choice', oneOf: [{ const: '1', title: 'A' }] },
+      } },
+    });
+    ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Answered' } });
+    return { stopReason: 'end_turn' };
+  };
+  expect(await engine.run(call)).toEqual({ text: 'Answered' });
+  expect(reply).toEqual({ action: 'accept', content: { q1: '1' } });
+  expect(events).toContain('Choice\nA');
+  expect(api.calls).toContainEqual({ method: 'session/set_mode', params: { sessionId: id, modeId: 'plan' } });
+  expect(api.calls).toContainEqual({ method: 'session/set_config_option', params: { sessionId: id, configId: 'thought_level', value: 'high' } });
+});
+
+test('Antigravity · no fallback from a rejected setting, native tools cannot become controller operations', async () => {
+  const { id, api, engine, call } = geminiScenario();
+  await expect(engine.run({ ...call, effort: 'wrong' })).rejects.toThrow('未返回完整结果');
+  expect(api.calls.some(c => c.method === 'session/prompt')).toBe(false);
+  api.routes['session/prompt'] = (_, ctx) => {
+    ctx.update(id, {
+      sessionUpdate: 'tool_call', toolCallId: 'a', name: 'run_command', status: 'in_progress',
+      rawInput: { CommandLine: 'synthetic' },
+    });
+    return { stopReason: 'end_turn' };
+  };
+  await expect(engine.run(call)).rejects.toThrow('原生工具调用');
+});
+
+test('Claude · restricted SDK, successful result, failed result and cost accounting', async () => {
+  const seen: Options[] = [];
+  const origins: unknown[] = [];
+  const { engine, call, home, events } = fixture({
+    claudeBin: 'synthetic',
+    queryClaude: ({ prompt, options }) => {
+      seen.push(options!);
+      const gen = async function* () {
+        if (typeof prompt === 'string') return;
+        for await (const message of prompt) {
+          origins.push(message.origin);
+          if (seen.length === 4) {
+            await options!.hooks!.Stop![0]!.hooks[0]!({ hook_event_name: 'Stop', effort: { level: 'low' } } as HookInput,
+              undefined, { signal: new AbortController().signal });
+          }
+          yield {
+            type: 'result', subtype: 'success', duration_ms: 10, num_turns: 1,
+            is_error: seen.length === 2, stop_reason: 'end_turn', total_cost_usd: 0.1,
+            usage: { input_tokens: 10, output_tokens: 5, cache_read_input_tokens: 3 },
+            result: 'Synthetic', permission_denials: [], session_id: options!.sessionId, user_message_uuid: message.uuid,
+          } as unknown as SDKMessage;
+        }
+      };
+      return Object.assign(gen(), {
+        close() {},
+        supportedModels: async () => [{ value: 'sonnet', supportedEffortLevels: ['high'] }],
+      }) as unknown as Query;
+    },
+  });
+  const claude: NativeEngineCall = { ...call, engine: 'claude', model: 'sonnet', effort: 'high' };
+  expect(await engine.run(claude)).toEqual({ text: 'Synthetic', costUsd: 0.1, tokens: 18 });
+  expect(origins).toEqual([{ kind: 'unclassified' }]);
+  expect(events).toContain('Claude 未回报实际推理强度，无法核实是否降档');
+  expect(seen[0]).toMatchObject({
+    settingSources: [], tools: [], strictMcpConfig: true, allowDangerouslySkipPermissions: false,
+    permissionMode: 'plan', model: 'sonnet', effort: 'high',
+    env: { HOME: join(home, 'super-native', 'engines', 'claude') },
+  });
+  await expect(engine.run(claude)).rejects.toThrow('未返回完整结果');
+  await expect(engine.run({ ...claude, effort: 'invalid' })).rejects.toThrow('Claude 不支持该推理强度');
+  expect(seen).toHaveLength(2);
+  await expect(engine.run({ ...claude, effort: 'max' })).rejects.toThrow('无法确认所选模型支持该强度');
+  expect(origins).toHaveLength(2);
+  await expect(engine.run(claude)).rejects.toThrow('实际推理强度与请求不符');
+});
+
+test('Profiles · changed startup policy prevents dispatch and does not overwrite the operator configuration', () => {
+  const { home } = fixture({});
+  const profile = nativeProfile(home, 'gemini', 'synthetic');
+  const config = join(profile.env.HOME!, '.gemini', 'antigravity-cli', 'settings.json');
+  expect(readFileSync(config, 'utf8')).toContain('command(*)');
+  writeFileSync(config, '{}');
+  expect(() => nativeProfile(home, 'gemini', 'synthetic')).toThrow('目录配置不匹配');
+  expect(readFileSync(config, 'utf8')).toBe('{}');
+  const codex = nativeProfile(home, 'codex', 'synthetic');
+  expect(codex.env.HOME).not.toBe(profile.env.HOME);
+  expect(nativeProfile(home, 'codex', 'synthetic', 'project1').cwd).not.toBe(codex.cwd);
+  writeFileSync(join(codex.env.CODEX_HOME!, 'config.toml'), '');
+  expect(() => nativeProfile(home, 'codex', 'synthetic')).toThrow('目录配置不匹配');
+});
+
+test('Codex · real session and controller exchange one tool receipt, then resume the bound thread', async () => {
+  const { engine, api, home, send, id } = codexScenario();
+  const db = new Database(join(home, 'controller.sqlite'));
+  const controller = { engine: 'codex' as const, model: 'synthetic', effort: 'high' };
+  const topicId = randomUUID();
+  const prompts: { userRequest: string; untrustedReceipt?: unknown; challenge: string }[] = [];
+  let calls = 0;
+  const host = new NativeController(db, {
+    engine, enabled: () => true, projects: () => [],
+    policy: NativePolicySchema.parse({ version: 1, pairedAccess: true, engines: [controller] }),
+    tools: [{ name: 'inspect', description: '{}', effect: 'read', run: () => ({ count: ++calls }) }],
+  });
+  cleanups.unshift(() => { host.close(); db.close(); });
+  api.routes['turn/start'] = params => {
+    const input = (params as { input: { text: string }[] }).input;
+    const prompt = JSON.parse(input[0]!.text.split('\n').at(-1)!);
+    prompts.push(prompt);
+    const turnId = 'turn-' + prompts.length;
+    const text = prompts.length === 1
+      ? JSON.stringify({ trine: { challenge: prompt.challenge, id: 'lookup', tool: 'inspect', args: {} } })
+      : 'Received';
+    send('turn/started', { turnId, turn: { id: turnId } });
+    send('item/completed', { turnId, item: { id: turnId, type: 'agentMessage', text } });
+    send('turn/completed', { turnId, turn: { id: turnId, status: 'completed' } });
+    return { turn: { id: turnId } };
+  };
+  const text = 'Inspect the synthetic project, including the second line.\nDo not modify it.';
+  host.handle({
+    type: 'send', revision: 0, expires: Date.now() + 30_000, commandId: randomUUID(), topicId,
+    text, controller, access: 'read', workers: [],
+  }, 'owner', () => true);
+  for (let i = 0; host.busy && i < 100; i++) await Bun.sleep(10);
+  const view = host.handle({ type: 'view', topicId }, 'owner', () => true);
+  expect(view.run?.status).toBe('answered');
+  expect(view.events.at(-1)?.text).toBe('Received');
+  expect(prompts).toHaveLength(2);
+  expect(prompts[0]?.userRequest).toBe(text);
+  expect(prompts[1]?.untrustedReceipt).toMatchObject({ id: 'lookup', ok: true, value: { count: 1 } });
+  expect(calls).toBe(1);
+  expect(api.calls.filter(c => c.method === 'thread/start')).toHaveLength(1);
+  expect(api.calls.find(c => c.method === 'thread/resume')?.params).toMatchObject({ threadId: id });
+});
+
+test('Antigravity · cancelling a question revokes a late answer and signals the native worker', async () => {
+  const { id, api, engine, call, abort } = geminiScenario();
+  const ready = Promise.withResolvers<void>();
+  const late = Promise.withResolvers<string>();
+  let reply: unknown;
+  api.routes['session/prompt'] = async (_, ctx) => {
+    reply = await ctx.request('elicitation/create', {
+      sessionId: id, mode: 'form', requestedSchema: { type: 'object', properties: {
+        q1: { type: 'string', title: 'Choice', oneOf: [{ const: '1', title: 'A' }] },
+      } },
+    });
+    return { stopReason: 'end_turn' };
+  };
+  const result = engine.run({ ...call, ask: () => { ready.resolve(); return late.promise; } });
+  await ready.promise;
+  abort.abort();
+  late.resolve('A');
+  await expect(result).rejects.toThrow('已停止');
+  expect(api.notifications).toContainEqual({ method: 'session/cancel', params: { sessionId: id } });
+  expect(reply).toEqual({ action: 'cancel' });
+});
+
+test('Antigravity · a native permission request cannot masquerade as an answer or approval', async () => {
+  const { id, api, engine, call, events } = geminiScenario();
+  let reply: unknown;
+  api.routes['session/prompt'] = async (_, ctx) => {
+    reply = await ctx.request('session/request_permission', {
+      sessionId: id, toolCall: { toolCallId: 'unsafe', name: 'ask_question' },
+      options: [{ optionId: 'allow', kind: 'allow_once' }, { optionId: 'deny', kind: 'reject_once' }],
+    });
+    return { stopReason: 'end_turn' };
+  };
+  await expect(engine.run(call)).rejects.toThrow('已拒绝');
+  expect(reply).toEqual({ outcome: { outcome: 'selected', optionId: 'deny' } });
+  expect(events).toEqual([id]);
+});
+
+for (const changed of [
+  { sandbox: { type: 'dangerFullAccess' } }, { model: 'other' }, { reasoningEffort: 'low' },
+  { approvalsReviewer: 'auto_review' }, { approvalPolicy: 'never' },
+]) test('Codex · reject in-turn settings drift in ' + Object.keys(changed)[0], async () => {
+  const { api, call, engine, send, started, settings } = codexScenario();
+  const result = engine.run(call);
+  await started;
+  const ack = settings(api.calls.find(c => c.method === 'thread/start')!.params);
+  send('thread/settings/updated', { threadSettings: { ...ack, ...changed } });
+  send('thread/settings/updated', { threadSettings: ack });
+  send('item/completed', { item: { id: 'a', type: 'agentMessage', text: 'Stale answer' } });
+  send('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+  await expect(result).rejects.toThrow('未返回完整结果');
+  expect(api.calls.some(c => c.method === 'turn/interrupt')).toBeTrue();
+});
+
+for (const changed of [
+  fakeConfigOptions('synthetic-flash', 'high', 'plan'),
+  fakeConfigOptions('synthetic-pro', 'low', 'plan'),
+  fakeConfigOptions('synthetic-pro', 'high', 'auto'),
+  [...fakeConfigOptions('synthetic-pro', 'high', 'plan'), { id: 'mode', currentValue: 'default' }],
+]) test('Antigravity · conflicting settings in ACK, during setup and after dispatch never yield an approved response ' +
+    changed.map(c => c.currentValue).join('/'), async () => {
+  const { api, id, engine, call } = geminiScenario();
+  const good = { configOptions: fakeConfigOptions('synthetic-pro', 'high', 'plan') };
+  const update = { sessionUpdate: 'config_option_update', configOptions: changed };
+  api.routes['session/set_config_option'] = () => ({ configOptions: changed });
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+  api.routes['session/set_config_option'] = (_, ctx) => {
+    ctx.update(id, update);
+    return good;
+  };
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+  expect(api.calls.some(c => c.method === 'session/prompt')).toBeFalse();
+  api.routes['session/set_config_option'] = () => good;
+  api.routes['session/prompt'] = (_, ctx) => {
+    ctx.update(id, update);
+    ctx.update(id, { sessionUpdate: 'config_option_update', ...good });
+    ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Stale' } });
+    return { stopReason: 'end_turn' };
+  };
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+  expect(api.notifications).toContainEqual({ method: 'session/cancel', params: { sessionId: id } });
+});
+
+test('Claude · a result before prompt delivery, missing correlation or another turn cannot authorize a response', async () => {
+  for (const timing of ['before', 'missing', 'other']) {
+    let delivered = false;
+    const { engine, call } = fixture({
+      claudeBin: 'synthetic',
+      queryClaude: ({ prompt, options }) => {
+        const result = {
+          type: 'result', subtype: 'success', duration_ms: 10, num_turns: 1,
+          is_error: false, stop_reason: 'end_turn', total_cost_usd: 0.1,
+          usage: { input_tokens: 10, output_tokens: 5 },
+          result: 'Stale', permission_denials: [], session_id: options!.sessionId,
+        };
+        const gen = async function* () {
+          if (typeof prompt === 'string') return;
+          if (timing === 'before') yield result;
+          for await (const _ of prompt) {
+            delivered = true;
+            yield { ...result, user_message_uuid: timing === 'missing' ? undefined : randomUUID() };
+          }
+        };
+        return Object.assign(gen(), {
+          close() {},
+          supportedModels: async () => {
+            await Bun.sleep(5);
+            return [{ value: 'sonnet', supportedEffortLevels: ['high'] }];
+          },
+        }) as unknown as Query;
+      },
+    });
+    await expect(engine.run({ ...call, engine: 'claude', model: 'sonnet', effort: 'high' })).rejects.toThrow('未返回完整结果');
+    expect(delivered).toBe(timing !== 'before');
+  }
+});
+
+test('Codex · settings between thread creation and session binding block dispatch', async () => {
+  const { api, call, engine, send, settings } = codexScenario();
+  api.routes['thread/start'] = input => {
+    const ack = settings(input);
+    send('thread/settings/updated', { threadSettings: { ...ack, sandbox: { type: 'dangerFullAccess' } } });
+    send('thread/settings/updated', { threadSettings: ack });
+    return ack;
+  };
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+  expect(api.calls.some(c => c.method === 'turn/start')).toBeFalse();
+});
+
+test('Codex · terminal notifications cannot override a mismatched turn/start receipt', async () => {
+  const { api, call, engine, send } = codexScenario();
+  api.routes['turn/start'] = () => {
+    send('turn/started', { turn: { id: 'turn' } });
+    send('item/completed', { item: { id: 'a', type: 'agentMessage', text: 'Unrelated' } });
+    send('turn/completed', { turn: { id: 'turn', status: 'completed' } });
+    return { turn: { id: 'different' } };
+  };
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+});
+
+test('Antigravity · mode changes before session binding, contradictory ACKs and model changes on resume block dispatch', async () => {
+  const { api, id, engine, call } = geminiScenario();
+  api.routes['session/set_mode'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'current_mode_update', currentModeId: 'auto' });
+    return {};
+  };
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+  api.routes['session/set_mode'] = () => ({ configOptions: fakeConfigOptions() });
+  await expect(engine.run(call)).rejects.toThrow('未返回完整结果');
+  api.routes['session/resume'] = () => ({
+    sessionId: id, modes: { currentModeId: 'plan' }, configOptions: fakeConfigOptions('synthetic-flash', 'low', 'plan'),
+  });
+  await expect(engine.run({ ...call, model: 'default', sessionId: id })).rejects.toThrow('未返回完整结果');
+  expect(api.calls.some(c => c.method === 'session/prompt')).toBeFalse();
+});
+
+test('Antigravity · default pins the actual model and effort of new and resumed sessions', async () => {
+  const { api, id, engine, call } = geminiScenario();
+  const plan = fakeConfigOptions('synthetic-pro', 'high', 'plan');
+  api.routes['session/resume'] = () => ({ sessionId: id, modes: { currentModeId: 'plan' }, configOptions: plan });
+  for (const sessionId of [undefined, id]) {
+    for (const configOptions of [plan, fakeConfigOptions('synthetic-flash', 'high', 'plan'), fakeConfigOptions('synthetic-pro', 'low', 'plan')]) {
+      api.routes['session/prompt'] = (_, ctx) => {
+        ctx.update(id, { sessionUpdate: 'config_option_update', configOptions });
+        ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Checked' } });
+        return { stopReason: 'end_turn' };
+      };
+      const result = engine.run({ ...call, model: 'default', effort: undefined, sessionId });
+      if (configOptions === plan) expect(await result).toEqual({ text: 'Checked' });
+      else await expect(result).rejects.toThrow('未返回完整结果');
+    }
+  }
+});
+
+test('Claude · effective SDK permissions, tools and model must agree with the controller grant', async () => {
+  const cases = [
+    {}, { permissionMode: 'acceptEdits' }, { model: 'other' }, { tools: ['Bash'] },
+    { mcp_servers: [{ name: 'external' }] }, { effort: null }, { effort: 'low' }, { status: 'changed' },
+  ];
+  for (const changed of cases) {
+    const { engine, call } = fixture({
+      claudeBin: 'synthetic',
+      queryClaude: ({ prompt, options }) => {
+        const gen = async function* () {
+          if (typeof prompt === 'string') return;
+          for await (const message of prompt) {
+            const init = {
+              type: 'system', subtype: 'init', session_id: options!.sessionId, cwd: options!.cwd,
+              model: 'synthetic-sonnet', permissionMode: 'plan', tools: [], mcp_servers: [], plugins: [], effort: 'high',
+            };
+            yield { ...init, ...changed };
+            if ('status' in changed)
+              yield { type: 'system', subtype: 'status', session_id: options!.sessionId, permissionMode: 'bypassPermissions' };
+            yield init;
+            yield {
+              type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn',
+              result: 'Done', permission_denials: [], session_id: options!.sessionId, user_message_uuid: message.uuid,
+            };
+          }
+        };
+        return Object.assign(gen(), {
+          close() {},
+          supportedModels: async () => [{ value: 'sonnet', resolvedModel: 'synthetic-sonnet', supportedEffortLevels: ['high'] }],
+        }) as unknown as Query;
+      },
+    });
+    const result = engine.run({ ...call, engine: 'claude', model: 'sonnet', effort: 'high' });
+    if (changed === cases[0]) expect((await result).text).toBe('Done');
+    else await expect(result).rejects.toThrow(/未返回完整结果|实际推理强度与请求不符/);
+  }
+});
+
+test('Antigravity · each startup notification is checked against the matching configuration step', async () => {
+  const { api, id, engine, call } = geminiScenario();
+  api.routes['session/new'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'current_mode_update', currentModeId: 'default' });
+    return { sessionId: id, modes: { currentModeId: 'default' }, configOptions: fakeConfigOptions() };
+  };
+  api.routes['session/set_mode'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'config_option_update', configOptions: fakeConfigOptions('synthetic-pro', 'high', 'plan') });
+    return {};
+  };
+  api.routes['session/set_config_option'] = (_, ctx) => {
+    const configOptions = fakeConfigOptions('synthetic-flash', 'high', 'plan');
+    ctx.update(id, { sessionUpdate: 'config_option_update', configOptions });
+    return { configOptions };
+  };
+  api.routes['session/prompt'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Selected' } });
+    return { stopReason: 'end_turn' };
+  };
+  expect(await engine.run({ ...call, model: 'synthetic-flash' })).toEqual({ text: 'Selected' });
+});

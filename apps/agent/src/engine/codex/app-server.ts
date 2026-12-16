@@ -73,9 +73,15 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 /** 真实进程。按字节流切行：chunk 边界可能落在一行（甚至一个多字节字符）中间 */
-export function spawnCodexAppServer(bin: string): SpawnAppServer {
+export function spawnCodexAppServer(
+  bin: string,
+  options?: { cwd: string; env: Record<string, string>; args: readonly string[] },
+): SpawnAppServer {
   return (handlers) => {
-    const proc = Bun.spawn([bin, 'app-server'], { stdin: 'pipe', stdout: 'pipe', stderr: 'ignore' });
+    const proc = Bun.spawn([bin, 'app-server', ...(options?.args ?? [])], {
+      stdin: 'pipe', stdout: 'pipe', stderr: 'ignore',
+      ...(options && { cwd: options.cwd, env: options.env }),
+    });
     void (async () => {
       const decoder = new TextDecoder();
       let buffer = '';

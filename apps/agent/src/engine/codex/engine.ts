@@ -178,6 +178,9 @@ export type CodexClient = Pick<AppServerClient, 'call' | 'userAgent' | 'dispose'
   Partial<Pick<AppServerClient, 'lockOfflineGoal' | 'hold' | 'release' | 'recycle' | 'restart' | 'generation'>>;
 
 export interface CodexEngineOptions {
+  /** Dedicated controller process only. Settings can arrive before the
+   * await continuation that binds the new session to this engine. */
+  captureStartupSettings?: boolean;
   /** 给了 client 就用它（只测目录时）；否则按 spawn 建一个，并接上通知与审批 */
   client?: CodexClient;
   spawn?: SpawnAppServer;
@@ -233,7 +236,10 @@ export class CodexEngine implements CodexSessionClient {
   /** 更新后探测到的版本：跑着的 app-server 可能还是旧的，界面要显示磁盘上已装好的 */
   #installedVersion: string | undefined;
 
+  #startupSettings?: Rec[];
+
   constructor(options: CodexEngineOptions) {
+    if (options.captureStartupSettings) this.#startupSettings = [];
     this.#now = options.now ?? Date.now;
     this.#client =
       options.client ??
@@ -610,12 +616,20 @@ export class CodexEngine implements CodexSessionClient {
     await this.refresh();
   }
 
-  createSession(args: CreateSessionArgs): CodexSession {
+  createSession(args: CreateSessionArgs & {
+    strictSettings?: boolean;
+    onTokenUsage?: (usage: unknown) => void;
+  }): CodexSession {
     const initialSettings = this.#started.get(args.sessionId);
     this.#started.delete(args.sessionId);
-    return new CodexSession({
+    const startup = this.#startupSettings;
+    this.#startupSettings = undefined;
+    if (args.strictSettings && startup && startup.length > 32) throw new Error('主控启动时设置事件过多');
+    const session = new CodexSession({
       sessionId: args.sessionId,
       initialSettings,
+      strictSettings: args.strictSettings,
+      onTokenUsage: args.onTokenUsage,
       cwd: args.cwd,
       model: args.model,
       permissionMode: args.permissionMode,
@@ -629,6 +643,12 @@ export class CodexEngine implements CodexSessionClient {
       log: this.#log,
       now: this.#now,
     });
+    if (startup && args.strictSettings) {
+      for (const params of startup) {
+        if (!params['threadId'] || params['threadId'] === args.sessionId) session.onNotification('thread/settings/updated', params);
+      }
+    }
+    return session;
   }
 
   /** 订阅 thread 名字变化（`thread/name/updated`）；只留一个监听者，后设的替换先设的 */
@@ -654,6 +674,9 @@ export class CodexEngine implements CodexSessionClient {
   }
 
   #onNotification(method: string, params: Record<string, unknown>): void {
+    if (method === 'thread/settings/updated' && this.#startupSettings) {
+      if (this.#startupSettings.length <= 32) this.#startupSettings.push(params);
+    }
     if (method === 'account/rateLimits/updated') {
       this.#applyRateUpdate(params['rateLimits']);
       return;

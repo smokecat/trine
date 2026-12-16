@@ -75,8 +75,14 @@ export function createTasks(deps: {
         saved.permissionMode === legacyFromMode(spec.engineMode) && !state.pendingRewind(task.sessionId);
     },
     schedule: (sid, fn) => router.scheduleTask(sid, fn),
-    authorized: owner => owner === 'local' ? config.taskControl === true :
-      node.recipients.list().some(r => pairingOwner(r) === owner),
+    authorized(owner) {
+      if (owner === 'local') return config.taskControl === true;
+      // Disabled or unavailable Super Agent must fail closed, including on cold recovery.
+      const native = owner.startsWith('native:');
+      const pairing = native ? owner.split(':')[1] : owner;
+      return node.recipients.list().some(r => pairingOwner(r) === pairing) &&
+        (!native || router.nativeAuthorized?.(owner) === true);
+    },
     async session(sid) {
       const s = await router.resolveSession(sid);
       if (!s || !('observeGoal' in s) || state.sessionParams(sid)?.engine !== 'codex') return;

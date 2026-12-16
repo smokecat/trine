@@ -9,6 +9,13 @@ export interface ReadingState {
   railDismissed?: boolean;
   inputs?: Record<string, import('./super-inputs.ts').InputDraft[]>;
   drafts: Record<string, string>;
+  nativeDrafts?: Record<string, {
+    text: string;
+    controller: import('@trine/core').NativeModel;
+    resume: string;
+    baseRun?: string;
+    checking?: {commandId: string; expires: number};
+  }>;
   positions?: Record<string, import('@/lib/super-agent.ts').HistoryPosition>;
   newer?: Record<string, number[]>;
   anchors?: Record<string, { cursor: number; offset: number }>;

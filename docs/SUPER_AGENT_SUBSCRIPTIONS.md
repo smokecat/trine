@@ -5,6 +5,12 @@ registered dispatch policy. Linux operators can opt into the native subscription
 variable alone cannot send a request. The ordinary agent, offline team and
 single-provider text pilot do not acquire subscription access on upgrade.
 
+An automatic workspace can separately enable the [native controller](NATIVE_SUPER_AGENT.md)
+with `TRINE_SUPER_NATIVE`. Its private engine profiles, project ledger,
+resource grants and costs are independent of this subscription integration.
+The original workspace remains available. Manual approvals in this guide
+do not authorize native dispatch.
+
 ## Sharing access
 
 The unregistered CLI opens a message-only workspace for all current pairings.

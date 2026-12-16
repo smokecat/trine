@@ -31,6 +31,11 @@ dispatching work across machines and executing third-party JavaScript in the
 paired browser remain outside scope. See [security](../SECURITY.md),
 [extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).
 
+The opt-in [native Super Agent](NATIVE_SUPER_AGENT.md) can start a new
+controller session after an explicit switch, use shared project memory,
+read authorized local and SSH trees and delegate work on this machine.
+It keeps ordinary sessions and existing workspace history separate.
+
 ## Principles
 
 1. **Protect private data and authority.** Preserve pairing, encryption, explicit

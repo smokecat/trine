@@ -664,6 +664,7 @@ export const MachineInfoSchema = z.object({
   longTaskStart: z.boolean().optional(),
   promptLibrary: PromptLibrarySchema.optional(),
   superAgent: z.object({
+    nativeController: z.literal(true).optional(),
     // The open epoch doubles as the execution scope for project-free text.
     unboundChat: z.literal(true).optional(),
     historyPage: z.literal(true).optional(),

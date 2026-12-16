@@ -870,6 +870,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'longTask.response':
     case 'longTask.updated':
     case 'super.brief.notice':
+    case 'super.native.response':
     case 'super.resource.response':
     case 'super.action.response':
     case 'super.open.response':

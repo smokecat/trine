@@ -1,0 +1,214 @@
+# Native Super Agent
+
+A machine owner can add **原生主控** to Super Agent. The controller gets
+the complete request and decides whether to answer, ask, inspect a project,
+register work, delegate or review a result. Trine checks each operation and
+returns a receipt. Read the receipts and task checks when verifying work.
+A reply, a registered task, a running worker and a passed check have
+different meanings.
+
+## Before enabling
+
+- Review **all current and future pairings**. Any paired device with access
+  to this workspace can see native history and project records, use the
+  configured engines and resources, answer questions, approve actions and
+  stop a turn. A second device is optional. This is a single-owner feature.
+- Start with the local message workspace or an existing **automatic**
+  [subscription workspace](SUPER_AGENT_SUBSCRIPTIONS.md). The single-device
+  pilot, manual subscription workflow and offline development team are
+  incompatible with this extra grant. Keep their existing registration
+  rules. Upgrading alone grants no new execution authority.
+- Prepare [dedicated engine profiles](NATIVE_ENGINES.md) and verify their
+  identities, pricing, trusted CLI versions and effective permissions.
+  Controllers use isolated working directories. They do not need the
+  ordinary login or a project checkout as their working directory.
+- Choose the narrowest useful roots. Keep credentials, private state,
+  unrelated source, agent homes, the grant file and operator configuration
+  outside them. A user who can write an authorized tree may influence
+  every model reading it. File filters cannot identify all secrets.
+
+## Machine registration
+
+Set `TRINE_SUPER_NATIVE` to the **absolute path** of a regular private JSON
+file owned by the agent user, mode 0600, at most 64 KiB. Keep its parent
+private. A symlink at the file is rejected. The smallest example uses the
+Codex profile, no workspace directories and no workers.
+
+```json
+{
+  "version": 1,
+  "pairedAccess": true,
+  "engines": [{ "engine": "codex", "model": "default" }]
+}
+```
+
+A second example shows the optional fields. Replace the synthetic roots,
+SSH alias and model defaults with values verified on the target machine.
+Only include engines and transfers the owner has approved.
+
+```json
+{
+  "version": 1,
+  "pairedAccess": true,
+  "engines": [
+    { "engine": "codex", "model": "default" },
+    { "engine": "claude", "model": "default" },
+    { "engine": "gemini", "model": "default" }
+  ],
+  "roots": { "examples": "/example/projects" },
+  "ssh": { "lab": "/example/repositories" },
+  "confirm": ["write", "remote", "delegate", "workspace_read"],
+  "parallel": true,
+  "callLimit": 60,
+  "tokenBudget": 300000,
+  "maxMinutes": 30
+}
+```
+
+1. `TRINE_ENGINES` controls engine availability. Each grant entry enables
+   one engine with a default model and optional `effort`. The first is
+   the initial selection. Paired users may change model and effort within
+   that engine. Use provider policy for stricter model limits. Unsupported
+   settings can block a turn. There is no automatic provider fallback.
+2. Machine `confirm` rules apply even to autonomous requests. Omission
+   requires approval for `write`, `remote` and `delegate`. An explicit
+   list **replaces** these defaults. An empty list permits automatic
+   operations under the other grants. Add `read` or specific tool names
+   where necessary. `long_accept` always requires human confirmation.
+3. With `parallel: true`, the sender can select worker engines.
+   `collaborate` can send up to eight text assignments per batch, each
+   in a fresh session at the machine defaults. Analysis and independent
+   review receive the controller's chosen prompt, which may include
+   project material. Their text returns to the controller provider.
+   Workers have no Trine tools. Independent review cannot certify a task.
+4. For ongoing execution, separately review and add the
+   [longTasks grant](NATIVE_DELEGATION.md). This can use the **ordinary
+   Codex login** and write a local workspace even after the browser closes.
+   It has separate permissions, limits and verification. Omitting it
+   disables dispatch through this controller.
+5. Per-request defaults are 60 model calls (1–500), 300,000 observed
+   tokens (1–100,000,000) and 30 minutes (1–1,440). Workers share these
+   limits. A turn or parallel batch can overshoot. Missing usage, cancelled
+   calls, cached context, independent long tasks and provider-side retries
+   can make total usage higher. Unknown quota or price means unverified.
+   Use provider-side spending controls for billing limits.
+
+The agent reads the registration at startup. A missing, invalid or
+incompatible registration leaves the native panel unavailable. Changes
+to its bytes invalidate the live grant while they differ. For a planned
+change, drain work, replace the file and start the agent under the new
+configuration during an authorized maintenance window.
+
+## Using a topic on desktop or phone
+
+Select **原生主控**, open or create a topic and check the project, model,
+permission and any workers. The original workspace stays available via
+**原工作台**. Its history is never bulk-imported. **复制原工作台草稿**
+copies a draft into an empty native composer for review. It leaves the
+original intact and sends nothing. Drafts are local to the open client.
+
+| Request permission | Effect |
+| --- | --- |
+| 只读 | Default. Allows local and SSH reads subject to machine rules. Blocks project writes, collaboration and long-task changes. Requests and receipts are still recorded. |
+| 写入、SSH 与委派前确认 | Adds a confirmation before each write, remote read or delegation. |
+| 授权范围内自主执行 | Uses the machine rules without additional per-request prompts. |
+
+Use the controls for mandatory boundaries. The model receives prose
+instructions and can ask follow-up questions. Natural language alone is
+not an enforceable permission policy. A live approval covers one displayed
+operation. Review its complete arguments, scope and disclosure. The first
+valid device answer wins. Tickets expire after at most five minutes.
+
+- **Projects.** Select an existing project or start unbound and describe
+  the new project. `project_create` binds the run and retires the unbound
+  engine thread. Later unbound messages start a fresh thread, including
+  after a restart. The recorded events remain available. `project_get` and
+  `project_edit` read and revise the project, repository and workspace.
+  `task_create` returns a durable ID. `task_get` and `task_edit` use the
+  project record. Edit a task in its originating topic. A task marked done
+  still needs actual checks for any delegated work.
+- **Memory.** `memory_save` and `memory_search` handle sources, decisions,
+  to-dos, evidence and notes. Task names and same-kind note titles deduplicate
+  within a project. Inspect existing records before editing by revision.
+  **项目资料** lists tasks and searches notes without calling a model.
+  Check source and version warnings before trusting old conclusions.
+- **Exploration.** `workspace_list` lists allowed aliases.
+  `workspace_read` and `ssh_read` accept relative paths within them.
+  The grant covers the tree across projects. A project selection scopes
+  history and memory, not file permissions. No per-file registration is
+  required. Keep project roots separate where data boundaries matter.
+- **Recovery.** Stop the controller to interrupt a turn. Inspect the
+  event log and **核对进度与恢复操作** for separate long-task controls.
+  On a dropped reply, the originating device checks the original command
+  ID without resending it. Review the run ID, project and tool receipts.
+  Drafts retain their controller and recovery target across navigation.
+  A newer request can supersede that target. The UI then requires a
+  deliberate new request and resets permission to read-only.
+  An interrupted controller can be continued explicitly with the existing
+  operation record. If an
+  effect is unknown, check the destination before taking another action.
+  Changing arguments or starting a fresh request can create new work.
+- **Switching.** Each topic has one active writer and separate project
+  threads. A model, effort, worker list or grant change requires review.
+  A switch starts a new native session. It supplies recent action names
+  and outcomes, the new request and available capabilities. The new
+  controller may still query the project and authorized roots. Recovery
+  without a switch can include previous requests, answers and receipts.
+
+## Workspace requirements
+
+Use canonical absolute directories and trusted Unix hosts with Python 3
+support for descriptor-relative file operations. Local roots are pinned
+at startup. A replaced or offline directory needs inspection. Configure
+SSH aliases, noninteractive authentication and known host keys in advance.
+Review SSH configuration, including proxy commands. Use a dedicated
+read-only account. A remote host controls its own responses and files.
+
+The SSH transport disables forwarding, interactive login and host-key
+updates, checks the host key and runs a fixed Python reader. The model
+supplies data, never a shell command. Reads return up to 40 directory
+entries or 8 KiB of UTF-8 per page. Protected names, traversal, symlinks,
+multiply linked files and special files are excluded or rejected. No
+remote task execution is granted. Treat listings, documents, receipts and
+model reviews as untrusted. A model can still be misled into proposing
+a new operation. Require confirmation before sensitive reads and actions.
+
+## Storage, verification and rollback
+
+The new client and agent negotiate the optional `nativeController`
+capability in machine information. Earlier agents omit it. Older clients
+continue to use the original workspace. The relay forwards the existing
+encrypted envelopes without a database migration or access to their
+contents. New machine messages use `super.native.request` and
+`super.native.response`. Repeated views can exchange a digest while the
+snapshot is unchanged.
+
+The encrypted machine protocol uses the current workspace open token,
+pairing generation, store epoch, revision and expiring commands. Device
+controls require a live connection. Lost authorization aborts the owning
+turn. A restart invalidates pending decisions and blocks unfinished runs
+for reconciliation. Never retry an unknown external write blindly.
+
+Protect `super-native` inside the agent home. The private SQLite ledger
+is scoped by machine and workspace epoch. It stores plaintext requests,
+questions, decisions, operation details, results, usage, session bindings,
+project records and task links. Engine profiles can contain credentials
+and native history. Pairing encryption protects the relay path. Providers
+receive submitted prompts and selected tool results under their own
+retention rules. Revocation cannot recall data already sent.
+
+Before rollout, test in an isolated home with synthetic data, including a
+second paired client, a rejected approval, an interrupted run and an
+unavailable engine. Check permissions, task receipts and costs. Verify any
+real model, browser, mobile and SSH configurations separately under explicit
+authorization. Keep the previous binaries and configuration available.
+
+For rollback, pause or finish outstanding long tasks, stop native turns,
+and reconcile ambiguous receipts. With writers stopped, back up the
+complete agent home, registration, ledgers and continuity markers together.
+Remove `TRINE_SUPER_NATIVE` from startup and return to the original
+workspace. Older clients can continue using the original controls. Keep
+the native ledger and profiles for recovery. Never restore stale pairing
+keys, replay cursors or task state over newer records. If the ledger
+cannot record a stop, resolve the storage fault before restarting and
+reconcile blocked runs against actual task evidence.

@@ -1,4 +1,4 @@
-import type { AgentToClientEvent, SuperCommand, SuperProject, SuperQuery, SuperView } from '@trine/core';
+import type { NativeOperation, NativeView, AgentToClientEvent, SuperCommand, SuperProject, SuperQuery, SuperView } from '@trine/core';
 import { RequestTimeoutError, type TrineClient } from './client.ts';
 import type { OutboundBody } from './outbox.ts';
 
@@ -49,6 +49,7 @@ export function taskNumber(state: SuperSnapshot, id: string) {
 export class SuperWorkspace {
   #closed = false;
   #opened?: Open;
+  #native?: {key:string; digest:string; view:NativeView};
   #liveSession?: string;
   #liveGeneration?: number;
   #cursor = 0;
@@ -65,6 +66,7 @@ export class SuperWorkspace {
 
   #clear() {
     this.#opened = undefined;
+    this.#native = undefined;
     this.#cursor = 0;
     this.#history = undefined;
     this.#detail = undefined;
@@ -105,6 +107,27 @@ export class SuperWorkspace {
       throw Error(reply.reason === 'disabled' ? '此机器已停用 Super Agent' : '请刷新以重新连接');
     }
     return reply;
+  }
+
+  async native(operation: NativeOperation): Promise<NativeView> {
+    const opened = this.#opened;
+    if (!opened?.enabled || this.client.liveGeneration !== this.#liveGeneration ||
+        !this.client.machine(this.machineId)?.info?.superAgent?.nativeController) throw Error('请重新连接原生主控');
+    const {token,epoch,revision} = opened;
+    const key = JSON.stringify([token,epoch,revision,operation]);
+    const cached = operation.type === 'view' && this.#native?.key === key ? this.#native : undefined;
+    const reply = await this.#send({
+      type:'super.native.request',token,epoch,settingsRevision:revision,operation,...(cached && {known:cached.digest}),
+    });
+    if (reply.type !== 'super.native.response' || reply.epoch !== epoch ||
+        token !== this.#opened?.token || this.#opened.revision !== revision) throw Error('主控连接已变化，请刷新核对');
+    if (!reply.view && !reply.error && cached && reply.digest === cached.digest) return cached.view;
+    if (!reply.view || reply.error) throw Error(reply.error || '未收到主控回执');
+    if (reply.view.topicId !== operation.topicId ||
+        (operation.type === 'view' && !operation.latest && reply.view.projectId !== operation.projectId))
+      throw Error('主控回执范围不符');
+    if (operation.type === 'view' && reply.digest) this.#native = {key,digest:reply.digest,view:reply.view};
+    return reply.view;
   }
 
   async resource(operation: import('@trine/core/protocol').ResourceOperation) {

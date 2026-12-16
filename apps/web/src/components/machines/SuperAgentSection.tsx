@@ -28,6 +28,10 @@ function Settings(props: Props) {
   const paid = caps?.paidText || subscription;
   return (
     <>
+      {caps?.nativeController && <p className="text-text-2 text-sm">
+        原生主控已由机器单独授权。所有配对设备都能选择主控、查看回执、回答问题和审批操作。
+        发送可使用模型额度，并按授权访问项目、SSH 或委派长时任务。
+      </p>}
       {automatic && <p className="text-text-2 text-sm">
         {caps.pairedChat === undefined ? '已授权的配对设备' : '本机所有配对设备'}共享话题、任务和开关。发送任务会使用订阅额度，超额可能收费。
         {caps.pairedChat === false && '所有配对设备均可访问已开放的本机资料、提交登记源码和管理自动化。撤销配对可停止访问。'}
@@ -54,7 +58,7 @@ function Settings(props: Props) {
             : '隔离执行器使用本机资源。'}
         </p>
       )}
-      {!paid && !caps?.development && (
+      {!paid && !caps?.development && !caps?.nativeController && (
         <p className="text-text-2 text-sm">
           此开关对本机所有配对设备生效。话题、消息和任务保存在机器上，配对设备均可查看。{state?.projects.length ? '创建任务会尝试运行本机测试执行器。' : '尚未配置执行器。'}记录消息不会触发执行。
         </p>
@@ -83,6 +87,8 @@ function Settings(props: Props) {
           description={
             state.enabled
               ? '停止派发并请求中止执行，保留已有话题和任务。'
+              : caps?.nativeController
+                ? '本机所有配对设备均可使用已配置的原生主控与工作台，可能产生费用并访问授权资料。'
               : automatic
                 ? caps?.orchestrate ? '主 Agent 按编排设置选择服务，默认带入同话题最近三轮主 Agent 对话片段。任务及相关内容按需发给 OpenAI、Google 和 Anthropic。' : caps?.adaptiveText ? '仅指定设备可发送任务。简单问答交给 OpenAI，协作时还会发送给 Google 和 Anthropic。' : '仅指定设备可发送任务。发送后将自动交给 OpenAI、Google 和 Anthropic。'
                 : caps?.mobileApproval

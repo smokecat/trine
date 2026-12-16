@@ -289,6 +289,12 @@ The optional briefing can read one public GitHub repository and Google
 counts. All three variables default to unset. Setting more than one
 disables the optional module.
 
+**Native Super Agent** is a separate, optional controller for the local
+message or automatic subscription workspace. Setting `TRINE_SUPER_NATIVE`
+grants **every pairing** access to dedicated models, shared project memory
+and the registered tools. Review the [setup, costs and rollback guide](docs/NATIVE_SUPER_AGENT.md)
+before enabling workspace reads, collaboration or long tasks.
+
 **Agent startup and recovery.** A new identity creates a private `state.json`
 before connecting. Existing installations keep their valid v1 files, including
 session permissions, model settings, rewind points and replay cursors. With an

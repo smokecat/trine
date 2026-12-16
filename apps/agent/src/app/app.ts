@@ -299,7 +299,9 @@ export class AgentApp {
         if (out.to !== undefined && out.event.type.startsWith('super.')) {
           const paired = node.recipients.get(out.to);
           if (!paired || !superAgent) return;
-          outbox.remember(out, superAgent.replayGuard(paired));
+          const guard = superAgent.replayGuard(paired);
+          outbox.remember(out, () => guard() && (out.event.type !== 'super.native.response' ||
+            !!(superAgent?.nativeEnabled && superAgent.capability()?.enabled)));
         } else outbox.remember(out);
         const hint = pushHintFor(out.event);
         if (out.to !== undefined) out.written = node.publishTo(out.to, forDevice(out.to, out.event), hint);
@@ -629,6 +631,16 @@ export class AgentApp {
         log('[long-task] 长任务存储不可用，已停止加载任务');
       }
     }
+    if (config.nativeController && superAgent) {
+      try {
+        superAgent.installNative({
+          config, router, machine: node.machineId,
+          available: () => !!router.tasks && codex?.supportsGoals === true && codex.summary().available,
+        });
+      } catch {
+        log('[super-agent] 原生主控未启用，请核对注册模式、授权文件和存储');
+      }
+    }
     void codex?.refresh();
     app.#files = files;
     app.#machineStats = machineStats;
@@ -790,7 +802,7 @@ export class AgentApp {
           }).finally(() => {
             precheckProc = undefined;
           })),
-      busySessions: () => manager.busyCount + router.inFlight,
+      busySessions: () => manager.busyCount + router.inFlight + (superAgent?.nativeBusy ?? 0),
       exit: async (marker) => {
         if (app.onRestart === undefined) throw new Error('这个 agent 进程不支持自重启');
         await writeRestartMarker(paths.restartMarker, marker);
@@ -875,7 +887,7 @@ export class AgentApp {
   async stop(reason = 'agent 正在退出'): Promise<void> {
     if (this.#stopped) return;
     this.#stopped = true;
-    const quiet = (!this.#superAgent || this.#superAgent.notesOnly) && !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
+    const quiet = (!this.#superAgent || (this.#superAgent.notesOnly && !this.#superAgent.nativeEnabled)) && !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
     try {
       this.#superAgent?.close();
     } catch {

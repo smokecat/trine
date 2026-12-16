@@ -13,6 +13,7 @@ import { parseSession } from '../control/session.ts';
 import type { Subcommand } from '../control/commands.ts';
 
 export interface AgentConfig {
+  nativeController?: { path: string; engines: string[] };
   sessionControl?: boolean;
   taskControl?: boolean;
   /** 服务端根地址（https:// 或 wss://；本地开发允许 http://） */
@@ -330,6 +331,9 @@ export function loadAgentConfig(
     name: name === '' ? undefined : name,
     pair: flags.has('pair'),
     enroll: flags.has('enroll'),
+    ...(env.TRINE_SUPER_NATIVE && {nativeController:{
+      path:env.TRINE_SUPER_NATIVE, engines:parseEngines(env.TRINE_ENGINES),
+    }}),
     ...(env['TRINE_LONG_TASK_CONTROL'] === 'on' ? { taskControl: true } : {}),
     ...(env['TRINE_SESSION_CONTROL'] === 'on' ? { sessionControl: true } : {}),
     defaultModel: nonEmpty(env['TRINE_DEFAULT_MODEL']) ?? DEFAULT_MODEL,

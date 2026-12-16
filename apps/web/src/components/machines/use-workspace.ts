@@ -96,6 +96,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
       setRevising('');
       if (!settings || !enabled) pages?.delete(machineId);
       page.offsets = {};
+      page.nativeDrafts = {};
       page.positions = {};
       page.anchors = {};
       page.newer = {};

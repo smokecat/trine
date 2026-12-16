@@ -67,6 +67,8 @@ export interface GeminiSessionEvents {
 }
 
 export interface GeminiSessionOptions {
+  strictSettings?: boolean;
+  initialEffort?: string;
   sessionId: string;
   cwd: string;
   model: string;
@@ -190,6 +192,24 @@ export function configValue(source: unknown, id: string): string | undefined {
   return undefined;
 }
 
+/** The ACP config list is a snapshot. Reject duplicate option ids and
+ * validate every selected dimension, including those a model switch resets. */
+export function confirmsConfig(source: unknown, model: string, mode: string, effort?: string): boolean {
+  if (!isRecord(source) || !Array.isArray(source['configOptions'])) return false;
+  const values = new Map<string, string>();
+  for (const item of source['configOptions']) {
+    if (!isRecord(item)) return false;
+    const id = str(item['id']);
+    if (id !== 'mode' && id !== 'model' && id !== 'thought_level') continue;
+    const value = str(item['currentValue']);
+    if (!value || values.has(id)) return false;
+    values.set(id, value);
+  }
+  return values.get('mode') === mode && !!values.get('model') && values.get('model') !== GEMINI_DEFAULT_MODEL &&
+    (model === GEMINI_DEFAULT_MODEL || values.get('model') === model) &&
+    (effort === undefined || values.get('thought_level') === effort);
+}
+
 export class GeminiSession implements EngineSession, GeminiSessionEvents {
   readonly sessionId: string;
   readonly #client: GeminiSessionClient;
@@ -255,7 +275,15 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   #messageId: string | undefined;
   #messageText = '';
 
+  readonly #strictSettings: boolean;
+  #strictConflict = false;
+  #strictModel?: string;
+  #strictEffort?: string;
+
   constructor(options: GeminiSessionOptions) {
+    this.#strictSettings = options.strictSettings === true;
+    this.#reportedEffort = options.initialEffort;
+    if (!options.effort) this.#strictEffort = options.initialEffort;
     this.sessionId = options.sessionId;
     this.#client = options.client;
     this.#emit = options.emit;
@@ -404,6 +432,10 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
         if (stale()) return;
         const refused = await this.#applySettings();
         if (stale()) return;
+        if (this.#strictConflict) {
+          this.#failTurn('config', '主控执行设置未确认');
+          return;
+        }
         if (refused !== undefined) {
           // 没切成的模式可能更严：不能按用户以为的权限跑这一轮
           this.#failTurn('config', refused);
@@ -414,6 +446,10 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
           return;
         }
         const where = this.#loadedIn!;
+        if (this.#strictSettings) {
+          this.#strictModel = this.#model === GEMINI_DEFAULT_MODEL ? this.#reportedModel : this.#model;
+          this.#strictEffort = this.#effort ?? this.#reportedEffort;
+        }
         this.#promptSent = true;
         const result = await this.#client.call(
           where,
@@ -422,6 +458,10 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
           { timeoutMs: null },
         );
         if (stale()) return;
+        if (this.#strictSettings && (this.#strictConflict || !isRecord(result) || result['stopReason'] !== 'end_turn')) {
+          this.#failTurn('other', 'agy 没有确认本轮完成');
+          return;
+        }
         this.#finish(isRecord(result) ? str(result['stopReason']) : undefined);
         return;
       } catch (err) {
@@ -500,6 +540,9 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#client.noteSessionResponse?.(response);
     const modes = isRecord(response) ? response['modes'] : undefined;
     const current = isRecord(modes) ? str(modes['currentModeId']) : undefined;
+    if (this.#strictSettings && (!current || !confirmsConfig(response, GEMINI_DEFAULT_MODEL, current) ||
+        (isRecord(response) && response['sessionId'] !== undefined && response['sessionId'] !== this.sessionId)))
+      throw new Error('agy 未确认续接配置');
     // 完全访问进程里的会话 ACP 模式是 default，实际在用的是 full
     const actual: GeminiModeId | undefined = target === 'full' ? 'full' : isGeminiMode(current) && current !== 'full' ? current : undefined;
     if (actual !== undefined) {
@@ -509,6 +552,11 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     // 新 worker 的设置以它报的为准：和用户选的不一样就补设（评审 中5）
     this.#modeDirty = this.#mode !== undefined && acpModeOf(this.#mode) !== current;
     this.#noteConfig(response);
+    if (this.#strictSettings) {
+      if (this.#model === GEMINI_DEFAULT_MODEL) this.#strictModel = this.#reportedModel;
+      if (!this.#effort && (this.#model === GEMINI_DEFAULT_MODEL || this.#model === this.#reportedModel))
+        this.#strictEffort = this.#reportedEffort;
+    }
     this.#modelDirty = this.#model !== GEMINI_DEFAULT_MODEL && this.#reportedModel !== this.#model;
     this.#effortDirty = this.#effort !== undefined && this.#reportedEffort !== this.#effort;
     this.#onMeta?.(this.meta());
@@ -556,7 +604,10 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       this.#modeDirty = false;
       const mode = this.#mode;
       try {
-        await this.#client.call(where, 'session/set_mode', { sessionId: this.sessionId, modeId: acpModeOf(mode) });
+        const applied = await this.#client.call(where, 'session/set_mode', { sessionId: this.sessionId, modeId: acpModeOf(mode) });
+        if (this.#strictSettings && isRecord(applied) && 'configOptions' in applied &&
+            !confirmsConfig(applied, this.#reportedModel!, acpModeOf(mode), this.#reportedEffort))
+          throw new Error('agy 未确认权限模式');
         this.#reportedMode = mode;
       } catch (err) {
         refused = toSingleLine(`agy 没能切到权限模式 ${mode}：${err instanceof Error ? err.message : String(err)}`, 300);
@@ -582,7 +633,11 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     try {
       const response = await this.#client.call(where, 'session/set_config_option', { sessionId: this.sessionId, configId, value });
       this.#noteConfig(response);
+      if (this.#strictSettings && (!confirmsConfig(response, this.#strictModel ?? this.#model, acpModeOf(this.#mode!),
+          this.#strictEffort ?? (this.#effortDirty ? undefined : this.#effort)) || configValue(response, configId) !== value))
+        throw new Error('agy 未确认所选模型或强度');
     } catch (err) {
+      if (this.#strictSettings) throw err;
       this.#emit({
         type: 'error.transient',
         attempt: 1,
@@ -598,6 +653,11 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
         this.#modeUpdated(str(update['currentModeId']));
         return;
       case 'config_option_update':
+        if (this.#strictSettings && !confirmsConfig(update, this.#strictModel ?? this.#model,
+            acpModeOf(this.#mode!), this.#strictEffort ?? (this.#effortDirty ? undefined : this.#effort))) {
+          this.#rejectSettings();
+          return;
+        }
         this.#noteConfig(update);
         return;
       case 'usage_update':
@@ -661,7 +721,19 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#messageText = '';
   }
 
+  #rejectSettings(): void {
+    this.#strictConflict = true;
+    if (this.#promptSent && this.#running) {
+      void this.stop().catch(() => {});
+      this.#failTurn('config', '主控会话设置发生变化');
+    }
+  }
+
   #modeUpdated(mode: string | undefined): void {
+    if (this.#strictSettings && mode !== this.#mode) {
+      this.#rejectSettings();
+      return;
+    }
     if (!isGeminiMode(mode) || mode === 'full') return;
     // 完全访问进程里 ACP 模式恒为 default，那不是用户的档位
     if (this.#loadedIn === 'full' && mode === 'default') return;

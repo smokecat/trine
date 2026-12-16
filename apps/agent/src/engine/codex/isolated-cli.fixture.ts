@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { spawnCodexAppServer, type SpawnAppServer } from './app-server.ts';
 
-type Reply = string | { goal: 'complete' | 'blocked' } | { command: string; escalate?: boolean };
+type Reply = string | { question: string } | { goal: 'complete' | 'blocked' } | { command: string; escalate?: boolean };
 export type SyntheticRequest = { index: number; body: unknown; cwd: string };
 
 function stream(index: number, reply: Reply): Response {
@@ -20,9 +20,14 @@ function stream(index: number, reply: Reply): Response {
   } else {
     const call = {
       type: 'function_call', id: `function_${index}`, call_id: `call_${index}`,
-      ...('goal' in reply ? { namespace: 'goals', name: 'update_goal' } : { name: 'exec_command' }),
+      ...('question' in reply ? { namespace: 'message_user', name: 'request_user_input' }
+        : 'goal' in reply ? { namespace: 'goals', name: 'update_goal' } : { name: 'exec_command' }),
     };
-    const args = 'goal' in reply ? { status: reply.goal } : {
+    const args = 'question' in reply ? {
+      questions: [{ header: 'Choice', id: 'selection', question: reply.question, options: [
+        { label: 'A', description: 'First' }, { label: 'B', description: 'Second' },
+      ] }],
+    } : 'goal' in reply ? { status: reply.goal } : {
       cmd: reply.command,
       ...(reply.escalate && { sandbox_permissions: 'require_escalated', justification: 'Allow this synthetic check?' }),
     };
@@ -41,7 +46,10 @@ function quote(value: string): string {
   return "'" + value.replaceAll("'", "'\\''") + "'";
 }
 
-export async function createIsolatedCodex(bin: string, respond: (request: SyntheticRequest) => Reply | Promise<Reply>) {
+export async function createIsolatedCodex(
+  bin: string, respond: (request: SyntheticRequest) => Reply | Promise<Reply>,
+  serverArgs: readonly string[] = [],
+) {
   if (!isAbsolute(bin)) throw new Error('Set an absolute path to a Codex binary');
   const root = mkdtempSync(join(tmpdir(), 'trine-isolated-'));
   const cwd = join(root, 'project');
@@ -102,7 +110,7 @@ trust_level = "trusted"
 [ "$#" = 1 ] || exit 64
 case "$1" in app-server|--version) ;; *) exit 64 ;; esac
 cd ${quote(cwd)} || exit 1
-exec /usr/bin/env -i ${vars} ${quote(bin)} "$1"
+exec /usr/bin/env -i ${vars} ${quote(bin)} "$1" ${serverArgs.map(quote).join(' ')}
 `, { mode: 0o700 });
     const start = spawnCodexAppServer(wrapper);
     const spawn: SpawnAppServer = (handlers) => {

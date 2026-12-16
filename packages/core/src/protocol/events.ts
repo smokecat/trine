@@ -1,3 +1,4 @@
+import { NativeOperationSchema, NativeViewSchema } from './native.ts';
 /**
  * E2E 事件帧：client ↔ agent 之间加密信封内的明文 payload。
  * 服务端永远看不到这些帧——但路由字段必须**同时**出现在密文里，
@@ -129,6 +130,9 @@ export const ResourceResultSchema = z.strictObject({
 });
 export type ResourceResult = z.infer<typeof ResourceResultSchema>;
 const superRequests = [
+  z.strictObject({ ...superRequest, type: z.literal('super.native.request'), token: z.uuid(), epoch: z.uuid(),
+    settingsRevision: z.int().nonnegative(), operation: NativeOperationSchema,
+    known: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
   z.strictObject({ ...superRequest, type: z.literal('super.resource.request'), token: z.uuid(), epoch: z.uuid(),
     expires: superCursor, operation: ResourceOperationSchema }),
   z.strictObject({ ...superRequest, type: z.literal('super.action.request'), token: z.uuid(),
@@ -143,6 +147,10 @@ const superRequests = [
   }),
 ] as const;
 const superResponses = [
+  z.strictObject({ ...superResponse, type: z.literal('super.native.response'), epoch: z.uuid(),
+    digest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+    view: NativeViewSchema.optional(), error: z.string().max(500).optional() })
+    .refine(r => r.error ? !r.digest && !r.view : !!r.view || !!r.digest),
   z.strictObject({ ...superResponse, type: z.literal('super.resource.response'), epoch: z.uuid(), result: ResourceResultSchema.nullable() }),
   z.strictObject({ ...superResponse, type: z.literal('super.action.response'), challenge: z.uuid().optional(),
     accepted: z.boolean().optional() }).refine(v => (v.accepted === undefined) !== (v.challenge === undefined)),

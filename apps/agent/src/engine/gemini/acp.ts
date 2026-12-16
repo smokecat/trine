@@ -118,13 +118,18 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * 别处（终端里的 agy）改过的会话续接时就会拿旧状态往下写。按会话分 worker，关掉就丢掉缓存。
  * 按字节流切行：chunk 边界可能落在一行（甚至一个多字节字符）中间。
  */
-export function spawnGeminiAcp(bin: string, extra: readonly string[] = []): SpawnAcp {
+export function spawnGeminiAcp(
+  bin: string,
+  extra: readonly string[] = [],
+  profile?: { cwd: string; env: Record<string, string> },
+): SpawnAcp {
   return (handlers) => {
     const proc = Bun.spawn([bin, 'acp', '--process-per-session', ...extra], {
       stdin: 'pipe',
       stdout: 'pipe',
       stderr: 'ignore',
-      env: agyEnv(),
+      env: profile?.env ?? agyEnv(),
+      ...(profile && { cwd: profile.cwd }),
     });
     void (async () => {
       const decoder = new TextDecoder();
