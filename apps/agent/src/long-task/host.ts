@@ -48,7 +48,7 @@ export function createTasks(deps: {
       const legacy = legacyFromMode(mode);
       await deps.manager.get(id)?.setPermissionMode(legacy, mode);
       state.updateSession(id, { engineMode: mode, permissionMode: legacy });
-      await state.flush();
+      await state.flushSession(id);
     },
     async inspect(threadId) {
       return goalFrom(await codex.call('thread/goal/get', { threadId }), threadId);
@@ -86,7 +86,7 @@ export function createTasks(deps: {
       state.updateSession(s.sessionId, {
         model: spec.model, effort: s.effort, started: true, engineMode: spec.engineMode, permissionMode: s.permissionMode,
       });
-      await state.flush();
+      await state.flushSession(s.sessionId);
     },
     quotaReset() {
       const resets = codex.summary().rateLimits?.windows

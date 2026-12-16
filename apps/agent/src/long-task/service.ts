@@ -382,8 +382,23 @@ export class LongTasks {
         row.tokenOffset = t.tokensUsed;
         row.secondsOffset = t.timeUsedSeconds;
       }
-      const exhausted = limit(t, this.host.now());
+      const now = this.host.now();
+      const exhausted = limit(t, now);
       if (exhausted) return this.#hold(row, 'limited', exhausted);
+      const afterQuota = row.quota === true;
+      if (origin === 'automatic' && !afterQuota && now - t.lastProgressAt >= t.spec.stallMinutes * 60000)
+        return this.#hold(row, 'blocked', '长时间没有可验证的进展');
+      // A running goal found on disk has not paid for recovery yet. A pending
+      // retry already reserved its attempt before disconnecting. Persist this
+      // distinction before any RPC that could restart work.
+      const recoverActive = origin === 'automatic' && t.status === 'running';
+      if (recoverActive) {
+        t.failures++;
+        if (t.retries >= t.spec.maxRetries || t.failures >= t.spec.maxFailures)
+          return this.#hold(row, 'blocked', '重启后已达到重试或连续失败上限');
+        t.retries++;
+        this.#transition(row, 'starting', '正在恢复中断的任务');
+      }
       // Clearing a previous explicit effort can resolve to a concrete model
       // default. Preserve what was actually applied across automatic retries.
       await this.host.configure(s, origin === 'automatic' && row.appliedEffort
@@ -393,7 +408,8 @@ export class LongTasks {
       this.#watch(row, s);
       const next = row.pendingObjective ?? row.objective;
       const budget = t.tokenBudget - row.tokenOffset;
-      this.#transition(row, 'starting', origin === 'user' ? '正在启动目标' : '正在恢复执行');
+      if (recoverActive) this.#save(row, false);
+      else this.#transition(row, 'starting', origin === 'user' ? '正在启动目标' : '正在恢复执行');
       let result: CodexGoal | null;
       if (goal?.status === 'active') {
         if (goal.objective !== next || goal.tokenBudget !== budget) throw new TaskError('活动目标与授权不一致，需人工核对');
@@ -409,7 +425,7 @@ export class LongTasks {
       row.objective = next;
       delete row.pendingObjective;
       this.#usage(row, result);
-      t.lastProgressAt = this.host.now();
+      if (origin === 'user' || afterQuota) t.lastProgressAt = this.host.now();
       this.#transition(row, 'running', 'Codex 执行中');
       await this.#status(row, s, result);
     } catch (error) {
@@ -533,9 +549,9 @@ export class LongTasks {
         if (busy(s)) await s.fenceGoal();
         if (busy(s) || this.#checks.has(t.sessionId)) throw new TaskError('本地轮次尚未停止');
         const clear = row.pendingStop === 'clear';
+        if (clear) await this.#release(row);
         delete row.pendingStop;
         delete t.goalStatus;
-        if (clear) await this.#release(row);
         this.#transition(row, clear ? t.status : 'blocked',
           clear ? '已解除关联，未清除其他客户端的目标' : '目标归属已变化，未修改其他客户端的目标', 'blocked');
         return;

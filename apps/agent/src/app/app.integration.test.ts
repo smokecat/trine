@@ -1329,6 +1329,7 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
     app = await createApp({ spawnCodexAppServer: fake.spawn });
     await app.start();
     await waitFor(() => fake.calls.some(c => c.method === 'thread/resume') && status() === 'running', '重启接续', 8000);
+    expect(app.router.tasks?.read(id)?.retries).toBe(2);
     start(3);
     await writeFile(join(cwd, 'marker'), 'done');
     end(3, true);

@@ -16,7 +16,7 @@
  * ## 写策略
  *
  * debounce ≤300ms 合并写（assistant.delta 期间每帧都动 outSeq，逐帧落盘会把
- * 磁盘打成瓶颈）；`flush()` 立即写（退出路径）；不 fsync。tmp+rename、0600——
+ * 磁盘打成瓶颈）；`flush()` 立即写（退出路径）。只有权限交接 flushSession 要求同步落盘。tmp+rename、0600——
  * 里面有 cwd 绝对路径，泄露面在 0600 下可接受（方案明写）。
  */
 import { createHash, randomBytes } from 'node:crypto';
@@ -115,6 +115,7 @@ export class AgentState {
   #dirty = false;
   #configDirty = false;
   #queuedWrites = 0;
+  #durableWrite = 0;
   #snapshot: ReturnType<typeof snapshot>;
   // 只在主文件发布后排入备份。新的已提交配置替代旧重试。
   #published: ReturnType<typeof snapshot> | undefined;
@@ -345,6 +346,23 @@ export class AgentState {
     await this.#writing;
   }
 
+  /** A task may temporarily raise permissions. Commit the session before
+   * activation and again before releasing the task's input fence. A later
+   * sequence number can dirty the file without invalidating this handoff. */
+  async flushSession(id: string): Promise<void> {
+    const expected = this.sessionParams(id);
+    if (!expected) throw new Error('会话设置不存在');
+    if (this.#timer !== undefined) {
+      clearTimeout(this.#timer);
+      this.#timer = undefined;
+    }
+    this.#enqueueWrite(this.#data, true);
+    const ticket = this.#queuedWrites;
+    await this.#writing;
+    if (this.#durableWrite < ticket || this.sessionParams(id) !== expected)
+      throw new Error('无法确认会话设置已保存');
+  }
+
   #markDirty(config = false): void {
     this.#configDirty ||= config;
     this.#dirty = true;
@@ -357,7 +375,7 @@ export class AgentState {
     (this.#timer as { unref?: () => void }).unref?.();
   }
 
-  #enqueueWrite(source: object = this.#data): void {
+  #enqueueWrite(source: object = this.#data, durable = false): void {
     this.#dirty = false;
     if (this.#configDirty) this.#snapshot = snapshot(this.#data);
     this.#configDirty = false;
@@ -366,7 +384,8 @@ export class AgentState {
     const ticket = ++this.#queuedWrites;
     this.#writing = this.#writing.then(async () => {
       try {
-        await writeAtomic(this.#path, payload);
+        await writeAtomic(this.#path, payload, false, durable);
+        if (durable) this.#durableWrite = ticket;
       } catch (err) {
         this.#log(`[state] 落盘失败：${(err as Error).message}`);
         if (this.#queuedWrites === ticket) this.#dirty = true;
@@ -396,7 +415,7 @@ function emptyState(machineId: string): AgentStateFile {
 }
 
 /** tmp + rename + 0600，与 identity.ts 同一套手法 */
-export async function writeAtomic(path: string, payload: string | Buffer, exclusive = false): Promise<void> {
+export async function writeAtomic(path: string, payload: string | Buffer, exclusive = false, durable = false): Promise<void> {
   await mkdir(dirname(path), { recursive: true, mode: DIR_MODE });
   const tmp = `${path}.${randomBytes(6).toString('hex')}.tmp`;
   const file = await open(tmp, 'wx', FILE_MODE);
@@ -404,12 +423,17 @@ export async function writeAtomic(path: string, payload: string | Buffer, exclus
     try {
       await file.writeFile(payload);
       await file.chmod(FILE_MODE);
+      if (durable) await file.sync();
     } finally {
       await file.close();
     }
     // link 与 rename 都发布完整文件，前者在目标已存在时排他失败。
     if (exclusive) await link(tmp, path);
     else await rename(tmp, path);
+    if (durable && process.platform !== 'win32') {
+      const parent = await open(dirname(path), 'r');
+      try { await parent.sync(); } finally { await parent.close(); }
+    }
   } finally {
     await unlink(tmp).catch(() => {});
   }

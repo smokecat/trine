@@ -34,7 +34,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   let goal: CodexGoal | null = null;
   const notices: string[] = [], writes: GoalPatch[] = [];
   let resumes = 0, fences = 0, verified = 0;
-  let workspaceAllowed = true, settingsMatch = true, writerBusy = false, locked = false;
+  let workspaceAllowed = true, settingsMatch = true, writerBusy = false, locked = false, canRestore = true;
   const evidence: LongTaskVerification['results'][] = [];
   const emit = (event: CodexGoalEvent) => { for (const f of listeners) f(event); };
   const session = {
@@ -62,7 +62,9 @@ function harness(options: Partial<LongTaskSpec> = {}) {
       workspaceAllowed: async () => workspaceAllowed,
       inspect: async () => goal && { ...goal },
       settingsMatch: () => settingsMatch,
-      initialMode: () => 'workspace', restoreMode: async () => {},
+      initialMode: () => 'workspace', restoreMode: async () => {
+        if (!canRestore) throw new Error('write failed');
+      },
       lockOffline: async () => {
         if (writerBusy) throw new Error('active writer');
         locked = true;
@@ -93,8 +95,10 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     id, spec, checks, notices, writes, start, get, emit, session, drain,
     fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
     changeSettings() { settingsMatch = false; },
+    allowRestore(value: boolean) { canRestore = value; },
     otherWriter() { writerBusy = true; }, locked: () => locked,
     service: () => service, resumes: () => resumes, goal: () => goal!,
+    elapse(ms: number) { now += ms; },
     async restart() { service.close(); service = create(); service.recover(); await drain(); },
     async tick(ms = 1000) { now += ms; service.tick(); await drain(); },
     async finish(tokensUsed = 10) {
@@ -157,6 +161,32 @@ test('an allowed restart resumes existing native goal once without setting a sec
   expect(h.get().status).toBe('blocked');
   expect(h.goal().status).toBe('paused');
 });
+test('agent restarts respect the shared retry and stall limits without treating recovery as progress', async () => {
+  for (const policy of [{ maxRetries: 0 }, { maxFailures: 1 }, { stallMinutes: 1 }]) {
+    const h = harness(policy);
+    await h.start();
+    h.elapse(120000);
+    await h.restart();
+    expect(h.get().status).toBe('blocked');
+    expect(h.goal().status).toBe('paused');
+    expect(h.resumes()).toBe(0);
+  }
+  const once = harness({ maxRetries: 1 });
+  await once.start();
+  const last = once.get().lastProgressAt;
+  once.elapse(10000);
+  await once.restart();
+  expect(once.get()).toMatchObject({ retries: 1, status: 'running', lastProgressAt: last });
+  await once.restart();
+  expect(once.get().status).toBe('blocked');
+  expect(once.resumes()).toBe(1);
+  const pending = harness({ maxRetries: 1 });
+  await pending.start(); pending.emit({ type: 'exit' }); await pending.drain();
+  await pending.restart(); await pending.tick(5000);
+  expect(pending.get()).toMatchObject({ retries: 1, status: 'running' });
+  expect(pending.resumes()).toBe(1);
+});
+
 test('manual review is distinct from automatic verification', async () => {
   const h = harness({ checks: [] });
   await h.start(); await h.finish();
@@ -298,6 +328,33 @@ test('a stop fence interrupts known local turns when reading Goal fails and afte
   expect(foreign.goal().status).toBe('active');
 });
 
+test('a failed permission handoff fences a completed or externally replaced goal across restart', async () => {
+  for (const foreign of [false, true]) {
+    const h = harness({ engineMode: 'full' });
+    await h.start();
+    const sid = h.get().sessionId;
+    h.allowRestore(false);
+    if (foreign) h.goal().createdAt++;
+    else {
+      await h.finish();
+      expect(h.get().status).toBe('blocked');
+      expect(h.notices).not.toContain('passed');
+    }
+    await h.control('cancel');
+    expect(h.get().pendingStop).toBe('clear');
+    expect(h.service().canSend(sid)).toBe(false);
+    await h.restart();
+    expect(h.service().owns(sid)).toBe(true);
+    expect(h.service().canSend(sid)).toBe(false);
+    h.allowRestore(true);
+    await h.tick(16000);
+    expect(h.get().pendingStop).toBeUndefined();
+    expect(h.get().clearedAt).toBeTruthy();
+    expect(h.service().owns(sid)).toBe(false);
+    if (foreign) expect(h.goal().status).toBe('active');
+  }
+});
+
 test('an outstanding approval cannot be bypassed by process exit or a long wait', async () => {
   for (const exit of [true, false]) {
     const h = harness({ waitMinutes: 1 });
@@ -420,7 +477,7 @@ test('native adoption is explicit, preserves prior use, and pauses until a separ
 });
 
 test('a synthetic multi-day task survives restarts and missed Goal updates without extra writes', async () => {
-  const h = harness({ maxMinutes: 3 * 24 * 60, stallMinutes: 100, tokenBudget: 500000 });
+  const h = harness({ maxMinutes: 3 * 24 * 60, stallMinutes: 100, tokenBudget: 500000, maxRetries: 4, maxFailures: 5 });
   await h.start();
   for (let hour = 1; hour <= 49; hour++) {
     h.session.state = 'running';
@@ -439,6 +496,7 @@ test('a synthetic multi-day task survives restarts and missed Goal updates witho
   expect(h.get()).toMatchObject({ status: 'passed', tokensUsed: 49000, turns: 49, timeUsedSeconds: 176400 });
   expect(h.writes).toHaveLength(1);
   expect(h.resumes()).toBe(4);
+  expect(h.get().retries).toBe(4);
   expect(h.notices).toEqual(['passed']);
 });
 
