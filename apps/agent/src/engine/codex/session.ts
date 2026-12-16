@@ -54,6 +54,7 @@ function str(value: unknown): string | undefined {
 
 export interface CodexSessionClient {
   call(method: string, params: unknown): Promise<unknown>;
+  lockOfflineGoal?(threadId: string): Promise<() => void>;
   /** 注册这个 thread 的通知与服务端请求；持有期间 app-server 不会空闲退出 */
   attach(threadId: string, session: CodexSessionEvents): void;
   /** 只解绑自己：回收等待期间可能已经建了新实例。返回是否真的解绑了 */
@@ -78,6 +79,7 @@ export interface CodexSkill {
 }
 
 export interface CodexSessionEvents {
+  readonly hasProcess?: boolean;
   onNotification(method: string, params: Rec): void;
   /**
    * 返回 false 表示不处理，由调用方回错误。`childThreadId`：请求来自这个会话的子 agent thread
@@ -528,29 +530,51 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return this.#stopTurns();
   }
 
-  pauseGoal(origin: GoalOrigin): Promise<void> {
+  /** 不能用 thread/read 的 notLoaded 判断另一个进程是否持有它。原生没有目标版本条件写入，写前必须再比对。 */
+  #stopGoal<T>(origin: GoalOrigin, expected: CodexGoal | undefined, change: (saved: CodexGoal | null) => Promise<T>): Promise<T> {
     this.#goalFenced = true;
     this.#goalRevision++;
-    return this.#control(async () => {
+    return this.#control(async (check) => {
+      let release: (() => void) | undefined;
       try {
+        // user 会由 Codex 自己获取 writer 并记录用户指令；替它持锁会导致它误判已有其他进程。
+        // automatic 不记录用户指令，必须由调用者保证独占，不能用伪造 user 来源代替。
+        if (!this.#loaded && origin !== 'user') {
+          if (!this.#client.lockOfflineGoal) throw new AppServerError('无法确认 Codex 写入权限');
+          release = await this.#client.lockOfflineGoal(this.sessionId);
+          check();
+        }
         const saved = await this.#goal.read();
-        if (saved?.status === 'active') {
-          const paused = await this.#goal.set({ status: 'paused' }, origin);
-          if (paused.status === 'active') throw new AppServerError('Codex 未暂停目标');
-        } else this.#goal.update(saved);
-      } finally { await this.#stopTurns(); }
+        check();
+        if (saved && expected && (saved.threadId !== expected.threadId || saved.createdAt !== expected.createdAt ||
+            saved.objective !== expected.objective || saved.tokenBudget !== expected.tokenBudget))
+          throw new AppServerError('原生目标已变化，未修改目标');
+        return await change(saved);
+      } catch (err) {
+        this.#localFence = true;
+        throw err;
+      } finally {
+        try { release?.(); }
+        finally { await this.#stopTurns(); }
+      }
     });
   }
 
-  clearGoal(origin: GoalOrigin): Promise<boolean> {
-    this.#goalFenced = true;
-    this.#goalRevision++;
-    return this.#control(async () => {
-      try {
-        const cleared = await this.#goal.clear(origin);
-        if (this.#goal.current === null) this.#localFence = false;
-        return cleared;
-      } finally { await this.#stopTurns(); }
+  pauseGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<void> {
+    return this.#stopGoal(origin, expected, async (saved) => {
+      if (saved?.status === 'active') {
+        const paused = await this.#goal.set({ status: 'paused' }, origin);
+        if (paused.status === 'active') throw new AppServerError('Codex 未暂停目标');
+      } else this.#goal.update(saved);
+    });
+  }
+
+  clearGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<boolean> {
+    return this.#stopGoal(origin, expected, async (saved) => {
+      if (!saved) this.#goal.update(null);
+      const cleared = saved ? await this.#goal.clear(origin) : false;
+      if (this.#goal.current === null) this.#localFence = false;
+      return cleared;
     });
   }
 
@@ -1601,7 +1625,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     const edited = verdict.verdict === 'allow' && verdict.updatedInput !== undefined;
     // 卡上只给了拒绝（如改文件看不到 diff）：旧标签页 / 手工帧发来的批准也按拒绝
     const allowOffered = pending.options.some((o) => o.kind !== 'reject');
-    const effective = edited || !allowOffered ? 'deny' : verdict.verdict;
+    const effective = this.#goalFenced || edited || !allowOffered ? 'deny' : verdict.verdict;
     if (edited) {
       this.#emit({ type: 'error.transient', attempt: 1, reason: 'Codex 不支持改参数后批准，已拒绝这次请求' });
     }

@@ -219,3 +219,55 @@ test.skipIf(!bin)('Codex CLI · explicit Persistent turn and ordinary Goal are i
     await fixture.close();
   }
 }, 45_000);
+
+test.skipIf(!bin || !['linux', 'darwin'].includes(process.platform))('Codex CLI · offline pause/clear and resume respect the same cross-process writer lock', async () => {
+  const gate = Promise.withResolvers<string>();
+  let calls = 0;
+  const fixture = await createIsolatedCodex(bin!, ({ index }) => {
+    calls++;
+    return index === 1 ? gate.promise : 'ordinary report';
+  });
+  const a = new CodexEngine({ spawn: fixture.spawn });
+  const b = new CodexEngine({ spawn: fixture.spawn });
+  try {
+    await a.refresh();
+    await b.refresh();
+    const opts = { model: 'default', cwd: fixture.cwd, engineMode: 'workspace-unattended' };
+    const { threadId } = await a.startThread(opts);
+    const common = { ...opts, sessionId: threadId, permissionMode: 'default' as const, emit: () => {} };
+    const writer = a.createSession(common);
+    const offline = b.createSession({ ...common, resume: true });
+    const goal = await writer.setGoal({ objective: 'Hold synthetic writer', status: 'active', tokenBudget: 500 }, 'user');
+    await until(() => calls === 1, 'active writer');
+    expect((await offline.getGoal())?.status).toBe('active');
+    await expect(offline.pauseGoal('automatic', goal)).rejects.toThrow('active writer');
+    await expect(offline.pauseGoal('user', goal)).rejects.toThrow('active writer');
+    await expect(offline.clearGoal('automatic', goal)).rejects.toThrow('active writer');
+    await expect(offline.clearGoal('user', goal)).rejects.toThrow('active writer');
+    expect((await writer.getGoal())?.status).toBe('active');
+    expect(offline.hasProcess).toBe(false);
+
+    await a.restartProcess();
+    gate.resolve('interrupted');
+    const release = await b.lockOfflineGoal(threadId);
+    try {
+      await expect(writer.recoverGoal()).rejects.toThrow('active writer');
+    } finally { release(); }
+    await offline.pauseGoal('automatic', goal);
+    expect((await writer.getGoal())?.status).toBe('paused');
+    expect(await offline.clearGoal('user', goal)).toBe(true);
+    expect(await writer.getGoal()).toBeNull();
+    expect(calls).toBe(1);
+    expect(offline.hasProcess).toBe(false);
+    writer.send('ordinary', 'resume after the offline lock is released');
+    await until(() => writer.state === 'idle', 'ordinary turn');
+    expect(calls).toBe(2);
+    await offline.close();
+    await writer.close();
+  } finally {
+    gate.resolve('');
+    a.dispose();
+    b.dispose();
+    await fixture.close();
+  }
+}, 45_000);

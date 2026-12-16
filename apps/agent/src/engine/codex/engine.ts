@@ -175,7 +175,7 @@ export function skillsFromList(response: unknown): CodexSkill[] {
 }
 
 export type CodexClient = Pick<AppServerClient, 'call' | 'userAgent' | 'dispose'> &
-  Partial<Pick<AppServerClient, 'hold' | 'release' | 'recycle' | 'restart'>>;
+  Partial<Pick<AppServerClient, 'lockOfflineGoal' | 'hold' | 'release' | 'recycle' | 'restart'>>;
 
 export interface CodexEngineOptions {
   /** 给了 client 就用它（只测目录时）；否则按 spawn 建一个，并接上通知与审批 */
@@ -274,6 +274,16 @@ export class CodexEngine implements CodexSessionClient {
 
   call(method: string, params: unknown): Promise<unknown> {
     return this.#client.call(method, params);
+  }
+
+  lockOfflineGoal(threadId: string): Promise<() => void> {
+    if (!this.#client.lockOfflineGoal) throw new AppServerError('无法确认 Codex 写入权限');
+    const witnesses: string[] = [];
+    for (const [id, session] of this.#sessions) {
+      if (session.hasProcess && id !== threadId) witnesses.push(id);
+      if (witnesses.length === 8) break;
+    }
+    return this.#client.lockOfflineGoal(threadId, witnesses);
   }
 
   attach(threadId: string, session: CodexSessionEvents): void {

@@ -34,8 +34,8 @@ export interface CodexGoalSession {
   getGoal(): Promise<CodexGoal | null>;
   /** 无法核实目标时只停已持有的本地轮次，不触碰原生目标。 */
   fenceGoal(): Promise<void>;
-  pauseGoal(origin: GoalOrigin): Promise<void>;
-  clearGoal(origin: GoalOrigin): Promise<boolean>;
+  pauseGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<void>;
+  clearGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<boolean>;
   /** 必须先核实目标、预算、授权和唯一写入者。 */
   setGoal(patch: GoalPatch, origin: GoalOrigin): Promise<CodexGoal>;
   recoverGoal(): Promise<CodexGoal | null>;

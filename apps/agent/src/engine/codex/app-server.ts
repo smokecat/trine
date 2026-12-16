@@ -6,6 +6,8 @@
  *
  * 协议没有稳定性承诺，又随 Codex 自更新，所以这一层不解释业务字段，只负责收发。
  */
+import { lockOfflineGoal, type WriterIdentity } from './writer-lock.ts';
+
 const DEFAULT_CALL_TIMEOUT_MS = 15_000;
 const DEFAULT_IDLE_MS = 5 * 60_000;
 /** 启动失败后这么久内不重试：列表每次都等一个起不来的进程不值 */
@@ -14,6 +16,8 @@ const DEFAULT_START_RETRY_MS = 60_000;
 export interface AppServerTransport {
   send(line: string): void;
   kill(): void;
+  /** 仅内存协议实现提供自己的排他机制；真实 stdio 使用握手返回的本机目录。 */
+  lockOfflineGoal?(threadId: string): () => void;
 }
 
 export interface AppServerHandlers {
@@ -117,6 +121,7 @@ export class AppServerClient {
   #startError: Error | undefined;
   #userAgent: string | undefined;
   #disposed = false;
+  #identity: WriterIdentity | undefined;
 
   constructor(options: AppServerClientOptions) {
     this.#options = options;
@@ -133,6 +138,21 @@ export class AppServerClient {
 
   get running(): boolean {
     return this.#transport !== undefined;
+  }
+
+  /** 已有会话 hold，调用期间不会空闲退出。进程变化则立即释放，不跨代写入。 */
+  async lockOfflineGoal(threadId: string, witnesses: string[]): Promise<() => void> {
+    if (this.#disposed) throw new AppServerError('app-server 客户端已关闭');
+    await this.#ensureReady();
+    const transport = this.#transport;
+    if (transport?.lockOfflineGoal) return transport.lockOfflineGoal(threadId);
+    if (!transport || !this.#identity) throw new AppServerError('无法确认本机 Codex 写锁');
+    const release = await lockOfflineGoal(this.#identity, threadId, witnesses);
+    if (transport !== this.#transport) {
+      release();
+      throw new AppServerError('Codex 进程已变化');
+    }
+    return release;
   }
 
   async call(method: string, params: unknown): Promise<unknown> {
@@ -218,7 +238,13 @@ export class AppServerClient {
     const result = await this.#request('initialize', {
       clientInfo: { name: 'trine', title: 'trine', version: this.#options.clientVersion },
     });
-    if (isRecord(result) && typeof result['userAgent'] === 'string') this.#userAgent = result['userAgent'];
+    if (this.#transport !== transport) throw new AppServerError('握手期间 Codex 进程已变化');
+    if (isRecord(result) && typeof result['userAgent'] === 'string') {
+      this.#userAgent = result['userAgent'];
+      const { codexHome, platformOs, userAgent } = result;
+      if (typeof codexHome === 'string' && typeof platformOs === 'string')
+        this.#identity = { codexHome, platformOs, userAgent };
+    }
     transport.send(`${JSON.stringify({ method: 'initialized' })}\n`);
     this.#startFailedAt = undefined;
     this.#startError = undefined;
@@ -301,6 +327,7 @@ export class AppServerClient {
     this.#clearIdle();
     const transport = this.#transport;
     this.#transport = undefined;
+    this.#identity = undefined;
     this.#ready = undefined;
     for (const pending of this.#pending.values()) {
       clearTimeout(pending.timer);

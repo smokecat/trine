@@ -510,3 +510,65 @@ describe('本地停止围栏', () => {
     } finally { h.engine.dispose(); }
   });
 });
+
+test('停止前再次比对原生目标归属，创建时间、内容或预算已变化就不暂停或清除', async () => {
+  for (const resume of [false, true]) {
+    for (const change of [{ createdAt: 456 }, { objective: 'different' }, { tokenBudget: 321 }]) {
+      const h = makeSession('workspace', resume);
+      try {
+        const saved = initial('active');
+        h.saved({ ...saved, ...change });
+        await expect(h.session.pauseGoal('user', saved)).rejects.toThrow('目标已变化');
+        await expect(h.session.clearGoal('automatic', saved)).rejects.toThrow('目标已变化');
+        expect(h.calls('thread/goal/set')).toEqual([]);
+        expect(h.calls('thread/goal/clear')).toEqual([]);
+        expect(h.calls('thread/resume')).toEqual([]);
+      } finally { h.engine.dispose(); }
+    }
+  }
+});
+
+test('离线自动操作只有锁内才可读取、写入；RPC 失败后释放，明确用户操作由原生自行争用', async () => {
+  const h = makeSession('workspace', true);
+  try {
+    const expected = initial('active');
+    h.saved(expected);
+    const calls: string[] = [];
+    h.engine.lockOfflineGoal = async () => { throw new Error('active writer'); };
+    await expect(h.session.pauseGoal('automatic', expected)).rejects.toThrow('active writer');
+    expect(h.calls('thread/goal/get')).toEqual([]);
+    expect(h.calls('thread/goal/set')).toEqual([]);
+    h.engine.lockOfflineGoal = async () => {
+      calls.push('lock');
+      return () => { calls.push('release'); };
+    };
+    const read = h.server.routes['thread/goal/get']!;
+    h.server.routes['thread/goal/get'] = (params) => { calls.push('read'); return read(params); };
+    const set = h.server.routes['thread/goal/set']!;
+    h.server.routes['thread/goal/set'] = () => { calls.push('set'); throw rpcError(-32603, 'synthetic failure'); };
+    await expect(h.session.pauseGoal('automatic', expected)).rejects.toThrow('synthetic failure');
+    expect(calls).toEqual(['lock', 'read', 'set', 'release']);
+    h.server.routes['thread/goal/set'] = set;
+    await h.session.pauseGoal('user', expected);
+    expect(calls).toEqual(['lock', 'read', 'set', 'release', 'read']);
+    expect(h.calls('thread/goal/set').at(-1)).toMatchObject({ origin: 'user', status: 'paused' });
+  } finally { h.engine.dispose(); }
+});
+
+test('用户点暂停后已进入停止围栏，另一设备同时回复旧审批不会放行', async () => {
+  const h = makeSession();
+  try {
+    h.update(initial('active'));
+    h.start('a');
+    const replies: unknown[] = [];
+    h.session.onServerRequest(1, 'item/commandExecution/requestApproval', {
+      turnId: 'a', command: 'printf synthetic',
+    }, (result) => replies.push(result));
+    const requestId = h.session.permissions.snapshot()[0]!.requestId;
+    const stop = h.session.pauseGoal('user');
+    h.session.respondPermission({ requestId, verdict: 'allow' });
+    await stop;
+    expect(replies).toEqual([{ decision: 'decline' }]);
+    expect(h.events.find((event) => event.type === 'permission.resolved')).toMatchObject({ verdict: 'deny' });
+  } finally { h.engine.dispose(); }
+});
