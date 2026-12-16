@@ -200,6 +200,7 @@ const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
   'super.sync.request',
   'session.list.request',
   'session.create',
+  'prompt.replace',
   'machine.rename',
   'machine.unpair',
   'machine.claude.update.request',
@@ -324,6 +325,7 @@ export interface RouterDeps {
   manager: SessionManager;
   emitter: EventEmitter;
   state: AgentState;
+  prompts?: import('./prompt-store.ts').PromptStore | undefined;
   cwdStore: CwdStore;
   /** 新会话工作目录的检查与创建（cwd.prepare.request）；不给 = 应答 failed（测试） */
   cwdPreparer?: CwdPreparer;
@@ -1770,6 +1772,17 @@ export class Router {
       case 'files.bookmark.remove':
         await this.#filesBookmark(event, sender);
         return;
+      case 'prompt.replace': {
+        let status: 'saved' | 'conflict' | 'failed' = 'failed';
+        try {
+          if (this.#deps.prompts) status = await this.#deps.prompts.replace(event.library) ? 'saved' : 'conflict';
+        } catch {
+          this.#log('[prompts] 保存片段失败');
+        }
+        if (status !== 'failed') this.#emitMachine({ type: 'machine.info', info: this.#deps.machineInfo() });
+        this.#deps.emitter.emit({ type: 'prompt.replace.response', reqId: event.reqId, status }, null, { to: sender.deviceId });
+        return;
+      }
       case 'machine.rename':
         await this.#deps.renameMachine(event.name);
         this.#emitMachine({ type: 'machine.info', info: this.#deps.machineInfo() });

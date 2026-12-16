@@ -20,6 +20,7 @@
  */
 import { CliOrigins } from '../control/origins.ts';
 import { homedir } from 'node:os';
+import { PromptStore } from './prompt-store.ts';
 import { join, resolve } from 'node:path';
 import { CLAUDE_ENGINE_ID, FS_READ_DEFAULT_MAX_BYTES, type AgentToClientEvent, type EngineSummary, type MachineInfo, type SessionMeta, type TransportFrame } from '@trine/core';
 import type {
@@ -233,6 +234,7 @@ export class AgentApp {
     readonly router: Router,
     readonly state: AgentState,
     readonly outbox: Outbox,
+    private readonly prompts: PromptStore | undefined,
     readonly cwdStore: CwdStore,
     readonly flags: SessionFlagsStore,
     private readonly log: (line: string) => void,
@@ -475,6 +477,8 @@ export class AgentApp {
       log,
     });
 
+    const prompts = await PromptStore.load(join(config.home, 'prompts.json'));
+    if (!prompts) log('[prompts] 无法读取 prompts.json，已停用片段同步');
     const cwdStore = await CwdStore.load(paths.cwd, { log });
     const claudeVersion =
       deps.claudeVersion ??
@@ -527,6 +531,7 @@ export class AgentApp {
       manager,
       emitter,
       state,
+      prompts,
       cwdStore,
       cwdPreparer: new CwdPreparer({ osHome: homedir(), trineHome: config.home, log }),
       flags,
@@ -594,6 +599,7 @@ export class AgentApp {
       router,
       state,
       outbox,
+      prompts,
       cwdStore,
       flags,
       log,
@@ -926,7 +932,7 @@ export class AgentApp {
   }
 
   machineInfo(): MachineInfo {
-    return buildMachineInfo({
+    const info = buildMachineInfo({
       superAgent: this.#superAgent?.capability(),
       name: this.node.identity.name,
       claudeVersion: this.claudeVersion,
@@ -943,6 +949,7 @@ export class AgentApp {
         ...(this.#gemini === undefined ? [] : [this.#geminiSummary(this.#gemini)]),
       ],
     });
+    return this.prompts ? { ...info, promptLibrary: this.prompts.current } : info;
   }
 
   #geminiSummary(gemini: GeminiEngine): EngineSummary {

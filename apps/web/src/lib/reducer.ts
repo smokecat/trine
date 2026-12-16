@@ -873,6 +873,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'machine.stats':
     case 'cwd.list.response':
     case 'cwd.updated':
+    case 'prompt.replace.response':
     case 'cwd.pin.move.response':
     case 'cwd.prepare.response':
     case 'ext.catalog.response':

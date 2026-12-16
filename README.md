@@ -61,9 +61,11 @@ your own machines, and each relay serves a single owner.
   file replaces until you keep it. It can be collapsed (tabs are kept behind "文件（N）") or
   maximized, and its layout is remembered per machine and working directory. Narrow windows fold it
   away automatically; phones keep the drawer.
-- Keeps reusable prompt snippets on the device: edit and copy them in Settings, and insert one at
-  the cursor (or copy it) from the prompt button next to the paperclip. On phones, attachments and
-  snippets live behind a `+` button so the input keeps its width.
+- Shares reusable prompts through a paired agent. Settings defaults to the first compatible agent.
+  Existing device-only snippets stay local until you move them to a shared library in Settings.
+  The prompt button (under `+` on phones) combines all paired libraries and local snippets.
+  Cached snippets work offline. Shared edits require a connection and reject stale versions.
+  Older agents support local snippets only.
 - Lists, resumes, renames and archives sessions across paired machines; right-click,
   multi-select (Ctrl/Cmd/Shift-click) or the directory menu to archive in bulk, and copy a
   session's working directory.

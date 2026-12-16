@@ -19,6 +19,7 @@
  *   重连时同步有时间线或正在打开的会话。近期活跃但只有游标的会话
  *   等待用户打开或收到通过验证的新消息后再从零回填。
  */
+import { PromptLibrarySchema } from '@trine/core';
 import { sodiumReady } from '@trine/core/crypto';
 import { AuthClient, BlobClient, BlobClientError, httpBase, type AuthToken, type BlobConfig } from '@trine/core/net';
 import { ATTACHMENT_NAME_MAX } from '@trine/core/types';
@@ -1448,6 +1449,23 @@ export class TrineClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  async replacePrompts(machineId: string, revision: string, items: string[]): Promise<void> {
+    const machine = this.machine(machineId);
+    if (!machine?.info?.promptLibrary || machine.online !== true || !this.#connection?.isOpen) {
+      throw new Error('请连接支持片段同步的 agent 后保存');
+    }
+    const library = { revision, items };
+    if (!PromptLibrarySchema.safeParse(library).success) throw new Error('共享片段最多 256 条，合计不超过 32 KiB（含 JSON 格式）');
+    const reqId = this.#uuid();
+    try {
+      const res = await this.request<Extract<OutboundBody, { type: 'prompt.replace' }>>(machineId, { type: 'prompt.replace', reqId, library });
+      if (res.type !== 'prompt.replace.response' || res.status === 'failed') throw new Error('保存共享片段失败');
+      if (res.status === 'conflict') throw new Error('片段已在其他设备更新，请核对后重试');
+    } finally {
+      if (this.#outbox.cancelQueued(machineId, e => e.type === 'prompt.replace' && e.reqId === reqId)) this.#emitQueue();
+    }
   }
 
   async listSessions(machineId: string): Promise<SessionMeta[]> {

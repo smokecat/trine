@@ -320,7 +320,7 @@ agent 侧所有产出 SessionMeta 的出口（list、session.created、session.u
 2. **项目 slash commands / skills（agent 下发）**：
    - `session.capabilities`（agent→client，会话就绪时推）— `{ slashCommands: [{ name, description, source: project|user|skill|plugin }], models[]（如 fable/opus/sonnet/haiku，以 agent 上报为准）, mcpServers[] }`（源：SDK system/init 的 slash_commands + capabilities 特性检测）
    - 选中后作为普通文本透传：`input.send` 的 text 以 `/` 开头即原样进 SDK query，agent 不解析
-3. **常用 prompt 片段**：client 本地存储（个人输入习惯，跨机器通用），不进协议；未来多设备同步再议
+3. **常用 prompt 片段**：加密的 `machine.info.promptLibrary` 可选字段携带 `{revision, items}`。每台 agent 最多 256 条，数组 JSON 的 UTF-8 编码最多 32 KiB。客户端发 `prompt.replace` 携带 reqId、library（原版本和新列表），agent 串行比对版本并原子写入。成功或冲突时先广播最新快照，再单发 `prompt.replace.response`（saved / conflict / failed）。缺少该字段时只用本机片段。
 
 ### 6.2 工作目录管理（agent 端持久化，每机器一份）
 
@@ -372,7 +372,7 @@ agent 侧所有产出 SessionMeta 的出口（list、session.created、session.u
 6. ✅ **推送文案**：只含机器名 + 事件类型（不含会话名，避免明文泄露给 server）
 
 7. ✅ **常用目录/默认目录存 agent 端**（每机器一份，跨客户端设备一致）——目录是机器属性，client 只缓存
-8. ✅ **常用 prompt 片段存 client 本地**（个人输入习惯，跨机器通用），不进协议
+8. ✅ **常用 prompt 片段按 agent 共享**。输入面板合并显示，旧本机片段由用户选择迁移。
 9. ✅ **bypass 档保留**（会话设置与新建会话均可选，等同 `claude --permission-mode bypassPermissions`），client UI 强制两击确认
 
 ### Relay 写入与重连

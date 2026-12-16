@@ -508,7 +508,10 @@ describe('web lib · 机器快照落盘', () => {
   test('⑧ 刷新后 machine.info 仍在（游标已越过该帧，服务端不会再补）', async () => {
     await pair();
     await waitFor(() => client.machine('mbp')?.info != null, 'machine.info 到达');
+    await waitFor(() => client.machine('mbp')?.online === true, 'online');
+    await client.replacePrompts('mbp', client.machine('mbp')!.info!.promptLibrary!.revision, ['cached']);
     const info = client.machine('mbp')!.info;
+    expect(info?.promptLibrary?.items).toEqual(['cached']);
     // 机器级游标已越过 machine.info 那一帧：重新同步不会再补
     const cursor = client.peer?.machines['mbp']?.inCursors[''] ?? 0;
     expect(cursor).toBeGreaterThan(0);
@@ -664,6 +667,26 @@ describe('web lib · 会话重命名 / 归档 / 永久删除（session-list-v2�
     await waitFor(() => other!.machine('mbp')?.info !== null, '第二台设备收到 machine.info');
     return other;
   }
+
+  test('共享片段随配对同步，拒绝过期写入，保留设备本地片段', async () => {
+    await pair();
+    await waitFor(() => !!client.machine('mbp')?.info?.promptLibrary && client.machine('mbp')?.online === true, '共享库');
+    client.updatePrefs({ promptSnippets: ['local'] });
+    const library = (c: TrineClient) => c.machine('mbp')!.info!.promptLibrary!;
+    const initial = library(client).revision;
+    await client.replacePrompts('mbp', initial, ['one', 'two']);
+    const second = await pairOther();
+    await waitFor(() => second.machine('mbp')?.online === true, '第二台设备上线');
+    expect(library(second).items).toEqual(['one', 'two']);
+    expect(second.prefs.promptSnippets).toEqual([]);
+    await expect(second.replacePrompts('mbp', initial, [])).rejects.toThrow('其他设备');
+    await second.replacePrompts('mbp', library(second).revision, ['two', 'edited']);
+    await waitFor(() => library(client).items[0] === 'two', '更新顺序');
+    expect(library(client).items).toEqual(['two', 'edited']);
+    await client.replacePrompts('mbp', library(client).revision, []);
+    await waitFor(() => library(second).items.length === 0, '同步清空');
+    expect(client.prefs.promptSnippets).toEqual(['local']);
+  });
 
   test('⑪ rename → 本设备列表标题变更；agent ≥ 0.2.0 通过能力探测', async () => {
     await pair();

@@ -21,6 +21,10 @@ The relay sees routing metadata, device public keys, timing and ciphertext.
 Message attachments are encrypted in the browser with a random per-file key
 (libsodium secretstream) that travels only inside the encrypted message; the relay
 stores the ciphertext and can see each attachment's size and upload time.
+Shared prompt snippets travel in encrypted machine snapshots and are cached by paired
+browsers. Every device paired to that agent can read and replace them. The agent stores
+them as plaintext in `prompts.json` (0600). Protect browser storage and agent backups.
+Removing a snippet cannot erase earlier cached copies on disconnected devices.
 Optional Bark notifications reveal the event type and a machine identifier or
 configured alias, not the session title or message body.
 

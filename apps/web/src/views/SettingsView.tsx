@@ -11,8 +11,8 @@ import { PushSetting } from '../components/PushSetting.tsx';
  * - **忘记服务端并清除身份**：连 deviceId 与密钥一起删。这是换设备身份，
  *   agent 侧的旧登记作废，必须在 agent 上重新出配对码。
  *
- * prompt 片段、knownModels 与新会话默认模型 / 权限模式 / effort 存本地 prefs（决策：
- * 片段存 client 本地；常用目录才存 agent 端）。默认值只决定新建会话 sheet 的
+ * 共享片段存于所选 agent。旧片段、knownModels 与新会话默认值仍存本地 prefs。
+ * 默认值只决定新建会话 sheet 的
  * 预选；会话建好后各自的模型 / 权限由 agent 记住，改默认值不影响已有会话。
  */
 import { useEffect, useState } from 'react';
@@ -101,20 +101,45 @@ function ThemeSwitcher(): React.JSX.Element {
 }
 
 /** 常用 prompt 片段：增、删、改、复制、上移（顺序即输入区 prompt 面板里的顺序） */
-function PromptSnippets(): React.JSX.Element {
+export function PromptSnippets(): React.JSX.Element {
   const client = useClient();
-  const snippets = useTrine((s) => s.prefs.promptSnippets);
+  const local = useTrine(s => s.prefs.promptSnippets);
+  const machines = useTrine(s => s.machines);
+  const hosts = Object.values(machines).filter(m => m.info?.promptLibrary);
+  const [selected, setSelected] = useState<string>();
+  const machineId = selected ?? hosts[0]?.machineId ?? '';
+  const host = machines[machineId];
+  const library = host?.info?.promptLibrary;
   const [draft, setDraft] = useState('');
-  /** 正在编辑的下标；null = 没在编辑 */
-  const [editing, setEditing] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [editing, setEditing] = useState<{ index: number; items: string[]; revision?: string | undefined } | null>(null);
+  const snippets = editing?.items ?? library?.items ?? (machineId ? [] : local);
+  const stale = editing !== null && editing.revision !== library?.revision;
 
-  const save = (next: string[]): void => client?.updatePrefs({ promptSnippets: next });
+  const save = async (next: string[]): Promise<boolean> => {
+    if (!client || busy || stale) return false;
+    setBusy(true);
+    try {
+      if (machineId) {
+        if (!library) throw new Error('共享片段暂不可用');
+        await client.replacePrompts(machineId, library.revision, next);
+      } else {
+        client.updatePrefs({ promptSnippets: next });
+      }
+      return true;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
   const move = (index: number, delta: number): void => {
     const next = [...snippets];
     const target = index + delta;
     if (target < 0 || target >= next.length) return;
     [next[index], next[target]] = [next[target]!, next[index]!];
-    save(next);
+    void save(next);
   };
   const copy = (text: string): void => {
     copyText(text).then(
@@ -126,98 +151,121 @@ function PromptSnippets(): React.JSX.Element {
   return (
     <section className="flex flex-col gap-2" data-testid="prompt-snippets">
       <h2 className="font-medium">常用 prompt 片段</h2>
+      <select
+        aria-label="片段保存位置"
+        className="border-border bg-surface rounded-lg border px-2 py-1 text-sm"
+        value={machineId}
+        disabled={busy || editing !== null || !!draft}
+        onChange={e => setSelected(e.target.value)}
+      >
+        {hosts.map(m => <option key={m.machineId} value={m.machineId}>共享 · {m.name}</option>)}
+        {machineId && !library && <option value={machineId}>共享位置不可用</option>}
+        <option value="">仅本设备</option>
+      </select>
       <p className="text-text-3 text-xs">
-        存在本设备（不同步到 agent）。在聊天输入区点 prompt 按钮（手机上在「+」里）选用：点一下插入输入框，也可以单独复制。
+        {machineId
+          ? '保存在所选 agent 上，所有与它配对的设备均可查看和修改。离线时可使用缓存。'
+          : '仅保存在此浏览器。选择支持同步的 agent 可迁移本机片段。'}
+        聊天输入区的 prompt 按钮汇总所有片段，手机上在「+」里。
       </p>
-      <ul className="flex flex-col gap-1.5">
-        {snippets.map((text, i) =>
-          editing === i ? (
-            <li key={`${i}-edit`}>
-              <SnippetEditor
-                initial={text}
-                onCancel={() => setEditing(null)}
-                onSave={(next) => {
-                  save(snippets.map((s, j) => (j === i ? next : s)));
-                  setEditing(null);
-                }}
-              />
-            </li>
-          ) : (
-            <li key={`${i}-${text.slice(0, 12)}`} className="flex items-start gap-1" data-testid="snippet-row">
-              <span className="border-border bg-surface-2 line-clamp-3 min-w-0 flex-1 rounded-[10px] border px-2.5 py-1.5 text-xs break-words whitespace-pre-wrap">
-                {text}
-              </span>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                title="复制"
-                aria-label="复制片段"
-                data-testid="snippet-copy"
-                onClick={() => copy(text)}
-              >
-                <CopyIcon />
-              </Button>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                title="编辑"
-                aria-label="编辑片段"
-                data-testid="snippet-edit"
-                onClick={() => setEditing(i)}
-              >
-                <PencilIcon />
-              </Button>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                title="上移"
-                aria-label="上移"
-                disabled={i === 0}
-                onClick={() => move(i, -1)}
-              >
-                <ArrowUpIcon />
-              </Button>
-              <Button
-                size="icon-sm"
-                variant="ghost"
-                title="删除"
-                aria-label="删除片段"
-                data-testid="snippet-remove"
-                onClick={() => {
-                  setEditing(null);
-                  save(snippets.filter((_, j) => j !== i));
-                }}
-              >
-                <XIcon />
-              </Button>
-            </li>
-          ),
+      {stale && <p role="alert">其他设备已更新片段。请复制编辑内容，取消后核对最新列表。</p>}
+      <fieldset disabled={busy} className="flex min-w-0 flex-col gap-2">
+        {library && local.length > 0 && (
+          <Button size="sm" variant="outline" data-testid="snippet-migrate" disabled={!!editing} onClick={async () => {
+            const next = [...library.items, ...local.filter(item => !library.items.includes(item))];
+            if (await save(next)) client?.updatePrefs({ promptSnippets: [] });
+          }}>将本机 {local.length} 条片段移至「{host?.name}」共享</Button>
         )}
-        {snippets.length === 0 && <li className="text-text-3 text-xs">还没有片段。</li>}
-      </ul>
-      <div className="flex gap-1.5">
-        <Textarea
-          data-testid="snippet-input"
-          className="min-h-9 flex-1 text-xs"
-          rows={1}
-          placeholder="例如：先读代码再动手，改完跑 bun test"
-          value={draft}
-          onChange={(e) => setDraft(e.target.value)}
-        />
-        <Button
-          size="sm"
-          variant="outline"
-          data-testid="snippet-add"
-          disabled={draft.trim() === ''}
-          onClick={() => {
-            save([...snippets, draft.trim()]);
-            setDraft('');
-          }}
-        >
-          <PlusIcon />
-          添加
-        </Button>
-      </div>
+        <ul className="flex flex-col gap-1.5">
+          {snippets.map((text, i) =>
+            editing?.index === i ? (
+              <li key={`${i}-edit`}>
+                <SnippetEditor
+                  initial={text}
+                  onCancel={() => setEditing(null)}
+                  onSave={async (next) => {
+                    if (await save(snippets.map((s, j) => (j === i ? next : s)))) setEditing(null);
+                  }}
+                />
+              </li>
+            ) : (
+              <li key={`${i}-${text.slice(0, 12)}`} className="flex items-start gap-1" data-testid="snippet-row">
+                <span className="border-border bg-surface-2 line-clamp-3 min-w-0 flex-1 rounded-[10px] border px-2.5 py-1.5 text-xs break-words whitespace-pre-wrap">
+                  {text}
+                </span>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="复制"
+                  aria-label="复制片段"
+                  data-testid="snippet-copy"
+                  onClick={() => copy(text)}
+                >
+                  <CopyIcon />
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="编辑"
+                  aria-label="编辑片段"
+                  data-testid="snippet-edit"
+                  disabled={!!editing}
+                  onClick={() => {
+                    setSelected(machineId);
+                    setEditing({ index: i, items: snippets, revision: library?.revision });
+                  }}
+                >
+                  <PencilIcon />
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="上移"
+                  aria-label="上移"
+                  disabled={!!editing || i === 0}
+                  onClick={() => move(i, -1)}
+                >
+                  <ArrowUpIcon />
+                </Button>
+                <Button
+                  size="icon-sm"
+                  variant="ghost"
+                  title="删除"
+                  aria-label="删除片段"
+                  data-testid="snippet-remove"
+                  disabled={!!editing}
+                  onClick={() => void save(snippets.filter((_, j) => j !== i))}
+                >
+                  <XIcon />
+                </Button>
+              </li>
+            ),
+          )}
+          {snippets.length === 0 && <li className="text-text-3 text-xs">还没有片段。</li>}
+        </ul>
+        <div className="flex gap-1.5">
+          <Textarea
+            data-testid="snippet-input"
+            className="min-h-9 flex-1 text-xs"
+            rows={1}
+            placeholder="例如：先读代码再动手，改完跑 bun test"
+            value={draft}
+            onChange={(e) => { setSelected(machineId); setDraft(e.target.value); }}
+          />
+          <Button
+            size="sm"
+            variant="outline"
+            data-testid="snippet-add"
+            disabled={!!editing || draft.trim() === ''}
+            onClick={async () => {
+              if (await save([...snippets, draft.trim()])) setDraft('');
+            }}
+          >
+            <PlusIcon />
+            添加
+          </Button>
+        </div>
+      </fieldset>
     </section>
   );
 }

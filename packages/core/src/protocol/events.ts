@@ -60,6 +60,7 @@ import {
   EngineIdSchema,
   EngineEffortSchema,
   EngineModeSchema,
+  PromptLibrarySchema,
   MachineInfoSchema,
   MachineStatsSchema,
   McpServerStatusSchema,
@@ -1328,6 +1329,20 @@ export const MachineInfoEventSchema = z.object({
   info: MachineInfoSchema,
 });
 
+export const PromptReplaceSchema = z.object({
+  type: z.literal('prompt.replace'),
+  ...c2aBase,
+  reqId: ReqIdSchema,
+  library: PromptLibrarySchema,
+});
+
+export const PromptReplaceResponseSchema = z.object({
+  type: z.literal('prompt.replace.response'),
+  ...a2cBase,
+  reqId: ReqIdSchema,
+  status: z.enum(['saved', 'conflict', 'failed']),
+});
+
 export const MachineRenameSchema = z.object({
   type: z.literal('machine.rename'),
   ...c2aBase,
@@ -2169,6 +2184,7 @@ export const AgentToClientEventSchema = z.discriminatedUnion('type', [
   ExtRecordsResponseSchema,
   CwdListResponseSchema,
   CwdUpdatedSchema,
+  PromptReplaceResponseSchema,
   CwdPinMoveResponseSchema,
   CwdPrepareResponseSchema,
   ErrorTransientSchema,
@@ -2210,6 +2226,7 @@ export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
   FilesTrustRemoveSchema,
   FilesBookmarkAddSchema,
   FilesBookmarkRemoveSchema,
+  PromptReplaceSchema,
   MachineRenameSchema,
   MachineUnpairSchema,
   MachineClaudeUpdateRequestSchema,

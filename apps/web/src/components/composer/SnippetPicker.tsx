@@ -8,6 +8,7 @@
  * `onPointerDown` 里 preventDefault 与 SlashMenu 同理：点面板不让 textarea
  * 失焦，移动端软键盘不收、视口不跳。
  */
+import { useTrine } from '@/app/runtime.ts';
 import { CheckIcon, CopyIcon } from 'lucide-react';
 import { useState } from 'react';
 import { toast } from 'sonner';
@@ -15,7 +16,7 @@ import { copyText } from '@/lib/clipboard.ts';
 import { cn } from '@/lib/utils.ts';
 
 export function SnippetPicker({
-  snippets,
+  snippets: local,
   onInsert,
   onManage,
   className,
@@ -26,6 +27,9 @@ export function SnippetPicker({
   onManage?: (() => void) | undefined;
   className?: string | undefined;
 }): React.JSX.Element {
+  const machines = useTrine(s => s.machines);
+  const shared = Object.values(machines).flatMap(m => m.info?.promptLibrary?.items ?? []);
+  const snippets = shared.length ? [...new Set([...shared, ...local])] : local;
   return (
     <div
       data-testid="snippet-picker"
@@ -39,7 +43,7 @@ export function SnippetPicker({
       onPointerDown={(e) => e.preventDefault()}
     >
       <div className="flex items-center justify-between px-3 pt-2.5 pb-1">
-        <span className="text-text-3 text-[11px] tracking-[0.05em] uppercase">常用 prompt · 本设备</span>
+        <span className="text-text-3 text-[11px] tracking-[0.05em] uppercase">常用 prompt</span>
         {onManage !== undefined && (
           <button
             type="button"

@@ -648,8 +648,18 @@ export const EngineSummarySchema = z.object({
 });
 export type EngineSummary = z.infer<typeof EngineSummarySchema>;
 
+// Sent with machine snapshots, so bound the entire serialized list.
+export const PromptLibrarySchema = z.object({
+  revision: z.string().uuid(),
+  items: z.array(z.string().min(1)).max(256).refine(
+    items => new TextEncoder().encode(JSON.stringify(items)).length <= 32 * 1024,
+  ),
+});
+export type PromptLibrary = z.infer<typeof PromptLibrarySchema>;
+
 /** 机器信息（E2E 密文内） */
 export const MachineInfoSchema = z.object({
+  promptLibrary: PromptLibrarySchema.optional(),
   superAgent: z.object({
     // The open epoch doubles as the execution scope for project-free text.
     unboundChat: z.literal(true).optional(),
