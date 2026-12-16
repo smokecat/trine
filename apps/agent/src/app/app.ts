@@ -514,9 +514,6 @@ export class AgentApp {
           refreshClaude: () => app.#planUsage.refresh(),
           engines: [app.#codex?.summary(), app.#gemini?.summary()].filter((e): e is EngineSummary => !!e),
         }));
-        superAgent.onAccessChange?.(() => {
-          if (app && !app.#stopped && node.online) app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
-        });
         superAgent.onBriefNotice((to, status) => {
           emitter.emit({ type: 'super.brief.notice', status }, null, { to });
         });

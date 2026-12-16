@@ -129,23 +129,22 @@ In automatic subscription mode **every current and future paired device**
 can see existing topics, messages and task results, change the shared switch
 and send tasks that consume subscription quota and may incur charges.
 Review pairings before upgrading. Shared messages may already contain pasted
-material, briefing excerpts or source reports. Only the original pairing and
-devices with an explicit [operator grant](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)
-can access local resources, edit project memory, submit registered source
-or manage briefings and follow-up rules. Removing an extra grant retains
-chat access. Revoke the pairing to stop access. Data already delivered may
+material, briefing excerpts or source reports. Every existing and future pairing
+can access [configured resources](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access),
+edit project memory, submit registered source and manage briefings and
+follow-up rules. Revoke the pairing to stop access. Data already delivered may
 remain on the device.
 
 In automatic subscription workspaces, [follow-up rules](docs/SUPER_AGENT_SUBSCRIPTIONS.md#local-follow-up-rules)
 can monitor linked task states and project checklists while clients are offline.
 The agent interprets a closed set of local reads and conditions. Approval
 binds the interpreter version, topic, plan, source scope and local report
-destination. The agent checks the approving pairing and grant on each tick.
+destination. The agent checks the approving pairing on each tick.
 A trial or approval cannot add access to external paths, tools, accounts,
 model calls or external writes. Treat checklist counts as untrusted claims.
 Authorized devices can replace a rule after a fresh trial and confirmation.
 
-Automatic workspace grants also include versioned project documents and
+Automatic workspace access also includes versioned project documents and
 all Markdown under operator-approved [external roots](docs/SUPER_AGENT_SUBSCRIPTIONS.md#authorize-local-material-on-linux).
 These roots default to empty. Only grant trusted paths. Preview sends content
 to the requesting device, which can copy it or submit it to subscription

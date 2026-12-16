@@ -35,8 +35,6 @@ export class SuperApi {
       new LiveActions(() => store, access, device => this.authority(device));
   }
 
-  onAccessChange?: (broadcast: () => void) => void;
-
   onBriefNotice(send: (deviceId: string, status: 'ready' | 'partial') => void) {
     if (!this.store.briefing) return;
     this.store.briefing.onReport = status => {

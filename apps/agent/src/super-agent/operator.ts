@@ -2,7 +2,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline/promises';
-import { workspaceAccess, approveTurn, claudeText, initializePilot, initializeNativeSubscriptions, reviewTurns } from './pilot.ts';
+import { approveTurn, claudeText, initializePilot, initializeNativeSubscriptions, reviewTurns } from './pilot.ts';
 
 const [command, path, argument, device, model] = process.argv.slice(2);
 async function confirm(message: string, word: string) {
@@ -32,9 +32,8 @@ try {
     const roots = [...new Set([...defaults, ...process.argv.slice(4)].map(file => realpathSync.native(file)))];
     console.log(JSON.stringify({ registration: path, roots }, null, 2));
   } else if ((command === 'grant' || command === 'ungrant') && path && argument && !device) {
-    await workspaceAccess(path, argument, command === 'grant', pin => confirm(
-      '配对摘要 ' + pin + '\n该配对已可查看历史、管理开关和使用订阅。继续将允许访问项目空间、已授权路径下的 Markdown 和接续记录、管理晨报和自动化、提交已登记源码，可能产生费用。', 'SHARE'));
-    console.log(command === 'grant' ? '已授权该配对。' : '已移除额外授权。该设备仍可共享历史、管理开关和使用订阅。撤销配对可移除这些权限。');
+    console.error('自动订阅工作区的所有配对设备均有完整权限。要禁止访问，请撤销配对。');
+    process.exitCode = 2;
   } else if (command === 'init-project' && path && argument && device && model) {
     const { repo, source } = briefingArgs(7);
     await initializeNativeSubscriptions(path, argument, device, repo, model, undefined, source);
@@ -64,7 +63,7 @@ try {
     if (await confirm('请确认旧进程已退出，且已核对服务商账单和调用结果。', 'REVIEWED'))
       console.table(reviewTurns(path, argument));
   } else {
-    console.error('resources FILE [PATH...] | grant FILE DEVICE | ungrant FILE DEVICE | init-project FILE HOME DEVICE MANIFEST [REPO [--google|--snapshot]] | projects FILE | init-native FILE HOME DEVICE [REPO [--google|--snapshot]] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
+    console.error('resources FILE [PATH...] | init-project FILE HOME DEVICE MANIFEST [REPO [--google|--snapshot]] | projects FILE | init-native FILE HOME DEVICE [REPO [--google|--snapshot]] | init FILE HOME DEVICE MODEL | approve FILE | list FILE | resolve FILE TURN_ID');
     process.exitCode = 2;
   }
 } catch {

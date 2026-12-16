@@ -271,8 +271,8 @@ The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
 Manual registrations keep two approvals. With a separate automatic
 registration, **all paired devices** share history and settings and can
 submit tasks that consume subscription quota. Review existing pairings
-before upgrading. Local resources, registered source actions and automation
-require the original pairing or an extra grant. Sending a task authorizes
+before upgrading. Every current and future pairing also gets full access
+to configured resources, registered source actions and automation. Sending a task authorizes
 the indicated transfers. See [sharing access](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access). The
 Linux native host reuses local CLI subscriptions. An optional
 [registered source project](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)

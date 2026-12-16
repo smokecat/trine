@@ -150,32 +150,6 @@ export function openPilotFile(path: string) {
   }
 }
 
-// Grants are kept in the private registration, outside the agent backup.
-// Changing the set must not change the project fingerprint or old turn digests.
-const peersTable = 'CREATE TABLE IF NOT EXISTS workspace_peers(device TEXT PRIMARY KEY, pin TEXT NOT NULL, grantId TEXT NOT NULL)';
-
-export async function workspaceAccess(path: string, device: string, grant: boolean,
-  confirm: (pin: string) => Promise<boolean>) {
-  const { db, config } = openPilotFile(path);
-  try {
-    if (!config.automaticText) throw Error('Automatic subscription registration required');
-    db.exec(peersTable);
-    if (!grant) {
-      if (!db.run('DELETE FROM workspace_peers WHERE device=?', [device]).changes)
-        throw Error('No additional grant');
-      return;
-    }
-    const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(config.home, 'recipients.json'), 'utf8')));
-    const matches = book.recipients.filter(r => r.deviceId === device);
-    if (matches.length !== 1) throw Error('Unique pairing required');
-    const pin = identity(matches[0]!);
-    if (pin === config.owner || !await confirm(pin)) throw Error('Grant cancelled');
-    db.run('INSERT OR REPLACE INTO workspace_peers VALUES (?,?,?)', [device, pin, randomUUID()]);
-  } finally {
-    db.close();
-  }
-}
-
 type Turn = {
   id: string;
   prompt: string;
@@ -224,21 +198,18 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       label: config.project?.label ?? (config.automaticText ? '按需协作' : subscriptions ? '订阅协作 · Codex + Gemini → Claude' : 'Claude 文本 · 逐次本机批准 · 按量付费'),
     };
     let closed = false;
-    if (config.automaticText) db.exec(peersTable);
+    // The connection authenticates the exact pairing. Automatic workspaces
+    // share capabilities, but session tokens still belong to that pairing.
     const access = (sender: Recipient) => {
       const pin = identity(sender);
-      if (pin === config.owner) return pin;
-      if (!config.automaticText) return;
-      try {
-        return db.query<{ grantId: string }, [string, string]>(
-          'SELECT grantId FROM workspace_peers WHERE device=? AND pin=?'
-        ).get(sender.deviceId, pin)?.grantId ?? 'chat:' + pin;
-      } catch { return; }
+      return config.automaticText || pin === config.owner ? pin : undefined;
     };
-    // The transport validates the current pairing (keys and pairedAt). The
-    // operator database grants additional access to machine-local resources.
-    const chatOnly = (grant: string) => grant.startsWith('chat:');
-    const openedGrants = new Map<string, string>();
+    const openedPairings = new Map<string, { pin: string }>();
+    // Preserve existing watch approval bindings across upgrades only.
+    const legacyWatches = config.automaticText &&
+      db.query("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_peers'").get()
+      ? db.query<{grantId:string},[string,string]>('SELECT grantId FROM workspace_peers WHERE device=? AND pin=?')
+      : undefined;
     // Async work inherits the submitting pairing, including across turns
     // waiting for another device's work. Reads never replace this authority.
     type Submission = { device: string; valid: () => boolean; topic?: string; reuse?: ParallelRun['reuse'] };
@@ -475,7 +446,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
         const sender = book.recipients.find(r => r.deviceId === device);
         const grant = sender && access(sender);
-        return grant && !chatOnly(grant) ? grant : undefined;
+        return grant && (legacyWatches?.get(device, grant)?.grantId ?? grant);
       }, (task, attempt) => db.query<{ role:string; status:string },[string,string]>(
         'SELECT role,status FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
       ).all(task, attempt));
@@ -504,10 +475,10 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
           if (lstatSync(file).size > 1024) throw Error('Invalid daily snapshot');
           return JSON.parse(readFileSync(file, 'utf8'));
         }), () => {
-          // Scheduled reads outlive connections, but never the registered pairing.
+          // Automatic briefings belong to the workspace while at least one pairing remains.
           try {
             const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
-            return book.recipients.some(r => identity(r) === config.owner);
+            return book.recipients.some(r => !!access(r));
           } catch { return false; }
         });
       }
@@ -523,25 +494,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     // A private execution scope reuses the registered policy without binding
     // a chat to the source project. Never advertise it as a second project.
     const chat = config.automaticText ? { ...project, projectId: store.watermark().epoch } : undefined;
-    let accessTimer: ReturnType<typeof setInterval> | undefined;
     class Pilot extends SuperApi {
-      override onAccessChange = (broadcast: () => void) => {
-        if (!config.automaticText) return;
-        // The operator writes grants over a separate SQLite connection.
-        // Only announcements wait for this poll. Reads and dispatch check live.
-        const grants = () => JSON.stringify(db.query('SELECT device,grantId FROM workspace_peers ORDER BY device').values());
-        let previous = grants();
-        accessTimer = setInterval(() => {
-          try {
-            const next = grants();
-            if (previous !== next) {
-              broadcast();
-              previous = next;
-            }
-          } catch { /* Retry on the next tick. */ }
-        }, 2000);
-        accessTimer.unref();
-      };
       protected override resolveProject(id: string) {
         return chat?.projectId === id ? chat : super.resolveProject(id);
       }
@@ -565,14 +518,12 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         if (closed || connection(recipient) === undefined) return;
         const grant = access(recipient);
         if (!grant) return;
-        if (!chatOnly(grant)) return config.automaticText ? { ...info, pairedChat: false } : info;
-        const { resources, watches, briefing, briefSource, briefNotice, ...chat } = info;
-        return { ...chat, pairedChat: true as const };
+        return config.automaticText ? { ...info, pairedChat: false } : info;
       }
       override replayGuard(recipient: Recipient) {
-        const grant = openedGrants.get(recipient.deviceId);
-        return () => !closed && grant !== undefined && connection(recipient) !== undefined &&
-          grant === access(recipient);
+        const pairing = openedPairings.get(recipient.deviceId);
+        return () => !closed && pairing !== undefined && pairing === openedPairings.get(recipient.deviceId) &&
+          connection(recipient) !== undefined && pairing.pin === access(recipient);
       }
       override capability() {
         const info = super.capability();
@@ -585,29 +536,15 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         if (closed || generation === undefined) return;
         const grant = access(sender);
         if (!grant) return;
-        // Neither a role change nor re-pairing upgrades an old session token.
-        if (openedGrants.get(sender.deviceId) !== grant) {
+        // Re-pairing invalidates old session tokens.
+        let pairing = openedPairings.get(sender.deviceId);
+        if (pairing?.pin !== grant) {
           super.forgetDevice(sender.deviceId);
-          openedGrants.set(sender.deviceId, grant);
+          pairing = { pin: grant };
+          openedPairings.set(sender.deviceId, pairing);
         }
-        const limited = chatOnly(grant);
-        if (limited) {
-          if (event.type === 'super.open.request') {
-            event = { ...event, briefing: undefined, briefNotice: undefined, watches: undefined };
-          }
-          if (event.type === 'super.command.request') {
-            const action = event.command.action;
-            const allowed = action.type === 'configure' || action.type === 'task.link' ||
-              action.type === 'task.cancel' || action.type === 'task.pause' ||
-              (action.type === 'conversation.create' && !action.brief) ||
-              (action.type === 'message.append' && !action.context) ||
-              (action.type === 'task.create' && !action.source);
-            if (!allowed) return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
-          }
-          if (event.type === 'super.resource.request' && event.operation.kind !== 'stop')
-            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
-        }
-        const valid = () => !closed && generation === connection(sender) && grant === access(sender);
+        const valid = () => !closed && pairing === openedPairings.get(sender.deviceId) &&
+          generation === connection(sender) && grant === access(sender);
         if (
           (event.type === 'super.open.request' && (event.automaticText !== config.automaticText || (subscriptions ? !event.subscriptionText || event.paidText : !event.paidText || event.subscriptionText))) ||
           (event.type === 'super.read.request' && event.query.type === 'task' && event.query.fileReport !== undefined) ||
@@ -689,7 +626,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             }
           }
         }
-        if (config.automaticText && !limited && result?.type === 'super.open.response' && result.enabled) {
+        if (config.automaticText && result?.type === 'super.open.response' && result.enabled) {
           try {
             return { ...result, ...(config.project && { sourceProject: { pin: project.fingerprint,
               files: [...new Set([...config.project.implementation, ...config.project.tests])],
@@ -705,7 +642,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         return result;
       }
       override forgetDevice(deviceId: string) {
-        openedGrants.delete(deviceId);
+        openedPairings.delete(deviceId);
         for (const [id, device] of turns) if (device === deviceId) {
           mobile?.cancel();
           cancel(db, id, config.project);
@@ -715,7 +652,6 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       override close() {
         if (closed) return;
         try {
-          clearInterval(accessTimer);
           mobile?.cancel();
           super.close();
         } finally {
@@ -726,7 +662,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     }
     return new Pilot(
       store,
-      sender => !closed && openedGrants.has(sender.deviceId) && openedGrants.get(sender.deviceId) === access(sender)
+      sender => !closed && openedPairings.has(sender.deviceId) && openedPairings.get(sender.deviceId)?.pin === access(sender)
         ? connection(sender) : undefined,
       () => [project],
     );

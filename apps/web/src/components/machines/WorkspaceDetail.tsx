@@ -1,3 +1,4 @@
+import { Markdown } from '@/components/chat/Markdown.tsx';
 import { lazy, Suspense } from 'react';
 import { TaskWorkflow } from './TaskWorkflow.tsx';
 import { PolicyPanel } from './PolicyPanel.tsx';
@@ -443,7 +444,7 @@ function TaskArtifacts({ state, taskId }: { state: SuperSnapshot; taskId: string
           <p className="text-text-2">
             {message.reply?.invalid ? '依据已失效' : '本话题回复'} · #{message.cursor}
           </p>
-          <pre className="whitespace-pre-wrap text-xs">{message.text}</pre>
+          <Markdown text={message.text} streaming={false} restricted />
         </div>
       ))}
     </>

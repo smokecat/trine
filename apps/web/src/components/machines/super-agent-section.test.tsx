@@ -17,6 +17,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const projectId = crypto.randomUUID();
   const taskId = crypto.randomUUID();
   let submitted: unknown;
+  const saves: unknown[] = [];
   let permits = 0;
   let matchingReport = false;
   let olderReport = false;
@@ -32,10 +33,15 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, workflow: name === 'auto' || undefined,
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, resources: name === 'auto' || undefined, workflow: name === 'auto' || undefined,
       ...(name === 'desktop' && { automaticText: true, subscriptionText: true, pairedChat: true }), ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
+        case 'super.resource.request': {
+          const op = (body as unknown as {operation: {kind:string; text?:string}}).operation;
+          if (op.kind === 'save') saves.push(op);
+          return {type:'super.resource.response', epoch, result: op.kind === 'save' ? {version:1,text:op.text} : {notes:[]}};
+        }
         case 'super.action.request':
           expect(body).toMatchObject({ token, ticket: liveTicket });
           if (!('allow' in body)) return { type: 'super.action.response', challenge };
@@ -194,8 +200,33 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     await render('files');
     expect(host.textContent).not.toContain('签名者否决');
     enabled = true;
+    await render('desktop');
+    expect(host.textContent).toContain('项目管理 · 仅聊天权限');
+    const limited = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')!;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(limited, '创建项目：demo');
+      limited.dispatchEvent(new Event('input', { bubbles:true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="发送"]')!.click());
+    expect(submitted).toEqual({type:'message.append',conversationId:id,text:'创建项目：demo'});
+    expect(saves).toEqual([]);
     await render('auto');
     expect(host.textContent).toContain('Synthetic reference');
+    const composer = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')!;
+    const beforeProject = submitted;
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, '创建一个super agent项目：demo。 检查任务');
+      composer.dispatchEvent(new Event('input', { bubbles:true }));
+    });
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="发送"]')!.click());
+    expect(host.textContent).toContain('已创建项目空间 · demo');
+    expect(saves).toEqual([{kind:'save',space:'demo',name:'README',version:0,text:'# demo'}]);
+    expect(submitted).toBe(beforeProject);
+    expect(composer.value).toBe('检查任务');
+    await act(async () => {
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, '');
+      composer.dispatchEvent(new Event('input', { bubbles:true }));
+    });
     await act(async () => button('加入草稿').click());
     expect(host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')?.value).toBe('Synthetic reference');
     expect(host.textContent).not.toContain('src/calc.py');
@@ -292,11 +323,11 @@ for (const historyPage of [true, undefined]) test('standalone reading state foll
               topics: [{ id:'b', title:'b', cursor:2 }, { id:'a', title:'a', cursor:1 }],
               before: selected === 'a' && !before ? 2 : undefined,
               messages: before ? [{cursor:1,text:'Earlier message'}] :
-                incoming && selected === 'a' ? [{cursor:3,text:'Reply from A'}] : [],
+                incoming && selected === 'a' ? [{cursor:3,text:'## Reply from A\n\n**bold**\n\n|a|b|\n|---|---|\n|1|2|',reply:{taskId:'demo',type:'answer'}}] : [],
             } };
           }
           if (body.query.type === 'messages') return { type: 'super.read.response', epoch: machine, view: {
-            type: 'messages', id: 'a', messages: [{ cursor: 3, text: 'Reply from A', reply: { taskId: 'demo', type: 'answer' } }],
+            type: 'messages', id: 'a', messages: [{ cursor: 3, text: '## Reply from A\n\n**bold**\n\n|a|b|\n|---|---|\n|1|2|', reply: { taskId: 'demo', type: 'answer' } }],
           } };
           return { type: 'super.read.response', epoch: machine, view: {
             type: 'conversation', id: body.query.id, taskIds: [],
@@ -344,6 +375,9 @@ for (const historyPage of [true, undefined]) test('standalone reading state foll
     incoming = true;
     await render('one');
     expect(host.textContent).toContain('Reply from A');
+    expect(host.querySelector('[data-cursor="3"] h2')?.textContent).toContain('Reply from A');
+    expect(host.querySelector('[data-cursor="3"] [data-streamdown="strong"]')?.textContent).toBe('bold');
+    expect(host.querySelector('[data-cursor="3"] td')?.textContent).toBe('1');
     expect(host.textContent).toContain('#S1');
     expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(42);
     expect(host.querySelector('textarea')!.value).toBe('topic a');

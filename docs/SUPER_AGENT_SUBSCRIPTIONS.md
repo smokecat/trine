@@ -28,30 +28,32 @@ defaults and access rules. Use machine settings to disable a workspace
 for all its authorized devices. This keeps history and requests cancellation.
 A request already sent may still incur charges.
 
-Only automatic registrations support extra grants. After normal pairing,
-verify the device ID and pairing digest on a trusted terminal. Run
-`bun apps/agent/src/super-agent/operator.ts grant FILE DEVICE` and confirm
-with `SHARE`. Like the original pairing, this gives **full workspace access**,
-including local resources, project memory changes, briefing and automation
-controls and the ability to submit registered source files. Source transfer
-still requires its own explicit action. Never grant an untrusted device.
-Use `bun apps/agent/src/super-agent/operator.ts ungrant FILE DEVICE` to
-remove an extra grant. The device keeps shared chat, subscription and switch
-access. Revoke its pairing to remove those rights. Re-pairing restores chat
-access and requires a new grant for full access.
+**All existing and future pairings have the same full access in automatic mode.**
+This includes configured local resources, project documents and memory,
+briefings, automation and registered source actions. Source transfer still
+requires an explicit request. Revoke a pairing to stop its access. Revocation
+cannot erase received data. Pairing again creates a fresh identity with full
+access. Old tokens, pending work and replay permissions do not transfer.
 
-The agent checks access on requests and while running tasks. Its two-second
-grant check refreshes the encrypted machine announcements. Revocation cannot
-erase received data. The operator database stores additional pairing digests
-and grant IDs separately from the original registration and witness.
-Rolling back to a version without sharing hides additional grants but
-leaves them on disk. Remove unwanted grants before rollback. Do not roll
-back the data files. Older clients keep the original project-scoped send
-path. The relay requires no migration.
+The operator commands `grant` and `ungrant` are retired. Legacy rows remain
+for existing watch approvals and compatibility with older agents on rollback.
+Review pairings again before downgrading. Never roll back the data files.
+The relay requires no migration.
 
 ## Local handoffs and project documents
 
-Automatic registrations expose **本机接续与项目空间** in the composer for devices with full access.
+Automatic registrations expose **项目管理 · 本机接续与项目空间** in the composer for devices with full access.
+Choose a space to browse its documents, or create one by saving its first
+README. Sending a message beginning with `创建一个 Super Agent 项目：demo`
+immediately creates the space. The client saves only the project heading
+as README version 1. Remaining instructions and attachments stay in the
+composer. This operation makes no model calls, grants no access to other
+machines and does not register a repository or select an execution project.
+On older agents, sending the same request on a chat-only device records it as shared text without calling a model. Open that topic
+on a fully authorized device and select the suggested name to create it.
+Suggestions come from user requests on the visible page. Assistant replies
+render as restricted Markdown in the timeline and task details. Images
+are suppressed and only HTTPS links are enabled.
 The document editor works without a Git project. Enter a project and a
 document separated by a slash, for example `sales/plan`. Open the latest
 version, edit it or load an answer from this topic, then explicitly save.
@@ -79,7 +81,7 @@ missing root can prevent the workspace from opening.
 **Every pairing with full access can read Markdown under each listed directory**,
 including hidden and untracked material. Prefer individual files or narrow
 directories. Never list a home directory, credential store or untrusted
-writable tree. Review the existing pairing grants before enabling access.
+writable tree. Review existing pairings before enabling access.
 A directory grant permits relative Markdown names. Child symlinks and
 hard-linked files are rejected. Select a file directly to share a single
 resolved global rule. The index lists project instructions and skill names.
@@ -232,9 +234,9 @@ the intended agent. Combining it with `TRINE_SUPER_TEAM` or
 from enabling the workspace in machine settings. Both endpoints must
 negotiate `subscriptionText`. Old clients cannot open the workspace.
 The agent filters encrypted announcements per pairing, including retries.
-In automatic mode, `pairedChat` is true for chat access and false for full
-access. Older agents omit it and retain their existing pairing rules.
-A grant change or re-pairing requires a fresh workspace token. The agent
+Automatic mode advertises `pairedChat: false` for every pairing. Older agents
+may advertise chat-only access or omit the field.
+Re-pairing requires a fresh workspace token. The agent
 checks permissions on requests even when a client still shows old controls.
 The briefing panel and subscription prompt describe the configured sources.
 Older agents without source metadata receive a general disclosure.
@@ -452,7 +454,7 @@ original requests. Local-rule sends and project operations still run
 exclusively. Manual approvals retain their existing behavior.
 
 Waiting counts toward the five-minute deadline. Every dispatch and handoff
-uses the submitting device's grant and connection. Disconnect, expiry and
+uses the submitting device's pairing and connection. Disconnect, expiry and
 restart never resume pending requests. A provider outcome marked unknown
 blocks further dispatch until reviewed. Already issued calls may still
 complete. No call is retried to resolve uncertainty.
@@ -631,7 +633,7 @@ cannot authorize a subscription turn.
    separately. Never supply a fresh witness for populated state.
 3. Review **all** paired devices for access to shared history and subscription
    spending. Revoke untrusted pairings before upgrading an automatic workspace.
-   Confirm the owner pairing, extra grants, account pins, project files,
+   Confirm all trusted pairings, account pins, project files,
    verifier and resource roots. Use a disposable project for new source
    sharing. Unknown overage settings can incur charges.
 
@@ -653,7 +655,7 @@ briefing and active rules with the owner. The relay needs no schema change.
 ### Rolling back
 
 1. While the current agent is available, stop local follow-up rules, pause
-   briefing and remove any unwanted additional grants. Older agents can
+   briefing and revoke untrusted pairings. Older agents can
    leave grants and rules dormant on disk. They may be effective again on
    a later upgrade.
 2. Disable the registered workspace, drain all work and stop its writer.
@@ -720,8 +722,8 @@ their program versions. The topic shows the latest non-silent result when
 the newest check warrants delivery. There is no external notification.
 The task database stores plans, the approving device and grant binding,
 evidence digests and counts in plaintext. Reports omit document contents.
-Only devices with full access can see and manage rules. Revoking the
-approving grant pauses its rules at the next check.
+All paired devices can see and manage rules. Revoking the
+approving pairing pauses its rules at the next check.
 
 Compatible clients request `watches` on the encrypted workspace channel.
 Older clients cannot manage rules. Disabling Super Agent suspends checks
@@ -741,9 +743,9 @@ preserving the registration, witness and latest task store together.
 
 The agent checks every 30 seconds while running, including when the paired
 phone is offline. On restart only the latest slot less than twelve hours
-old is eligible. The original pairing must still exist before collection
-and when saving results. A missing or unreadable pairing book suspends
-collection. Removing and re-pairing the same device does not restore access.
+old is eligible. Automatic mode requires at least one current pairing before
+collection and when saving results. Manual registrations require the original
+pairing. A missing or unreadable pairing book suspends collection.
 
 At 09:00 Singapore time on weekdays the agent requests the ten most
 recently updated open issues and pull requests from that repository.

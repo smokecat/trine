@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
 import { superAgentFactory } from './startup.ts';
 import { QuotaRefused, checkAccounts, type SubscriptionHost } from './subscriptions.ts';
-import { workspaceAccess, initializeAutomaticSubscriptions, approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
+import { initializeAutomaticSubscriptions, approveSubscriptions, initializeMobileSubscriptions, initializeSubscriptions, approveTurn, claudeText, initializePilot, openPilotFile, pilotApi, reviewTurns } from './pilot.ts';
 
 const cleanups: (() => void)[] = [];
 afterEach(() => {
@@ -141,7 +141,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
 const yes = async () => true;
 const ok = { answer: 'synthetic result', usage: { input_tokens: 12, output_tokens: 5 } };
 
-test('paired chat cannot request local data or carry tokens and retries across access changes', async () => {
+test('automatic pairings share resources immediately but re-pairing invalidates old access', async () => {
   const f = fixture(true, 'example/app', {
     async refresh() {},
     inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
@@ -161,51 +161,33 @@ test('paired chat cannot request local data or carry tokens and retries across a
     return response;
   };
   const caps = api.capabilityFor(peer, api.capability()!);
-  expect(caps).toMatchObject({ pairedChat: true, enabled: true, automaticText: true });
-  for (const key of ['resources', 'watches', 'briefing', 'briefSource', 'briefNotice'])
-    expect(caps).not.toHaveProperty(key);
-  const chat = open();
-  for (const key of ['projectNotes', 'watches', 'briefing']) expect(chat).not.toHaveProperty(key);
-  const canRetryChat = api.replayGuard(peer);
-  expect(canRetryChat()).toBe(true);
-  const catalog = (token: string) => api.handle({ ...base, token, type: 'super.resource.request',
-    epoch: chat.epoch, expires: Date.now() + 30000, operation: { kind: 'catalog' } }, peer);
-  expect(catalog(chat.token)).toMatchObject({ type: 'super.error', reason: 'unavailable' });
-  const conversationId = f.conversationId;
-  const forbidden: SuperCommand['action'][] = [
-    { type: 'conversation.create', title: 'brief', brief: randomUUID() },
-    { type: 'brief.configure', enabled: true, revision: 0, expectedRevision: 1 },
-    { type: 'watch.control', operation: 'pause', conversationId, revision: 0, expectedRevision: 1 },
-    { type: 'message.append', conversationId, text: 'note', context: {
-      projectId: chat.projects![0]!.projectId, environmentRevision: 1, expectedRevision: 1 } },
-  ];
-  for (const action of forbidden) {
-    expect(api.handle({ ...base, type: 'super.command.request', token: chat.token,
-      command: { commandId: randomUUID(), expiresAt: Date.now() + 30000, action } }, peer))
-      .toMatchObject({ type: 'super.error', reason: 'unavailable' });
-  }
-  await workspaceAccess(f.path, peer.deviceId, true, yes);
-  expect(canRetryChat()).toBe(false);
-  expect(catalog(chat.token)).toMatchObject({ type: 'super.error', reason: 'reopen' });
+  expect(caps).toEqual(api.capabilityFor(f.sender, api.capability()!));
+  expect(caps).toMatchObject({ pairedChat: false, resources: true, watches: true });
   const full = open();
   expect(full).toHaveProperty('briefing');
   expect(full).toHaveProperty('watches');
-  expect(catalog(full.token)?.type).toBe('super.resource.response');
-  const canRetryFull = api.replayGuard(peer);
-  expect(canRetryFull()).toBe(true);
-  await workspaceAccess(f.path, peer.deviceId, false, yes);
-  expect(canRetryFull()).toBe(false);
-  const limited = open();
-  expect(limited.token).not.toBe(full.token);
-  expect(limited).not.toHaveProperty('briefing');
-  expect(canRetryFull()).toBe(false);
-  const canRetryLimited = api.replayGuard(peer);
+  expect(full).toHaveProperty('projectNotes');
+  const catalog = { ...base, token:full.token, type:'super.resource.request', epoch:full.epoch,
+    expires:Date.now()+30000, operation:{kind:'catalog'} } as const;
+  expect(api.handle(catalog,peer)?.type).toBe('super.resource.response');
+  const retry = api.replayGuard(peer);
+  expect(retry()).toBe(true);
   pair(2);
-  expect(canRetryLimited()).toBe(false);
+  expect(retry()).toBe(false);
   expect(api.capabilityFor(peer, api.capability()!)).toBeUndefined();
+  expect(api.handle(catalog,peer)).toBeUndefined();
+  peer.pairedAt = 2;
+  expect(api.handle(catalog,peer)?.type).toBe('super.error');
+  expect(api.handle({...catalog,token:open().token},peer)?.type).toBe('super.resource.response');
+  f.command({ type:'brief.configure', enabled:true, expectedRevision:1, revision:0 });
+  const book = join(f.home, 'recipients.json');
+  writeFileSync(book, JSON.stringify({ v:1, recipients:[peer] }));
+  expect(f.signal()).toBeTruthy();
+  writeFileSync(book, JSON.stringify({ v:1, recipients:[] }));
+  expect(f.signal()).toBeUndefined();
 });
 
-test('revoked queued work cannot borrow a reader connection or a later grant', async () => {
+test('revoked queued work cannot borrow a reader connection or a later pairing', async () => {
   const gate = Promise.withResolvers<void>();
   const calls: string[] = [];
   const f = fixture(true, undefined, {
@@ -220,7 +202,6 @@ test('revoked queued work cannot borrow a reader connection or a later grant', a
   }, 'automatic');
   const peer = { ...f.sender, deviceId: 'tablet', boxPubKey: 'peer', signPubKey: 'peer' };
   writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, peer] }));
-  await workspaceAccess(f.path, peer.deviceId, true, yes);
   const first = f.create(randomUUID(), 'Hello', true);
   try {
     for (let i = 0; i < 100 && !calls.length; i++) await Bun.sleep(20);
@@ -238,9 +219,11 @@ test('revoked queued work cannot borrow a reader connection or a later grant', a
     if (second?.type !== 'super.command.response' || !second.result.ok) throw Error('submit');
     const id = second.result.id;
     expect(f.task(id).status).toBe('queued');
-    await workspaceAccess(f.path, peer.deviceId, false, yes);
     api.forgetDevice(peer.deviceId);
-    await workspaceAccess(f.path, peer.deviceId, true, yes);
+    const repaired = { ...peer, pairedAt: peer.pairedAt + 1 };
+    writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, repaired] }));
+    expect(api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true,
+      automaticText: true }, repaired)?.type).toBe('super.open.response');
     f.open();
     gate.resolve();
     for (let i = 0; i < 100 && f.task(id).status === 'queued'; i++) await Bun.sleep(20);
@@ -252,7 +235,6 @@ test('revoked queued work cannot borrow a reader connection or a later grant', a
 
 test('default notes are isolated from registered history and preserve explicit shutdown', async () => {
   const f = fixture();
-  await expect(workspaceAccess(f.path, 'peer', true, yes)).rejects.toThrow('Automatic');
   const factory = superAgentFactory(f.home, {});
   const peer = { ...f.sender, deviceId: 'peer' };
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
@@ -1034,7 +1016,6 @@ test('concurrent peers see the same handoff and revocation only stops its own tu
   }, 'automatic');
   const peer = { ...f.sender, deviceId: 'tablet', boxPubKey: 'peer', signPubKey: 'peer' };
   writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, peer] }));
-  await workspaceAccess(f.path, peer.deviceId, true, yes);
   const api = f.api();
   const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
   const open = api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, peer);
@@ -1055,7 +1036,6 @@ test('concurrent peers see the same handoff and revocation only stops its own tu
       query: { type: 'task', id: first, limit: 10, workflow: true, orchestrate: true } }, peer);
     if (view?.type !== 'super.read.response' || view.view.type !== 'task') throw Error('read');
     expect(view.view.workflow).toEqual(f.task(first, true, true, true).workflow!);
-    await workspaceAccess(f.path, peer.deviceId, false, yes);
     api.forgetDevice(peer.deviceId);
     for (let i = 0; i < 75 && !running.get('peer')?.aborted; i++) await Bun.sleep(20);
     expect(running.get('peer')?.aborted).toBe(true);
@@ -1128,7 +1108,6 @@ test('branch revision reuses returned A and merges only the new B', async () => 
     expect(f.task(next, true, true, true).workflow?.reused).toEqual({ taskId, attempt, branch: 'branchA' });
     const peer = { ...f.sender, deviceId: 'tablet', boxPubKey: 'peer', signPubKey: 'peer' };
     writeFileSync(join(f.home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [f.sender, peer] }));
-    await workspaceAccess(f.path, peer.deviceId, true, yes);
     const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
     const open = f.api().handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, peer);
     if (open?.type !== 'super.open.response') throw Error('peer open');
@@ -1179,7 +1158,7 @@ test('attachment-derived branch evidence cannot be reused by a text amendment', 
   } finally { gate.resolve(); }
 });
 
-test('project documents persist without a repository, conversation or provider call and require a live grant', () => {
+test('project documents persist without a repository, conversation or provider call and require a live pairing', () => {
   let calls = 0;
   const f = fixture(true, undefined, {
     async refresh() {},
@@ -1210,7 +1189,6 @@ test('automatic watches share reports, deduplicate approval and follow the appro
   }, 'automatic');
   const peer = { ...f.sender, deviceId:'tablet', boxPubKey:'peer', signPubKey:'peer' };
   writeFileSync(join(f.home,'recipients.json'), JSON.stringify({v:1,recipients:[f.sender,peer]}));
-  await workspaceAccess(f.path,peer.deviceId,true,yes);
   const base = {dir:'c2a',ts:Date.now(),seq:1,reqId:randomUUID()} as const;
   const hello = {...base,type:'super.open.request',version:1,subscriptionText:true,automaticText:true} as const;
   const old = f.api().handle(hello,peer);
@@ -1229,13 +1207,11 @@ test('automatic watches share reports, deduplicate approval and follow the appro
   expect(()=>f.command(action)).toThrow();
   f.restart();
   expect(f.open().watches?.[0]).toMatchObject({version:1,rounds:1,status:'sleeping'});
-  await workspaceAccess(f.path,peer.deviceId,false,yes);
+  writeFileSync(join(f.home,'recipients.json'), JSON.stringify({v:1,recipients:[f.sender]}));
   f.restart();
   expect(f.open().watches?.[0]?.status).toBe('paused');
-  const limited = f.api().handle({...hello,watches:true},peer);
-  expect(limited?.type).toBe('super.open.response');
-  expect(limited).not.toHaveProperty('watches');
-  expect(f.api().handle(request, peer)?.type).toBe('super.error');
+  expect(f.api().handle({...hello,watches:true},peer)).toBeUndefined();
+  expect(f.api().handle(request, peer)).toBeUndefined();
   expect(calls).toBe(0);
 });
 

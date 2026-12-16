@@ -1,3 +1,5 @@
+import { ResourceNameSchema } from '@trine/core/protocol';
+import { projectRequest } from './project-request.ts';
 import { useState } from 'react';
 import type { ResourceOperation, ResourceResult } from '@trine/core/protocol';
 import { taskNumber, type SuperSnapshot, type SuperWorkspace } from '../../lib/super-agent.ts';
@@ -9,6 +11,7 @@ const action = 'rounded border border-border px-2 py-1 break-all hover:bg-surfac
 export default function ResourcePanel({ session, state, draft, attach }: {
   session: Pick<SuperWorkspace,'resource'>; state: SuperSnapshot; draft: string; attach?: (file: File) => void;
 }) {
+  const [project, setProject] = useState('');
   const [catalog, setCatalog] = useState<ResourceResult>();
   const [root, setRoot] = useState('');
   const [index, setIndex] = useState<ResourceResult>();
@@ -18,7 +21,7 @@ export default function ResourcePanel({ session, state, draft, attach }: {
   const dirty = !!preview?.space && preview.text !== preview.original;
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
-  async function request(op: ResourceOperation) {
+  async function request(op: ResourceOperation, creating = false) {
     if (dirty && !['save','stop','catalog'].includes(op.kind)) {
       setMessage('请先保存项目文档或撤销修改。');
       return;
@@ -36,7 +39,11 @@ export default function ResourcePanel({ session, state, draft, attach }: {
       } else if (op.kind === 'note' || op.kind === 'save') {
         show({space:op.space, name:op.name, text:result.text!, original:result.text, version:result.version});
         if (op.kind === 'save') {
-          setMessage('已保存版本 ' + result.version);
+          if (creating) {
+            setNote(op.space + '/' + op.name);
+            setProject(op.space);
+            setMessage('已创建项目空间 ' + op.space + '。剩余要求和附件未发送。');
+          } else setMessage('已保存版本 ' + result.version);
           setCatalog(old => ({...old,notes:[...new Set([...(old?.notes ?? []),op.space+'/'+op.name])]}));
         }
       } else {
@@ -46,15 +53,49 @@ export default function ResourcePanel({ session, state, draft, attach }: {
         });
       }
     } catch {
-      setMessage(op.kind === 'save' ? '保存未确认，请保留草稿并重新核对版本。' : '无法读取或操作已失效，请核对授权、路径和任务状态。');
+      setMessage(creating ? '创建未确认，请先打开该项目的 README 核对。已有版本不会被覆盖。' : op.kind === 'save' ? '保存未确认，请保留草稿并重新核对版本。' : '无法读取或操作已失效，请核对授权、路径和任务状态。');
     } finally { setBusy(false); }
   }
   const [space, name, ...rest] = note.split('/');
+  const selected = project.trim();
+  const spaces = [...new Set(catalog?.notes?.map(n => n.split('/')[0]!))];
+  const suggested = [
+    ...state.tasks.filter(t => t.conversationIds.includes(state.selected!)).map(t => t.goal),
+    ...state.messages.filter(m => !m.reply && !m.context).map(m => m.text),
+  ].map(text => projectRequest(text)?.space).find(name => name && !spaces.includes(name));
+  const documents = catalog?.notes?.filter(n => n.startsWith(selected + '/')) ?? [];
   return <details className="min-w-0 text-sm" onToggle={e => {
     if (e.currentTarget.open && !busy) void request({kind:'catalog'});
   }}>
-    <summary className="cursor-pointer text-text-2">本机接续与项目空间</summary>
+    <summary className="cursor-pointer text-text-2">项目管理 · 本机接续与项目空间</summary>
     <fieldset disabled={busy} className="mt-2 grid min-w-0 gap-2">
+        <select className={field} value={spaces.includes(selected) ? selected : ''} aria-label="项目空间"
+          onChange={e => setProject(e.target.value)}>
+          <option value="">新建或选择项目空间</option>
+          {spaces.map(item => <option key={item}>{item}</option>)}
+        </select>
+        <input className={field} aria-label="项目空间名称" placeholder="项目名，例如 demo" value={project}
+          onChange={e => setProject(e.target.value)} />
+        {suggested && !project &&
+          <button className={action} disabled={dirty} onClick={() => void request({
+            kind:'save', space:suggested, name:'README', version:0, text:'# ' + suggested,
+          }, true)}>创建话题中提到的项目空间 · {suggested}</button>}
+      <p className="text-text-2">项目文档在本机明文保存，授权设备共享。不会注册代码仓库、访问远程机器或自动关联执行环境。</p>
+      {dirty && <p>请先保存或撤销文档修改。</p>}
+      {documents.length ? <div className="flex flex-wrap gap-2">
+        {documents.map(item => <button key={item} className={action} disabled={dirty} onClick={() => {
+          setNote(item);
+          void request({kind:'note', space:selected, name:item.split('/')[1]!});
+        }}>打开 {item.split('/')[1]}</button>)}
+        <button className={action} disabled={dirty} onClick={() => setNote(selected + '/')}>新建文档</button>
+      </div> : <>
+        {selected && !ResourceNameSchema.safeParse(selected).success && <p>项目名限 1–80 个字母、汉字、数字、下划线、短横线或非首位的点。</p>}
+        <button className={action} disabled={dirty || !ResourceNameSchema.safeParse(selected).success}
+          onClick={() => void request({kind:'save',space:selected,name:'README',version:0,text:'# ' + selected}, true)}>
+          创建项目空间 · README
+        </button>
+      </>}
+      {message && <p role="status">{message}</p>}
       {state.tasks.flatMap(task => task.workflow?.steps.map(step => {
         const branch = step.role;
         if (task.status !== 'running' || step.status !== 'running' ||
@@ -115,7 +156,6 @@ export default function ResourcePanel({ session, state, draft, attach }: {
           {state.messages.filter(m => m.reply && !m.reply.invalid).map(m =>
             <option key={m.cursor} value={m.cursor}>{taskNumber(state,m.reply!.taskId)} {m.text.slice(0,32)}</option>)}
         </select>}
-      {message && <p role="status">{message}</p>}
     </fieldset>
   </details>;
 }
