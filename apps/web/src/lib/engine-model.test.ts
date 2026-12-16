@@ -144,3 +144,19 @@ describe('effortOptions', () => {
     expect(effortOptions(undefined, 'a')).toBeUndefined();
   });
 });
+
+test('Persistent 仅按已选模型目录提供，不从版本、其它机器或偏好推断', () => {
+  const codex: EngineSummary = {
+    id: 'codex', displayName: 'Codex', available: true, capabilities: { effort: true },
+    models: [
+      { id: 'a', label: 'A', efforts: ['medium', 'persistent'], isDefault: true },
+      { id: 'b', label: 'B', efforts: ['medium'] },
+    ],
+  };
+  expect(preferredEffort(codex, 'a', 'persistent')).toBe('persistent');
+  expect(preferredEffort(codex, 'default', 'persistent')).toBe('persistent');
+  expect(preferredEffort(codex, 'b', 'persistent')).toBeUndefined();
+  expect(preferredEffort(codex, 'custom', 'persistent')).toBeUndefined();
+  expect(preferredEffort({ ...codex, capabilities: {} }, 'a', 'persistent')).toBeUndefined();
+  expect(preferredEffort(codex, 'a', undefined)).toBeUndefined();
+});

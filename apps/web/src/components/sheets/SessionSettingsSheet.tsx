@@ -1,3 +1,4 @@
+import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { PushSetting } from '../PushSetting.tsx';
 /**
  * 会话设置 sheet（头部元信息行点开，原型 `openSessionSheet`）。
@@ -218,6 +219,7 @@ export function SessionSettingsSheet({
             </Section>
           )}
 
+          <PersistentHint engine={engine} model={meta?.model} effort={meta?.effort} />
           {/* --- 权限模式 --- */}
           <Section title="权限模式" highlight={section === 'permission'}>
             <div className="flex flex-wrap gap-1.5">
@@ -255,6 +257,7 @@ export function SessionSettingsSheet({
                 );
               })}
             </div>
+            <ModeHint engine={engine} mode={meta?.engineMode} />
             {warning !== '' && (
               <div data-testid="bypass-warning" className="text-red mt-1.5 text-[11.5px]">
                 {warning}

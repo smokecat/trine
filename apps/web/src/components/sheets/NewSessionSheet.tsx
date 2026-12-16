@@ -18,6 +18,7 @@
  * 建好后自动关联。顺序是 建会话 → 关联（等回执，失败只提示）→ 发首条消息 → 跳转，
  * 先关联再发，扩展在这一轮结束时看得到关联。
  */
+import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -255,7 +256,7 @@ export function NewSessionSheet({
     setCustomModel('');
     // 目录内容变化（限额刷新带来的新 machine.info）不算换引擎，不能冲掉用户的选择
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, engineKey]);
+  }, [open, engineKey, machineId]);
 
   // 每次打开、换机器 / 引擎 / 模型，都按该引擎保存的默认强度预选；旧 agent 不发。
   useEffect(() => {
@@ -542,6 +543,7 @@ export function NewSessionSheet({
                 </section>
               )}
 
+              <PersistentHint engine={engine} model={model} effort={effort} />
               <section>
                 <Label>权限模式</Label>
                 <div className="flex flex-wrap gap-1.5">
@@ -580,6 +582,7 @@ export function NewSessionSheet({
                     );
                   })}
                 </div>
+                <ModeHint engine={engine} mode={engineMode.value} />
                 {warning !== '' && (
                   <p data-testid="ns-mode-warning" className="text-red mt-1.5 text-[11.5px]">
                     {warning}

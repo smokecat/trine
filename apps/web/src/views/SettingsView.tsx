@@ -1,3 +1,4 @@
+import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { PushSetting } from '../components/PushSetting.tsx';
 /**
  * 设置（方案 §4.1 / §5）：主题、发送键、prompt 片段、已知模型、新会话默认值、附件、设备信息、两级重置。
@@ -657,6 +658,7 @@ function EngineDefaults(): React.JSX.Element {
                   ))}
                 </div>
                 <DefaultEffortSetting engineId={e.id} levels={effortOptions(e, model)?.efforts} />
+                <PersistentHint engine={e} model={model} effort={engineDefaults[e.id]?.effort} />
                 <div className="text-text-3 mt-1 text-xs">权限模式</div>
                 <div className="flex flex-wrap gap-1.5">
                   {modes.map((mode) => (
@@ -677,6 +679,7 @@ function EngineDefaults(): React.JSX.Element {
                     </Chip>
                   ))}
                 </div>
+                <ModeHint engine={e} mode={state.value} />
                 {warning !== '' && <p className="text-red text-[11.5px]">{warning}</p>}
               </section>
             );
