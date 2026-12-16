@@ -159,7 +159,7 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
     expect(opened.sourceProject?.files).toEqual(['calc.py', 'test.py']);
     expect(opened.sourceProject?.candidates).toEqual([{ phase: 'reviewed', candidate: 'a'.repeat(64) }]);
     const chat = open(peer);
-    expect(chat).not.toHaveProperty('sourceProject');
+    expect(chat.sourceProject).toEqual(opened.sourceProject);
     const created = api.handle({ ...base, type: 'super.command.request', token: chat.token,
       command: { commandId: randomUUID(), expiresAt: Date.now() + 5000,
         action: { type: 'conversation.create', title: 'Shared' } } }, peer);
@@ -168,7 +168,7 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
       command: { commandId: randomUUID(), expiresAt: Date.now() + 5000, action: {
         type: 'task.create', conversationId: created.result.id, projectId: opened.projects![0]!.projectId,
         environmentRevision: 1, expectedRevision: 1, goal: 'Test',
-        source: { operation: 'develop', pin: opened.sourceProject!.pin },
+        source: { operation: 'develop', pin: '0'.repeat(64) },
       } } }, peer)).toMatchObject({ type: 'super.error', reason: 'unavailable' });
     for (const source of [undefined, { operation: 'develop' as const, pin: '0'.repeat(64) }]) {
       const response = api.handle({ ...base, type: 'super.command.request', token: opened.token,
@@ -179,6 +179,12 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
       expect(response?.type).toBe('super.error');
     }
     expect(calls).toEqual([]);
+    expect(api.handle({ ...base, type: 'super.command.request', token: chat.token,
+      command: { commandId: randomUUID(), expiresAt: Date.now() + 5000, action: {
+        type: 'task.create', conversationId: created.result.id, projectId: chat.projects![0]!.projectId,
+        environmentRevision: 1, expectedRevision: chat.revision, goal: 'Test',
+        source: { operation: 'develop', pin: chat.sourceProject!.pin },
+      } } }, peer)).toMatchObject({ type: 'super.command.response', result: { ok: true } });
   } finally { api.close(); }
 });
 
