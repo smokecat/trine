@@ -95,7 +95,7 @@
  * 会话打不开时同回退一样回机器级 `not_found`。
  */
 import { randomUUID } from 'node:crypto';
-import type { LongTaskCommand, LongTaskResult } from '@trine/core';
+import { taskThreadMode, type LongTaskCommand, type LongTaskResult } from '@trine/core';
 import { pairingOwner } from '../long-task/host.ts';
 import type { LongTasks } from '../long-task/service.ts';
 import { getSessionMessages, type SessionMessage, type SlashCommand as SdkSlashCommand } from '@anthropic-ai/claude-agent-sdk';
@@ -567,7 +567,7 @@ export class Router {
         if (!entry || !this.tasks || !isAbsolute(cwd) || !(await stat(cwd)).isDirectory())
           return { ok: false, error: 'Codex 或工作目录不可用' };
         const { model, effort, engineMode } = cmd.spec;
-        const sessionId = task?.sessionId ?? await this.#createEngineSession(entry, cwd, model, engineMode, effort);
+        const sessionId = task?.sessionId ?? await this.#createEngineSession(entry, cwd, model, taskThreadMode(engineMode), effort);
         return this.taskCommand({ ...cmd, sessionId, expectedCwd: cwd }, 'local', allowBypass);
       });
     }
@@ -598,7 +598,7 @@ export class Router {
       this.#log(`[router] 丢弃缺 sessionId 的会话级事件 type=${event.type} from=${sender.deviceId}`);
       return Promise.resolve();
     }
-    if (event.type === 'input.send') return this.#handleInput(sessionId, event, sender);
+    if (event.type === 'input.send' || event.type === 'longTask.input') return this.#handleInput(sessionId, event, sender);
     return this.#enqueue(sessionId, () => this.#handleSession(sessionId, event, sender));
   }
 
@@ -612,7 +612,7 @@ export class Router {
   /** input.send：没有附件、前面也没有在准备的 → 直接上命令链；否则走输入准备链 */
   #handleInput(
     sessionId: string,
-    event: Extract<ClientToAgentEvent, { type: 'input.send' }>,
+    event: Extract<ClientToAgentEvent, { type: 'input.send' | 'longTask.input' }>,
     sender: Recipient,
   ): Promise<void> {
     const refs = event.attachments ?? [];
@@ -642,7 +642,7 @@ export class Router {
   /** 下载落盘附件；失败回 input.rejected 并返回 undefined */
   async #prepareInput(
     sessionId: string,
-    event: Extract<ClientToAgentEvent, { type: 'input.send' }>,
+    event: Extract<ClientToAgentEvent, { type: 'input.send' | 'longTask.input' }>,
   ): Promise<PreparedInput | undefined> {
     const store = this.#deps.attachments;
     let reason: string;
@@ -739,10 +739,11 @@ export class Router {
     }
     // Attachments and parked frames may arrive after a cancel or replacement.
     // Never reinterpret a delayed steering message as a fresh ordinary turn.
-    if ((event.type === 'input.send' || event.type === 'run.stop') &&
-        !(this.tasks?.matchesInput(sessionId, event.task) ?? !event.task)) {
+    const binding = event.type === 'longTask.input' ? event.task : undefined;
+    const matches = this.tasks ? this.tasks.matchesInput(sessionId, binding) : !binding;
+    if (!matches && (event.type === 'input.send' || event.type === 'longTask.input' || event.type === 'run.stop')) {
       const message = '任务已变化，请刷新后重新确认操作';
-      if (event.type === 'input.send') {
+      if (event.type !== 'run.stop') {
         this.#prepared.delete(sessionId + '\n' + event.clientMsgId);
         this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: message });
       } else this.#deps.emitter.emit({ type: 'error.fatal', kind: 'config', message }, null, { to: sender.deviceId });
@@ -766,7 +767,7 @@ export class Router {
         }, null, { to: sender.deviceId });
         return;
       }
-      if (event.type === 'input.send' && !this.tasks.canSend(sessionId)) {
+      if ((event.type === 'input.send' || event.type === 'longTask.input') && !this.tasks.canSend(sessionId)) {
         this.#prepared.delete(sessionId + '\n' + event.clientMsgId);
         this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: message });
         return;
@@ -857,6 +858,7 @@ export class Router {
     }
 
     switch (event.type) {
+      case 'longTask.input':
       case 'input.send': {
         const key = `${sessionId}\n${event.clientMsgId}`;
         const prepared = this.#prepared.get(key);

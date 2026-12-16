@@ -37,6 +37,13 @@ export const LongTaskSpecSchema = z.strictObject({
   path: ['objective'], message: '目标和约束合计不得超过 3000 字符',
 });
 export type LongTaskSpec = z.infer<typeof LongTaskSpecSchema>;
+
+/** Thread creation precedes task authorization. Never grant automatic
+ * escalation or full access to the ordinary thread left by a dropped start. */
+export function taskThreadMode(mode: LongTaskSpec['engineMode']) {
+  return mode === 'full' || mode === 'workspace-auto-review' ? 'workspace' : mode;
+}
+
 export const LONG_TASK_DEFAULTS: LongTaskSpec = {
   objective: '', constraints: '', model: 'default', engineMode: 'workspace-unattended',
   maxMinutes: 480, tokenBudget: 300_000, maxRetries: 3, maxFailures: 3,

@@ -489,20 +489,25 @@ export const PermissionInvalidatedSchema = z.object({
  * 到 relay，这里只带引用；agent 下载、解密、落盘后再交给模型（agent ≥ 0.11.0，
  * 旧 agent 会因为不认识 attachments 之外的空 text 拒收，client 按版本探测）。
  */
-const taskBinding = z.strictObject({ id: z.string().uuid(), revision: z.number().int().nonnegative() }).optional();
-export const InputSendSchema = z
-  .object({
-    type: z.literal('input.send'),
-    ...c2aBase,
-    task: taskBinding,
-    clientMsgId: z.string().min(1),
-    /** 以 `/` 开头即项目 slash command，原样进 SDK query，agent 不解析 */
-    text: z.string(),
-    attachments: z.array(AttachmentRefSchema).min(1).max(ATTACHMENTS_MAX_COUNT).optional(),
-  })
-  .refine((e) => e.text.length > 0 || (e.attachments?.length ?? 0) > 0, {
-    message: 'text and attachments cannot both be empty',
-  });
+const inputFields = {
+  ...c2aBase,
+  clientMsgId: z.string().min(1),
+  /** 以 `/` 开头即项目 slash command，原样进 SDK query，agent 不解析 */
+  text: z.string(),
+  attachments: z.array(AttachmentRefSchema).min(1).max(ATTACHMENTS_MAX_COUNT).optional(),
+};
+const hasInput = (e: { text: string; attachments?: unknown[] }) => !!e.text || !!e.attachments?.length;
+const emptyInput = { message: 'text and attachments cannot both be empty' };
+export const InputSendSchema = z.object({
+  type: z.literal('input.send'), ...inputFields, task: z.never().optional(),
+}).refine(hasInput, emptyInput);
+
+/** An old agent must reject parked steering input after a downgrade. A new
+ * field on input.send alone would be stripped by older object schemas. */
+export const LongTaskInputSchema = z.object({
+  type: z.literal('longTask.input'), ...inputFields, sessionId: z.string().min(1),
+  task: z.strictObject({ id: z.string().uuid(), revision: z.number().int().nonnegative() }),
+}).refine(hasInput, emptyInput);
 
 /**
  * agent → client：会话运行中，agent 端已排队的回执。排队期间可 `input.recall` 撤回；
@@ -564,7 +569,7 @@ export const InputRecallSchema = z.object({
 export const RunStopSchema = z.object({
   type: z.literal('run.stop'),
   ...c2aBase,
-  task: taskBinding,
+  task: z.never().optional(),
 });
 
 /** client → agent：额度重置后自动续跑（配合 error.fatal 的 retryAt） */
@@ -2208,6 +2213,7 @@ export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
   ...superRequests,
   z.strictObject({ ...c2aBase, ...superBase, type: z.literal('longTask.request'), command: LongTaskCommandSchema }),
   InputSendSchema,
+  LongTaskInputSchema,
   InputRecallSchema,
   RunStopSchema,
   RunResumeAtSchema,

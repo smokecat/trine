@@ -67,6 +67,7 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
   const actions: LongTaskCommand[] = [];
   const events = new Set<(machineId: string, event: unknown) => void>();
   const calls: string[] = [];
+  const createdModes: string[] = [];
   const reviews: unknown[] = [];
   const machine = {
     machineId, name: 'Synthetic', online: true, parkedCount: 0, lastSeenAt: 1, cwd: { favorites: [cwd], defaultCwd: cwd },
@@ -110,7 +111,9 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
       if (create) calls.push('mkdir');
       return { path: options.resolved ?? path, missing: create ? [] : [cwd] };
     },
-    createSession: async () => { calls.push('create'); return session; },
+    createSession: async (_m: string, params: { engineMode: string }) => {
+      calls.push('create'); createdModes.push(params.engineMode); return session;
+    },
     closeSession: () => calls.push('close'),
     longTask: async (_m: string, command: LongTaskCommand) => {
       actions.push(command);
@@ -128,7 +131,7 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
   document.body.appendChild(host);
   root = createRoot(host);
   return {
-    client, actions, calls, reviews,
+    client, actions, calls, reviews, createdModes,
     async render(view: ReactNode) {
       await act(async () => root!.render(<MemoryRouter>{view}</MemoryRouter>));
     },
@@ -217,6 +220,7 @@ test('新建时逐项确认目录、权限和验收；同一击重复提交只�
   const confirm = byId('task-confirm-confirm')!;
   await act(async () => { confirm.click(); confirm.click(); });
   expect(ui.calls).toEqual(['mkdir', 'create', 'close']);
+  expect(ui.createdModes).toEqual(['workspace']);
   expect(ui.actions).toHaveLength(1);
   expect(ui.actions[0]).toMatchObject({
     action: 'start', id: expect.any(String), sessionId, expectedCwd: cwd,

@@ -2,7 +2,7 @@ import type { ClientToAgentEvent, LongTaskStatus, LongTaskSummary } from '@trine
 import { timelineKey } from './storage.ts';
 
 /** 只传用户发送当下看到的任务和授权版本，重试时不能取代为最新版本。 */
-export type TaskBinding = NonNullable<Extract<ClientToAgentEvent, { type: 'input.send' }>['task']>;
+export type TaskBinding = Extract<ClientToAgentEvent, { type: 'longTask.input' }>['task'];
 
 export function sameTaskBinding(a?: TaskBinding, b?: TaskBinding): boolean {
   return a?.id === b?.id && a?.revision === b?.revision;

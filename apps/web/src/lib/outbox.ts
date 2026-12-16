@@ -222,7 +222,7 @@ export class Outbox {
   /** 缓冲里某 (scope, seq) 对应的 input.send 的 clientMsgId（input.parked 关联用） */
   clientMsgIdForSeq(machineId: string, sessionId: string, seq: number): string | undefined {
     const entry = this.#buffers.get(key(machineId, sessionId))?.find((e) => e.event.seq === seq);
-    return entry?.event.type === 'input.send' ? entry.event.clientMsgId : undefined;
+    return entry?.event.type === 'input.send' || entry?.event.type === 'longTask.input' ? entry.event.clientMsgId : undefined;
   }
 
   /** seq_too_far_ahead 的恢复：计数器归零，靠下一次 not_monotonic 对齐 */
@@ -381,7 +381,8 @@ export class Outbox {
     const kept = this.#buffers.get(k)?.filter(entry => !dropped.has(entry));
     if (kept?.length) this.#buffers.set(k, kept);
     else this.#buffers.delete(k);
-    const ids = entries.flatMap(({ event }) => event.type === 'input.send' ? [event.clientMsgId] : []);
+    const ids = entries.flatMap(({ event }) =>
+      event.type === 'input.send' || event.type === 'longTask.input' ? [event.clientMsgId] : []);
     this.options.onGaveUp?.(machineId, scope, detail, ids);
     return { kind: 'gave_up', reason: detail };
   }
@@ -390,7 +391,7 @@ export class Outbox {
   #inputIdsOf(k: string): string[] {
     const ids: string[] = [];
     for (const e of this.#buffers.get(k) ?? []) {
-      if (e.event.type === 'input.send') ids.push(e.event.clientMsgId);
+      if (e.event.type === 'input.send' || e.event.type === 'longTask.input') ids.push(e.event.clientMsgId);
     }
     return ids;
   }

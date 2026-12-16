@@ -1334,7 +1334,7 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
     await writeFile(join(cwd, 'marker'), 'done');
     end(3, true);
     await waitFor(() => status() === 'passed', '复验通过', 8000);
-    send(pc, { type: 'input.send', sessionId: threadId, task, text: 'late', clientMsgId: 'delayed' });
+    send(pc, { type: 'longTask.input', sessionId: threadId, task, text: 'late', clientMsgId: 'delayed' });
     await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'delayed'), '过期追加不触发新轮');
     end(3, true);
     await settle(100);

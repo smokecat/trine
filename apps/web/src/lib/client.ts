@@ -548,7 +548,7 @@ export class TrineClient {
     this.#unfinished.clear();
     this.#resetSyncing();
     for (const item of this.#outbox.dropQueue()) {
-      if (item.event.type === 'input.send' && item.event.sessionId !== undefined) {
+      if ((item.event.type === 'input.send' || item.event.type === 'longTask.input') && item.event.sessionId !== undefined) {
         this.#updateTimeline(item.machineId, item.event.sessionId, (tl) =>
           setLocalStatus(tl, (item.event as { clientMsgId: string }).clientMsgId, 'failed', { failReason: '连接断开前未能发出' }),
         );
@@ -1049,11 +1049,10 @@ export class TrineClient {
       addLocalUserEntry(tl, { clientMsgId, text, ts: this.deps.clock.now(), attachments, task }),
     );
     const body: OutboundBody = {
-      type: 'input.send',
+      ...(task ? { type: 'longTask.input' as const, task } : { type: 'input.send' as const }),
       sessionId,
       clientMsgId,
       text,
-      ...(task && { task }),
       ...(attachments.length === 0 ? {} : { attachments }),
     };
     if (!this.#safeSend(machineId, body)) {

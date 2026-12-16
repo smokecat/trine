@@ -34,7 +34,7 @@
  * `confirmed` 之后才到（评审 C4）。
  */
 import { PermissionOptionSchema } from '@trine/core';
-import { InputSendSchema } from '@trine/core/protocol';
+import { LongTaskInputSchema } from '@trine/core/protocol';
 import { z } from 'zod';
 import type {
   AgentToClientEvent,
@@ -129,7 +129,7 @@ export const UserEntrySchema = z.object({
    */
   attachments: z.array(HistoryAttachmentSchema).max(ATTACHMENTS_MAX_COUNT).optional(),
   /** 保留原始目标和版本，断线、重载、附件失败后重发时禁止脱离任务。 */
-  task: InputSendSchema.shape.task,
+  task: LongTaskInputSchema.shape.task.optional(),
   /** input.parked 回执里的 seq，撤回（park.recall）与 park.expired 对账用 */
   parkedSeq: z.number().int().nonnegative().optional(),
   /**

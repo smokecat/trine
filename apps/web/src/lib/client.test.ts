@@ -330,7 +330,7 @@ describe('client · 本地消息与 parked', () => {
     const attachments = [{ name: 'x.png', mime: 'image/png', size: 5, kind: 'image' as const,
       blobId: 'a'.repeat(22), key: 'b'.repeat(43) }];
     const id = h.client.sendInput('mbp', 's1', '补充', attachments, task);
-    expect(read()).toMatchObject({ type: 'input.send', clientMsgId: id, task, attachments });
+    expect(read()).toMatchObject({ type: 'longTask.input', clientMsgId: id, task, attachments });
     socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 0 });
     socket.emitMessage(h.a2c({ type: 'input.rejected', sessionId: 's1', clientMsgId: id, reason: '任务版本已变化' }, 1));
     expect(localEntry(h, 's1', id)).toMatchObject({ task, status: 'failed', failReason: '任务版本已变化' });
@@ -338,7 +338,7 @@ describe('client · 本地消息与 parked', () => {
     expect((await loadTimeline(h.docs, 'mbp/s1'))?.entries[0]).toMatchObject({ task, status: 'failed', attachments });
     expect(h.client.retryInput('mbp', 's1', id)).toBeTrue();
     const retry = read();
-    expect(retry).toMatchObject({ type: 'input.send', clientMsgId: id, task, attachments });
+    expect(retry).toMatchObject({ type: 'longTask.input', clientMsgId: id, task, attachments });
     socket.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1', reason: 'seq_not_monotonic',
       seq: retry.seq, expectedAfter: retry.seq + 1 });
     const repaired = read();
@@ -346,7 +346,7 @@ describe('client · 本地消息与 parked', () => {
     socket.emitMessage({ type: 'input.parked', machineId: 'mbp', sessionId: 's1', seq: repaired.seq, expiresAt: h.clock.now() + 1000 });
     socket.emitMessage({ type: 'park.expired', machineId: 'mbp', sessionId: 's1', seq: repaired.seq });
     expect(h.client.resendPending('mbp', 's1', id)).toBeTrue();
-    expect(read()).toMatchObject({ type: 'input.send', task, attachments });
+    expect(read()).toMatchObject({ type: 'longTask.input', task, attachments });
     expect(read()).not.toMatchObject({ clientMsgId: id });
     h.client.sendInput('mbp', 's2', '普通消息');
     expect(read()).not.toHaveProperty('task');

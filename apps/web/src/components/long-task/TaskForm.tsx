@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { Flag } from 'lucide-react';
-import type { EngineSummary, LongTask, LongTaskSpec, NativeGoalSnapshot } from '@trine/core';
+import { taskThreadMode, type EngineSummary, type LongTask, type LongTaskSpec, type NativeGoalSnapshot } from '@trine/core';
 import { useClient, useTrine } from '@/app/runtime.ts';
 import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
 import { Button } from '@/components/ui/button.tsx';
@@ -132,7 +132,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
           if (result.path !== preview.path) throw new Error('目录发生变化，请重新核对。');
         }
         const meta = await client.createSession(machineId, {
-          engine: 'codex', model: spec.model, cwd: preview.path, engineMode: spec.engineMode,
+          engine: 'codex', model: spec.model, cwd: preview.path, engineMode: taskThreadMode(spec.engineMode),
           permissionMode: 'default', ...(spec.effort && { effort: spec.effort }),
         });
         target = meta.sessionId;
