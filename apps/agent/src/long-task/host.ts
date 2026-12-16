@@ -5,6 +5,7 @@ import type { Router } from '../app/router.ts';
 import type { AgentState } from '../app/state.ts';
 import type { EventEmitter } from '../bridge/emitter.ts';
 import type { CodexEngine } from '../engine/codex/engine.ts';
+import { goalFrom } from '../engine/codex/goal.ts';
 import { legacyFromMode } from '../engine/codex/modes.ts';
 import type { AgentNode } from '../net/node.ts';
 import type { Recipient } from '../net/recipients.ts';
@@ -24,7 +25,16 @@ export function createTasks(deps: {
   const verifier = { trineHome: config.home, codexBin: Bun.which(config.codexBin ?? 'codex') ?? undefined };
   return new LongTasks(new TaskStore(join(config.home, 'long-tasks.sqlite'), node.machineId), {
     now,
+    async inspect(threadId) {
+      return goalFrom(await codex.call('thread/goal/get', { threadId }), threadId);
+    },
     workspaceAllowed: cwd => taskWorkspaceAllowed({ cwd, ...verifier }),
+    settingsMatch(task) {
+      const saved = state.sessionParams(task.sessionId), { spec } = task;
+      return saved?.engine === 'codex' && saved.started === true && saved.cwd === task.cwd &&
+        saved.model === spec.model && saved.effort === spec.effort && saved.engineMode === spec.engineMode &&
+        saved.permissionMode === legacyFromMode(spec.engineMode) && !state.pendingRewind(task.sessionId);
+    },
     schedule: (sid, fn) => router.scheduleTask(sid, fn),
     authorized: owner => owner === 'local' ? config.taskControl === true :
       node.recipients.list().some(r => pairingOwner(r) === owner),
@@ -35,8 +45,11 @@ export function createTasks(deps: {
     },
     async configure(s, spec) {
       if (!codex.supportsGoals) await codex.refresh();
-      if (!codex.supportsGoals || !codex.summary().modes?.some(m => m.id === spec.engineMode))
+      const engine = codex.summary();
+      if (!codex.supportsGoals || !engine.available || !engine.modes?.some(m => m.id === spec.engineMode))
         throw new Error('Codex 目标或权限不可用');
+      if (spec.model !== 'default' && !engine.models?.some(m => m.id === spec.model))
+        throw new Error('模型不在当前目录中');
       if (spec.effort && !codex.effortsOf(spec.model)?.efforts.includes(spec.effort))
         throw new Error('模型不支持此推理强度');
       await s.setPermissionMode(legacyFromMode(spec.engineMode), spec.engineMode);

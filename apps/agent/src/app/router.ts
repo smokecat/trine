@@ -529,6 +529,10 @@ export class Router {
     const tasks = this.tasks;
     if (!tasks) return { ok: false, error: '这台机器未启用 Codex 长任务' };
     if (cmd.action === 'list' || cmd.action === 'get') return tasks.command(cmd, owner);
+    if (cmd.action === 'inspect') {
+      if (this.#deps.flags.isDeleted(cmd.sessionId)) return { ok: false, error: '会话已删除' };
+      return tasks.command(cmd, owner);
+    }
     const sid = cmd.action === 'start' ? cmd.sessionId : tasks.read(cmd.id)?.sessionId;
     if (!sid) return { ok: false, error: '找不到任务' };
     return this.#onChain(sid, async () => {
@@ -742,6 +746,10 @@ export class Router {
         this.#prepared.delete(sessionId + '\n' + event.clientMsgId);
         this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: message });
       } else this.#deps.emitter.emit({ type: 'error.fatal', kind: 'config', message }, null, { to: sender.deviceId });
+      return;
+    }
+    if (event.type === 'session.delete' && this.tasks?.holds(sessionId)) {
+      this.#emitMutateResponse(event.reqId, sessionId, { ok: false, code: 'busy', message: '请先清除长时任务的原生目标' });
       return;
     }
     if (this.tasks?.owns(sessionId)) {

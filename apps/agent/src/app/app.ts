@@ -972,7 +972,7 @@ export class AgentApp {
     });
     if (this.router.tasks) {
       info.longTasks = true;
-      info.longTaskStart = this.#codex?.supportsGoals === true;
+      info.longTaskStart = this.#codex?.supportsGoals === true && this.#codex.summary().available;
     }
     return this.prompts ? { ...info, promptLibrary: this.prompts.current } : info;
   }

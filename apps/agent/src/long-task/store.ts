@@ -17,6 +17,7 @@ const stored = z.strictObject({
   waitingSince: z.number().optional(),
   lastTurn: z.string().optional(),
   lastEnded: z.string().optional(),
+  recentProgress: z.array(z.string()).max(12).optional(),
   failureKind: z.enum(['quota', 'network', 'process', 'verification']).optional(),
   quota: z.boolean().optional(),
   pausedByRetry: z.number().optional(),
@@ -74,16 +75,25 @@ export class TaskStore {
     return row ? stored.parse(JSON.parse(row.data)) : undefined;
   }
 
-  load(): TaskRow[] {
-    return this.#db.query<{ data: string }, []>('SELECT data FROM tasks WHERE held=1 OR pending=1')
-      .all().map(r => stored.parse(JSON.parse(r.data)));
+  holds(session: string): boolean {
+    return !!this.#db.query('SELECT 1 FROM tasks WHERE session=? AND held=1').get(session);
+  }
+
+  load(noticesOnly = false): TaskRow[] {
+    // A completed task can have a substantial verification record. Leave it
+    // on disk until explicitly opened, even if the Goal has not been cleared.
+    return this.#db.query<{ data: string }, [number]>(`SELECT data FROM tasks WHERE pending=1 OR
+      (?=0 AND held=1 AND (json_extract(summary,'$.pendingStop') IS NOT NULL OR
+        json_extract(summary,'$.status') NOT IN ('passed','accepted','stopped','cancelled')))`)
+      .all(Number(noticesOnly)).map(r => stored.parse(JSON.parse(r.data)));
   }
 
   list(command: Extract<LongTaskCommand, { action: 'list' }>) {
-    const rows = this.#db.query<{ ordinal: number; summary: string }, [number, string | null, string | null]>(
+    const rows = this.#db.query<{ ordinal: number; summary: string }, [number, string | null, string | null, number]>(
       `SELECT ordinal, summary FROM tasks WHERE ordinal < ?1 AND (?2 IS NULL OR session=?2)
-        AND (?3 IS NULL OR topic=?3) ORDER BY ordinal DESC LIMIT 41`)
-      .all(command.before ?? Number.MAX_SAFE_INTEGER, command.sessionId ?? null, command.topicId ?? null);
+        AND (?3 IS NULL OR topic=?3) AND (?4=0 OR held=1) ORDER BY ordinal DESC LIMIT 41`)
+      .all(command.before ?? Number.MAX_SAFE_INTEGER, command.sessionId ?? null, command.topicId ?? null,
+        Number(command.heldOnly === true));
     return {
       tasks: rows.slice(0, 40).map(row => JSON.parse(row.summary) as LongTaskSummary),
       ...(rows.length > 40 && { next: rows[39]!.ordinal }),

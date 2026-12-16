@@ -10,11 +10,13 @@ import { summary, TaskStore, type TaskRow } from './store.ts';
 
 export type TaskSession = EngineSession & CodexGoalSession;
 type Notice = NonNullable<TaskRow['notice']>;
-type Write = Exclude<LongTaskCommand, { action: 'get' | 'list' }>;
+type Write = Exclude<LongTaskCommand, { action: 'get' | 'list' | 'inspect' }>;
 interface Host {
   now(): number;
   authorized(owner: string): boolean;
   workspaceAllowed(cwd: string): Promise<boolean>;
+  settingsMatch(task: LongTask): boolean;
+  inspect(sessionId: string): Promise<CodexGoal | null>;
   session(id: string): Promise<TaskSession | undefined>;
   configure(session: TaskSession, spec: LongTaskSpec): Promise<void>;
   quotaReset(): number | undefined;
@@ -79,17 +81,19 @@ export class LongTasks {
   readonly #lastPoll = new Map<string, number>();
   readonly #lastProgress = new Map<string, number>();
   readonly #recovering = new Set<string>();
+  readonly #adopting = new Set<string>();
   #closed = false;
 
   constructor(private store: TaskStore, private host: Host) {
     for (const row of store.load()) {
-      if (row.task.clearedAt && !row.pendingStop) continue;
+      if (isLongTaskTerminal(row.task.status) && !row.pendingStop) continue;
       this.#held.set(row.task.sessionId, row);
       if (active(row.task.status) || row.pendingStop) this.#recovering.add(row.task.id);
     }
   }
 
   read(id: string) { return this.store.get(id)?.task; }
+  holds(sid: string) { return this.store.holds(sid); }
   owns(sid: string) {
     const row = this.#held.get(sid);
     return !!row && (!!row.pendingStop || !isLongTaskTerminal(row.task.status));
@@ -113,7 +117,7 @@ export class LongTasks {
     if (row && active(row.task.status)) await this.#hold(row, 'paused', '已停止当前轮，目标已暂停', 'user');
   }
   flushNotices() {
-    for (const item of this.store.load()) {
+    for (const item of this.store.load(true)) {
       const row = this.#held.get(item.task.sessionId);
       this.#notify(row?.task.id === item.task.id ? row : item);
     }
@@ -131,6 +135,12 @@ export class LongTasks {
     this.store.save(row);
     if (publish) this.host.changed(summary(row.task));
     this.#notify(row);
+    const sid = row.task.sessionId;
+    if (isLongTaskTerminal(row.task.status) && !row.pendingStop && this.#held.get(sid) === row) {
+      this.#held.delete(sid);
+      this.#lastProgress.delete(sid);
+      this.#lastPoll.delete(sid);
+    }
   }
   #transition(row: TaskRow, status: LongTaskStatus, message: string, notice?: Notice) {
     const t = row.task;
@@ -149,6 +159,13 @@ export class LongTasks {
     try {
       if (this.#closed || !this.host.authorized(owner)) throw new TaskError('设备授权已失效');
       if (cmd.action === 'list') return { ok: true, ...this.store.list(cmd) };
+      if (cmd.action === 'inspect') {
+        const goal = await this.host.inspect(cmd.sessionId);
+        if (!this.host.authorized(owner)) throw new TaskError('设备授权已失效');
+        if (!goal) return { ok: true, native: null };
+        const { objective, status, tokensUsed, tokenBudget, timeUsedSeconds } = goal;
+        return { ok: true, native: { stamp: digest(goal), objective, status, tokensUsed, tokenBudget, timeUsedSeconds } };
+      }
       if (cmd.action === 'get') {
         const task = this.read(cmd.id);
         if (!task) throw new TaskError('找不到长任务');
@@ -165,7 +182,7 @@ export class LongTasks {
         if (existing.initial !== digest(cmd)) throw new TaskError('任务 ID 已被使用');
         return existing.task;
       }
-      if (this.#held.has(cmd.sessionId)) throw new TaskError('会话仍有关联目标，请先清除原目标');
+      if (this.holds(cmd.sessionId)) throw new TaskError('会话仍有关联目标，请先清除原目标');
       const s = await this.host.session(cmd.sessionId);
       if (!s || busy(s)) throw new TaskError('需要一个空闲的 Codex 会话');
       const { spec, id, sessionId, topicId } = cmd;
@@ -173,11 +190,14 @@ export class LongTasks {
       if (cmd.expectedCwd && cmd.expectedCwd !== cwd) throw new TaskError('工作目录已变化，请重新确认');
       const key = directory(cwd);
       if (!await this.host.workspaceAllowed(cwd)) throw new TaskError('请选择具体的项目目录，避开用户主目录、Agent 数据和敏感路径');
-      if (await s.getGoal()) throw new TaskError('Codex 已有目标，请先在原客户端处理');
+      const prior = await s.getGoal();
+      if (prior && !cmd.adopt) throw new TaskError('Codex 已有目标，请重新打开面板核对后再关联');
+      if (cmd.adopt && (!prior || digest(prior) !== cmd.adopt)) throw new TaskError('原生目标已变化，请刷新后重新确认');
       if (busy(s) || !this.host.authorized(owner)) throw new TaskError('会话或授权已变化，请刷新');
       const baseCommit = await this.host.capture?.(cwd);
       // Another session chain can race on the caller-supplied UUID during preflight.
-      if (this.store.get(id) || this.#held.has(sessionId) || !this.host.authorized(owner))
+      if (this.#closed || this.#adopting.has(id) || this.store.get(id) || this.holds(sessionId) ||
+          busy(s) || !this.host.authorized(owner) || directory(cwd) !== key)
         throw new TaskError('授权、任务 ID 或会话已变化');
       const now = this.host.now();
       const task: LongTask = {
@@ -190,6 +210,31 @@ export class LongTasks {
       const row: TaskRow = {
         task, owner, baseCommit, initial: digest(cmd), directory: key, objective: objective(spec), tokenOffset: 0, secondsOffset: 0,
       };
+      if (prior) {
+        // Linking is a separate, explicit pause. It never launches a turn or
+        // silently changes an existing budget. A later resume authorizes that.
+        this.#adopting.add(id);
+        try {
+          const current = await s.getGoal();
+          if (!current || digest(current) !== cmd.adopt || busy(s) || !this.#valid(row))
+            throw new TaskError('原生目标、会话或授权已变化，请刷新后重新确认');
+          if (prior.status === 'active') {
+            try { await s.pauseGoal('user', prior); }
+            catch { throw new TaskError('无法确认暂停，可能已有其他进程持有目标，请在原客户端核对'); }
+          }
+          const paused = await s.getGoal();
+          if (!paused || paused.status === 'active' || busy(s) || paused.createdAt !== prior.createdAt ||
+              paused.objective !== prior.objective || paused.tokenBudget !== prior.tokenBudget || !this.#valid(row))
+            throw new TaskError('未确认原生目标，请重新核对');
+          row.goalCreatedAt = paused.createdAt;
+          row.pendingObjective = row.objective;
+          row.objective = paused.objective;
+          this.#usage(row, paused);
+          this.#transition(row, 'paused', '已关联原生目标，确认恢复后按新设置执行');
+          this.#held.set(sessionId, row);
+          return task;
+        } finally { this.#adopting.delete(id); }
+      }
       this.#transition(row, 'starting', '正在核对权限和预算');
       this.#held.set(sessionId, row);
       await this.#activate(row, 'user', true);
@@ -207,7 +252,7 @@ export class LongTasks {
       this.#transition(row, t.status, '已归档');
       return t;
     }
-    if (row !== current) throw new TaskError('目标已清除');
+    if (t.clearedAt !== undefined || (current && row !== current)) throw new TaskError('目标已清除');
     if (cmd.action === 'clear' || cmd.action === 'stop' || cmd.action === 'cancel') {
       if (isLongTaskTerminal(t.status) && cmd.action !== 'clear') throw new TaskError('任务已经结束');
       if (isLongTaskTerminal(t.status) && !row.pendingStop) {
@@ -216,6 +261,7 @@ export class LongTasks {
           throw new TaskError('会话正在处理其他工作，请稍后再清除');
       }
       row.pendingStop = 'clear';
+      this.#held.set(t.sessionId, row);
       this.#abort(t.sessionId);
       const status = isLongTaskTerminal(t.status) ? t.status : cmd.action === 'cancel' ? 'cancelled' : 'stopped';
       this.#transition(row, status, '正在终止并清除目标');
@@ -261,6 +307,8 @@ export class LongTasks {
     let attempted = false;
     try {
       if (!this.#valid(row) || !await this.host.workspaceAllowed(t.cwd)) throw new TaskError('设备授权失效或工作目录已变化');
+      if (origin === 'automatic' && !this.host.settingsMatch(t))
+        throw new TaskError('已保存的会话授权、模型或执行目录发生变化，请核对后手动恢复');
       const s = await this.host.session(t.sessionId);
       if (!s || busy(s) || s.meta().cwd !== t.cwd) throw new TaskError('会话不可用、正在使用或目录已变化');
       if (origin === 'automatic' && !s.hasProcess && !t.spec.autoResume)
@@ -460,7 +508,8 @@ export class LongTasks {
       if (goal) this.#usage(row, goal);
       if (goal?.status === 'active' || busy(s)) {
         const wasActive = goal?.status === 'active';
-        await s.pauseGoal(origin, goal ?? undefined);
+        if (goal) await s.pauseGoal(origin, goal);
+        else await s.fenceGoal();
         if (wasActive && t.status === 'retrying') {
           const paused = await s.getGoal();
           if (paused?.status === 'paused' && this.#matches(row, paused)) {
@@ -604,7 +653,14 @@ export class LongTasks {
     } else if (event.type === 'tool.start') {
       t.progress = (event.toolName + ' ' + event.argSummary).slice(0, 500);
     } else return;
-    t.lastProgressAt = now;
+    // Repeated identical output, e.g. cycling through a failing command and
+    // its error, cannot keep renewing the no-progress deadline.
+    const signal = digest([event.type, t.progress]);
+    const recent = row.recentProgress ?? [];
+    if (!recent.includes(signal)) {
+      row.recentProgress = [...recent.slice(-11), signal];
+      t.lastProgressAt = now;
+    }
     if (event.type === 'assistant.done' || now - (this.#lastProgress.get(sid) ?? 0) >= 2000) {
       this.#lastProgress.set(sid, now);
       this.#save(row);

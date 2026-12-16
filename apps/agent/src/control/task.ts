@@ -26,7 +26,7 @@ function marker(home: string, request: TaskRequest) {
   return join(home, '.task-' + createHash('sha256').update(canonical).digest('hex'));
 }
 function readOnly(request: TaskRequest) {
-  return request.command.action === 'get' || request.command.action === 'list';
+  return ['get', 'list', 'inspect'].includes(request.command.action);
 }
 export function consumeTaskAuthorization(home: string, request: TaskRequest) {
   if (readOnly(request)) return true;
@@ -60,11 +60,11 @@ export function parseTask(args: readonly string[]): { command: TaskInvocation; h
   const watch = verb === 'wait' || verb === 'events' ? verb : undefined;
   const action = watch || verb === 'status' || verb === 'result' ? 'get' : verb;
   const flags = new Map<string, string>();
-  const allowed = ['--home', ...(action === 'list' ? ['--session', '--before'] : ['--id']),
+  const allowed = ['--home', ...(action === 'list' ? ['--session', '--before'] : action === 'inspect' ? ['--session'] : ['--id']),
     ...(watch ? ['--timeout'] : []),
-    ...(action === 'start' ? ['--cwd', '--session'] : []),
+    ...(action === 'start' ? ['--cwd', '--session', '--adopt'] : []),
     ...(action === 'start' || action === 'edit' ? ['--spec'] : []),
-    ...(action === 'get' || action === 'list' || action === 'start' ? [] : ['--revision']),
+    ...(action === 'get' || action === 'list' || action === 'start' || action === 'inspect' ? [] : ['--revision']),
     ...(['start', 'resume', 'edit'].includes(action ?? '') ? ['--allow-bypass-permissions'] : [])];
   for (let i = 0; i < rest.length; i++) {
     const key = rest[i]!;
@@ -91,11 +91,13 @@ export function parseTask(args: readonly string[]): { command: TaskInvocation; h
     if (spec.engineMode === 'full' && !allowBypass) throw new Error('完全访问需要 --allow-bypass-permissions');
   }
   if (action === 'start' && !!cwd === !!sessionId) throw new Error('请选择 --cwd 或 --session 之一');
+  if (flags.has('--adopt') && !sessionId) throw new Error('--adopt 仅用于已核对的现有会话');
   const command = LongTaskCommandSchema.safeParse({
     action, ...(id && { id }), ...(spec && { spec }),
     ...(cwd ? { sessionId: 'new' } : sessionId ? { sessionId } : {}),
     ...(flags.has('--before') && { before: Number(flags.get('--before')) }),
     ...(flags.has('--revision') && { revision: Number(flags.get('--revision')) }),
+    ...(flags.has('--adopt') && { adopt: flags.get('--adopt') }),
   });
   if (!command.success) throw new Error('请检查任务操作、UUID 及 --revision 版本号');
   const request: TaskRequest = { op: 'task', command: command.data, allowBypass, ...(cwd && { cwd: resolve(cwd) }) };

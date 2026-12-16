@@ -110,9 +110,11 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
       trine-agent session send --id SESSION (--text TEXT | --text-file FILE)
       完全访问需加 --allow-bypass-permissions。仅限启用 TRINE_SESSION_CONTROL=on 的 agent。
 
-      trine-agent task start (--cwd DIR | --session SID) --spec FILE [--id UUID]
+      trine-agent task inspect --session SID
+      trine-agent task start (--cwd DIR | --session SID [--adopt STAMP]) --spec FILE [--id UUID]
       trine-agent task list [--session SID] [--before CURSOR]
-      trine-agent task <get | wait | events> --id UUID [--timeout SECONDS]
+      trine-agent task <get | status | result> --id UUID
+      trine-agent task <wait | events> --id UUID [--timeout SECONDS]
       trine-agent task <pause | resume | cancel | stop | clear | archive | accept | edit> --id UUID --revision N [--spec FILE]
       长任务需 TRINE_LONG_TASK_CONTROL=on，完全访问另加 --allow-bypass-permissions。
 

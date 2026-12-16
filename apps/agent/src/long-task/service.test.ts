@@ -21,7 +21,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   let goal: CodexGoal | null = null;
   const notices: string[] = [], writes: GoalPatch[] = [];
   let resumes = 0, fences = 0, verified = 0;
-  let workspaceAllowed = true;
+  let workspaceAllowed = true, settingsMatch = true;
   const evidence: LongTaskVerification['results'][] = [];
   const emit = (event: CodexGoalEvent) => { for (const f of listeners) f(event); };
   const session = {
@@ -46,6 +46,8 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     return new LongTasks(new TaskStore(db, 'machine'), {
       now: () => now, authorized: () => active, session: async () => session as unknown as TaskSession,
       workspaceAllowed: async () => workspaceAllowed,
+      inspect: async () => goal && { ...goal },
+      settingsMatch: () => settingsMatch,
       configure: async () => {}, quotaReset: () => now + 1000, changed: () => {},
       notice: (_, status) => { if (online) notices.push(status); return online; },
       verify: async t => {
@@ -69,6 +71,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   return {
     id, spec, checks, notices, writes, start, get, emit, session, drain,
     fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
+    changeSettings() { settingsMatch = false; },
     service: () => service, resumes: () => resumes, goal: () => goal!,
     async restart() { service.close(); service = create(); service.recover(); await drain(); },
     async tick(ms = 1000) { now += ms; service.tick(); await drain(); },
@@ -328,4 +331,91 @@ test('process loss during network and quota waits requires separate restart auth
     expect(h.get().status).toBe('blocked');
     expect(h.writes).toHaveLength(1);
   }
+});
+
+test('authorization drift blocks restart, and a repeated output loop cannot renew progress', async () => {
+  const h = harness();
+  await h.start(); h.changeSettings(); await h.restart();
+  expect(h.get().status).toBe('blocked');
+  expect(h.resumes()).toBe(0);
+  const stalled = harness({ stallMinutes: 1 });
+  await stalled.start();
+  for (let seq = 1; seq <= 7; seq++) {
+    stalled.service().observe({ type: 'assistant.done', text: 'still checking', dir: 'a2c',
+      seq, ts: seq, sessionId: stalled.session.sessionId, messageId: String(seq) });
+    await stalled.tick(10000);
+  }
+  expect(stalled.get().status).toBe('blocked');
+  expect(stalled.get().reason).toContain('进展');
+});
+
+test('successful tasks keep their binding on disk until cleared, history remains searchable', async () => {
+  const h = harness();
+  await h.start(); await h.finish(); await h.restart();
+  expect(h.service().owns(h.session.sessionId)).toBe(false);
+  expect(h.service().holds(h.session.sessionId)).toBe(true);
+  const held = () => h.service().command({ action: 'list', heldOnly: true }, 'device');
+  expect(await held()).toMatchObject({ ok: true, tasks: [{ id: h.id }] });
+  expect((await h.control('clear')).ok).toBe(true);
+  expect(await held()).toEqual({ ok: true, tasks: [] });
+  expect(h.get().status).toBe('passed');
+  expect(h.get().verifications).toHaveLength(1);
+});
+
+test('native adoption is explicit, preserves prior use, and pauses until a separate confirmed resume', async () => {
+  const h = harness();
+  const sessionId = h.session.sessionId;
+  const snapshot = async () => {
+    const result = await h.service().command({ action: 'inspect', sessionId }, 'device');
+    if (!result.ok) throw new Error(result.error);
+    return result.native;
+  };
+  const adopt = (stamp: string) => h.service().command({ action: 'start', id: h.id, sessionId, spec: h.spec, adopt: stamp }, 'device');
+  expect(await snapshot()).toBeNull();
+  await h.session.setGoal({ objective: 'Existing work', status: 'active', tokenBudget: 200 });
+  const initial = await snapshot();
+  expect((await h.start()).ok).toBe(false);
+  h.goal().tokensUsed = 50;
+  h.goal().timeUsedSeconds = 600;
+  expect((await adopt(initial!.stamp)).ok).toBe(false);
+  expect(h.goal().status).toBe('active');
+  const checked = await snapshot();
+  const original = h.session.pauseGoal;
+  h.session.pauseGoal = async () => { throw new Error('active writer'); };
+  expect((await adopt(checked!.stamp)).ok).toBe(false);
+  expect(h.get()).toBeUndefined();
+  h.session.pauseGoal = original;
+  expect((await adopt(checked!.stamp)).ok).toBe(true);
+  expect(h.get()).toMatchObject({ status: 'paused', tokensUsed: 50, timeUsedSeconds: 600 });
+  expect(h.goal()).toMatchObject({ status: 'paused', objective: 'Existing work', tokenBudget: 200 });
+  await h.restart();
+  expect(h.resumes()).toBe(0);
+  expect(h.writes).toHaveLength(1);
+  await h.control('resume');
+  expect(h.goal().objective).toContain(h.spec.objective);
+  expect(h.goal().tokenBudget).toBe(h.spec.tokenBudget);
+  expect(h.get().tokensUsed).toBe(50);
+});
+
+test('a synthetic multi-day task survives restarts and missed Goal updates without extra writes', async () => {
+  const h = harness({ maxMinutes: 3 * 24 * 60, stallMinutes: 100, tokenBudget: 500000 });
+  await h.start();
+  for (let hour = 1; hour <= 49; hour++) {
+    h.session.state = 'running';
+    h.emit({ type: 'started', turnId: 'hour-' + hour });
+    h.goal().timeUsedSeconds = hour * 3600;
+    h.goal().tokensUsed = hour * 1000;
+    h.service().observe({ type: 'assistant.done', text: 'Checked checkpoint ' + hour, dir: 'a2c',
+      seq: hour, ts: hour, sessionId: h.session.sessionId, messageId: String(hour) });
+    await h.tick(3600000);
+    h.session.state = 'idle';
+    if (hour % 12 === 0) await h.restart();
+    expect(h.get().status).toBe('running');
+  }
+  h.goal().status = 'complete';
+  await h.tick(16000);
+  expect(h.get()).toMatchObject({ status: 'passed', tokensUsed: 49000, turns: 49, timeUsedSeconds: 176400 });
+  expect(h.writes).toHaveLength(1);
+  expect(h.resumes()).toBe(4);
+  expect(h.notices).toEqual(['passed']);
 });
