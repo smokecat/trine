@@ -102,7 +102,8 @@ import type {
 // - 0.33.1 起冷启动续跑等待当前进程的模型目录，发送前复核会话设置和自主轮次；协议不变。
 // - 0.33.2 起在写入或恢复前复核目标归属、预算和权限，协议不变。
 // - 0.34.0 起由主控调用项目操作，可选授权远程只读分析，协议不变。
-export const AGENT_VERSION = '0.34.0';
+// - 0.35.0 起可显式启用原生主控、项目记忆及长任务委派，旧工作台和配对授权保持不变。
+export const AGENT_VERSION = '0.35.0';
 
 export function buildMachineInfo(input: {
   name: string;
