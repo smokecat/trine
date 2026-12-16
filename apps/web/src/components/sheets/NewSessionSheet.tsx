@@ -21,7 +21,7 @@
 import { Timer } from 'lucide-react';
 import { TaskForm } from '@/components/long-task/TaskForm.tsx';
 import { newTaskSpec } from '@/components/long-task/task-spec.ts';
-import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
+import { LongTaskUnavailable, ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
@@ -494,6 +494,7 @@ export function NewSessionSheet({
                 </section>
               )}
 
+              {engine?.id === 'codex' && !taskAvailable && !longTask && <LongTaskUnavailable />}
               {(taskAvailable || longTask) && (
                 <div role="group" aria-label="会话类型" className="bg-surface-2 grid grid-cols-2 gap-1 rounded-xl p-1">
                   <Button variant="ghost" aria-pressed={!longTask} className="aria-pressed:bg-surface aria-pressed:text-brand-ink"

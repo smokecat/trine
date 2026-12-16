@@ -34,3 +34,7 @@ export function ModeHint({ engine, mode }: { engine: EngineSummary | undefined; 
     </p>
   );
 }
+
+export function LongTaskUnavailable() {
+  return <p className="text-text-3 text-xs leading-relaxed">这台机器尚不支持长时任务。请检查 Trine Agent 和 Codex 版本。</p>;
+}

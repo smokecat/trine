@@ -10,6 +10,16 @@ import { effortOptions, preferredEffort } from '@/lib/engine-model.ts';
 import { taskLabels } from '@/lib/long-tasks.ts';
 
 export const tokenHint = '按 Codex 原生目标统计，整条会话和账号的总用量可能更高。跨过阈值的轮次和收尾操作仍可能超出预算。';
+export const directoryHint = '请选择具体项目目录。用户主目录、包含 Agent 数据的目录和敏感路径不能用于长时任务。';
+
+/** 预先拦截明确的 HOME 与其上级。真实路径、敏感文件和 Agent 数据仍由机器端核对。 */
+export function broadProjectRoot(cwd: string, home?: string): boolean {
+  const clean = (path: string) => path.trim().replace(/\/+/g, '/').replace(/(?:\/\.)*\/?$/, '');
+  const path = clean(cwd);
+  const root = home && clean(home);
+  return !!cwd.trim() && (!path || path === '~' || !!root && (root === path || root.startsWith(path + '/')));
+}
+
 export const commandHint = '验收命令在独立 Bash 沙箱中运行，隔离账号并禁网。只读模式不能修改项目，其余模式最多可写工作区和独立缓存，完全访问也不例外。';
 
 type Mode = LongTaskSpec['engineMode'];

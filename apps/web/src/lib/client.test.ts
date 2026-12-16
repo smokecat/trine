@@ -1590,6 +1590,17 @@ test('长时任务只向支持该能力的在线 Agent 发出，断线后不复�
   const result = action();
   socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u1', result: { ok: true, tasks: [] } }, 2));
   expect(await result).toEqual({ ok: true, tasks: [] });
+  const inspect = () => h.client.longTask('mbp', { action: 'inspect', sessionId: 'existing' });
+  const empty = inspect();
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u2', result: { ok: true, native: null } }, 3));
+  expect(await empty).toEqual({ ok: true, native: null });
+  const existing = inspect();
+  const native = { stamp: 'a'.repeat(64), status: 'active' as const, objective: 'test', tokensUsed: 1, tokenBudget: null, timeUsedSeconds: 2 };
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u3', result: { ok: true, native } }, 4));
+  expect(await existing).toEqual({ ok: true, native });
+  const partial = inspect();
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u4', result: { ok: true } }, 5));
+  await expect(partial).rejects.toThrow('未返回原生目标');
   const lost = action();
   socket.emitClose(1011);
   await expect(lost).rejects.toThrow('核对');

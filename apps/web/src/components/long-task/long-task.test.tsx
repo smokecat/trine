@@ -4,7 +4,7 @@ import type { ReactNode } from 'react';
 import type { Root } from 'react-dom/client';
 import {
   LongTaskSummarySchema, type EngineSummary, type LongTask, type LongTaskCommand,
-  type LongTaskSummary, type SessionMeta,
+  type LongTaskSummary, type NativeGoalSnapshot, type SessionMeta,
 } from '@trine/core';
 import '@/lib/dom-test-env.ts';
 
@@ -61,8 +61,9 @@ afterEach(() => {
   });
 });
 
-type Handler = (command: LongTaskCommand) => { task?: LongTask; tasks?: LongTaskSummary[]; next?: number };
-function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean; canStart?: boolean } = {}) {
+type Reply = { task?: LongTask; tasks?: LongTaskSummary[]; next?: number; native?: NativeGoalSnapshot | null };
+type Handler = (command: LongTaskCommand) => Reply | Promise<Reply>;
+function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean; canStart?: boolean; home?: string; resolved?: string } = {}) {
   const actions: LongTaskCommand[] = [];
   const events = new Set<(machineId: string, event: unknown) => void>();
   const calls: string[] = [];
@@ -70,7 +71,7 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
   const machine = {
     machineId, name: 'Synthetic', online: true, parkedCount: 0, lastSeenAt: 1, cwd: { favorites: [cwd], defaultCwd: cwd },
     info: {
-      name: 'Synthetic', engines: [engine], longTasks: !options.legacy, longTaskStart: options.canStart, cwd: { create: true },
+      name: 'Synthetic', files: { home: options.home }, engines: [engine], longTasks: !options.legacy, longTaskStart: options.canStart, cwd: { create: true },
       superAgent: { version: 1, enabled: true, automaticText: true, subscriptionText: true, pairedChat: !!options.chatOnly },
     },
   };
@@ -107,13 +108,13 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
     send: () => true,
     prepareCwd: async (_m: string, path: string, create: boolean) => {
       if (create) calls.push('mkdir');
-      return { path, missing: create ? [] : [cwd] };
+      return { path: options.resolved ?? path, missing: create ? [] : [cwd] };
     },
     createSession: async () => { calls.push('create'); return session; },
     closeSession: () => calls.push('close'),
     longTask: async (_m: string, command: LongTaskCommand) => {
       actions.push(command);
-      return { ok: true, ...handle(command) };
+      return { ok: true, ...await handle(command) };
     },
   };
   act(() => {
@@ -174,6 +175,7 @@ test('普通会话保持默认，旧 Agent 不提供长时开关', async () => {
   const ui = setup(() => ({}), { legacy: true });
   await ui.render(<NewSessionSheet open onOpenChange={() => {}} />);
   expect(byId('ns-long-task')).toBeNull();
+  expect(byId('new-session-sheet')!.textContent).toContain('尚不支持长时任务');
   expect(byId('task-form')).toBeNull();
   expect(byId('ns-model')).toBeTruthy();
   expect(ui.actions).toHaveLength(0);
@@ -226,13 +228,15 @@ test('新建时逐项确认目录、权限和验收；同一击重复提交只�
 
 test('已存在会话复用原目录和只读权限，不创建新会话或发送额外消息', async () => {
   const task = example();
-  const ui = setup(() => ({ task }));
+  const ui = setup(cmd => cmd.action === 'inspect' ? { native: null } : { task });
   await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
   await fill(byId('task-objective'), '检查产物');
   await click(byId('task-submit'));
   await click(byId('task-confirm-confirm'));
   expect(ui.calls).toHaveLength(0);
-  expect(ui.actions[0]).toMatchObject({
+  expect(ui.actions[0]).toEqual({ action: 'inspect', sessionId });
+  expect(ui.actions[1]).not.toHaveProperty('adopt');
+  expect(ui.actions[1]).toMatchObject({
     action: 'start', sessionId, expectedCwd: cwd,
     spec: { objective: '检查产物', engineMode: 'read-only' },
   });
@@ -502,4 +506,131 @@ test('同一连接从后台返回时补读详情，最终广播遗漏也能从�
   expect(byId('task-pause')).toBeNull();
   expect(byId('task-details')!.textContent).toContain('产物已就绪');
   expect(ui.actions.map(c => c.action)).toEqual(['get', 'get']);
+});
+
+const native: NativeGoalSnapshot = {
+  stamp: 'a'.repeat(64), objective: '已有原生目标', status: 'usageLimited',
+  tokensUsed: 2300, tokenBudget: 123_000, timeUsedSeconds: 95,
+};
+
+test('原生目标仅在已有会话的表单探测，由用户明确关联并暂停，另行确认后才能恢复', async () => {
+  let task = example({ status: 'paused', tokensUsed: native.tokensUsed, timeUsedSeconds: native.timeUsedSeconds });
+  const ui = setup(cmd => {
+    if (cmd.action === 'inspect') return { native };
+    if (cmd.action === 'start') task = { ...task, id: cmd.id, spec: cmd.spec };
+    return { task };
+  });
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  expect(ui.actions).toEqual([{ action: 'inspect', sessionId }]);
+  const summary = byId('native-goal')!.textContent!;
+  expect(summary).toContain('额度不足');
+  expect(summary).toContain('1:35');
+  expect(summary).toContain(native.tokensUsed.toLocaleString());
+  expect(summary).toContain(native.tokenBudget!.toLocaleString());
+  expect((byId('task-objective') as unknown as HTMLTextAreaElement).value).toBe(native.objective);
+  await fill(byId('task-objective'), '恢复后按此目标执行');
+  await click(byId('task-submit'));
+  expect(ui.actions).toHaveLength(1);
+  expect(byId('task-confirm-confirm')!.textContent).toBe('关联原生目标并暂停');
+  expect(byId('task-confirm')!.textContent).toContain('恢复后按此目标执行');
+  await click(byId('task-confirm-confirm'));
+  expect(ui.actions[1]).toMatchObject({
+    action: 'start', sessionId, adopt: native.stamp, expectedCwd: cwd,
+    spec: { objective: '恢复后按此目标执行', tokenBudget: native.tokenBudget, engineMode: 'read-only' },
+  });
+  expect(ui.calls).toHaveLength(0);
+  expect(ui.actions.some(c => c.action === 'resume')).toBeFalse();
+  expect(byId('task-resume')).toBeTruthy();
+  expect(byId('task-details')!.textContent).toContain('已暂停');
+});
+
+test('长目标保留全文，前台核对发现外部变更时作废确认并保留用户编辑', async () => {
+  let current = { ...native, objective: 'x'.repeat(4000), tokenBudget: null };
+  const ui = setup(() => ({ native: current }));
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  expect((byId('task-objective') as unknown as HTMLTextAreaElement).value).toHaveLength(4000);
+  expect(byId('task-form')!.textContent).toContain('已保留完整原文');
+  expect(byId('native-goal')!.textContent).toContain('未设置');
+  await click(byId('task-submit'));
+  expect(byId('task-confirm')).toBeNull();
+  await fill(byId('task-objective'), '保持我的文本');
+  await click(byId('task-submit'));
+  current = { ...current, objective: '另一个设备修改了原目标', stamp: 'b'.repeat(64) };
+  await act(async () => { document.dispatchEvent(new Event('visibilitychange')); });
+  expect(byId('task-confirm-confirm')!.disabled).toBeTrue();
+  expect(byId('task-confirm')!.textContent).toContain('已变化');
+  expect((byId('task-objective') as unknown as HTMLTextAreaElement).value).toBe('保持我的文本');
+  expect(ui.actions.map(c => c.action)).toEqual(['inspect', 'inspect']);
+});
+
+test('连接代次变化后旧目标回执无效，持有旧确认也不能接管', async () => {
+  const gate = Promise.withResolvers<Reply>();
+  let reads = 0;
+  const ui = setup(() => ++reads === 1 ? gate.promise : { native });
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  expect(byId('task-submit')!.disabled).toBeTrue();
+  const reconnect = async () => {
+    ui.client.liveGeneration++;
+    await act(async () => store.setState({ connection: { ...clean.connection, status: 'idle' } }));
+    await act(async () => store.setState({ connection: { ...clean.connection, status: 'open' } }));
+  };
+  await reconnect();
+  await act(async () => gate.resolve({ native: null }));
+  expect(byId('native-goal')).toBeTruthy();
+  await click(byId('task-submit'));
+  await reconnect();
+  expect(byId('task-confirm-confirm')!.disabled).toBeTrue();
+  expect(ui.actions.map(c => c.action)).toEqual(['inspect', 'inspect', 'inspect']);
+});
+
+test('旧 Agent 未返回目标或核对失败不能当作空目标，用户可重试', async () => {
+  let attempts = 0;
+  const ui = setup(() => {
+    if (++attempts === 1) return {};
+    if (attempts === 2) throw Error('暂时无法连接 Codex');
+    return { native: null };
+  });
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  expect(byId('task-form')!.textContent).toContain('未返回原生目标');
+  expect(byId('task-submit')!.disabled).toBeTrue();
+  await click(byId('task-inspect'));
+  expect(byId('task-form')!.textContent).toContain('暂时无法连接 Codex');
+  expect(byId('task-submit')!.disabled).toBeTrue();
+  await click(byId('task-inspect'));
+  expect(byId('task-submit')!.disabled).toBeFalse();
+  expect(ui.actions.every(c => c.action === 'inspect')).toBeTrue();
+});
+
+test('原目标被另一进程修改导致接管失败，重新读取状态但不会重发写操作', async () => {
+  let current = native;
+  const ui = setup(cmd => {
+    if (cmd.action === 'start') {
+      current = { ...native, stamp: 'c'.repeat(64), objective: '外部目标' };
+      throw Error('原生目标已变化，请刷新后重新确认');
+    }
+    return { native: current };
+  });
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  await click(byId('task-submit'));
+  await click(byId('task-confirm-confirm'));
+  expect(byId('task-form')!.textContent).toContain('原生目标已变化');
+  expect(byId('native-goal')!.textContent).toContain('外部目标');
+  expect(ui.actions.map(c => c.action)).toEqual(['inspect', 'start', 'inspect']);
+});
+
+test('选择用户主目录、上级、根目录或最终解析到主目录时不会先创建普通会话', async () => {
+  const home = '/synthetic/user';
+  const ui = setup(() => ({}), { home, resolved: home });
+  for (const path of ['~', '/', '/synthetic', home, home + '/.']) {
+    await ui.render(<TaskForm machineId={machineId} cwd={path} engine={engine} initial={initial}
+      onSuccess={() => {}} onCancel={() => {}} />);
+    expect(byId('task-submit')!.disabled).toBeTrue();
+    expect(byId('task-form')!.textContent).toContain('具体项目目录');
+  }
+  await ui.render(<TaskForm machineId={machineId} cwd={cwd} engine={engine} initial={initial}
+    onSuccess={() => {}} onCancel={() => {}} />);
+  await click(byId('task-submit'));
+  expect(byId('task-confirm')).toBeNull();
+  expect(ui.calls).toHaveLength(0);
+  expect(ui.actions).toHaveLength(0);
 });

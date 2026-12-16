@@ -1465,7 +1465,9 @@ export class TrineClient {
     );
     if (res.type !== 'longTask.response') throw new Error('未收到长时任务回执，请刷新后核对。');
     if (!res.result.ok) throw new Error(res.result.error);
-    if (command.action === 'list' ? !res.result.tasks : res.result.task?.id !== command.id) {
+    if (command.action === 'inspect') {
+      if (res.result.native === undefined) throw new Error('此 Agent 未返回原生目标，无法确认是否可以接管。');
+    } else if (command.action === 'list' ? !res.result.tasks : res.result.task?.id !== command.id) {
       throw new Error('长时任务回执不完整，请刷新后核对。');
     }
     return res.result;

@@ -1,4 +1,4 @@
-import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
+import { LongTaskUnavailable, ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { PushSetting } from '../PushSetting.tsx';
 /**
  * 会话设置 sheet（头部元信息行点开，原型 `openSessionSheet`）。
@@ -152,6 +152,7 @@ export function SessionSettingsSheet({
 
         <div className="flex flex-col gap-5 px-4 pb-6">
           {pushScope && <PushSetting scope={pushScope} />}
+          {engine?.id === 'codex' && !onOpenLongTask && <LongTaskUnavailable />}
           {onOpenLongTask && (
             <Button variant="outline" data-testid="open-long-task" onClick={onOpenLongTask}>
               {taskLocked ? '管理长时任务' : '长时任务与验收记录'}
