@@ -8,7 +8,7 @@
  *
  * 终端交互经 `CommandIO` 注入，测试里用脚本化的输入驱动。
  */
-import { runTask, type TaskInvocation } from './task.ts';
+import { runTask, withTaskAuthorization, type TaskInvocation } from './task.ts';
 import { join } from 'node:path';
 import { sodiumReady } from '@trine/core/crypto';
 import { acquireInstanceLock, InstanceLockError, lockHolder } from '../app/instance-lock.ts';
@@ -77,6 +77,30 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
     return runExtLocal(command, agentPaths(home).extensions, (line) => io.print(line));
   }
 
+  if (command.name === 'task') {
+    // Reopen only for reads. Replaying a mutation after an uncertain reply
+    // could authorize a second execution. The caller can query the original ID.
+    let connection: ControlClient | null = null;
+    try {
+      return await runTask(command, {
+        request: async request => {
+          if (request.op !== 'task') return null;
+          if (!connection) {
+            connection = await ControlClient.connect(controlSocketPath(home));
+            if (!connection) return null;
+            io.onConnected?.(connection);
+          }
+          const client = connection;
+          const response = await withTaskAuthorization(home, request, req => client.request(req));
+          if (!response) { client.close(); connection = null; }
+          return response;
+        },
+      }, line => io.print(line));
+    } catch {
+      io.print(JSON.stringify({ ok: false, error: '无法连接或未获本机任务授权，请按 ID 核对' }));
+      return 1;
+    } finally { (connection as ControlClient | null)?.close(); }
+  }
   const client = await ControlClient.connect(controlSocketPath(home));
   if (client) {
     io.onConnected?.(client);
@@ -102,9 +126,8 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
 // agent 在运行：走控制通道
 // ---------------------------------------------------------------------------
 
-async function runOnline(command: Subcommand, client: ControlClient, io: CommandIO): Promise<number> {
+async function runOnline(command: Exclude<Subcommand, TaskInvocation>, client: ControlClient, io: CommandIO): Promise<number> {
   switch (command.name) {
-    case 'task': return runTask(command, client, line => io.print(line));
     case 'session': {
       const event = await client.request(command.request);
       if (event?.ev !== 'session.accepted') return unexpected(event, io);

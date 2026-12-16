@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { resolve } from 'node:path';
+import { createHash, randomUUID } from 'node:crypto';
+import { lstatSync, unlinkSync, writeFileSync } from 'node:fs';
+import { join, resolve } from 'node:path';
 import { LONG_TASK_DEFAULTS, LongTaskCommandSchema, LongTaskSpecSchema, type LongTask } from '@trine/core';
 import { z } from 'zod';
 import { boundedFile, MAX_LINE_BYTES } from './session.ts';
@@ -10,10 +11,48 @@ export const taskRequest = z.strictObject({
   command: LongTaskCommandSchema,
   cwd: z.string().min(1).max(4096).optional(),
   allowBypass: z.boolean(),
+  nonce: z.string().uuid().optional(),
 });
 export type TaskRequest = z.infer<typeof taskRequest>;
 export interface TaskInvocation {
   name: 'task'; request: TaskRequest; watch: 'wait' | 'events' | undefined; timeout: number;
+}
+
+// A process able to reach control.sock from a restricted workspace must not
+// be able to change criteria or grant itself a broader execution policy. For
+// writes also require one-use proof of write access to the private agent home.
+function marker(home: string, request: TaskRequest) {
+  const canonical = JSON.stringify(taskRequest.parse(request));
+  return join(home, '.task-' + createHash('sha256').update(canonical).digest('hex'));
+}
+function readOnly(request: TaskRequest) {
+  return request.command.action === 'get' || request.command.action === 'list';
+}
+export function consumeTaskAuthorization(home: string, request: TaskRequest) {
+  if (readOnly(request)) return true;
+  if (!request.nonce) return false;
+  try {
+    const path = marker(home, request);
+    const stat = lstatSync(path);
+    const age = Date.now() - stat.mtimeMs;
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size !== 0 || stat.uid !== process.getuid?.() ||
+        (stat.mode & 0o077) !== 0 || age < -1000 || age > 30000) return false;
+    unlinkSync(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export async function withTaskAuthorization<T>(home: string, request: TaskRequest, send: (req: TaskRequest) => Promise<T>) {
+  if (readOnly(request)) return send(request);
+  const authorized = { ...request, nonce: randomUUID() };
+  const path = marker(home, authorized);
+  writeFileSync(path, '', { flag: 'wx', mode: 0o600 });
+  try { return await send(authorized); }
+  finally {
+    try { unlinkSync(path); } catch { /* consumed by the daemon */ }
+  }
 }
 
 export function parseTask(args: readonly string[]): { command: TaskInvocation; home?: string } {
@@ -60,12 +99,12 @@ export function parseTask(args: readonly string[]): { command: TaskInvocation; h
   });
   if (!command.success) throw new Error('请检查任务操作、UUID 及 --revision 版本号');
   const request: TaskRequest = { op: 'task', command: command.data, allowBypass, ...(cwd && { cwd: resolve(cwd) }) };
-  if (Buffer.byteLength(JSON.stringify(request)) >= MAX_LINE_BYTES) throw new Error('控制消息过长');
+  if (Buffer.byteLength(JSON.stringify(request)) + 64 >= MAX_LINE_BYTES) throw new Error('控制消息过长');
   return { command: { name: 'task', request, watch, timeout }, home: flags.get('--home') };
 }
 
 export function taskExit(task: LongTask): number | undefined {
-  if (task.pendingStop) return 3;
+  if (task.pendingStop) return task.reason.startsWith('停止未确认') ? 3 : undefined;
   switch (task.status) {
     case 'passed': case 'accepted': return 0;
     case 'cancelled': case 'stopped': return 4;
@@ -78,9 +117,25 @@ export function taskExit(task: LongTask): number | undefined {
 export async function runTask(invocation: TaskInvocation, client: Pick<ControlClient, 'request'>, print: (s: string) => void) {
   const { request, watch, timeout } = invocation;
   const end = timeout ? Date.now() + timeout * 1000 : Infinity;
-  let last = -1;
+  let last = -1, disconnectedAt = 0;
   for (;;) {
-    const response = await client.request(request);
+    if (Date.now() >= end) return 124;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const response = await Promise.race([
+      client.request(request),
+      new Promise<null>(done => {
+        timer = setTimeout(() => done(null), Math.min(end - Date.now(), watch ? 30000 : 120000));
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (watch && !response) {
+      disconnectedAt ||= Date.now();
+      if (Date.now() >= end) return 124;
+      if (Date.now() - disconnectedAt < 60000) {
+        await Bun.sleep(Math.min(1000, end - Date.now()));
+        continue;
+      }
+    }
+    disconnectedAt = 0;
     if (response?.ev !== 'task.result') {
       print(JSON.stringify({ ok: false, error: response?.ev === 'error' ? response.message : '控制连接中断，请按任务 ID 核对' }));
       return 1;
@@ -96,6 +151,6 @@ export async function runTask(invocation: TaskInvocation, client: Pick<ControlCl
     if (code !== undefined) return code;
     last = t.updatedAt;
     if (Date.now() >= end) return 124;
-    await Bun.sleep(Math.min(1500, end - Date.now()));
+    await Bun.sleep(Math.max(0, Math.min(1500, end - Date.now())));
   }
 }

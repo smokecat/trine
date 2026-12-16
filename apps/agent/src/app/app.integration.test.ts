@@ -1366,7 +1366,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
     persistent &&= text.includes('<persistent_mode>');
     switch (index) {
       case 1: return first.promise;
-      case 2: case 6: return { goal: 'complete' };
+      case 2: case 6: case 8: return { goal: 'complete' };
       case 3: return 'First report';
       case 4: return interrupted.promise;
       case 5: return { command: 'printf ready > marker' };
@@ -1412,7 +1412,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
     expect(persistent).toBe(true);
     await waitFor(() => desktop.ofType('relay').some(f => f.pushHint === 'run_done'), 'push');
     expect(desktop.ofType('relay').filter(f => f.pushHint === 'run_done')).toHaveLength(1);
-    const socket = await attachControlServer(app, controlSocketPath(home));
+    let socket = await attachControlServer(app, controlSocketPath(home));
     try {
       const result: string[] = [];
       const { command } = parseSubcommand(['task','wait','--id',id,'--timeout','3'], {})!;
@@ -1420,9 +1420,94 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
         interactive: false, ask: async () => null, print: s => result.push(s),
       })).toBe(0);
       expect(JSON.parse(result[0]!).task.report).toBe('Verified report');
+      const scriptId = crypto.randomUUID();
+      const path = join(home, 'synthetic-task.json');
+      await writeFile(path, JSON.stringify({ objective: 'Inspect the marker', model, effort: 'persistent',
+        checks: [{ type: 'file', path: 'marker' }] }));
+      const call = async (...args: string[]) => {
+        const output: string[] = [];
+        const invocation = parseSubcommand(['task', ...args, '--id', scriptId], {})!;
+        const code = await runSubcommand(invocation.command, home, {
+          interactive: false, ask: async () => null, print: line => output.push(line),
+        });
+        return { code, last: JSON.parse(output.at(-1) ?? '{}') };
+      };
+      const submit = () => call('start', '--spec', path, '--cwd', fixture.cwd);
+      const started = await submit();
+      expect(started.last.ok).toBe(true);
+      expect(started.last.task.id).toBe(scriptId);
+      expect((await submit()).last.task.sessionId).toBe(started.last.task.sessionId);
+      await socket.close();
+      const wait = call('events', '--timeout', '12');
+      await settle(300);
+      socket = await attachControlServer(app, controlSocketPath(home));
+      const end = await wait;
+      expect(end.code).toBe(0);
+      expect(end.last.task.status).toBe('passed');
+      expect(end.last.task.verifications[0].results[0].output).toContain('SHA-256');
+      expect(requests).toBe(9);
     } finally { await socket.close(); }
   } finally {
     client.close(); desktop.close(); first.resolve(''); interrupted.resolve('');
     await app.stop(); await fixture.close();
+  }
+}, 65000);
+
+test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 既有会话启动后进程丢失，从同一目标继续且不重放输入', async () => {
+  const { createIsolatedCodex } = await import('../engine/codex/isolated-cli.fixture.ts');
+  const { LONG_TASK_DEFAULTS } = await import('@trine/core');
+  const bin = process.env['TRINE_TEST_CODEX_BIN']!;
+  const id = crypto.randomUUID();
+  const interrupted = Promise.withResolvers<string>();
+  let calls = 0, spawned = 0;
+  const fixture = await createIsolatedCodex(bin, async ({ index }) => {
+    calls = index;
+    switch (index) {
+      case 1: return 'ordinary reply';
+      case 2: return interrupted.promise;
+      case 3: return { goal: 'complete' };
+      default: return 'resumed reply';
+    }
+  });
+  let kill = () => {};
+  await app.stop();
+  app = await createApp({ codexBin: bin, spawnCodexAppServer: handlers => {
+    const transport = fixture.spawn(handlers);
+    spawned++;
+    kill = transport.kill;
+    return transport;
+  } });
+  const client = await pairAndConnect();
+  const task = () => app.router.tasks?.read(id);
+  try {
+    await waitFor(() => !!app.machineInfo().longTaskStart, 'Goals', 10000);
+    send(client, { type: 'session.create', reqId: 'new', engine: 'codex', cwd: fixture.cwd,
+      model: 'default', engineMode: 'workspace', permissionMode: 'default' });
+    await waitFor(() => app.manager.activeSessionIds.length > 0, '普通会话', 10000);
+    const sessionId = app.manager.activeSessionIds[0]!;
+    send(client, { type: 'input.send', sessionId, clientMsgId: 'ordinary', text: 'Read the sample' });
+    await waitFor(() => eventsOf(client).some(e => e.type === 'run.done' && !e.autonomous), '普通回复', 10000);
+    send(client, { type: 'longTask.request', reqId: 'convert', command: {
+      action: 'start', id, sessionId, expectedCwd: fixture.cwd, spec: {
+        ...LONG_TASK_DEFAULTS, objective: 'Check the sample', autoResume: true,
+      },
+    } });
+    await waitFor(() => calls === 2, '开始运行', 10000);
+    kill();
+    await waitFor(() => task()?.status === 'retrying', '等待退避', 5000);
+    interrupted.resolve('interrupted');
+    await waitFor(() => ['review', 'blocked'].includes(task()?.status ?? ''), '原进程重启后接续', 20000);
+    expect(task()?.status).toBe('review');
+    expect(task()?.report).toBe('resumed reply');
+    expect(task()?.sessionId).toBe(sessionId);
+    expect(task()?.retries).toBe(1);
+    expect(calls).toBe(4);
+    expect(spawned).toBe(2);
+    send(client, { type: 'longTask.request', reqId: 'accept', command: {
+      action: 'accept', id, revision: task()!.revision,
+    } });
+    await waitFor(() => task()?.status === 'accepted', '人工验收', 3000);
+  } finally {
+    client.close(); interrupted.resolve(''); await app.stop(); await fixture.close();
   }
 }, 65000);
