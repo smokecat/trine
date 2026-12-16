@@ -465,3 +465,48 @@ describe('丢失或异常的完成通知', () => {
     } finally { h.engine.dispose(); }
   });
 });
+
+describe('本地停止围栏', () => {
+  test('目标归属未确认时拒绝审批，停止已知父子轮和晚到轮，不读写原生目标', async () => {
+    const h = makeSession();
+    try {
+      h.update(initial('active'));
+      h.start('a');
+      h.session.onChildNotification('child', 'turn/started', { turn: { id: 'sub', status: 'inProgress' } });
+      const replies: unknown[] = [];
+      const ask = (id: number) => h.session.onServerRequest(id, 'item/commandExecution/requestApproval', {
+        turnId: 'a', command: 'printf fixture',
+      }, (result) => replies.push(result));
+      ask(11);
+      expect(h.session.state).toBe('waiting_permission');
+      await h.session.fenceGoal();
+      expect(h.session.permissions.snapshot()).toHaveLength(0);
+      expect(h.calls('turn/interrupt')).toContainEqual({ threadId, turnId: 'a' });
+      expect(h.calls('turn/interrupt')).toContainEqual({ threadId: 'child', turnId: 'sub' });
+      ask(12);
+      expect(replies).toEqual([{ decision: 'decline' }, { decision: 'decline' }]);
+      h.end('a', 'interrupted');
+      h.start('late');
+      await Bun.sleep(1);
+      expect(h.calls('turn/interrupt')).toContainEqual({ threadId, turnId: 'late' });
+      expect(h.calls('thread/goal/get')).toEqual([]);
+      expect(h.calls('thread/goal/set')).toEqual([]);
+      expect(h.calls('thread/goal/clear')).toEqual([]);
+      expect(h.calls('turn/start')).toEqual([]);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('离线围栏不加载会话、不启动进程，阻止已入队的激活及直接输入', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      const activation = h.session.setGoal({ status: 'active' }, 'user');
+      await h.session.fenceGoal();
+      await expect(activation).rejects.toThrow('停止');
+      h.session.send('late', 'do not start');
+      await Bun.sleep(1);
+      expect(h.session.state).toBe('stopped');
+      expect(h.events.some((e) => e.type === 'input.rejected')).toBe(true);
+      expect(h.server.calls).toEqual([]);
+    } finally { h.engine.dispose(); }
+  });
+});

@@ -32,6 +32,8 @@ export type CodexGoalEvent =
 export interface CodexGoalSession {
   /** 读取、暂停和清除不恢复 thread。恢复一个 active 目标会触发 Codex 自行开轮。 */
   getGoal(): Promise<CodexGoal | null>;
+  /** 无法核实目标时只停已持有的本地轮次，不触碰原生目标。 */
+  fenceGoal(): Promise<void>;
   pauseGoal(origin: GoalOrigin): Promise<void>;
   clearGoal(origin: GoalOrigin): Promise<boolean>;
   /** 必须先核实目标、预算、授权和唯一写入者。 */

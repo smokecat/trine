@@ -313,6 +313,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   readonly #goal: GoalChannel;
   #settings: Rec | undefined;
   #goalFenced = false;
+  #localFence = false;
   #goalRevision = 0;
   #controls: Promise<void> = Promise.resolve();
   #controlling = 0;
@@ -491,6 +492,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       await this.#prepareGoal(patch, origin, check);
       check();
       this.#goalFenced = false;
+      this.#localFence = false;
       this.#stopping = false;
       const goal = await this.#goal.set(patch, origin);
       check();
@@ -510,11 +512,20 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       }
       if (this.#loaded && !this.#matchesSettings(this.#settings)) throw new AppServerError('请暂停并核对执行设置后再恢复');
       this.#goalFenced = false;
+      this.#localFence = false;
       this.#stopping = false;
       if (!this.#loaded) await this.#ensureLoaded('active');
       check();
       return this.reconcileGoal();
     }, true);
+  }
+
+  /** 不等候可能卡住的目标读取。仍须立即拒绝审批和中断已知轮次，迟到的轮次也不能放行。 */
+  fenceGoal(): Promise<void> {
+    this.#goalFenced = true;
+    this.#localFence = true;
+    this.#goalRevision++;
+    return this.#stopTurns();
   }
 
   pauseGoal(origin: GoalOrigin): Promise<void> {
@@ -535,8 +546,11 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     this.#goalFenced = true;
     this.#goalRevision++;
     return this.#control(async () => {
-      try { return await this.#goal.clear(origin); }
-      finally { await this.#stopTurns(); }
+      try {
+        const cleared = await this.#goal.clear(origin);
+        if (this.#goal.current === null) this.#localFence = false;
+        return cleared;
+      } finally { await this.#stopTurns(); }
     });
   }
 
@@ -551,7 +565,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
 
   send(clientMsgId: string, text: string, prepared?: PreparedInput): { duplicate: boolean; uuid?: string } {
     this.#touch();
-    if ((!this.#activeGoal && (this.#goal.observed || this.#controlling)) || (this.#goalFenced && this.#goal.current)) {
+    if (this.#localFence || (!this.#activeGoal && (this.#goal.observed || this.#controlling)) || (this.#goalFenced && this.#goal.current)) {
       this.#emit({ type: 'input.rejected', clientMsgId, reason: '目标正在暂停、收尾或恢复，请核对任务状态后再追加指令' });
       return { duplicate: false };
     }
