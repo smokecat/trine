@@ -15,6 +15,7 @@ import {
   effectiveLimits,
   type DraftAttachment,
 } from '@/lib/attachment-model.ts';
+import { sameTaskBinding, type TaskBinding } from '@/lib/long-tasks.ts';
 import type { AttachmentRef } from '@trine/core';
 
 const MB = 1024 * 1024;
@@ -35,10 +36,10 @@ export interface AttachmentDrafts {
   remove: (id: string) => void;
   retry: (id: string) => void;
   /** 发送：返回引用并清空（预览 URL 交给 client 缓存，这里不回收） */
-  take: () => AttachmentRef[];
+  take: () => AttachmentRef[] | undefined;
 }
 
-export function useAttachmentDrafts(key: string): AttachmentDrafts {
+export function useAttachmentDrafts(key: string, task?: TaskBinding): AttachmentDrafts {
   const client = useClient();
   const drafts = useTrine((s) => s.attachmentDrafts[key]) ?? EMPTY;
   const prefs = useTrine((s) => s.prefs);
@@ -91,6 +92,7 @@ export function useAttachmentDrafts(key: string): AttachmentDrafts {
           const kind = attachmentKind(file.type);
           return {
             id: nextId(),
+            ...(task && { task }),
             file,
             name: file.name === '' ? 'file' : file.name,
             size: file.size,
@@ -104,7 +106,7 @@ export function useAttachmentDrafts(key: string): AttachmentDrafts {
         for (const draft of added) start(draft);
       })();
     },
-    [client, key, prefs, start],
+    [client, key, prefs, start, task],
   );
 
   const remove = useCallback(
@@ -130,11 +132,17 @@ export function useAttachmentDrafts(key: string): AttachmentDrafts {
 
   const take = useCallback(() => {
     const list = store.getState().attachmentDrafts[key] ?? [];
+    // 配置读取、压缩和上传都可能跨过一次暂停或任务替换。按实际取出的附件核对，失败时保留草稿。
+    if (list.some(draft => !sameTaskBinding(draft.task, task))) {
+      toast.error('添加附件后任务已变化。草稿已保留，请核对任务并重新添加附件。');
+      return undefined;
+    }
+    if (!draftsReady(list)) return undefined;
     const refs = draftRefs(list);
     for (const d of list) if (d.previewUrl !== undefined) URL.revokeObjectURL(d.previewUrl);
     store.getState().updateAttachmentDrafts(key, () => []);
     return refs;
-  }, [key]);
+  }, [key, task]);
 
   return { drafts, ready: draftsReady(drafts), add, remove, retry, take };
 }

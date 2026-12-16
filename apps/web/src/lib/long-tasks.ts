@@ -1,5 +1,12 @@
-import type { LongTaskStatus, LongTaskSummary } from '@trine/core';
+import type { ClientToAgentEvent, LongTaskStatus, LongTaskSummary } from '@trine/core';
 import { timelineKey } from './storage.ts';
+
+/** 只传用户发送当下看到的任务和授权版本，重试时不能取代为最新版本。 */
+export type TaskBinding = NonNullable<Extract<ClientToAgentEvent, { type: 'input.send' }>['task']>;
+
+export function sameTaskBinding(a?: TaskBinding, b?: TaskBinding): boolean {
+  return a?.id === b?.id && a?.revision === b?.revision;
+}
 
 export const taskLabels: Record<LongTaskStatus, string> = {
   starting: '启动中', running: '执行中', waiting: '等待处理', retrying: '等待重试', verifying: '验收中',

@@ -34,6 +34,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
   const client = useClient();
   const machine = useTrine(s => s.machines[machineId]);
   const online = useTaskOnline(machineId);
+  const unavailable = !edit && machine?.info?.longTaskStart === false;
   const latest = useLatestTask(machineId, edit?.sessionId ?? '');
   const outdated = !!edit && !!latest && (latest.id !== edit.id || latest.revision !== edit.revision || !!latest.pendingStop);
   const [spec, setSpec] = useState(initial);
@@ -61,7 +62,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
 
   const invalid = specError(spec, engine);
   async function run(confirm: boolean) {
-    if (!client || !online || outdated || lock.current || pending || !cwd.trim()) return;
+    if (!client || !online || unavailable || outdated || lock.current || pending || !cwd.trim()) return;
     if (invalid) return setError(invalid);
     lock.current = true;
     setError('');
@@ -167,6 +168,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
       </fieldset>
       <div className="space-y-2">
         {!online && <p className="text-amber text-xs" role="status">离线中，恢复连接后可提交。操作不会排队。</p>}
+        {unavailable && <p className="text-amber text-xs" role="alert">当前 Codex 暂不能启动长时任务。请检查版本和连接。</p>}
         {outdated && <p className="text-amber text-xs" role="alert">任务已在其他位置更新。请取消编辑，核对新状态再修改。</p>}
         {!cwd.trim() && <p className="text-amber text-xs">请先选择工作目录。</p>}
         {!!error && (
@@ -176,7 +178,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
           </p>
         )}
         <div className="flex flex-wrap gap-2">
-          <Button data-testid="task-submit" disabled={busy || outdated || !online || !cwd.trim() || !!pending}
+          <Button data-testid="task-submit" disabled={busy || unavailable || outdated || !online || !cwd.trim() || !!pending}
             onClick={() => void run(false)}>{busy ? '处理中…' : startLabel}</Button>
           <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
         </div>
@@ -184,7 +186,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
       <ConfirmDialog open={!!preview} onOpenChange={open => { if (!open && !busy) setPreview(undefined); }}
         title={edit ? '确认修改长时任务？' : '授权并启动长时任务？'}
         testId="task-confirm" confirmLabel={startLabel} busy={busy}
-        destructive={spec.engineMode === 'full'} confirmDisabled={!online || outdated || !!invalid || preview?.source !== cwd || preview?.generation !== client?.liveGeneration}
+        destructive={spec.engineMode === 'full'} confirmDisabled={!online || unavailable || outdated || !!invalid || preview?.source !== cwd || preview?.generation !== client?.liveGeneration}
         onConfirm={() => void run(true)}
         description={
           <>
@@ -194,6 +196,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
             )}
             <TaskAuthorization spec={spec} cwd={preview?.path ?? cwd} engine={engine} />
             <p>确认后可持续使用模型额度。锁屏通知需在本设备的设置中开启。</p>
+            {unavailable && <p className="text-amber">当前 Codex 暂不能启动长时任务。</p>}
             {outdated && <p className="text-amber">任务已变化，请返回核对。</p>}
             {(!online || preview?.source !== cwd || preview?.generation !== client?.liveGeneration) && <p className="text-amber">连接或目录已变化，请返回重新核对。</p>}
           </>

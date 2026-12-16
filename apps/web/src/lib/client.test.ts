@@ -17,7 +17,7 @@ import {
 } from './client.ts';
 import { ensureIdentity } from './identity.ts';
 import { emptyTimeline, type UserEntry } from './reducer.ts';
-import { KV_PEER, saveTimeline, type PeerState } from './storage.ts';
+import { KV_PEER, loadTimeline, saveTimeline, type PeerState } from './storage.ts';
 import { FakeClock, FakeSocketFactory, flushMicrotasks, sealA2c, type A2cBody } from './test-utils.ts';
 
 let agent: BoxKeyPair;
@@ -177,6 +177,39 @@ describe('client · request 关联', () => {
 describe('client · 本地消息与 parked', () => {
   const localEntry = (h: Awaited<ReturnType<typeof connected>>, sid: string, id: string) =>
     h.client.timeline('mbp', sid).entries.find((e): e is UserEntry => e.kind === 'user' && e.id === id)!;
+
+  test('长时任务追加指令在附件拒收、刷新、序号修复和过期重发后仍绑定原目标和授权版本', async () => {
+    const h = await connected();
+    const socket = h.sockets.last;
+    function read() {
+      const relay = socket.sentFrames.at(-1) as Extract<TransportFrame, { type: 'relay' }>;
+      return openJson({ nonce: relay.nonce, ciphertext: relay.ciphertext }, h.client.publicKeys.box, agent.secretKey) as ClientToAgentEvent;
+    }
+    const task = { id: crypto.randomUUID(), revision: 7 };
+    const attachments = [{ name: 'x.png', mime: 'image/png', size: 5, kind: 'image' as const,
+      blobId: 'a'.repeat(22), key: 'b'.repeat(43) }];
+    const id = h.client.sendInput('mbp', 's1', '补充', attachments, task);
+    expect(read()).toMatchObject({ type: 'input.send', clientMsgId: id, task, attachments });
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 0 });
+    socket.emitMessage(h.a2c({ type: 'input.rejected', sessionId: 's1', clientMsgId: id, reason: '任务版本已变化' }, 1));
+    expect(localEntry(h, 's1', id)).toMatchObject({ task, status: 'failed', failReason: '任务版本已变化' });
+    await saveTimeline(h.docs, 'mbp/s1', h.client.timeline('mbp', 's1'));
+    expect((await loadTimeline(h.docs, 'mbp/s1'))?.entries[0]).toMatchObject({ task, status: 'failed', attachments });
+    expect(h.client.retryInput('mbp', 's1', id)).toBeTrue();
+    const retry = read();
+    expect(retry).toMatchObject({ type: 'input.send', clientMsgId: id, task, attachments });
+    socket.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1', reason: 'seq_not_monotonic',
+      seq: retry.seq, expectedAfter: retry.seq + 1 });
+    const repaired = read();
+    expect(repaired).toMatchObject({ seq: retry.seq + 2, clientMsgId: id, task, attachments });
+    socket.emitMessage({ type: 'input.parked', machineId: 'mbp', sessionId: 's1', seq: repaired.seq, expiresAt: h.clock.now() + 1000 });
+    socket.emitMessage({ type: 'park.expired', machineId: 'mbp', sessionId: 's1', seq: repaired.seq });
+    expect(h.client.resendPending('mbp', 's1', id)).toBeTrue();
+    expect(read()).toMatchObject({ type: 'input.send', task, attachments });
+    expect(read()).not.toMatchObject({ clientMsgId: id });
+    h.client.sendInput('mbp', 's2', '普通消息');
+    expect(read()).not.toHaveProperty('task');
+  });
 
   test('sendInput 立即 sending；input.parked 按 seq 关联 → parked；到 expiresAt 本地转 expired', async () => {
     const h = await connected();

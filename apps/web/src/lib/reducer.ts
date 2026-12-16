@@ -34,6 +34,7 @@
  * `confirmed` 之后才到（评审 C4）。
  */
 import { PermissionOptionSchema } from '@trine/core';
+import { InputSendSchema } from '@trine/core/protocol';
 import { z } from 'zod';
 import type {
   AgentToClientEvent,
@@ -127,6 +128,8 @@ export const UserEntrySchema = z.object({
    * 只存元数据和引用，字节不进时间线（时间线会落盘到 IndexedDB）。**加法字段**。
    */
   attachments: z.array(HistoryAttachmentSchema).max(ATTACHMENTS_MAX_COUNT).optional(),
+  /** 保留原始目标和版本，断线、重载、附件失败后重发时禁止脱离任务。 */
+  task: InputSendSchema.shape.task,
   /** input.parked 回执里的 seq，撤回（park.recall）与 park.expired 对账用 */
   parkedSeq: z.number().int().nonnegative().optional(),
   /**
@@ -782,7 +785,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'bgtask.snapshot':
       return { ...tl, lastAppliedSeq: Math.max(tl.lastAppliedSeq, seq), bgTasks: event.tasks };
     case 'input.rejected': {
-      // agent 没接受（附件准备失败）：本地条目转 failed，可原样重试。别的设备没有这条本地条目
+      // agent 没接受（附件准备失败、任务版本过期等）：本地条目转 failed，可原样重试。别的设备没有这条本地条目
       const idx = tl.entries.findIndex((e) => e.kind === 'user' && e.local && e.id === event.clientMsgId);
       if (idx < 0) return withEntries(tl, tl.entries, seq);
       const cur = tl.entries[idx] as UserEntry;
@@ -965,13 +968,14 @@ export function mergeSubagentHistory(
 /** 用户点发送：立即以 sending 入时间线；同 clientMsgId 已存在（重发）则复位为 sending */
 export function addLocalUserEntry(
   tl: Timeline,
-  args: { clientMsgId: string; text: string; ts: number; attachments?: AttachmentRef[] },
+  args: { clientMsgId: string; text: string; ts: number; attachments?: AttachmentRef[]; task?: UserEntry['task'] },
 ): Timeline {
   const idx = tl.entries.findIndex((e) => e.kind === 'user' && e.local && e.id === args.clientMsgId);
   const entry: UserEntry = {
     kind: 'user',
     id: args.clientMsgId,
     text: args.text,
+    ...(args.task && { task: args.task }),
     ...(args.attachments === undefined || args.attachments.length === 0 ? {} : { attachments: args.attachments }),
     local: true,
     status: 'sending',

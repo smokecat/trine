@@ -128,6 +128,7 @@ export function Workspace({
   const draft = drafts[key] ?? '';
   // 只给有完整权限的订阅工作台。模型回复仅能预填，所有权限由人重新确认。
   const canDelegate = !!(automatic && subscription && !caps?.pairedChat && !develop && client.machine(machineId)?.info?.longTasks);
+  const canStartTask = canDelegate && client.machine(machineId)?.info?.longTaskStart !== false;
   function delegate(objective: string, page: 'new' | 'history' | { id: string } = 'new') {
     setSnippets(false);
     setOptions(false);
@@ -583,7 +584,7 @@ export function Workspace({
                           <TaskWorkflow state={state} task={origin} />
                         </details>
                       )}
-                      {canDelegate && m.reply && !m.reply.invalid && !!m.text.trim() && !cards.has(m.cursor) && (
+                      {canStartTask && m.reply && !m.reply.invalid && !!m.text.trim() && !cards.has(m.cursor) && (
                         <Button size="sm" variant="ghost" className="text-text-2 mt-1" disabled={busy}
                           onClick={() => delegate(m.text)}><Flag />按此回复委派长时任务</Button>
                       )}
@@ -754,7 +755,7 @@ export function Workspace({
             </button>
           )}
           {automatic && <>
-            {canDelegate && (
+            {canStartTask && (
               <button type="button" className="text-text-2 flex size-9 items-center justify-center"
                 aria-label="委派长时任务" title="委派长时任务" disabled={busy || preparing || !!files.length}
                 onClick={() => delegate(draft)}><Flag size={18} /></button>

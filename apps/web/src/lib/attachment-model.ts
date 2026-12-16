@@ -7,6 +7,7 @@
 import type { AttachmentKind, AttachmentRef, HistoryAttachment } from '@trine/core';
 import { ATTACHMENTS_MAX_COUNT } from '@trine/core/types';
 import { formatBytes } from './format.ts';
+import type { TaskBinding } from './long-tasks.ts';
 import type { Prefs } from './storage.ts';
 
 const MB = 1024 * 1024;
@@ -87,6 +88,8 @@ export function checkAdd<T extends { name: string; size: number }>(
 
 /** 输入框里一个待发的附件 */
 export interface DraftAttachment {
+  /** 添加文件时的会话目标。上传期间授权改变时要求用户重新选择。 */
+  task?: TaskBinding;
   /** 本地 id（列表 key / 移除用） */
   id: string;
   file: File;

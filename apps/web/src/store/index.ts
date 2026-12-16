@@ -4,7 +4,7 @@
  * 用 vanilla `createStore` 而不是 React 版 `create`：store 可以在 bun test 里
  * 不带 React 构造与断言；React 侧用 `useStore(store, selector)` 订阅。
  */
-import { LongTaskSummarySchema } from '@trine/core';
+import { LongTaskSummarySchema } from '@trine/core/protocol';
 import { latestBySession } from '../lib/long-tasks.ts';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import type { TrineClient } from '../lib/client.ts';

@@ -966,9 +966,9 @@ export class TrineClient {
    * 发一条用户消息：立即以 sending 入时间线，返回 clientMsgId。附件须已上传
    * （`uploadAttachment`），这里只带引用。
    */
-  sendInput(machineId: string, sessionId: string, text: string, attachments: AttachmentRef[] = []): string {
+  sendInput(machineId: string, sessionId: string, text: string, attachments: AttachmentRef[] = [], task?: UserEntry['task']): string {
     const clientMsgId = this.#uuid();
-    this.#sendInputWith(machineId, sessionId, clientMsgId, text, attachments);
+    this.#sendInputWith(machineId, sessionId, clientMsgId, text, attachments, task && { id: task.id, revision: task.revision });
     return clientMsgId;
   }
 
@@ -978,7 +978,7 @@ export class TrineClient {
       (e): e is UserEntry => e.kind === 'user' && e.local && e.id === clientMsgId,
     );
     if (!entry || entry.status !== 'failed') return false;
-    this.#sendInputWith(machineId, sessionId, clientMsgId, entry.text, attachmentRefs(entry));
+    this.#sendInputWith(machineId, sessionId, clientMsgId, entry.text, attachmentRefs(entry), entry.task);
     return true;
   }
 
@@ -988,17 +988,19 @@ export class TrineClient {
     clientMsgId: string,
     text: string,
     attachments: AttachmentRef[],
+    task?: UserEntry['task'],
   ): void {
     // 已删除的会话：不入时间线、不发（agent 墓碑只会忽略它，条目会永远停在「发送中」）
     if (!this.openSession(machineId, sessionId)) return;
     this.#updateTimeline(machineId, sessionId, (tl) =>
-      addLocalUserEntry(tl, { clientMsgId, text, ts: this.deps.clock.now(), attachments }),
+      addLocalUserEntry(tl, { clientMsgId, text, ts: this.deps.clock.now(), attachments, task }),
     );
     const body: OutboundBody = {
       type: 'input.send',
       sessionId,
       clientMsgId,
       text,
+      ...(task && { task }),
       ...(attachments.length === 0 ? {} : { attachments }),
     };
     if (!this.#safeSend(machineId, body)) {
@@ -1095,7 +1097,7 @@ export class TrineClient {
     if (entry.status === 'failed') return this.retryInput(machineId, sessionId, clientMsgId);
     if (entry.status !== 'cancelled' && entry.status !== 'expired') return false;
     this.#updateTimeline(machineId, sessionId, (tl) => removeLocalEntry(tl, clientMsgId));
-    this.sendInput(machineId, sessionId, entry.text, attachmentRefs(entry));
+    this.sendInput(machineId, sessionId, entry.text, attachmentRefs(entry), entry.task);
     return true;
   }
 

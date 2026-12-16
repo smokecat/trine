@@ -92,6 +92,7 @@ import {
 } from '@/lib/reducer.ts';
 import { timelineKey } from '@/lib/storage.ts';
 import { CLAUDE_ENGINE_ID, isLongTaskTerminal } from '@trine/core';
+import { sameTaskBinding } from '@/lib/long-tasks.ts';
 import { TaskStrip } from '@/components/long-task/TaskStatus.tsx';
 import { TaskSheet } from '@/components/long-task/TaskSheet.tsx';
 import { useSessionTask } from '@/components/long-task/use-long-tasks.ts';
@@ -375,7 +376,9 @@ export function ChatView(): React.JSX.Element {
   // 动作
   // ---------------------------------------------------------------------
 
-  const attach = useAttachmentDrafts(key);
+  const binding = useMemo(() => task && taskLocked ? { id: task.id, revision: task.revision } : undefined,
+    [taskLocked, task?.id, task?.revision]);
+  const attach = useAttachmentDrafts(key, binding);
   const engineCaps = capabilitiesOf(machine?.info, meta);
   /** 非 Claude 会话在头部标出引擎，且不显示 Claude 的权限模式 */
   const engineTagText = meta?.engine === undefined ? undefined : (sessionEngineTag(machine?.info, meta) ?? meta.engine);
@@ -396,10 +399,12 @@ export function ChatView(): React.JSX.Element {
         toast.info('草稿已保留，长时任务在线执行时可追加指令');
         return;
       }
-      client.sendInput(machineId, sessionId, text, attach.take());
+      const attachments = attach.take();
+      if (!attachments) return;
+      client.sendInput(machineId, sessionId, text, attachments, binding);
       setDraft(key, '');
     },
-    [client, machineId, sessionId, key, setDraft, attach, taskInputBlocked],
+    [client, machineId, sessionId, key, setDraft, attach, taskInputBlocked, binding],
   );
   const stop = useCallback(() => {
     if (!taskLocked || !task) return client?.stopRun(machineId, sessionId);
@@ -463,6 +468,15 @@ export function ChatView(): React.JSX.Element {
     return [pending.length === 0 ? timeline.entries : shown, pending] as const;
   }, [timeline.entries, running]);
 
+  const mayResend = useCallback((entry: UserEntry) => {
+    if (!sameTaskBinding(entry.task, binding)) {
+      toast.error('任务或授权已变化，不能直接重发。请核对后编辑消息或重新添加附件。');
+      return false;
+    }
+    if (taskInputBlocked) openLongTask();
+    return !taskInputBlocked;
+  }, [binding, taskInputBlocked, openLongTask]);
+
   const onPendingAction = useCallback(
     (action: PendingActionKind, entry: UserEntry) => {
       if (!client) return;
@@ -475,6 +489,7 @@ export function ChatView(): React.JSX.Element {
           else client.discardPending(machineId, sessionId, entry.id, { edit });
           break;
         case 'resend':
+          if (!mayResend(entry)) return;
           client.resendPending(machineId, sessionId, entry.id);
           break;
         case 'discard':
@@ -482,7 +497,7 @@ export function ChatView(): React.JSX.Element {
           break;
       }
     },
-    [client, machineId, sessionId],
+    [client, machineId, sessionId, mayResend],
   );
 
   const editLastPending = useCallback((): boolean => {
@@ -496,7 +511,7 @@ export function ChatView(): React.JSX.Element {
     () => ({
       onUserAction: (action, entry) => {
         if (!client) return;
-        if (taskInputBlocked && (action === 'retry' || action === 'resend')) return openLongTask();
+        if ((action === 'retry' || action === 'resend') && !mayResend(entry)) return;
         switch (action) {
           case 'recall_parked':
             client.recallParked(machineId, sessionId, entry.id);
@@ -510,7 +525,7 @@ export function ChatView(): React.JSX.Element {
           case 'resend':
             // expired / cancelled 的条目已是终态，只能以新 clientMsgId 重发（旧条目随之删掉）
             if (!client.resendPending(machineId, sessionId, entry.id)) {
-              client.sendInput(machineId, sessionId, entry.text, attachmentRefs(entry));
+              client.sendInput(machineId, sessionId, entry.text, attachmentRefs(entry), entry.task);
             }
             break;
         }
@@ -536,7 +551,7 @@ export function ChatView(): React.JSX.Element {
       onLoadSubagentHistory: (toolUseId) =>
         client ? client.loadSubagentHistory(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
     }),
-    [client, machineId, sessionId, taskInputBlocked, openLongTask, stop],
+    [client, machineId, sessionId, mayResend, stop],
   );
 
   // 回退入口：条件不满足时不给回调，用户消息上就不出按钮（见文件头「回退」）
@@ -901,11 +916,14 @@ export function ChatView(): React.JSX.Element {
           onSend={send}
           onStop={stop}
           onSlashPick={onSlashPick}
-          running={running}
+          taskInput={taskLocked ? (taskInputBlocked ? 'blocked' : 'append') : undefined}
+          running={running || (!!taskLocked && task?.status === 'running')}
           // 离线提示只此一处（评审 m6）：会话页里同屏两条同义提示（顶部横幅 +
           // 这一条）。留贴着输入行为的这条，顶部横幅在会话页不再出；排队数并进来，
           // 免得两处各说一半
-          offlineHint={offline ? composerOfflineHint(machine) : null}
+          offlineHint={taskLocked
+            ? !taskOnline ? '长时任务已断线，重连后核对任务再发送。' : null
+            : offline ? composerOfflineHint(machine) : null}
           sources={{
             slashCommands: caps?.slashCommands ?? [],
             unavailable: [

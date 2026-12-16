@@ -29,15 +29,16 @@ export function TaskSheet({ machineId, session, topicId, objective, initialPage,
   const defaults = useTrine(s => s.prefs.engineDefaults.codex);
   const online = useTaskOnline(machineId);
   const engine = machine?.info?.engines?.find(e => e.id === 'codex');
+  const startUnavailable = machine?.info?.longTaskStart === false || !engine?.available || !!session?.archived;
   const latest = useLatestTask(machineId, session?.sessionId ?? '');
-  const [page, setPage] = useState<Page>(() => initialPage ?? (latest ? { id: latest.id } : 'new'));
+  const [page, setPage] = useState<Page>(() => initialPage ?? (latest ? { id: latest.id } : startUnavailable ? 'history' : 'new'));
   const [dir, setDir] = useState<string>();
   const cwd = session?.cwd ?? dir ?? machine?.cwd?.defaultCwd ?? '';
   const creating = page === 'new';
   const edit = typeof page === 'object' && 'edit' in page ? page.edit : undefined;
   const detail = typeof page === 'object' && 'id' in page ? page.id : undefined;
   const held = session && latest && !latest.clearedAt ? latest : undefined;
-  const canStart = !!engine?.available && !edit && !creating && !held;
+  const canStart = !startUnavailable && !edit && !creating && !held;
   const open = (id: string) => setPage({ id });
   const context = session ? '当前会话' : onReview ? 'Super Agent · 独立 Codex 会话' : 'Codex';
   const title = edit ? '修改长时任务' : creating ? '新建长时任务' : detail ? '长时任务' : '长时任务历史';
@@ -63,6 +64,10 @@ export function TaskSheet({ machineId, session, topicId, objective, initialPage,
         <div className="min-h-0 min-w-0 space-y-4 overflow-y-auto px-4 pt-3 pb-6 [overflow-wrap:anywhere]"
           key={detail ?? (edit ? 'edit-' + edit.id : String(page))}>
           {!online && <p role="status" className="text-amber text-xs">已断线，重新连接后同步最新状态。当前操作不会排队。</p>}
+          {online && startUnavailable && page === 'history' && (
+            <p className="text-amber text-xs">{session?.archived ? '请先取消归档再新建长时任务。'
+              : '当前 Codex 暂不能启动长时任务，仍可查看历史和处理现有任务。'}</p>
+          )}
           {(page !== 'history' || canStart) && (
             <div className="flex flex-wrap gap-2">
               {page !== 'history' && <Button variant="ghost" size="sm" onClick={() => setPage('history')}><History />任务历史</Button>}

@@ -137,6 +137,7 @@ export function NewSessionSheet({
     engines[0];
   const engineModes = engine?.modes;
   const taskAvailable = engine?.id === 'codex' && machine?.info?.longTasks === true;
+  const taskCanStart = taskAvailable && machine?.info?.longTaskStart !== false;
   const engineDefault = engine === undefined ? undefined : engineDefaults[engine.id];
   const offline = machine !== undefined && machine.online !== true;
   // agent 认识 cwd.prepare.request（能力位，不看版本号）；旧 agent 不预检，新建会话照旧
@@ -498,10 +499,13 @@ export function NewSessionSheet({
                   <Button variant="ghost" aria-pressed={!longTask} className="aria-pressed:bg-surface aria-pressed:text-brand-ink"
                     onClick={() => setLongTask(false)}>普通会话</Button>
                   <Button variant="ghost" aria-pressed={longTask} className="aria-pressed:bg-surface aria-pressed:text-brand-ink"
-                    data-testid="ns-long-task" onClick={() => { changeStart(null); setLongTask(true); }}>
+                    data-testid="ns-long-task" disabled={!taskCanStart} onClick={() => { changeStart(null); setLongTask(true); }}>
                     <Timer />长时任务
                   </Button>
                 </div>
+              )}
+              {taskAvailable && !taskCanStart && !longTask && (
+                <p className="text-amber text-xs">当前 Codex 暂不能启动长时任务。请检查版本和连接，历史可从机器详情查看。</p>
               )}
               {longTask ? (
                 taskAvailable && engine ? (

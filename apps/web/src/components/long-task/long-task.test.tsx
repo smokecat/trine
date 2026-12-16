@@ -62,7 +62,7 @@ afterEach(() => {
 });
 
 type Handler = (command: LongTaskCommand) => { task?: LongTask; tasks?: LongTaskSummary[]; next?: number };
-function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean } = {}) {
+function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean; canStart?: boolean } = {}) {
   const actions: LongTaskCommand[] = [];
   const events = new Set<(machineId: string, event: unknown) => void>();
   const calls: string[] = [];
@@ -70,7 +70,7 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean 
   const machine = {
     machineId, name: 'Synthetic', online: true, parkedCount: 0, lastSeenAt: 1, cwd: { favorites: [cwd], defaultCwd: cwd },
     info: {
-      name: 'Synthetic', engines: [engine], longTasks: !options.legacy, cwd: { create: true },
+      name: 'Synthetic', engines: [engine], longTasks: !options.legacy, longTaskStart: options.canStart, cwd: { create: true },
       superAgent: { version: 1, enabled: true, automaticText: true, subscriptionText: true, pairedChat: !!options.chatOnly },
     },
   };
@@ -418,4 +418,50 @@ test('仅聊天权限不展示独立执行或查看长时任务入口', async ()
   expect(byText('按此回复委派长时任务')).toBeUndefined();
   expect(byText('长时任务')).toBeUndefined();
   expect(ui.actions).toHaveLength(0);
+});
+
+test('Codex 暂时不能启动目标时仍可查历史和停止，普通会话保持可用', async () => {
+  const task = example();
+  const ui = setup(cmd => cmd.action === 'list' ? { tasks: [task] } : { task }, { canStart: false });
+  await ui.render(<NewSessionSheet open onOpenChange={() => {}} />);
+  expect(byId('ns-long-task')?.disabled).toBeTrue();
+  expect(byId('ns-model')).toBeTruthy();
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  expect(byId('task-sheet')!.textContent).toContain('历史');
+  expect(byId('task-form')).toBeNull();
+  await click(document.querySelector('[aria-label="任务历史"] button svg')?.closest('button'));
+  await click(byText('终止任务'));
+  expect(ui.actions.every(c => c.action !== 'stop')).toBeTrue();
+  await click(byId('task-control-confirm-confirm'));
+  expect(ui.actions.at(-1)).toEqual({ action: 'stop', id: task.id, revision: task.revision });
+});
+
+test('任务上传附件在异步配置返回前即绑定授权，切换任务不能复用旧附件', async () => {
+  const { useAttachmentDrafts } = await import('@/components/composer/use-attachment-drafts.ts');
+  const { sameTaskBinding } = await import('@/lib/long-tasks.ts');
+  const pending = Promise.withResolvers<{ maxBytes: number }>();
+  const ui = setup(() => ({}));
+  Object.assign(ui.client, {
+    blobConfig: () => pending.promise,
+    uploadAttachment: async () => ({ name: 'example.txt', mime: 'text/plain', size: 1, kind: 'file',
+      blobId: 'b'.repeat(22), key: 'k'.repeat(43) }),
+  });
+  const id = crypto.randomUUID();
+  let text = '';
+  let take: ReturnType<typeof useAttachmentDrafts>['take'] | undefined;
+  function Draft({ revision }: { revision: number }) {
+    const current = { id, revision };
+    const attach = useAttachmentDrafts('machine/session', current);
+    take = attach.take;
+    const first = attach.drafts[0];
+    text = first ? JSON.stringify({ task: first.task, matches: sameTaskBinding(current, first.task) }) : '';
+    return <button onClick={() => attach.add([new File(['x'], 'example.txt')])}>添加</button>;
+  }
+  await ui.render(<Draft revision={1} />);
+  await click(byText('添加'));
+  await ui.render(<Draft revision={2} />);
+  await act(async () => pending.resolve({ maxBytes: 4096 }));
+  expect(JSON.parse(text)).toEqual({ task: { id, revision: 1 }, matches: false });
+  act(() => { expect(take!()).toBeUndefined(); });
+  expect(store.getState().attachmentDrafts['machine/session']).toHaveLength(1);
 });
