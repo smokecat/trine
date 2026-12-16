@@ -16,6 +16,9 @@ const stored = z.strictObject({
   appliedEffort: z.string().min(1).max(64).optional(),
   returnMode: LongTaskSpecSchema.shape.engineMode.optional(),
   pendingObjective: z.string().optional(),
+  // Only while editing, linking or applying a repair. Removed before release.
+  // The proposed budget must not authorize a change to the previous goal.
+  pendingWrite: z.object({ priorBudget: z.number().int().nonnegative().nullable(), submitted: z.boolean() }).optional(),
   pendingStop: z.enum(['pause', 'clear']).optional(),
   waitingSince: z.number().optional(),
   lastTurn: z.string().optional(),

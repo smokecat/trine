@@ -1119,3 +1119,215 @@ describe('目标已消失时恢复普通会话', () => {
     } finally { h.engine.dispose(); }
   });
 });
+
+describe('目标检查和写入之间的竞争', () => {
+  test('准备期间替换活动目标不能在另一个目标上恢复，原状态只读', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      h.saved(initial('active'));
+      const expected = await h.session.getGoal();
+      h.saved({ ...initial('active'), createdAt: 200, objective: 'different work' });
+      await expect(h.session.recoverGoal({ expected })).rejects.toThrow('目标已变化');
+      expect(h.calls('thread/resume')).toHaveLength(0);
+      expect(h.calls('thread/goal/set')).toHaveLength(0);
+      expect(h.calls('thread/goal/clear')).toHaveLength(0);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('设置已匹配也要在写入前检查，空目标、授权或预算变化均不覆盖', async () => {
+    for (const change of [null, { tokenBudget: 900 }, { objective: 'new owner' }, { status: 'blocked' as const }, { updatedAt: 222 }]) {
+      const h = makeSession();
+      try {
+        const expected = change === null ? null : initial('paused');
+        h.saved(expected);
+        h.saved({ ...initial('paused'), ...change });
+        await expect(h.session.setGoal({ objective: 'new goal', status: 'active' }, 'user', { expected }))
+          .rejects.toThrow('目标已变化');
+        expect(h.calls('thread/goal/set')).toHaveLength(0);
+        expect(h.calls('thread/resume')).toHaveLength(0);
+      } finally { h.engine.dispose(); }
+    }
+  });
+
+  test('暂存后解除订阅期间被替换，不能再加载并覆盖新目标', async () => {
+    const h = makeSession();
+    try {
+      const gate = h.hold('thread/unsubscribe');
+      const pending = h.session.setGoal({ objective: 'planned', status: 'active', tokenBudget: 120 }, 'user', { expected: null });
+      await gate.reached;
+      h.saved({ ...initial('active'), createdAt: 456 });
+      gate.release();
+      await expect(pending).rejects.toThrow('目标已变化');
+      expect(h.calls('thread/resume')).toHaveLength(0);
+      expect(h.calls('thread/goal/set')).toEqual([expect.objectContaining({ status: 'paused' })]);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('载入后才替换时拒绝最后的写入，不补发启动或清除', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      const gate = h.hold('thread/resume');
+      h.saved(initial('paused'));
+      const pending = h.session.setGoal({ objective: 'planned', status: 'active' }, 'automatic', { expected: initial('paused') });
+      await gate.reached;
+      h.saved({ ...initial('paused'), objective: 'replacement' });
+      gate.release();
+      await expect(pending).rejects.toThrow('目标已变化');
+      expect(h.calls('thread/goal/set')).toHaveLength(0);
+      expect(h.calls('thread/goal/clear')).toHaveLength(0);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('恢复时实际设置不符不能盲目暂停刚被替换的目标', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      h.saved(initial('active'));
+      h.server.routes['thread/resume'] = () => {
+        h.saved({ ...initial('active'), objective: 'replacement' });
+        return { cwd, model, sandbox: { type: 'dangerFullAccess' }, approvalPolicy: 'never', approvalsReviewer: 'user' };
+      };
+      await expect(h.session.recoverGoal({ expected: initial('active') })).rejects.toThrow();
+      expect(h.calls('thread/goal/set')).toHaveLength(0);
+      expect(h.calls('thread/goal/clear')).toHaveLength(0);
+      h.start('late');
+      await Bun.sleep(1);
+      expect(h.calls('turn/interrupt')).toContainEqual({ threadId, turnId: 'late' });
+    } finally { h.engine.dispose(); }
+  });
+
+  test('已恢复的 thread 在最终写入前重查权限和期限', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      let authorized = true;
+      const gate = h.hold('thread/resume');
+      h.saved(initial('paused'));
+      const pending = h.session.setGoal({ objective: 'planned', status: 'active' }, 'automatic', {
+        expected: initial('paused'), check: () => { if (!authorized) throw new Error('authorization expired'); },
+      });
+      await gate.reached;
+      authorized = false;
+      gate.release();
+      await expect(pending).rejects.toThrow('authorization expired');
+      expect(h.calls('thread/goal/set')).toHaveLength(0);
+    } finally { h.engine.dispose(); }
+  });
+});
+
+describe('写入时迟到的设置和目标通知', () => {
+  for (const when of ['before', 'during']) {
+    test(`权限在激活${when === 'before' ? '前' : '途中'}变化时不应返回成功`, async () => {
+      const h = makeSession('workspace', true);
+      try {
+        h.saved(initial('paused'));
+        const change = () => h.notify('thread/settings/updated', { threadSettings: {
+          cwd, model, sandbox: { type: 'dangerFullAccess' }, approvalsReviewer: 'user', approvalPolicy: 'never',
+        } });
+        const get = h.server.routes['thread/goal/get']!;
+        const set = h.server.routes['thread/goal/set']!;
+        h.server.routes['thread/goal/get'] = params => {
+          if (when === 'before' && h.calls('thread/resume').length) change();
+          return get(params);
+        };
+        h.server.routes['thread/goal/set'] = params => { if (when === 'during') change(); return set(params); };
+        await expect(h.session.setGoal({ objective: 'new', status: 'active' }, 'user',
+          { expected: initial('paused') })).rejects.toThrow('授权');
+        expect(h.calls('thread/goal/set')).toHaveLength(when === 'before' ? 0 : 1);
+      } finally { h.engine.dispose(); }
+    });
+  }
+
+  test('写入回执和通知指向同文同预算但不同创建时间的目标，不能接管', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      h.server.routes['thread/goal/set'] = () => {
+        h.update({ ...initial('active'), createdAt: 333 });
+        return { goal: initial('active') };
+      };
+      await expect(h.session.setGoal({ objective: 'make a fixture', status: 'active', tokenBudget: 120 }, 'user',
+        { expected: null })).rejects.toThrow('目标已变化');
+      expect(h.calls('thread/goal/set')).toHaveLength(1);
+      expect(h.calls('thread/goal/clear')).toHaveLength(0);
+    } finally { h.engine.dispose(); }
+  });
+
+  for (const action of ['pause', 'clear', 'resume']) {
+    test(`${action} 读期间出现外部更新且旧读迟到，不能写入新目标`, async () => {
+      const h = makeSession();
+      try {
+        const expected = initial(action === 'resume' ? 'paused' : 'active');
+        h.saved(expected);
+        await h.session.getGoal();
+        if (action === 'resume') await h.session.fenceGoal();
+        const other = { ...initial('active'), objective: 'replacement', createdAt: 124 };
+        let first = true;
+        h.server.routes['thread/goal/get'] = async () => {
+          if (first) {
+            first = false;
+            h.update(other);
+            return { goal: expected };
+          }
+          await Bun.sleep(12);
+          return { goal: other };
+        };
+        const call = action === 'pause' ? h.session.pauseGoal('user', expected)
+          : action === 'clear' ? h.session.clearGoal('user', expected)
+          : h.session.setGoal({ status: 'active', objective: 'mine' }, 'user', { expected });
+        await expect(call).rejects.toThrow('目标已变化');
+        expect(h.calls('thread/goal/set')).toHaveLength(0);
+        expect(h.calls('thread/goal/clear')).toHaveLength(0);
+      } finally { h.engine.dispose(); }
+    });
+  }
+});
+
+describe('恢复回包和设置通知的先后顺序', () => {
+  const changed = JSON.stringify({ method: 'thread/settings/updated', params: {
+    threadId, threadSettings: { cwd, model, sandbox: { type: 'dangerFullAccess' }, approvalsReviewer: 'user', approvalPolicy: 'never' },
+  } });
+
+  for (const status of ['active', 'paused'] as const) {
+    test(`恢复 ${status} 时同一批消息中的权限变更不得被旧响应覆盖`, async () => {
+      const h = makeSession('workspace', true);
+      try {
+        const expected = initial(status);
+        h.saved(expected);
+        const resume = h.server.routes['thread/resume']!;
+        h.server.routes['thread/resume'] = p => {
+          // Already buffered together. The notification runs before the await continuation.
+          const handlers = h.server.handlers!;
+          const line = handlers.onLine;
+          handlers.onLine = reply => {
+            handlers.onLine = line;
+            line(reply);
+            line(changed);
+          };
+          return resume(p);
+        };
+        const call = status === 'active' ? h.session.recoverGoal({ expected }) :
+          h.session.setGoal({ objective: 'planned', status: 'active' }, 'user', { expected });
+        await expect(call).rejects.toThrow('授权');
+        expect(h.calls('thread/goal/set')).toEqual(status === 'active'
+          ? [expect.objectContaining({ status: 'paused', origin: 'automatic' })] : []);
+      } finally { h.engine.dispose(); }
+    });
+  }
+
+  test('权限变更只中断本地轮次，外部目标通知不能授权暂停新目标', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      h.observe();
+      h.saved(initial('active'));
+      await h.session.recoverGoal({ expected: initial('active') });
+      h.start('mine');
+      const replacement = { ...initial('active'), objective: 'external', createdAt: 124, tokenBudget: 1000 };
+      h.saved(replacement);
+      const handlers = h.server.handlers!;
+      handlers.onLine(JSON.stringify({ method: 'thread/goal/updated', params: { threadId, goal: replacement } }));
+      handlers.onLine(changed);
+      await Bun.sleep(5);
+      expect(h.signals.some(s => s.type === 'blocked')).toBe(true);
+      expect(h.calls('thread/goal/set')).toHaveLength(0);
+      expect(h.calls('turn/interrupt')).toContainEqual({ threadId, turnId: 'mine' });
+    } finally { h.engine.dispose(); }
+  });
+});

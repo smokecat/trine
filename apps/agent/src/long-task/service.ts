@@ -5,7 +5,9 @@ import {
   type LongTaskSpec, type LongTaskStatus, type LongTaskSummary, type LongTaskVerification,
 } from '@trine/core';
 import type { EngineSession } from '../engine/types.ts';
-import type { CodexGoal, CodexGoalEvent, CodexGoalSession, GoalOrigin } from '../engine/codex/goal.ts';
+import {
+  GoalConflictError, type CodexGoal, type CodexGoalEvent, type CodexGoalSession, type GoalOrigin,
+} from '../engine/codex/goal.ts';
 import { summary, TaskStore, type TaskRow } from './store.ts';
 
 export type TaskSession = EngineSession & CodexGoalSession;
@@ -90,6 +92,7 @@ function requireObjective(spec: LongTaskSpec) {
 class CheckpointError extends TaskError {
   constructor(readonly row: TaskRow) { super(storageFailure); }
 }
+const detached = '目标归属已变化，未修改其他客户端的目标。请终止本任务以解除关联，再核对原生目标';
 const storageFailure = '任务记录写入失败，请检查存储和执行现场后再恢复';
 function active(status: LongTaskStatus) {
   return ['starting', 'running', 'waiting', 'verifying', 'retrying'].includes(status);
@@ -407,6 +410,7 @@ export class LongTasks {
             throw new TaskError('未确认原生目标，请重新核对');
           row.goalCreatedAt = paused.createdAt;
           row.pendingObjective = row.objective;
+          row.pendingWrite = { priorBudget: paused.tokenBudget, submitted: false };
           row.objective = paused.objective;
           this.#usage(row, paused);
           this.#transition(row, 'paused', '已关联原生目标，确认恢复后按新设置执行');
@@ -448,6 +452,7 @@ export class LongTasks {
       return t;
     }
     if (isLongTaskTerminal(t.status) || row.pendingStop) throw new TaskError('任务已结束或仍在停止');
+    if (!row.objective) throw new TaskError(detached);
     if (cmd.action === 'pause') {
       if (!active(t.status)) throw new TaskError('任务当前未运行');
       await this.#hold(row, 'paused', '用户暂停', 'user');
@@ -459,6 +464,8 @@ export class LongTasks {
       if (active(t.status)) throw new TaskError('请先暂停任务');
       if (cmd.action === 'edit') {
         requireObjective(cmd.spec);
+        const priorBudget = row.pendingWrite ? row.pendingWrite.priorBudget : t.tokenBudget - row.tokenOffset;
+        row.pendingWrite = { priorBudget, submitted: false };
         t.spec = cmd.spec;
         t.title = cmd.spec.objective.trim().slice(0, 120);
         t.deadline = t.createdAt + cmd.spec.maxMinutes * 60000;
@@ -487,6 +494,7 @@ export class LongTasks {
     const t = row.task;
     let attempted = false;
     try {
+      if (!row.objective) throw new GoalConflictError();
       requireObjective(t.spec);
       if (!this.#valid(row) || !await this.host.workspaceAllowed(t.cwd)) throw new TaskError('设备授权失效或工作目录已变化');
       if (origin === 'automatic' && !this.host.settingsMatch(t, row.appliedEffort))
@@ -496,9 +504,8 @@ export class LongTasks {
       if (origin === 'automatic' && !s.hasProcess && !t.spec.autoResume)
         throw new TaskError('执行进程已变化，未授权自动恢复');
       const goal = await s.getGoal();
-      if (fresh && goal) throw new TaskError('已有其他目标，未覆盖');
-      if (goal && (!this.#matches(row, goal) ||
-          (origin === 'automatic' && goal.tokenBudget !== t.tokenBudget - row.tokenOffset)))
+      if (goal && (fresh || !this.#matches(row, goal))) throw new GoalConflictError();
+      if (goal && origin === 'automatic' && goal.tokenBudget !== t.tokenBudget - row.tokenOffset)
         throw new TaskError('原生目标或预算已在其他客户端修改，请人工核对');
       if (!goal && !fresh && origin === 'automatic') throw new TaskError('未找到原目标，禁止自动重建');
       if (goal) this.#usage(row, goal);
@@ -559,25 +566,32 @@ export class LongTasks {
       this.#watch(row, s);
       // Older installations can have a queued edit or repair that was not
       // submitted yet. Checkpoint its exact outgoing value before any RPC.
-      if (row.pendingObjective && goal?.status !== 'active') row.pendingObjective = nativeText(row.pendingObjective);
+      if (row.pendingObjective && goal?.status !== 'active') {
+        row.pendingObjective = nativeText(row.pendingObjective);
+        row.pendingWrite = { priorBudget: goal ? goal.tokenBudget : null, submitted: true };
+      }
       const next = row.pendingObjective ?? row.objective;
       const budget = t.tokenBudget - row.tokenOffset;
       if (recoverActive) this.#save(row, false);
       else this.#transition(row, 'starting', origin === 'user' ? '正在启动目标' : '正在恢复执行');
+      const guard = {
+        expected: goal && { ...goal },
+        check: () => {
+          if (!this.#valid(row) || limit(t, this.host.now())) throw new TaskError('激活前授权、目录或预算已变化');
+        },
+      };
       let result: CodexGoal | null;
       if (goal?.status === 'active') {
         if (goal.objective !== next || goal.tokenBudget !== budget) throw new TaskError('活动目标与授权不一致，需人工核对');
         attempted = true;
-        result = await s.recoverGoal();
+        result = await s.recoverGoal(guard);
       } else {
         attempted = true;
-        result = await s.setGoal({ objective: next, status: 'active', tokenBudget: budget }, origin);
+        result = await s.setGoal({ objective: next, status: 'active', tokenBudget: budget }, origin, guard);
       }
       if (!result || result.objective !== next || result.tokenBudget !== budget || !this.#matches(row, result))
-        throw new TaskError('目标或预算回读不一致，请核对');
-      row.goalCreatedAt = result.createdAt;
-      row.objective = next;
-      delete row.pendingObjective;
+        throw new GoalConflictError();
+      this.#confirmWrite(row, result);
       this.#usage(row, result);
       if (origin === 'user' || afterQuota) t.lastProgressAt = this.host.now();
       this.#transition(row, 'running', 'Codex 执行中');
@@ -585,6 +599,12 @@ export class LongTasks {
     } catch (error) {
       this.#unwatch(t.sessionId);
       if (error instanceof CheckpointError) throw error;
+      if (error instanceof GoalConflictError) {
+        this.#detach(row);
+        return this.#hold(row, 'blocked', detached);
+      }
+      const exhausted = limit(t, this.host.now());
+      if (attempted && exhausted) return this.#hold(row, 'limited', exhausted);
       const reason = error instanceof TaskError ? error.message :
         /active writer/i.test(String(error)) ? '其他进程持有此会话，未抢占' : '目标启动未确认，请核对会话、登录、模型和权限';
       if (attempted && !/active writer/i.test(String(error))) await this.#hold(row, 'blocked', reason);
@@ -592,12 +612,35 @@ export class LongTasks {
     }
   }
 
+  #detach(row: TaskRow) {
+    // Native goals cannot be empty. An empty binding prevents re-attachment
+    // after a restart, including if the replacement has since disappeared.
+    row.objective = '';
+    delete row.pendingObjective;
+    delete row.pendingWrite;
+    delete row.goalCreatedAt;
+    delete row.task.goalStatus;
+  }
   #matches(row: TaskRow, goal: CodexGoal) {
-    return goal.threadId === row.task.sessionId &&
-      (row.goalCreatedAt === undefined || row.goalCreatedAt === goal.createdAt) &&
-      (goal.objective === row.objective || goal.objective === row.pendingObjective);
+    if (!row.objective || goal.threadId !== row.task.sessionId ||
+        (row.goalCreatedAt !== undefined && row.goalCreatedAt !== goal.createdAt)) return false;
+    const budget = row.task.tokenBudget - row.tokenOffset;
+    const previous = row.pendingWrite ? row.pendingWrite.priorBudget : budget;
+    return (goal.objective === row.objective && goal.tokenBudget === previous) ||
+      (!!row.pendingWrite?.submitted && goal.objective === row.pendingObjective && goal.tokenBudget === budget);
+  }
+  /** A failed RPC may still have applied the change. Only promote the
+   * authorized target after an exact readback, never the old edit base. */
+  #confirmWrite(row: TaskRow, goal: CodexGoal) {
+    row.goalCreatedAt = goal.createdAt;
+    if (row.pendingObjective !== undefined &&
+        (row.pendingObjective !== goal.objective || goal.tokenBudget !== row.task.tokenBudget - row.tokenOffset)) return;
+    row.objective = goal.objective;
+    delete row.pendingObjective;
+    delete row.pendingWrite;
   }
   #usage(row: TaskRow, goal: CodexGoal) {
+    if (!this.#matches(row, goal)) return;
     const t = row.task;
     t.goalStatus = goal.status;
     t.tokensUsed = Math.max(t.tokensUsed, row.tokenOffset + goal.tokensUsed);
@@ -690,6 +733,25 @@ export class LongTasks {
     await this.#settleStop(row, origin);
   }
 
+  async #stopDetached(row: TaskRow, s: TaskSession) {
+    const t = row.task;
+    if (row.objective) {
+      this.#detach(row);
+      this.#save(row, false);
+    }
+    // Never pause/clear an externally replaced goal. Fence local and
+    // late turns even in the gap between two native turns.
+    if (s.hasProcess || busy(s)) await s.fenceGoal();
+    if (busy(s) || this.#checks.has(t.sessionId)) throw new TaskError('本地轮次尚未停止');
+    const clear = row.pendingStop === 'clear';
+    if (clear) await this.#release(row);
+    delete row.pendingStop;
+    delete t.goalStatus;
+    if (!clear && t.status === 'blocked' && t.reason === detached) this.#save(row);
+    else this.#transition(row, clear ? t.status : 'blocked',
+      clear ? '已解除关联，未清除其他客户端的目标' : detached, clear || t.status === 'blocked' ? undefined : 'blocked');
+  }
+
   /** Persist the stop fence before the RPC, including for a crash between pause and interrupt. */
   async #settleStop(row: TaskRow, origin: GoalOrigin) {
     const t = row.task;
@@ -706,16 +768,7 @@ export class LongTasks {
       if (!s) throw new TaskError('暂时无法连接会话');
       const goal = await s.getGoal();
       if (goal && !this.#matches(row, goal)) {
-        // Never pause/clear an externally replaced goal. Stop only our known
-        // turns, then allow the user to unlink the now detached history.
-        if (busy(s)) await s.fenceGoal();
-        if (busy(s) || this.#checks.has(t.sessionId)) throw new TaskError('本地轮次尚未停止');
-        const clear = row.pendingStop === 'clear';
-        if (clear) await this.#release(row);
-        delete row.pendingStop;
-        delete t.goalStatus;
-        this.#transition(row, clear ? t.status : 'blocked',
-          clear ? '已解除关联，未清除其他客户端的目标' : '目标归属已变化，未修改其他客户端的目标', 'blocked');
+        await this.#stopDetached(row, s);
         return;
       }
       if (goal) this.#usage(row, goal);
@@ -740,8 +793,15 @@ export class LongTasks {
       if (goal) {
         if (row.pendingStop === 'clear') await s.clearGoal(origin, goal);
         const after = await s.getGoal();
+        if (after && !this.#matches(row, after)) {
+          await this.#stopDetached(row, s);
+          return;
+        }
         if (after?.status === 'active' || (row.pendingStop === 'clear' && after)) throw new TaskError('原生目标仍未停止');
-        if (after) this.#usage(row, after);
+        if (after) {
+          if (row.pendingWrite?.submitted) this.#confirmWrite(row, after);
+          this.#usage(row, after);
+        }
       }
       if (row.pendingStop === 'clear') {
         if (!goal) await s.releaseEmptyGoal();
@@ -771,6 +831,8 @@ export class LongTasks {
     const t = row.task;
     await this.#restore(row);
     t.clearedAt = this.host.now();
+    delete row.pendingWrite;
+    delete row.pendingObjective;
     delete t.goalStatus;
     // #save releases ownership after the clear has been committed.
   }

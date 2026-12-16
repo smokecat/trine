@@ -5,7 +5,7 @@ import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { LONG_TASK_DEFAULTS, type LongTaskSpec, type LongTaskVerification } from '@trine/core';
-import type { CodexGoal, CodexGoalEvent, GoalPatch } from '../engine/codex/goal.ts';
+import { GoalConflictError, type CodexGoal, type CodexGoalEvent, type GoalActivation, type GoalPatch } from '../engine/codex/goal.ts';
 import { TaskStore } from './store.ts';
 import { applyTaskEffort, initialMode, returnMode } from './host.ts';
 import { LongTasks, type TaskSession } from './service.ts';
@@ -55,13 +55,13 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     meta: () => ({ cwd }), permissions: { snapshot: () => session.state === 'waiting_permission' ? [{}] : [] },
     observeGoal(f: (e: CodexGoalEvent) => void) { listeners.add(f); return () => listeners.delete(f); },
     async getGoal() { return goal; }, async reconcileGoal() { return goal; },
-    async setGoal(patch: GoalPatch) {
+    async setGoal(patch: GoalPatch, _origin?: string, _guard?: GoalActivation) {
       writes.push(patch);
       goal = { threadId: sessionId, objective: '', status: 'active', tokensUsed: 0, timeUsedSeconds: 0,
         createdAt: 1, updatedAt: 1, tokenBudget: null, ...goal, ...patch };
       return goal;
     },
-    async recoverGoal() { resumes++; return goal; },
+    async recoverGoal(_guard?: GoalActivation) { resumes++; return goal; },
     async fenceGoal() { fences++; this.state = 'idle'; },
     async releaseEmptyGoal() { if (goal) throw Error('Goal exists'); },
     async pauseGoal() { if (goal && goal.status === 'active') goal.status = 'paused'; this.state = 'idle'; },
@@ -941,7 +941,8 @@ test('upgrade normalizes an unsent edit but never takes over a different native 
   await h.restart(() => {
     const db = new Database(h.db);
     try {
-      db.run("UPDATE tasks SET data=json_set(data, '$.pendingObjective', '  ' || json_extract(data, '$.pendingObjective') || char(10))");
+      db.run(`UPDATE tasks SET data=json_remove(
+        json_set(data, '$.pendingObjective', '  ' || json_extract(data, '$.pendingObjective') || char(10)), '$.pendingWrite')`);
     } finally { db.close(); }
   });
   expect(h.get().status).toBe('paused');
@@ -981,4 +982,155 @@ test('a successful repair clears the failure streak but retains the retry and ev
   await h.finish(20);
   expect(h.get()).toMatchObject({ status: 'passed', failures: 0, retries: 1 });
   expect(h.get().verifications.map(v => v.status)).toEqual(['failed', 'passed']);
+});
+
+test('a new writer with identical text cannot be paused, resumed or cleared after an activation conflict', async () => {
+  const h = harness();
+  const install = h.session.setGoal.bind(h.session);
+  let expected: CodexGoal | null | undefined;
+  h.session.setGoal = async (patch, _origin, guard) => {
+    expected = guard?.expected;
+    // Another writer installed its own goal between the approval and our first write.
+    await install({ ...patch, tokenBudget: 1234 });
+    throw new GoalConflictError();
+  };
+  await h.start();
+  expect(h.goal().status).toBe('active');
+  expect(expected).toBeNull();
+  expect(h.get().status).toBe('blocked');
+  expect(h.notices).toEqual(['blocked']);
+  await h.restart();
+  expect((await h.control('resume')).ok).toBe(false);
+  expect(h.resumes()).toBe(0);
+  await h.control('clear');
+  expect(h.get().clearedAt).toBeTruthy();
+  expect(h.goal()).toMatchObject({ status: 'active', tokenBudget: 1234 });
+});
+
+test('task activation guard covers cold recovery, changed approvals and the deadline during setup', async () => {
+  for (const revoke of [true, false]) {
+    const h = harness({ maxMinutes: 1 });
+    await h.start();
+    const goal = { ...h.goal() };
+    let expected: CodexGoal | null | undefined;
+    const recover = h.session.recoverGoal.bind(h.session);
+    h.session.recoverGoal = async guard => {
+      expected = guard?.expected;
+      if (revoke) h.revoke(); else h.elapse(60001);
+      guard?.check?.();
+      return recover(guard);
+    };
+    await h.restart();
+    expect(expected).toEqual(goal);
+    expect(h.resumes()).toBe(0);
+    expect(h.goal().status).toBe('paused');
+    expect(h.get().status).toBe(revoke ? 'blocked' : 'limited');
+  }
+});
+
+test('changed budget or writer stays detached across restart even when the other goal disappears', async () => {
+  for (const replacement of [{ createdAt: 44 }, { tokenBudget: 77 }]) {
+    const h = harness();
+    await h.start();
+    Object.assign(h.goal(), replacement);
+    await h.tick(16000);
+    expect(h.get().status).toBe('blocked');
+    expect(h.goal().status).toBe('active');
+    await h.restart();
+    await h.session.clearGoal();
+    expect((await h.control('resume')).ok).toBe(false);
+    expect(h.writes).toHaveLength(1);
+    expect((await h.control('clear')).ok).toBe(true);
+  }
+});
+
+test('a different budget in the very first response cannot grant ownership of a replacement', async () => {
+  const h = harness();
+  const set = h.session.setGoal.bind(h.session);
+  h.session.setGoal = patch => set({ ...patch, tokenBudget: 100 });
+  await h.start();
+  expect(h.goal().status).toBe('active');
+  expect(h.get().status).toBe('blocked');
+  await h.control('stop');
+  expect(h.goal().status).toBe('active');
+});
+
+test('an edited budget applies only on resume, without authorizing a different writer in the interim', async () => {
+  for (const external of [true, false]) {
+    const h = harness({ tokenBudget: 150 });
+    await h.start();
+    await h.control('pause');
+    for (const tokenBudget of [220, 240]) {
+      const result = await h.service().command({ action: 'edit', id: h.id, revision: h.get().revision,
+        spec: { ...h.spec, tokenBudget } }, 'device');
+      expect(result.ok).toBe(true);
+    }
+    await h.restart();
+    expect(h.goal().tokenBudget).toBe(150);
+    if (external) h.goal().tokenBudget = 240;
+    await h.control('resume');
+    expect(h.get().status).toBe(external ? 'blocked' : 'running');
+    expect(h.writes).toHaveLength(external ? 1 : 2);
+    expect(h.goal().tokenBudget).toBe(240);
+    await h.control('clear');
+    if (external) expect(h.goal().status).toBe('paused');
+  }
+});
+
+for (const phase of ['pause', 'verification']) {
+  test(`a replacement during ${phase} cannot contribute its counters or become the next authorized target`, async () => {
+    const h = harness();
+    await h.start();
+    h.goal().tokensUsed = 30;
+    h.goal().timeUsedSeconds = 5;
+    const get = h.session.getGoal;
+    h.session.getGoal = async () => {
+      if (phase === 'pause' ? h.goal().status === 'paused' : h.verified() > 0)
+        Object.assign(h.goal(), { createdAt: 2, status: 'paused', tokensUsed: 1000000, timeUsedSeconds: 1000 });
+      return get();
+    };
+    if (phase === 'pause') await h.control('pause');
+    else await h.finish(30);
+    expect(h.get().tokensUsed).toBe(30);
+    expect(h.get().timeUsedSeconds).toBe(5);
+    expect(h.get().status).toBe('blocked');
+    expect(h.get().goalStatus).toBeUndefined();
+    await h.restart();
+    expect((await h.control('resume')).ok).toBe(false);
+    expect(h.writes).toHaveLength(1);
+    await h.control('clear');
+    expect(h.goal()?.createdAt).toBe(2);
+  });
+}
+
+test('an edit confirmed on readback after a lost response remains editable after restart', async () => {
+  const h = harness({ tokenBudget: 150 });
+  await h.start();
+  await h.control('pause');
+  const edit = (objective: string, tokenBudget: number) =>
+    h.service().command({ action: 'edit', id: h.id, revision: h.get().revision, spec: { ...h.spec, objective, tokenBudget } }, 'device');
+  await edit('Second', 200);
+  const set = h.session.setGoal;
+  h.session.setGoal = async patch => {
+    await set(patch);
+    throw Error('lost receipt');
+  };
+  await h.control('resume');
+  expect(h.get().status).toBe('blocked');
+  expect(h.goal()).toMatchObject({ status: 'paused', tokenBudget: 200 });
+  expect(h.goal().objective.startsWith('Second')).toBe(true);
+  await h.restart();
+  h.session.setGoal = set;
+  expect((await edit('Third', 250)).ok).toBe(true);
+  await h.control('resume');
+  expect(h.get().status).toBe('running');
+  expect(h.goal().objective.startsWith('Third')).toBe(true);
+  expect(h.goal().tokenBudget).toBe(250);
+  await h.control('pause');
+  await edit('Fourth', 300);
+  await h.control('stop');
+  const db = new Database(h.db, { readonly: true });
+  try {
+    expect(db.query("SELECT json_type(data, '$.pendingWrite') AS pending FROM tasks").get()).toEqual({ pending: null });
+  } finally { db.close(); }
 });
