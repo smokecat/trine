@@ -2,6 +2,7 @@
 import { afterEach, expect, test } from 'bun:test';
 import type { ReactNode } from 'react';
 import type { Root } from 'react-dom/client';
+import type { WebPushAction } from '@trine/core/protocol';
 import {
   LongTaskSummarySchema, type EngineSummary, type LongTask, type LongTaskCommand,
   type LongTaskSummary, type NativeGoalSnapshot, type SessionMeta,
@@ -12,6 +13,7 @@ const { act } = await import('react');
 const { createRoot } = await import('react-dom/client');
 const { MemoryRouter } = await import('react-router');
 const { runtimeState, store } = await import('@/app/runtime.ts');
+const { controls } = await import('@/app/notifications.ts');
 const { NewSessionSheet } = await import('@/components/sheets/NewSessionSheet.tsx');
 const { Workspace } = await import('@/components/machines/Workspace.tsx');
 const { TaskSheet } = await import('./TaskSheet.tsx');
@@ -229,6 +231,41 @@ test('新建时逐项确认目录、权限和验收；同一击重复提交只�
         { type: 'command', command: 'bun test' }, { type: 'file', path: 'out/result.txt' },
       ] },
   });
+});
+
+test('本设备可在任务表单主动开启推送或解除静音，任何授权都不会自动触发', async () => {
+  for (const muted of [false, true]) {
+    const ui = setup(cmd => cmd.action === 'inspect' ? { native: null } : {});
+    const state = { type: 'push.state' as const, requestId: 'config', publicKey: 'synthetic',
+      version: muted ? crypto.randomUUID() : null, muted: muted ? [[machineId, sessionId] as [string, string]] : [] };
+    const version = crypto.randomUUID();
+    const changes: string[] = [];
+    Object.assign(ui.client, { push: { async request(action: WebPushAction) {
+      if (action.op === 'config') return state;
+      expect(action).toEqual({ op: 'mute', muted: false, scope: [machineId, sessionId] });
+      changes.push('unmute');
+      return { ...state, version, muted: [] };
+    } } });
+    controls.set(ui.client as never, { async change(_state, enable) {
+      expect(enable).toBe(true); changes.push('enable');
+      return { ...state, version, muted: [] };
+    } });
+    try {
+      await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+      await fill(byId('task-objective'), '草稿仍在');
+      expect(changes).toEqual([]);
+      await click(byText(muted ? '取消本设备静音' : '开启系统通知'));
+      expect(changes).toEqual([muted ? 'unmute' : 'enable']);
+      expect(byId('task-notifications')?.textContent).toContain('本设备已开启系统通知');
+      expect((byId('task-objective') as unknown as HTMLTextAreaElement).value).toBe('草稿仍在');
+      expect(ui.actions.every(a => a.action === 'inspect')).toBe(true);
+    } finally {
+      controls.delete(ui.client as never);
+      act(() => root?.unmount());
+      root = null;
+      host?.remove();
+    }
+  }
 });
 
 test('已存在会话复用原目录和只读权限，不创建新会话或发送额外消息', async () => {

@@ -3,6 +3,7 @@ import { Flag } from 'lucide-react';
 import { taskThreadMode, type EngineSummary, type LongTask, type LongTaskSpec, type NativeGoalSnapshot } from '@trine/core';
 import { useClient, useTrine } from '@/app/runtime.ts';
 import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
+import { PushSetting } from '@/components/PushSetting.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { Textarea } from '@/components/ui/textarea.tsx';
 import { TaskExecution, TaskLimits } from './TaskOptions.tsx';
@@ -203,6 +204,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
           </p>
         )}
         <TaskLimits spec={spec} update={update} />
+        <PushSetting task scope={sessionId ? [machineId, sessionId] : undefined} />
         {native && native.tokensUsed >= spec.tokenBudget && (
           <p className="text-amber text-xs">已有目标用量已达到所选 Token 预算。恢复前需要调整预算。</p>
         )}

@@ -21,8 +21,12 @@ project and a short deadline.
 5. Choose budgets and decide if restart and quota recovery are allowed. Review the project,
    goal, checks, access and potential usage before confirming.
 6. Open the status strip in the session for progress, blockers and evidence. The machine page
-   lists current and previous tasks. Enable Trine notifications and allow system push on each
-   device that should receive alerts.
+   lists current and previous tasks.
+
+Before closing the browser, check notifications on the task form or active task details.
+Enable system notifications, grant browser permission and unmute the session on each device
+that should receive alerts. You can also manage them under **Settings → Devices and connection**.
+On iPhone, open Trine from the Home Screen. A lock screen may show the title or first input.
 
 Try this goal in an empty project.
 

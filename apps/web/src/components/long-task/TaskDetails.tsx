@@ -4,6 +4,7 @@ import { Link, useInRouterContext } from 'react-router';
 import { isLongTaskTerminal, type EngineSummary, type LongTask, type LongTaskSummary } from '@trine/core';
 import { useClient } from '@/app/runtime.ts';
 import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
+import { PushSetting } from '@/components/PushSetting.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { copyText } from '@/lib/clipboard.ts';
 import { newerTask } from '@/lib/long-tasks.ts';
@@ -155,6 +156,7 @@ export function TaskDetails({ machineId, id, inSession, engine, edit, onReview, 
             )}
           </div>
           {running && <p className="text-text-3 text-xs">需要修改目标或预算时，请先暂停。可在执行中通过会话输入框追加指令。</p>}
+          {!terminal && <PushSetting task scope={[machineId, task.sessionId]} />}
           {terminal && !latest.clearedAt && !latest.pendingStop && (
             <p className="text-text-2 text-xs">如需在本会话启动新任务，请先清除原目标。</p>
           )}
