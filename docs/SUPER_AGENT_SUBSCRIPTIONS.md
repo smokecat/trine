@@ -44,14 +44,18 @@ The relay requires no migration.
 
 Automatic registrations expose **项目管理 · 本机接续与项目空间** in the composer for devices with full access.
 Choose a space to browse its documents, or create one by saving its first
-README. Sending a message beginning with `创建一个 Super Agent 项目：demo`
-immediately creates the space. The client saves only the project heading
-as README version 1. Remaining instructions and attachments stay in the
-composer. This operation makes no model calls, grants no access to other
-machines and does not register a repository or select an execution project.
-On older agents, sending the same request on a chat-only device records it as shared text without calling a model. Open that topic
-on a fully authorized device and select the suggested name to create it.
-Suggestions come from user requests on the visible page. Assistant replies
+README. In **主 Agent**, send the whole request in your own words. The planner
+can resolve retries from eligible recent user messages. If the name is
+missing or ambiguous it should ask. The host creates a shared README v1
+only if the space has no documents. Retries preserve existing documents.
+The receipt is independent of any subsequent analysis. Check the project
+panel after an interrupted turn. Creation does not register a repository.
+Manual creation in the panel still uses no model. Chat requests now consume
+subscription quota and include attachments and follow-up instructions.
+Single-message mode bypasses the planner. Upgrade both peers together.
+Old clients may still intercept some phrases and old agents lack this tool.
+
+Assistant replies
 render as restricted Markdown in the timeline and task details. Images
 are suppressed and only HTTPS links are enabled.
 The document editor works without a Git project. Enter a project and a
@@ -63,6 +67,32 @@ cannot overwrite a newer one. Copy unsaved changes before reloading or
 leaving the topic. After a disconnect, check the saved version before
 trying again. Reopen the panel to refresh the first 256 document names.
 Other documents remain accessible by exact name.
+
+### Authorize remote excerpts
+
+No remote reads are enabled by default. To enable read-only analysis, add
+an optional `remotes` array to the same `TRINE_SUPER_RESOURCES` object
+described below and restart. Each entry binds an exact SSH host alias and
+space to one canonical absolute root and one to eight relative filenames.
+For example, use this entry only with a trusted test machine and public data.
+
+```json
+{"host":"lab","space":"demo","root":"/srv/demo","files":["README.md","TODO.md"],"shareWithPlanner":true}
+```
+
+The first matching entry applies. Removing the entry and restarting revokes
+future reads. The agent needs noninteractive SSH with a verified host key
+and Python 3 on the remote machine. A fixed reader requests up to 4 KiB
+per listed file. Missing files or symlinks fail the whole read. The planner
+cannot choose paths or commands. Use a dedicated read-only SSH account.
+
+**All paired devices can trigger this disclosure without another prompt.**
+The planner can misinterpret user input or untrusted attachments. Every
+file in the grant must be safe to share with all configured planner
+providers including backups. The selected provider receives the excerpts
+in a second call for analysis. Replies can quote them in shared history
+and subsequent turns. The reader does not clone repositories, change
+remote files or automatically persist excerpts as project documents.
 
 ### Authorize local material on Linux
 
@@ -198,7 +228,7 @@ edits to one file use a three-way merge. A conflict preserves both trees
 and stops before review. Inspect both versions and submit revised
 instructions to try again. Claude receives the goal, original files and
 candidate for independent review. Only an affirmative review and passing
-local checks produce a delivery. Ordinary text sends remain text-only.
+local checks produce a delivery. Ordinary messages cannot modify registered source.
 
 The panel lists the five most recent reviewed, delivered or accepted
 candidates. **恢复验证** uses the stored bytes and runs only local checks.
@@ -417,7 +447,7 @@ topic's tasks and messages. A cold reconnect can take longer on a large
 workspace.
 
 The planner can answer, request a local progress summary, point to cancellation
-controls, assign one job, run two dependent jobs or request two independent
+controls, request a project operation, assign one job, run two dependent jobs or request two independent
 jobs and a merge. The host validates a closed JSON schema and permits at
 most four Trine calls per message plus up to one extra attempt per enabled
 backup (six total with both backups). Native CLI retries may cost extra. Malformed plans stop before delegation.

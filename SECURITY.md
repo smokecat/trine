@@ -146,7 +146,13 @@ Authorized devices can replace a rule after a fresh trial and confirmation.
 
 Automatic workspace access also includes versioned project documents and
 all Markdown under operator-approved [external roots](docs/SUPER_AGENT_SUBSCRIPTIONS.md#authorize-local-material-on-linux).
-These roots default to empty. Only grant trusted paths. Preview sends content
+In automatic planner mode the host can also create shared project documents
+without overwriting existing spaces. Optional [remote grants](docs/SUPER_AGENT_SUBSCRIPTIONS.md#authorize-remote-excerpts)
+permit SSH reads of specified file excerpts and disclosure to the active
+planner provider without per-turn confirmation. Treat every pairing and
+every planner input as capable of triggering these reads. Use trusted hosts
+and only grant files approved for external sharing.
+Local roots and remote grants default to empty. Only grant trusted paths. Preview sends content
 to the requesting device, which can copy it or submit it to subscription
 providers. No filesystem isolation protects against a malicious local user
 with write access to trusted state.

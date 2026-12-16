@@ -1,4 +1,3 @@
-import { projectRequest } from './project-request.ts';
 import { Markdown } from '@/components/chat/Markdown.tsx';
 import { lazy, Suspense } from 'react';
 import { plannerLabels, PlannerSettings } from './PlannerSettings.tsx';
@@ -68,8 +67,6 @@ export function Workspace({
     reportTask,
     reportPending,
   } = workspace;
-  const [creation, setCreation] = useState<{ key: string; message: string }>();
-  const [creating, setCreating] = useState(false);
   const [tab, setTab] = useState('编排');
   const [pins, setPins] = useState<Record<string, PlannerOrder[number]>>({});
   const [checked, setChecked] = useState<{ key: string; engine?: PlannerOrder[number] }>();
@@ -118,28 +115,6 @@ export function Workspace({
   const id = state?.selected ?? '';
   const key = id || page.selected || '';
   const draft = drafts[key] ?? '';
-  const intent = !develop && automatic ? projectRequest(draft) : undefined;
-  async function createSpace(space: string, rest: string) {
-    const session = workspace.session.current;
-    if (!session || creating) return;
-    setCreating(true);
-    setCreation(undefined);
-    try {
-      const catalog = await session.resource({kind:'catalog'});
-      const existing = catalog.notes?.some(note => note.startsWith(space + '/'));
-      if (!existing) {
-        const result = await session.resource({kind:'save', space, name:'README', version:0, text:'# ' + space});
-        if (result.version !== 1) throw Error('Missing project receipt');
-      }
-      if (workspace.session.current !== session) return;
-      setDrafts(old => old[key] === draft ? { ...old, [key]: rest } : old);
-      setCreation({key, message: (existing ? '项目空间已存在，保留原文档' : '已创建项目空间') + ' · ' + space +
-        (rest || files.length ? '。剩余要求和附件未发送。' : '')});
-    } catch {
-      if (workspace.session.current === session)
-        setCreation({key, message:'创建结果未确认，草稿已保留。请在项目管理中核对 README。'});
-    } finally { setCreating(false); }
-  }
   const files = inputs[key] ?? [];
   const canAttach = !!(automatic && caps?.inputFiles && !develop && state?.projects.length);
   async function addFiles(list: FileList | File[]) {
@@ -207,6 +182,7 @@ export function Workspace({
       {branchDraft ? <>沿用原分工，只向指定执行者和原汇总引擎发送本条及所需交接内容。最多两次模型调用。</> : managed ? <>
         {order.map(p => plannerLabels[p]).join(' → ')} 按此顺序尝试，接手的引擎可读取本条及同话题{state?.chatScope && '同项目范围内'}{caps?.matterHistory && '同事项的'}最近三轮主 Agent 对话片段。
         按需将本条、分工和相关内容发送给 OpenAI、Google 或 Anthropic，后续步骤还会收到前一步结果。
+        主 Agent 可创建共享项目空间，并将授权的远程文件片段发给接手的引擎分析。
         每条最多发起 {3 + order.length} 次模型调用。
       </> : <>
       {adaptive && '本机按本条内容选择引擎。'}
@@ -607,7 +583,7 @@ export function Workspace({
         {caps?.pairedChat && !develop && (
           <details className="text-text-2 text-sm">
             <summary className="cursor-pointer">项目管理 · 仅聊天权限</summary>
-            <p>发送创建请求后，在有完整权限的设备打开同一话题即可创建。此设备无法读写项目文档。</p>
+            <p>此设备无法读写项目文档。请在有完整权限的设备上打开项目管理。</p>
           </details>
         )}
         {caps?.resources && state?.enabled && workspace.session.current && !develop &&
@@ -645,10 +621,6 @@ export function Workspace({
           </p>
         )}
 
-        {intent && <p className="text-text-2 text-xs">{caps?.resources
-          ? '发送即创建本机项目空间「' + intent.space + '」，授权设备共享。仅保存 README 标题，后续要求留在输入框。'
-          : '发送仅记录创建请求到共享话题，需有完整权限的设备创建项目。'}</p>}
-        {creation?.key === key && <p role="status" className="text-sm">{creation.message}</p>}
         {canAttach && <input hidden multiple type="file" ref={picker} aria-label="选择附件" onChange={e => {
           if (e.target.files) void addFiles(e.target.files);
           e.target.value = '';
@@ -691,7 +663,6 @@ export function Workspace({
           }}
           onChange={(e) => {
             setDraftError('');
-            setCreation(undefined);
             const value = e.target.value;
             // Topic creation can be acknowledged before the first task.
             const key = id || page.selected || '';
@@ -746,20 +717,12 @@ export function Workspace({
               aria-label={automatic ? '发送' : undefined}
               disabled={
                 busy ||
-                creating || preparing || (!draft.trim() && !files.length) || (!!files.length && !canAttach) ||
+                preparing || (!draft.trim() && !files.length) || (!!files.length && !canAttach) ||
                 (state.projects.length > 0 && (!target || (!!model && !target.models?.some((m) => m.id === model))))
               }
               onClick={() => {
                 setOptions(false);
                 setSnippets(false);
-                if (intent) {
-                  setDraftError('');
-                  if (caps?.resources) void createSpace(intent.space, intent.rest);
-                  else if (files.length) setDraftError('仅聊天设备无法保存项目附件，请先移除附件。');
-                  else run.current(id, {type:'message.append', conversationId:id, text:draft.trim()}, undefined, undefined,
-                    next => setCreation({key:next.selected ?? '', message:'已记录请求。请在有完整权限的设备上打开本话题创建项目。'}));
-                  return;
-                }
                 if (managed && !develop && draft.trimStart().startsWith('【事项：') && !label) {
                   setDraftError(caps?.matterHistory ? '请使用完整的事项标记，名称限 1 至 48 字，例如【事项：白屏】。' : '请先升级主机以使用事项历史。');
                   return;

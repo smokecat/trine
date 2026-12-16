@@ -1,3 +1,4 @@
+import { projectTools, remoteGrant, type ProjectTools } from './project-tools.ts';
 import { resources } from './resources.ts';
 import { TextCapacity } from './text-capacity.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -254,9 +255,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     // Keep plaintext only until the turn settles. A queued revision takes
     // its own snapshot while the store still holds the replacement lock.
     type Evidence = { decision: Parameters<ParallelRun['save']>[0] } & Partial<Record<Branch, string>>;
-    const library = config.automaticText && resources(db, resourceConfig
-      ? z.strictObject({ registration:z.literal(path), roots:z.array(z.string().startsWith('/')).max(64) })
-          .parse(JSON.parse(resourceConfig)).roots : []);
+    const resourceAccess = config.automaticText && resourceConfig
+      ? z.strictObject({ registration: z.literal(path), roots: z.array(z.string().startsWith('/')).max(64),
+          remotes: z.array(remoteGrant).max(32).default([]) }).parse(JSON.parse(resourceConfig))
+      : { roots: [], remotes: [] };
+    const library = config.automaticText && resources(db, resourceAccess.roots);
     const stops = new Map<string, Set<Branch>>();
     const evidence = new Map<string, Evidence>();
     const policy: Policy = {
@@ -388,7 +391,11 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
                 }
               };
               const order = Array.isArray(execution?.orchestrate) ? execution.orchestrate : undefined;
-              void approve(path, confirm, { host: turnHost, trace, history, order, parallel, textCapacity, delegated, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).finally(() => textCapacity.release(id)).catch(() => {
+              const projects = history && library ? projectTools(db, library, resourceAccess.remotes, () => {
+                if (!activeTurn() || blocked() || getTurn(db, id)?.state !== 'sending') throw Error('Expired project operation');
+                store.checkContinuity();
+              }) : undefined;
+              void approve(path, confirm, { host: turnHost, projects, trace, history, order, parallel, textCapacity, delegated, blocked, mobile: config.mobileApproval, automatic: config.automaticText, id, lifetime: lifetime.signal }).finally(() => textCapacity.release(id)).catch(() => {
                 if (!closed && turns.has(id)) cancel(db, id, config.project);
               });
             }
@@ -727,7 +734,7 @@ function display(value: unknown) {
 
 class HandoffBlocked extends Error {}
 
-async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; textCapacity?: TextCapacity; delegated?: () => void; parallel?: ParallelRun; history?: History; order?: Provider[] } | { send: Send }) {
+async function approve(path: string, confirm: Confirm, mode: { host: SubscriptionHost; projects?: ProjectTools; blocked?: () => boolean; mobile?: true; automatic?: true; id?: string; lifetime?: AbortSignal; trace?: Trace; textCapacity?: TextCapacity; delegated?: () => void; parallel?: ParallelRun; history?: History; order?: Provider[] } | { send: Send }) {
   const { db, config } = openPilotFile(path);
   try {
     const { accounts } = config;
@@ -857,7 +864,7 @@ async function approve(path: string, confirm: Confirm, mode: { host: Subscriptio
                   return active();
                 });
                 if (mode.blocked?.()) throw new HandoffBlocked();
-              })
+              }, mode.projects)
           : direct ? await directAnswer(mode.host, accounts, direct, signal, active, mode.trace)
           : await collaborate(mode.host, accounts, prompt, signal, active, handoff, dispatch, mode.trace);
         if (result === undefined) {

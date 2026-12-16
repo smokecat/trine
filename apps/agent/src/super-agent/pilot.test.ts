@@ -1260,3 +1260,37 @@ test('automatic planner sends only three bounded excerpts after 10k turns and re
     goal: question.slice(0, 600), answer: '答'.repeat(1200), status: '已回复',
   })));
 });
+
+test('planner resolves a retry, commits once and reports partial success without a remote grant', async () => {
+  const prompts: string[] = [];
+  const f = fixture(true, undefined, {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(_, __, body, ___, ____, purpose) {
+      expect(purpose).toBe('planner');
+      const { prompt, history } = JSON.parse(body);
+      prompts.push(prompt);
+      if (prompts.length === 1) return JSON.stringify({ mode: 'reply', text: '请确认' });
+      expect(history[0].goal).toBe('创建项目 demo 并参考 lab 的任务');
+      return JSON.stringify({ mode: 'project', space: 'demo', create: true, host: 'lab' });
+    },
+  }, 'automatic');
+  const send = async (goal: string) => {
+    const id = f.create(randomUUID(), goal, undefined, true);
+    for (let i = 0; i < 150 && ['running','queued'].includes(f.task(id).status); i++) await Bun.sleep(20);
+    expect(f.task(id).reason).toBe('answered');
+  };
+  await send('创建项目 demo 并参考 lab 的任务');
+  expect(f.resource({ kind: 'catalog' })?.notes).toEqual([]);
+  await send('再尝试帮我创建一下项目');
+  expect(JSON.stringify(f.messages())).toContain('已创建项目空间');
+  expect(JSON.stringify(f.messages())).toContain('未授权读取');
+  const note = { space: 'demo', name: 'README' };
+  expect(f.resource({ kind: 'note', ...note })).toEqual({ version: 1, text: '# demo' });
+  f.resource({ kind: 'save', ...note, version: 1, text: 'edited' });
+  f.restart();
+  await send('再试一次');
+  expect(JSON.stringify(f.messages())).toContain('项目空间已存在');
+  expect(f.resource({ kind: 'note', ...note })).toEqual({ version: 2, text: 'edited' });
+});

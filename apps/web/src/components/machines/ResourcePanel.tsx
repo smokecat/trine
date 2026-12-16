@@ -1,5 +1,4 @@
 import { ResourceNameSchema } from '@trine/core/protocol';
-import { projectRequest } from './project-request.ts';
 import { useState } from 'react';
 import type { ResourceOperation, ResourceResult } from '@trine/core/protocol';
 import { taskNumber, type SuperSnapshot, type SuperWorkspace } from '../../lib/super-agent.ts';
@@ -42,7 +41,7 @@ export default function ResourcePanel({ session, state, draft, attach }: {
           if (creating) {
             setNote(op.space + '/' + op.name);
             setProject(op.space);
-            setMessage('已创建项目空间 ' + op.space + '。剩余要求和附件未发送。');
+            setMessage('已创建项目空间 ' + op.space + '。');
           } else setMessage('已保存版本 ' + result.version);
           setCatalog(old => ({...old,notes:[...new Set([...(old?.notes ?? []),op.space+'/'+op.name])]}));
         }
@@ -59,10 +58,6 @@ export default function ResourcePanel({ session, state, draft, attach }: {
   const [space, name, ...rest] = note.split('/');
   const selected = project.trim();
   const spaces = [...new Set(catalog?.notes?.map(n => n.split('/')[0]!))];
-  const suggested = [
-    ...state.tasks.filter(t => t.conversationIds.includes(state.selected!)).map(t => t.goal),
-    ...state.messages.filter(m => !m.reply && !m.context).map(m => m.text),
-  ].map(text => projectRequest(text)?.space).find(name => name && !spaces.includes(name));
   const documents = catalog?.notes?.filter(n => n.startsWith(selected + '/')) ?? [];
   return <details className="min-w-0 text-sm" onToggle={e => {
     if (e.currentTarget.open && !busy) void request({kind:'catalog'});
@@ -76,10 +71,6 @@ export default function ResourcePanel({ session, state, draft, attach }: {
         </select>
         <input className={field} aria-label="项目空间名称" placeholder="项目名，例如 demo" value={project}
           onChange={e => setProject(e.target.value)} />
-        {suggested && !project &&
-          <button className={action} disabled={dirty} onClick={() => void request({
-            kind:'save', space:suggested, name:'README', version:0, text:'# ' + suggested,
-          }, true)}>创建话题中提到的项目空间 · {suggested}</button>}
       <p className="text-text-2">项目文档在本机明文保存，授权设备共享。不会注册代码仓库、访问远程机器或自动关联执行环境。</p>
       {dirty && <p>请先保存或撤销文档修改。</p>}
       {documents.length ? <div className="flex flex-wrap gap-2">

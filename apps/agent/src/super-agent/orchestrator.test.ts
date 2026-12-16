@@ -77,3 +77,33 @@ test('a reused B is never delivered alone on A refusal or unknown outcome', asyn
     expect(f.releases).toEqual([['gemini']]);
   }
 });
+
+test('project analysis returns a host receipt and sends excerpts only to the actual planner provider', async () => {
+  const files = { 'TODO.md': { excerpt: 'check formatting', truncated: false } };
+  const seen: string[] = [];
+  const host: SubscriptionHost = {
+    async refresh() {},
+    inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke(p, _, body, __, ___, purpose) {
+      seen.push(p);
+      if (p === 'codex') throw new QuotaRefused();
+      if (purpose === 'planner') return JSON.stringify({ mode: 'project', create: true,
+        host: 'lab', space: 'demo', followUp: 'review tasks' });
+      expect(JSON.parse(body)).toMatchObject({ files, receipts: ['created demo', expect.any(String)] });
+      return 'reviewed';
+    },
+  };
+  const result = await orchestrate(host, accounts, 'create demo and review tasks from lab', [],
+    new AbortController().signal, () => true, async () => true, undefined, ['codex', 'gemini'],
+    undefined, undefined, {
+      ensure: space => 'created ' + space,
+      async inspect(space, machine) {
+        expect([space, machine]).toEqual(['demo', 'lab']);
+        return files;
+      },
+    });
+  expect(result).toContain('created demo');
+  expect(result).toContain('reviewed');
+  expect(seen).toEqual(['codex', 'gemini', 'gemini']);
+});

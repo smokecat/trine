@@ -33,7 +33,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, resources: name === 'auto' || undefined, workflow: name === 'auto' || undefined,
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, orchestrate: name === 'auto' || undefined, resources: name === 'auto' || undefined, workflow: name === 'auto' || undefined,
       ...(name === 'desktop' && { automaticText: true, subscriptionText: true, pairedChat: true }), ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
@@ -208,21 +208,18 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
       limited.dispatchEvent(new Event('input', { bubbles:true }));
     });
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="发送"]')!.click());
-    expect(submitted).toEqual({type:'message.append',conversationId:id,text:'创建项目：demo'});
+    expect(submitted).toMatchObject({type:'task.create', conversationId:id, goal:'创建项目：demo'});
     expect(saves).toEqual([]);
     await render('auto');
     expect(host.textContent).toContain('Synthetic reference');
     const composer = host.querySelector<HTMLTextAreaElement>('textarea[aria-label="话题消息"]')!;
-    const beforeProject = submitted;
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, '创建一个super agent项目：demo。 检查任务');
       composer.dispatchEvent(new Event('input', { bubbles:true }));
     });
     await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="发送"]')!.click());
-    expect(host.textContent).toContain('已创建项目空间 · demo');
-    expect(saves).toEqual([{kind:'save',space:'demo',name:'README',version:0,text:'# demo'}]);
-    expect(submitted).toBe(beforeProject);
-    expect(composer.value).toBe('检查任务');
+    expect(saves).toEqual([]);
+    expect(submitted).toMatchObject({ type: 'task.create', orchestrate: true, goal: '创建一个super agent项目：demo。 检查任务' });
     await act(async () => {
       Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!.call(composer, '');
       composer.dispatchEvent(new Event('input', { bubbles:true }));
