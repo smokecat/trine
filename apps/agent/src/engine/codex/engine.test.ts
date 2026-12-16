@@ -89,6 +89,56 @@ describe('AppServerClient', () => {
     client.dispose();
   });
 
+  test('握手未返回或请求还未写入时重启，旧请求不得杀掉或写入新进程', async () => {
+    for (const warm of [false, true]) {
+      const server = new FakeAppServer({ ping: () => 'pong', write: () => 'sent' });
+      const client = new AppServerClient({ spawn: server.spawn, clientVersion: '0' });
+      try {
+        if (warm) await client.call('ping', {});
+        const old = client.call('write', {}).catch(e => e);
+        client.restart();
+        expect(await client.call('ping', {})).toBe('pong');
+        expect(await old).toBeInstanceOf(AppServerError);
+        expect(server.calls.filter(c => c.method === 'write')).toHaveLength(0);
+        expect(server.spawnCount).toBe(2);
+      } finally { client.dispose(); }
+    }
+  });
+
+  test('无会话时自动更新回收 app-server，下一次授权重新查模型和目标支持', async () => {
+    const { server, codex } = engine({
+      'account/read': () => ({}),
+      'model/list': () => ({ data: [{ id: 'test', supportedReasoningEfforts: [{ reasoningEffort: 'persistent' }] }] }),
+      'thread/goal/get': () => ({ goal: null }),
+    });
+    try {
+      await codex.refresh();
+      expect(codex.supportsGoals).toBe(true);
+      codex.noteUpdated('9.9.10');
+      delete server.routes['thread/goal/get'];
+      server.routes['model/list'] = () => ({ data: [{ id: 'test' }] });
+      const ops = await Promise.allSettled([codex.requirePersistent('test'), codex.ensureGoalCatalog()]);
+      expect(ops.map(op => op.status)).toEqual(['rejected', 'rejected']);
+      expect(server.calls.filter(c => c.method === 'model/list')).toHaveLength(2);
+      expect(codex.supportsGoals).toBe(false);
+    } finally { codex.dispose(); }
+  });
+
+  test('目录回包到达与发布快照之间回收，不能把旧目录标为新进程提供', async () => {
+    const { server, codex } = engine({ 'account/read': () => ({}), 'thread/goal/get': () => ({ goal: null }) });
+    server.routes['model/list'] = () => {
+      queueMicrotask(() => queueMicrotask(() => codex.noteUpdated('9.9.10')));
+      return { data: [{ id: 'test', supportedReasoningEfforts: [{ reasoningEffort: 'persistent' }] }] };
+    };
+    try {
+      await codex.refresh();
+      expect(server.killed).toBe(1);
+      server.routes['model/list'] = () => ({ data: [{ id: 'test' }] });
+      await expect(codex.requirePersistent('test')).rejects.toThrow('不支持');
+      expect(server.calls.filter(c => c.method === 'model/list')).toHaveLength(2);
+    } finally { codex.dispose(); }
+  });
+
   test('服务端发来的请求没人处理：明确拒绝，不让对端干等', async () => {
     const server = new FakeAppServer({ ping: () => 'pong' });
     const client = new AppServerClient({ spawn: server.spawn, clientVersion: '0', idleMs: 60_000 });

@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import { join } from 'node:path';
+import type { LongTaskSpec } from '@trine/core';
 import type { AgentConfig } from '../app/config.ts';
 import type { Router } from '../app/router.ts';
 import type { AgentState } from '../app/state.ts';
@@ -30,6 +31,18 @@ export function returnMode(initial: CodexModeId, current: CodexModeId): CodexMod
 export function initialMode(saved?: { started?: boolean; engineMode?: string }): CodexModeId {
   const mode = isCodexMode(saved?.engineMode) ? saved.engineMode : 'read-only';
   return saved?.started === false ? returnMode('workspace', mode) : mode;
+}
+
+/** Omitting effort on a loaded thread can retain Persistent. Confirm an explicit switch back to default. */
+export async function applyTaskEffort(
+  session: Pick<TaskSession, 'meta' | 'setEffort' | 'effort'>,
+  requested: LongTaskSpec['effort'], defaultEffort: string | undefined,
+) {
+  if (session.effort !== requested || (!requested && session.meta().effort === 'persistent'))
+    await session.setEffort?.(requested);
+  if (requested && session.effort !== requested) throw new Error('推理强度回读不一致');
+  if (!requested && session.meta().effort === 'persistent' && defaultEffort !== 'persistent')
+    throw new Error('无法确认已退出 Persistent，请选择具体推理强度');
 }
 
 export function createTasks(deps: {
@@ -70,28 +83,35 @@ export function createTasks(deps: {
       return s as TaskSession;
     },
     async configure(s, spec) {
-      if (!codex.supportsGoals) await codex.refresh();
+      await codex.ensureGoalCatalog();
       const engine = codex.summary();
-      if (!codex.supportsGoals || !engine.available || !engine.modes?.some(m => m.id === spec.engineMode))
+      if (!engine.available || !engine.modes?.some(m => m.id === spec.engineMode))
         throw new Error('Codex 目标或权限不可用');
+      if (!engine.models?.length && (spec.model !== 'default' || spec.effort))
+        throw new Error('无法读取 Codex 模型目录，请刷新后恢复任务');
       if (spec.model !== 'default' && !engine.models?.some(m => m.id === spec.model))
         throw new Error('模型不在当前目录中');
       if (spec.effort && !codex.effortsOf(spec.model)?.efforts.includes(spec.effort))
         throw new Error('模型不支持此推理强度');
       await s.setPermissionMode(legacyFromMode(spec.engineMode), spec.engineMode);
       await s.setModel(spec.model);
-      if (s.effort !== spec.effort) await s.setEffort?.(spec.effort);
-      if (s.meta().engineMode !== spec.engineMode || (spec.effort && s.effort !== spec.effort))
-        throw new Error('设置回读不一致');
+      await applyTaskEffort(s, spec.effort, codex.effortsOf(spec.model)?.defaultEffort);
+      if (s.meta().engineMode !== spec.engineMode) throw new Error('权限回读不一致');
       state.updateSession(s.sessionId, {
         model: spec.model, effort: s.effort, started: true, engineMode: spec.engineMode, permissionMode: s.permissionMode,
       });
       await state.flushSession(s.sessionId);
     },
-    quotaReset() {
-      const resets = codex.summary().rateLimits?.windows
-        .filter(w => w.percent >= 100 && w.resetsAt && w.resetsAt > now()).map(w => w.resetsAt!);
-      return resets?.length ? Math.max(...resets) : undefined;
+    async quotaReset() {
+      const reset = () => {
+        const resets = codex.summary().rateLimits?.windows
+          .filter(w => w.percent >= 100 && w.resetsAt && w.resetsAt > now()).map(w => w.resetsAt!);
+        return resets?.length ? Math.max(...resets) : undefined;
+      };
+      const cached = reset();
+      if (cached) return cached;
+      await codex.refreshLimits();
+      return reset();
     },
     capture: cwd => captureRevision({ cwd, ...verifier }),
     verify: (t, signal, baseCommit) => runVerification({

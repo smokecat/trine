@@ -22,7 +22,7 @@ interface Host {
   inspect(sessionId: string): Promise<CodexGoal | null>;
   session(id: string): Promise<TaskSession | undefined>;
   configure(session: TaskSession, spec: LongTaskSpec): Promise<void>;
-  quotaReset(): number | undefined;
+  quotaReset(): Promise<number | undefined>;
   capture?(cwd: string): Promise<string | undefined>;
   verify(task: LongTask, signal: AbortSignal, baseCommit?: string): Promise<LongTaskVerification>;
   changed(task: LongTaskSummary): void;
@@ -49,9 +49,9 @@ function clip(value: string, size: number) {
 function objective(spec: LongTaskSpec, failed?: LongTaskVerification): string {
   const goal = [
     spec.objective, spec.constraints && '约束：' + spec.constraints,
-    '先检查已有进度和实际结果，避免重复副作用。规划、执行、自检、修复，最后报告改动、证据和未完成项。无法安全继续时说明阻塞。Trine 会独立验收，不得篡改检查、授权或任务记录。',
+    '先检查已有进度和实际结果，避免重复副作用。规划、执行、自检、修复，最后报告改动、证据和未完成项。无法安全继续时说明阻塞。仅当目标实际达成且自检通过时，将原生目标标为完成。Trine 在目标完成后才启动独立验收，不要提前等待验收反馈。不得篡改检查、授权或任务记录。',
   ].filter(Boolean).join('\n');
-  if (!spec.checks.length) return goal + '\n等待用户最终验收。';
+  if (!spec.checks.length) return goal + '\n提交完成后由用户人工验收，请提供可复核的证据。';
   const descriptions = spec.checks.map((c, i) => (i + 1) + '. ' + (c.type === 'command'
     ? '命令 ' + c.command : '文件 ' + c.path + (c.sha256 ? ' SHA-256 ' + c.sha256 : '')));
   if (!failed) {
@@ -76,6 +76,10 @@ function failure(error: unknown): LongTaskResult {
   return { ok: false, error: error instanceof TaskError ? error.message.slice(0, 500) : '长任务操作未确认，请刷新核对状态' };
 }
 class TaskError extends Error {}
+class CheckpointError extends TaskError {
+  constructor(readonly row: TaskRow) { super(storageFailure); }
+}
+const storageFailure = '任务记录写入失败，请检查存储和执行现场后再恢复';
 function active(status: LongTaskStatus) {
   return ['starting', 'running', 'waiting', 'verifying', 'retrying'].includes(status);
 }
@@ -110,17 +114,38 @@ export class LongTasks {
   readonly #lastProgress = new Map<string, number>();
   readonly #recovering = new Set<string>();
   readonly #adopting = new Set<string>();
+  readonly #failedWrites = new Set<string>();
+  readonly #failedReceipts = new Map<string, { revision: number; written: string[] }>();
+  #nextReceiptRetry = 0;
+  #reloadNotices = false;
   #closed = false;
 
   constructor(private store: TaskStore, private host: Host) {
     for (const row of store.load()) {
       if (isLongTaskTerminal(row.task.status) && !row.pendingStop) continue;
       this.#held.set(row.task.sessionId, row);
+      if (store.needsReview(row.task.id)) this.#blockStorage(row, true);
       if (active(row.task.status) || row.pendingStop) this.#recovering.add(row.task.id);
     }
   }
 
-  read(id: string) { return this.store.get(id)?.task; }
+  read(id: string) {
+    for (const sid of this.#failedWrites) {
+      const task = this.#localBlock(sid, id);
+      if (task) return structuredClone(task);
+    }
+    try { return this.store.get(id)?.task; }
+    catch (error) {
+      // The router needs the session ID to serialize an emergency pause
+      // even when the ledger is unreadable. Never manufacture an owner.
+      const held = this.#heldById(id);
+      if (held) return structuredClone(held.task);
+      throw error;
+    }
+  }
+  #heldById(id: string) {
+    for (const row of this.#held.values()) if (row.task.id === id) return row;
+  }
   get recovering() { return this.#recovering.size > 0; }
   holds(sid: string) { return this.store.holds(sid); }
   owns(sid: string) {
@@ -134,7 +159,7 @@ export class LongTasks {
   }
   busy(sid: string) {
     const row = this.#held.get(sid);
-    return this.#checks.has(sid) || (!!row && active(row.task.status) &&
+    return this.#failedWrites.has(sid) || this.#checks.has(sid) || (!!row && active(row.task.status) &&
       (row.task.status !== 'retrying' || !row.task.spec.autoResume));
   }
   canSend(sid: string) {
@@ -147,32 +172,117 @@ export class LongTasks {
     if (row && active(row.task.status)) await this.#hold(row, 'paused', '已停止当前轮，目标已暂停', 'user');
   }
   flushNotices() {
-    for (const item of this.store.load(true)) {
-      const row = this.#held.get(item.task.sessionId);
-      this.#notify(row?.task.id === item.task.id ? row : item);
+    let items: TaskRow[];
+    try { items = this.store.load(true); }
+    catch { this.#reloadNotices = true; return; }
+    this.#reloadNotices = false;
+    for (const item of items) this.#flushNotice(item);
+  }
+  #flushNotice(item: TaskRow) {
+    const { sessionId, id, revision } = item.task;
+    if (this.#failedWrites.has(sessionId)) return;
+    const held = this.#held.get(sessionId);
+    if (held?.task.id === id && held.task.revision !== revision) return;
+    // Only acknowledge the committed snapshot. An open connection can
+    // interrupt the command chain halfway through applying task settings.
+    this.#notify(item);
+    if (held?.task.id === id) {
+      held.notice = item.notice;
+      held.notified = item.notified;
     }
   }
   #notify(row: TaskRow) {
-    if (!row.notice) return;
-    const written = row.notified ?? [];
-    const count = written.length;
-    if (this.host.notice(row.task, row.notice, written)) {
+    const { id, revision } = row.task;
+    const failed = this.#failedReceipts.get(id);
+    this.#failedReceipts.delete(id);
+    const notice = row.notice;
+    if (!notice) return;
+    const written = failed?.revision === revision ? failed.written : row.notified ?? [];
+    const count = row.notified?.length ?? 0;
+    if (this.host.notice(row.task, notice, written)) {
       delete row.notice;
       delete row.notified;
-      this.store.save(row);
-    } else if (written.length !== count) {
+    } else {
+      if (!failed && written.length === count) return;
       row.notified = written;
-      this.store.save(row);
+    }
+    // The task is already durable. A failed delivery receipt must neither
+    // change its verdict nor send the same notice again on this connection.
+    try { this.store.save(row); }
+    catch {
+      row.notice = notice;
+      row.notified = written;
+      this.#failedReceipts.set(id, { revision, written });
+    }
+  }
+  #schedule(sid: string, fn: () => Promise<void>) {
+    this.host.schedule(sid, async () => {
+      try { await fn(); }
+      catch (error) {
+        // A failed checkpoint has already stopped work. Let the next tick
+        // reconcile it without failing the engine's event or command chain.
+        if (!(error instanceof CheckpointError)) throw error;
+      }
+    });
+  }
+  #localBlock(sid: string, id: string) {
+    if (this.#failedWrites.has(sid)) {
+      const task = this.#held.get(sid)?.task;
+      if (task?.id === id) return task;
+    }
+  }
+  #blockStorage(row: TaskRow, recovering = false) {
+    const t = row.task, sid = t.sessionId;
+    this.#abort(sid);
+    const first = !this.#failedWrites.has(sid);
+    if (first && !recovering) this.store.recordFault(t.id);
+    this.#failedWrites.add(sid);
+    if (t.clearedAt !== undefined) row.pendingStop = 'clear';
+    else if (row.pendingStop !== 'clear') {
+      row.pendingStop = 'pause';
+      if (t.status === 'passed' || t.status === 'accepted') t.history.pop();
+      t.status = 'blocked';
+      t.reason = storageFailure;
+      delete t.retryAt;
+      delete row.quota;
+      if (first) {
+        t.revision++;
+        t.history = [...t.history.slice(-99), { at: this.host.now(), status: t.status, message: storageFailure }];
+      }
+      row.notice = 'blocked';
+      delete row.notified;
+    }
+    t.pendingStop = row.pendingStop;
+    if (first && !recovering) {
+      this.#lastPoll.delete(sid);
+      // Queue immediately, even when a protocol event catches the write
+      // error locally. Do not wait for the polling interval to stop work.
+      this.#schedule(sid, async () => {
+        if (this.#closed || !this.#failedWrites.has(sid) || row !== this.#held.get(sid) || !row.pendingStop) return;
+        await this.#settleStop(row, 'automatic');
+      });
+      this.host.changed(summary(t));
     }
   }
   #save(row: TaskRow, publish = true) {
     if (this.#closed) return;
     row.task.updatedAt = Math.max(row.task.updatedAt + 1, this.host.now());
     row.task.pendingStop = row.pendingStop;
-    this.store.save(row);
+    const sid = row.task.sessionId;
+    const restored = !row.pendingStop && isLongTaskTerminal(row.task.status) ? row.returnMode : undefined;
+    if (restored) delete row.returnMode;
+    try { this.store.save(row); }
+    catch {
+      if (restored) row.returnMode = restored;
+      // A new task is only held after its first commit. A history edit
+      // must never fence (or release) a different task on this session.
+      if (this.#held.get(sid) === row) this.#blockStorage(row);
+      throw new CheckpointError(row);
+    }
+    if (!row.pendingStop && this.#held.get(sid) === row && this.#failedWrites.delete(sid))
+      this.store.resolveFault(row.task.id);
     if (publish) this.host.changed(summary(row.task));
     this.#notify(row);
-    const sid = row.task.sessionId;
     if (isLongTaskTerminal(row.task.status) && !row.pendingStop && this.#held.get(sid) === row) {
       this.#held.delete(sid);
       this.#lastProgress.delete(sid);
@@ -197,7 +307,14 @@ export class LongTasks {
   async command(cmd: LongTaskCommand, owner: string): Promise<LongTaskResult> {
     try {
       if (this.#closed || !this.host.authorized(owner)) throw new TaskError('设备授权已失效');
-      if (cmd.action === 'list') return { ok: true, ...this.store.list(cmd) };
+      if (cmd.action === 'list') {
+        const page = this.store.list(cmd);
+        if (this.#failedWrites.size) page.tasks = page.tasks.map(task => {
+          const local = this.#localBlock(task.sessionId, task.id);
+          return local ? summary(local) : task;
+        });
+        return { ok: true, ...page };
+      }
       if (cmd.action === 'inspect') {
         const goal = await this.host.inspect(cmd.sessionId);
         if (!this.host.authorized(owner)) throw new TaskError('设备授权已失效');
@@ -211,15 +328,24 @@ export class LongTasks {
         return { ok: true, task };
       }
       return { ok: true, task: structuredClone(await this.#write(cmd, owner)) };
-    } catch (error) { return failure(error); }
+    } catch (error) {
+      if (error instanceof CheckpointError && error.row.pendingStop &&
+          (cmd.action === 'pause' || cmd.action === 'stop' || cmd.action === 'cancel' || cmd.action === 'clear')) {
+        // The user explicitly requested this stop. Try the native fence
+        // before replying, even when the ledger is currently unavailable.
+        await this.#settleStop(error.row, 'user').catch(() => {});
+      }
+      return failure(error);
+    }
   }
 
   async #write(cmd: Write, owner: string) {
-    const existing = this.store.get(cmd.id);
+    const stopping = cmd.action === 'pause' || cmd.action === 'stop' || cmd.action === 'cancel' || cmd.action === 'clear';
+    const existing = (stopping ? this.#heldById(cmd.id) : undefined) ?? this.store.get(cmd.id);
     if (cmd.action === 'start') {
       if (existing) {
         if (existing.initial !== digest(cmd)) throw new TaskError('任务 ID 已被使用');
-        return existing.task;
+        return this.#localBlock(existing.task.sessionId, cmd.id) ?? existing.task;
       }
       if (this.holds(cmd.sessionId)) throw new TaskError('会话仍有关联目标，请先清除原目标');
       const s = await this.host.session(cmd.sessionId);
@@ -440,6 +566,7 @@ export class LongTasks {
       await this.#status(row, s, result);
     } catch (error) {
       this.#unwatch(t.sessionId);
+      if (error instanceof CheckpointError) throw error;
       const reason = error instanceof TaskError ? error.message :
         /active writer/i.test(String(error)) ? '其他进程持有此会话，未抢占' : '目标启动未确认，请核对会话、登录、模型和权限';
       if (attempted && !/active writer/i.test(String(error))) await this.#hold(row, 'blocked', reason);
@@ -467,7 +594,7 @@ export class LongTasks {
     const sid = row.task.sessionId;
     this.#unwatch(sid);
     const off = s.observeGoal(event => {
-      this.host.schedule(sid, async () => {
+      this.#schedule(sid, async () => {
         if (this.#closed || this.#unsub.get(sid) !== off || !active(row.task.status)) return;
         await this.#event(row, s, event);
       });
@@ -548,6 +675,13 @@ export class LongTasks {
   /** Persist the stop fence before the RPC, including for a crash between pause and interrupt. */
   async #settleStop(row: TaskRow, origin: GoalOrigin) {
     const t = row.task;
+    // A completed clear may only need its final checkpoint. Do not touch a
+    // goal created by another writer after the clear.
+    if (t.clearedAt !== undefined) {
+      delete row.pendingStop;
+      this.#save(row);
+      return;
+    }
     let s: TaskSession | undefined;
     try {
       s = await this.host.session(t.sessionId);
@@ -598,7 +732,8 @@ export class LongTasks {
       } else t.reason = t.reason.replace(/^停止未确认，请检查会话。/, '');
       delete row.pendingStop;
       this.#save(row);
-    } catch {
+    } catch (error) {
+      if (error instanceof CheckpointError) return;
       if (s && busy(s)) await s.fenceGoal().catch(() => {});
       if (!t.reason.startsWith('停止未确认')) {
         t.reason = ('停止未确认，请检查会话。' + t.reason).slice(0, 500);
@@ -611,7 +746,7 @@ export class LongTasks {
 
   async #restore(row: TaskRow) {
     if (row.returnMode) await this.host.restoreMode(row.task.sessionId, row.returnMode);
-    delete row.returnMode;
+    // #save consumes the original mode only when the terminal state commits.
   }
 
   async #release(row: TaskRow) {
@@ -619,15 +754,19 @@ export class LongTasks {
     await this.#restore(row);
     t.clearedAt = this.host.now();
     delete t.goalStatus;
-    this.#held.delete(t.sessionId);
-    this.#lastProgress.delete(t.sessionId);
-    this.#lastPoll.delete(t.sessionId);
+    // #save releases ownership after the clear has been committed.
   }
 
   async #retry(row: TaskRow, reason: string, kind: 'quota' | 'network' | 'process' | 'verification') {
     const t = row.task;
+    let reset: number | undefined;
+    if (kind === 'quota' && t.spec.resumeQuota && !limit(t, this.host.now())) {
+      const revision = t.revision;
+      reset = await this.host.quotaReset().catch(() => undefined);
+      if (this.#closed || this.#held.get(t.sessionId) !== row || t.revision !== revision || !active(t.status)) return;
+      if (!this.#valid(row)) return this.#hold(row, 'blocked', '授权失效或目录已变化');
+    }
     const now = this.host.now();
-    const reset = kind === 'quota' ? this.host.quotaReset() : undefined;
     row.failureKind = kind;
     t.failures++;
     const exhausted = limit(t, now);
@@ -654,10 +793,10 @@ export class LongTasks {
     if (reason) return this.#hold(row, 'limited', reason);
     if (!this.#valid(row)) return this.#hold(row, 'blocked', '授权失效或目录已变化');
     if (t.verifications.length >= 22) return this.#hold(row, 'blocked', '验收记录已达到上限，请另建任务');
+    this.#transition(row, 'verifying', t.spec.checks.length ? '正在独立验收' : '正在收集变更摘要');
     const abort = new AbortController();
     this.#checks.set(t.sessionId, abort);
     this.#watch(row, s);
-    this.#transition(row, 'verifying', t.spec.checks.length ? '正在独立验收' : '正在收集变更摘要');
     const start = this.host.now();
     let verifiedEnvironment = false;
     const verify = async () => {
@@ -681,7 +820,7 @@ export class LongTasks {
       status: 'blocked', startedAt: start, finishedAt: this.host.now(), results: [],
     })).then(result => {
       if (this.#closed) return;
-      this.host.schedule(t.sessionId, async () => {
+      this.#schedule(t.sessionId, async () => {
         if (this.#checks.get(t.sessionId) !== abort) return;
         this.#checks.delete(t.sessionId);
         if (this.#closed) return;
@@ -731,7 +870,7 @@ export class LongTasks {
     const now = this.host.now();
     if (event.type === 'permission.request' || event.type === 'permission.resolved' || event.type === 'permission.invalidated') {
       this.#lastPoll.delete(sid);
-      this.host.schedule(sid, async () => {
+      this.#schedule(sid, async () => {
         if (this.#closed || row !== this.#held.get(sid) || !['running', 'waiting'].includes(t.status)) return;
         const s = await this.host.session(sid);
         if (s) this.#permission(row, s);
@@ -756,7 +895,12 @@ export class LongTasks {
     }
     if (event.type === 'assistant.done' || now - (this.#lastProgress.get(sid) ?? 0) >= 2000) {
       this.#lastProgress.set(sid, now);
-      this.#save(row);
+      // Keep the latest report available to the next transition, but never
+      // let a checkpoint fault mutate status in the middle of an awaited RPC.
+      this.#schedule(sid, async () => {
+        if (!this.#closed && this.#held.get(sid) === row && !row.pendingStop &&
+            ['running', 'waiting', 'starting'].includes(t.status)) this.#save(row);
+      });
     }
   }
 
@@ -779,7 +923,7 @@ export class LongTasks {
     for (const row of this.#held.values()) {
       const t = row.task;
       if (!this.#recovering.has(t.id)) continue;
-      this.host.schedule(t.sessionId, async () => {
+      this.#schedule(t.sessionId, async () => {
         if (this.#closed || !this.#recovering.delete(t.id)) return;
         if (row.pendingStop) {
           await this.#settleStop(row, 'automatic');
@@ -796,11 +940,25 @@ export class LongTasks {
   }
 
   tick() {
+    if ((this.#failedReceipts.size || this.#reloadNotices) && this.host.now() >= this.#nextReceiptRetry) {
+      this.#nextReceiptRetry = this.host.now() + 15000;
+      if (this.#reloadNotices) this.flushNotices();
+      for (const [id, failed] of [...this.#failedReceipts]) {
+        let row: TaskRow | undefined;
+        try { row = this.store.get(id); }
+        catch { continue; }
+        if (!row || row.task.revision !== failed.revision || !row.notice) {
+          this.#failedReceipts.delete(id);
+          continue;
+        }
+        this.#flushNotice(row);
+      }
+    }
     for (const row of this.#held.values()) {
       const t = row.task, sid = t.sessionId;
       if ((!active(t.status) && !row.pendingStop) || this.#recovering.has(t.id) || this.#polling.has(sid)) continue;
       this.#polling.add(sid);
-      this.host.schedule(sid, async () => {
+      this.#schedule(sid, async () => {
         try {
           if (this.#closed || this.#held.get(sid) !== row) return;
           const now = this.host.now();

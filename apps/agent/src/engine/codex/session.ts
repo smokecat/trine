@@ -65,6 +65,9 @@ export interface CodexSessionClient {
   skills(cwd: string): Promise<CodexSkill[]>;
   /** 模型支持的推理强度；模型目录还没拿到或没有这个模型时为 undefined */
   effortsOf(model: string): { efforts: readonly string[]; defaultEffort?: string | undefined } | undefined;
+  requirePersistent(model: string): Promise<void>;
+  assertPersistent(model: string): void;
+  ensureModelCatalog(): Promise<void>;
   /** 至今收到的服务端请求个数（停止时记下，用来认出停止前就到了的请求） */
   requestSeq?(): number;
   /** 子 agent thread 的昵称 / 角色 / 模型（thread/read）；不支持或读不到 undefined */
@@ -305,6 +308,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   #turnId: string | undefined;
   /** 这一轮还在进行（含 turn/start 的 await 期间）*/
   #running = false;
+  /** 已计入排空、尚未提交给 Codex。本地准备期间到达的轮次不属于这条消息。 */
+  #preparing: string | undefined;
+  /** 收到自主轮的起止事件也得等在途的 thread/resume 收尾，不能同时加载两次。 */
+  #resuming: { settled?: SessionState } | undefined;
+  #unconfirmedActive = false;
+  #settingsRevision = 0;
   #stopping = false;
   #closed = false;
   #turnStartedAt = 0;
@@ -430,9 +439,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   /** 所有可能写目标的操作串行。pause/clear 发起时立即设停止屏障，等待中的激活也必须重检。 */
   #control<T>(run: (check: () => void) => Promise<T>, activate = false): Promise<T> {
     const revision = this.#goalRevision;
+    const settings = this.#settingsRevision;
     const proc = this.#procGen;
     const check = () => {
-      if (this.#closed || proc !== this.#procGen || (activate && revision !== this.#goalRevision))
+      if (this.#closed || proc !== this.#procGen || (activate && (revision !== this.#goalRevision || settings !== this.#settingsRevision)))
         throw new AppServerError('会话进程已变化或目标已停止');
     };
     this.#controlling++;
@@ -457,18 +467,21 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (this.#mode === 'workspace-auto-review' ? reviewer !== 'auto_review' && reviewer !== 'guardian_subagent' : reviewer !== 'user') return false;
     if (settings['cwd'] !== this.#cwd) return false;
     if (this.#model !== CODEX_DEFAULT_MODEL && this.#model !== '' && settings['model'] !== this.#model) return false;
+    if (this.#effort === 'persistent' && !this.#client.effortsOf(str(settings['model']) ?? this.#model)?.efforts.includes('persistent')) return false;
     return this.#effort === undefined || this.#effort === (settings['reasoningEffort'] ?? settings['effort']);
   }
 
-  #assertGoalMode(): void {
+  async #assertGoalMode(): Promise<void> {
     if (!this.#mode) throw new AppServerError('请先明确选择长时任务的权限模式');
-    this.#checkPersistent();
+    if (this.#effort === 'persistent') await this.#client.requirePersistent(this.#model);
   }
 
   /** 已加载的 thread 直接 resume 会忽略覆盖。新建未发过消息的 thread 先用 paused 目标落盘。 */
   async #prepareGoal(patch: GoalPatch, origin: GoalOrigin, check: () => void): Promise<void> {
-    this.#assertGoalMode();
-    if (this.#running || this.#pending.size || this.#childTurns.size) throw new AppServerError('请先暂停正在执行的任务');
+    await this.#assertGoalMode();
+    check();
+    if (this.#running || this.#resuming || this.#unconfirmedActive || this.#pending.size || this.#childTurns.size)
+      throw new AppServerError('请先暂停正在执行的任务');
     if (this.#loaded && this.#matchesSettings(this.#settings)) return;
     const prior = await this.#goal.read();
     check();
@@ -507,7 +520,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   /** 已由管理器核实自动恢复授权。只续接 active，避免用 set 篡改其他写入者的目标。 */
   recoverGoal(): Promise<CodexGoal | null> {
     return this.#control(async (check) => {
-      this.#assertGoalMode();
+      await this.#assertGoalMode();
+      check();
       const saved = await this.#goal.read();
       check();
       if (saved?.status !== 'active') {
@@ -615,7 +629,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       return { duplicate: false };
     }
     // 停止还在进行时（turn id 没到、中断没回）不能撤销它，否则原来那一轮会接着跑
-    if (!this.#running) this.#stopping = false;
+    if (!this.#running && !this.#unconfirmedActive) this.#stopping = false;
     const result = this.#queue.enqueue(clientMsgId, text, prepared?.content);
     if (result.duplicate) {
       this.#emit({ type: 'input.queued', clientMsgId });
@@ -623,7 +637,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     }
     if (this.#activeGoal) this.#goalInputs.add(clientMsgId);
     this.#attachments.set(clientMsgId, { attachments: prepared?.attachments ?? [], cli: !!prepared?.cliId });
-    if (this.#running || this.#activeGoal || this.#controlling) {
+    if (this.#running || this.#activeGoal || this.#controlling || this.#resuming || this.#unconfirmedActive) {
       this.#emit({ type: 'input.queued', clientMsgId });
       void this.#steer();
     } else void this.#runNext();
@@ -631,6 +645,25 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   }
 
   readonly #attachments = new Map<string, { attachments: PreparedInput['attachments']; cli: boolean }>();
+
+  /** 消息按提交时的设置授权。不能把排队中的脚本或其他设备的消息带到新目录或新权限下。 */
+  #settingsChanged(): void {
+    this.#settingsRevision++;
+    this.#cancelQueued('会话设置已变化');
+  }
+
+  #cancelQueued(why: string): void {
+    const dropped = this.#queue.clear();
+    for (const { clientMsgId } of dropped) {
+      this.#attachments.delete(clientMsgId);
+      this.#goalInputs.delete(clientMsgId);
+      // 已入去重表的消息需要让客户端使用新 ID 重发，不能回 input.rejected。
+      this.#emit({ type: 'input.cancelled', clientMsgId, reason: 'stopped' });
+    }
+    if (dropped.length) this.#emit({
+      type: 'error.transient', attempt: 1, reason: `${why}，${dropped.length} 条排队消息未发送，请核对后重新发送`,
+    });
+  }
 
   recall(clientMsgId: string): boolean {
     this.#touch();
@@ -654,7 +687,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   async #steer(): Promise<void> {
     if (!this.#activeGoal || !this.#turnId || this.#steering || this.#closed || this.#stopping) return;
     const next = this.#queue.items[0];
-    if (!next) return;
+    if (!next || !this.#goalInputs.has(next.clientMsgId)) return;
     this.#steering = true;
     try {
       const input = await this.#withSkill(toUserInput(next.text, next.content));
@@ -687,12 +720,18 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   #beginTurn(): void {
     this.#touch();
     this.#running = true;
-    this.#hasTurn = true;
     this.#queue.setRunning(true);
     this.#turnId = undefined;
     this.#turnStartedAt = this.#now();
     this.#toolCount = 0;
     this.#permissionCount = 0;
+  }
+
+  #cancelPreparing(reason: 'stopped' | 'closed' = 'stopped'): void {
+    if (this.#preparing === undefined) return;
+    const clientMsgId = this.#preparing;
+    this.#preparing = undefined;
+    this.#emit({ type: 'input.cancelled', clientMsgId, reason });
   }
 
   #turnStarted(id: string, alreadyEnded = false): void {
@@ -704,6 +743,15 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       return;
     }
     this.#clearReconcile();
+    this.#hasTurn = true;
+    this.#unconfirmedActive = false;
+    if (this.#preparing !== undefined) {
+      // 另一轮已在运行。跟踪它，撤销尚未发出的输入，不能重复 turn/start 或自动把消息转给它。
+      this.#cancelPreparing();
+      this.#generation++;
+      const reason = 'Codex 正在处理另一轮，本条消息未发送，请核对后重新发送';
+      this.#emit({ type: 'error.transient', attempt: 1, reason });
+    }
     if (!this.#running) {
       this.#beginTurn();
       this.#heartbeat.start();
@@ -729,13 +777,17 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     this.#reconcileTimer = undefined;
   }
 
-  #scheduleReconcile(): void {
+  #scheduleReconcile(attempt = 0): void {
     if (this.#reconcileTimer !== undefined || this.#closed) return;
     // status 通知一般比同一轮的 started/completed 先到，等配套通知，不为每一轮多读历史。
     this.#reconcileTimer = setTimeout(() => {
       this.#reconcileTimer = undefined;
-      void this.#reconcileTurns().catch(() => {});
-    }, 250);
+      void this.#reconcileTurns().catch(() => {}).finally(() => {
+        if (!this.#unconfirmedActive || this.#closed) return;
+        if (attempt < 4) this.#scheduleReconcile(attempt + 1);
+        else this.#emit({ type: 'error.transient', attempt: attempt + 1, reason: '仍无法确认 Codex 轮次，已保留运行状态。可点停止重新核对' });
+      });
+    }, 250 * 2 ** attempt);
     this.#reconcileTimer.unref?.();
   }
 
@@ -748,6 +800,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   /** 跟踪的轮次已不在最近一页，且整页都已结束时，再核对实时状态。不能据此推断执行成功。 */
   async #idleBeyondPage(threadId: string, turns: Rec[]): Promise<boolean> {
     if (turns.length < TURN_STATUS_PAGE || !turns.every((t) => str(t['id']) && terminalTurn(t['status']))) return false;
+    return this.#threadIdle(threadId);
+  }
+
+  async #threadIdle(threadId: string): Promise<boolean> {
     const response = await this.#client.call('thread/read', { threadId, includeTurns: false }).catch(() => undefined);
     const thread = isRecord(response) ? response['thread'] : undefined;
     return isRecord(thread) && thread['id'] === threadId && isRecord(thread['status']) && thread['status']['type'] === 'idle';
@@ -785,6 +841,9 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     const current = turns.find((t) => t['id'] === id);
     const active = turns.find((t) => t['status'] === 'inProgress');
     const runningId = active && str(active['id']);
+    // active 和 turns 列表可能短暂不同步。确认空闲之前保留忙碌，也不能在旧轮收尾时抢在新轮前发出队列。
+    if (this.#unconfirmedActive && !runningId && (!await this.#threadIdle(this.sessionId) || stale())) return;
+    this.#unconfirmedActive = !!runningId && runningId !== id;
     if (id && !current && !runningId && await this.#idleBeyondPage(this.sessionId, turns)) {
       if (stale()) return;
       this.#endTurn();
@@ -797,40 +856,89 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       }
       this.#turnStarted(runningId);
     } else if (!this.#running && !this.#activeGoal && !this.#controlling && this.#state === 'running') {
-      this.#setState(this.#goalFenced ? 'stopped' : 'idle');
+      this.#heartbeat.stop();
+      this.#setState(this.#goalFenced || this.#stopping ? 'stopped' : 'idle');
+      this.#stopping = false;
       this.#continueOrIdle();
     }
   }
 
   async #runNext(): Promise<void> {
-    if (this.#running || this.#closed || this.#activeGoal || this.#controlling) return;
+    if (this.#running || this.#closed || this.#activeGoal || this.#controlling || this.#resuming || this.#unconfirmedActive) return;
     const next = this.#queue.takeNext();
     if (next === undefined) return;
     this.#goalFenced = false;
     this.#beginTurn();
+    this.#preparing = next.clientMsgId;
+    const settings = this.#settingsRevision;
     const prepared = this.#attachments.get(next.clientMsgId);
     const attachments = prepared?.attachments ?? [];
     // 带附件就是普通消息：压缩接口不接受输入，附件会被吞掉
     const compact = next.text.trim() === COMPACT_COMMAND && attachments.length === 0;
-    if (!compact) this.#firstPrompt ??= toSingleLine(next.text);
     this.#attachments.delete(next.clientMsgId);
-    this.#emit({
-      type: 'user.message',
-      ...(prepared?.cli && { origin: 'cli' as const }),
-      messageId: next.clientMsgId,
-      clientMsgId: next.clientMsgId,
-      text: next.text,
-      ...(attachments.length === 0 ? {} : { attachments }),
-    });
-    this.#setState('running');
-    this.#heartbeat.start();
+    let announced = false;
+    const announce = () => {
+      if (announced) return;
+      announced = true;
+      this.#setState('running');
+      this.#heartbeat.start();
+    };
     const generation = this.#generation;
     const stale = (): boolean => generation !== this.#generation || this.#closed;
+    const check = () => {
+      if (stale() || this.#stopping) throw new AppServerError('本轮已停止');
+      if (settings !== this.#settingsRevision || this.#activeGoal || this.#goalFenced || this.#localFence)
+        throw new AppServerError('会话设置或目标已变化，本条消息未发送，请核对后重新发送');
+      if (this.#effort === 'persistent') this.#client.assertPersistent(this.#model);
+    };
     try {
-      this.#checkPersistent();
-      await this.#ensureLoaded();
-      if (stale()) return;
-      if (this.#stopping) { this.#turnCompleted({ status: 'interrupted' }); return; }
+      if (this.#effort === 'persistent' || !this.#loaded) announce();
+      if (this.#effort === 'persistent') await this.#client.requirePersistent(this.#model);
+      check();
+      if (!this.#loaded) {
+        this.#resuming = {};
+        try {
+          await this.#ensureLoaded(undefined, check);
+        } finally {
+          const { settled } = this.#resuming;
+          this.#resuming = undefined;
+          if (settled && !this.#closed && !this.#running) {
+            this.#setState(settled);
+            this.#continueOrIdle();
+          }
+        }
+        check();
+      }
+      const preparedInput = compact ? [] : this.#withSkill(toUserInput(next.text, next.content));
+      if (!Array.isArray(preparedInput)) announce();
+      const input = Array.isArray(preparedInput) ? preparedInput : await preparedInput;
+      check();
+      if (this.#unconfirmedActive) {
+        // active 先于 started 到达或 started 丢失。若查询也没有结论，保留忙碌状态，不能猜测空闲。
+        await this.#reconcileTurns().catch(() => {});
+        check();
+        if (this.#unconfirmedActive) {
+          this.#cancelPreparing();
+          this.#running = false;
+          this.#queue.setRunning(false);
+          this.#scheduleReconcile();
+          this.#emit({ type: 'error.transient', attempt: 1, reason: '无法确认 Codex 当前轮次，本条消息未发送，请核对后重新发送' });
+          return;
+        }
+      }
+      // 回显才是发送确认。准备失败的输入发 cancelled，让网页能以新 ID 重试。
+      this.#preparing = undefined;
+      this.#hasTurn = true;
+      if (!compact) this.#firstPrompt ??= toSingleLine(next.text);
+      this.#emit({
+        type: 'user.message',
+        ...(prepared?.cli && { origin: 'cli' as const }),
+        messageId: next.clientMsgId,
+        clientMsgId: next.clientMsgId,
+        text: next.text,
+        ...(attachments.length === 0 ? {} : { attachments }),
+      });
+      announce();
       if (compact) {
         // 回 {}，这一轮的 id 从 turn/started 来；之后和普通一轮一样以 turn/completed 结束
         await this.#client.call('thread/compact/start', { threadId: this.sessionId });
@@ -838,9 +946,6 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         if (this.#stopping) await this.#interrupt();
         return;
       }
-      const input = await this.#withSkill(toUserInput(next.text, next.content));
-      if (stale()) return;
-      if (this.#stopping) { this.#turnCompleted({ status: 'interrupted' }); return; }
       this.#settings = undefined; // 普通轮可能覆盖 thread 设置。下次开目标前重新验证。
       const result = await this.#client.call('turn/start', {
         threadId: this.sessionId,
@@ -858,6 +963,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     } catch (err) {
       // 这一轮已经结束了（比如进程退出时已报过），迟到的异常不能算到下一轮头上
       if (stale()) return;
+      if (this.#stopping && this.#preparing) { this.#turnCompleted({ status: 'interrupted' }); return; }
       this.#failTurn('other', err instanceof Error ? err.message : String(err));
     }
   }
@@ -866,17 +972,18 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
    * 消息以 `/name` 或 `$name` 开头且 name 是这个目录下的 skill：按 Codex 的形式调用，文本写成
    * `$name …` 并带上 skill 条目。读不到 skill 列表或没有这个 skill 就原样当普通消息发。
    */
-  async #withSkill(input: unknown[]): Promise<unknown[]> {
+  #withSkill(input: unknown[]): unknown[] | Promise<unknown[]> {
     const first = input.find((part): part is Rec => isRecord(part) && part['type'] === 'text');
     const text = first === undefined ? undefined : str(first['text']);
     const match = text === undefined ? null : SKILL_INVOCATION.exec(text);
     if (first === undefined || text === undefined || match === null) return input;
     const name = match[1]!;
-    const skills = await this.#client.skills(this.#cwd).catch((): CodexSkill[] => []);
-    const skill = skills.find((s) => s.name === name);
-    if (skill === undefined) return input;
-    first['text'] = `$${name}${text.slice(match[0].length)}`;
-    return [...input, { type: 'skill', name: skill.name, path: skill.path }];
+    return this.#client.skills(this.#cwd).then(skills => {
+      const skill = skills.find((s) => s.name === name);
+      if (skill === undefined) return input;
+      first['text'] = `$${name}${text.slice(match[0].length)}`;
+      return [...input, { type: 'skill', name: skill.name, path: skill.path }];
+    }).catch(() => input);
   }
 
   /** 这个模型支持才用；模型目录没拿到时信任调用方（不支持的话 Codex 会在 turn/start 报错并显示） */
@@ -886,12 +993,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return catalog === undefined || catalog.efforts.includes(effort) ? effort : undefined;
   }
 
-  #checkPersistent(): void {
-    if (this.#effort === 'persistent' && this.#client.effortsOf(this.#model)?.efforts.includes('persistent') !== true)
-      throw new AppServerError('当前模型不支持 Persistent，请刷新目录并重新选择');
-  }
-
-  async #ensureLoaded(goal?: 'active' | 'inactive'): Promise<void> {
+  async #ensureLoaded(goal?: 'active' | 'inactive', check?: () => void): Promise<void> {
     if (this.#loaded) return;
     const proc = this.#procGen;
     if (!goal) {
@@ -905,6 +1007,9 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       if (saved?.status === 'active') throw new AppServerError('会话仍有活动目标，请先在长时任务中核对并恢复或暂停');
     }
     if (this.#closed || this.#procGen !== proc) throw new AppServerError('会话进程已变化');
+    check?.();
+    const revision = this.#settingsRevision;
+    const generation = this.#generation;
     const response = await this.#client.call('thread/resume', {
       threadId: this.sessionId,
       excludeTurns: true,
@@ -915,6 +1020,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     });
     if (this.#closed || this.#procGen !== proc) throw new AppServerError('会话进程已变化');
     this.#loaded = true;
+    if (!goal && generation !== this.#generation) return;
     this.#settings = isRecord(response) ? response : undefined;
     if (goal && !this.#matchesSettings(this.#settings)) {
       if (goal === 'active') {
@@ -924,6 +1030,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       }
       throw new AppServerError('Codex 实际权限、目录、模型或推理强度与任务授权不符，已阻止执行');
     }
+    // resume 已加载，但迟到的结果不能覆盖用户刚选的新设置。
+    if (revision !== this.#settingsRevision) return;
     // 没指定模式时如实回报这个 thread 自己的设置，但不拿它去覆盖：它可能比标准档更严
     // （如禁写 /tmp），按档位重发会放宽。对不上任何一档就不带 engineMode
     if (this.#mode === undefined) {
@@ -932,6 +1040,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     }
     this.#reportedEffort = isRecord(response) ? str(response['reasoningEffort']) : undefined;
     if (isRecord(response) && typeof response['model'] === 'string' && response['model'] !== '') {
+      if (this.#effort === 'persistent') this.#client.assertPersistent(response['model']);
       this.#model = response['model'];
     }
     this.#onMeta?.(this.meta());
@@ -982,7 +1091,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       case 'thread/status/changed': {
         const status = params['status'];
         if (!isRecord(status)) return;
-        if (status['type'] === 'active' && !this.#running) {
+        if (status['type'] === 'active' && (!this.#running || this.#preparing !== undefined)) {
+          this.#unconfirmedActive = true;
           if (this.#pending.size === 0) this.#setState('running');
           this.#scheduleReconcile();
         } else if (status['type'] === 'idle' || status['type'] === 'systemError') this.#scheduleReconcile();
@@ -1394,6 +1504,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   #turnCompleted(turn: unknown): void {
     if (!isRecord(turn)) return;
     const id = str(turn['id']);
+    if (this.#preparing !== undefined && id !== undefined) {
+      this.#rememberEnd(this.sessionId, id);
+      return;
+    }
     if (id !== undefined && this.#endedTurns.has(this.#turnKey(this.sessionId, id))) return;
     if (id !== undefined && this.#turnId !== undefined && id !== this.#turnId) return;
     if (!this.#running && id !== undefined && this.#activeGoal) this.#turnStarted(id, true);
@@ -1411,7 +1525,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     }
     this.#endTurn();
     if (this.#stopping || this.#goalFenced || status === 'interrupted') {
-      this.#stopping = false;
+      this.#stopping = this.#stopping && this.#unconfirmedActive;
       this.#setState(this.#activeGoal ? 'running' : 'stopped');
       this.#goal.emit({ type: 'ended', status: 'interrupted', ...(ended && { turnId: ended }) });
       this.#continueOrIdle();
@@ -1434,6 +1548,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     this.#log(`[codex] 会话 ${this.sessionId} 这一轮失败（${kind}）`);
     const ended = this.#turnId;
     this.#endTurn();
+    this.#stopping = this.#stopping && this.#unconfirmedActive;
     this.#emit({ type: 'error.fatal', kind, message: toSingleLine(message, 500) });
     this.#setState(this.#activeGoal ? 'running' : 'error');
     this.#goal.emit({ type: 'ended', status: 'failed', ...(ended && { turnId: ended }), kind, message: toSingleLine(message, 500) });
@@ -1443,6 +1558,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   /** 这一轮结束的共同收尾：没跑完的工具卡收口，挂起的审批作废 */
   #endTurn(): void {
     this.#clearReconcile();
+    this.#cancelPreparing();
     if (this.#turnId) this.#rememberEnd(this.sessionId, this.#turnId);
     this.#interrupting = undefined;
     this.#heartbeat.stop();
@@ -1463,7 +1579,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   }
 
   #continueOrIdle(): void {
-    if (this.#closed || this.#activeGoal || this.#controlling || this.#running) return;
+    if (this.#closed || this.#activeGoal || this.#controlling || this.#running || this.#resuming || this.#unconfirmedActive) return;
     this.#cancelGoalInputs();
     if (this.#queue.length > 0) void this.#runNext();
     else this.#onIdle?.();
@@ -1748,11 +1864,14 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       }),
     );
     if (!this.#running) {
+      if (this.#unconfirmedActive) this.#stopping = true;
       this.#setState('stopped');
       await Promise.all(interrupts);
       return;
     }
     this.#stopping = true;
+    // 目录、skill 查询还没有副作用，立即结算；resume 已在途时须等它收尾，防止重复加载。
+    if (this.#preparing !== undefined && !this.#resuming) this.#turnCompleted({ status: 'interrupted' });
     await Promise.all([this.#interrupt(), ...interrupts]);
   }
 
@@ -1775,13 +1894,16 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   async setPermissionMode(mode: PermissionMode, engineMode?: string): Promise<void> {
     this.#touch();
     // 下一轮 turn/start 带上。不认识的值按旧枚举映射，不会变成更宽的权限
-    this.#mode = isCodexMode(engineMode) ? engineMode : modeFromLegacy(mode);
+    const selected = isCodexMode(engineMode) ? engineMode : modeFromLegacy(mode);
+    if (this.#mode !== selected) this.#settingsChanged();
+    this.#mode = selected;
     this.#legacyMode = legacyFromMode(this.#mode);
     this.#onMeta?.(this.meta());
   }
 
   setCwd(cwd: string): void {
     this.#touch();
+    if (this.#cwd !== cwd) this.#settingsChanged();
     this.#cwd = cwd;
     this.#onMeta?.(this.meta());
   }
@@ -1789,10 +1911,16 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   async setModel(model: string): Promise<void> {
     this.#touch();
     if (this.#model !== model) {
+      this.#settingsChanged();
       this.#reportedEffort = undefined;
       this.#settings = undefined;
     }
     this.#model = model;
+    if (this.#effort === 'persistent' && !this.#client.effortsOf(model)) {
+      const revision = this.#settingsRevision;
+      await this.#client.ensureModelCatalog();
+      if (this.#closed || revision !== this.#settingsRevision) return;
+    }
     // 新模型不支持当前强度：回到它的默认值，否则之后每一轮都会被拒绝
     if (this.#effort !== undefined && this.#supportedEffort(this.#effort) === undefined) {
       if (this.#effort === 'persistent')
@@ -1804,18 +1932,39 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
 
   async setEffort(effort: string | undefined): Promise<void> {
     this.#touch();
-    if (effort === 'persistent' && this.#client.effortsOf(this.#model)?.efforts.includes(effort) !== true) {
-      this.#emit({ type: 'error.transient', attempt: 1, reason: '当前模型不支持 Persistent，请先刷新目录或切换模型' });
-      return;
+    if (effort === undefined && (this.#effort ?? this.#reportedEffort) === 'persistent' &&
+        !this.#client.effortsOf(this.#model)?.defaultEffort) {
+      // 省略 effort 会沿用旧档位。用户明确退出 Persistent 时必须先拿到真实的默认值。
+      this.#settingsChanged();
+      const revision = this.#settingsRevision;
+      await this.#client.ensureModelCatalog();
+      if (this.#closed || revision !== this.#settingsRevision) return;
+      if (!this.#client.effortsOf(this.#model)?.defaultEffort) {
+        this.#emit({ type: 'error.transient', attempt: 1, reason: '无法确认模型默认强度，仍保留 Persistent，请选择具体强度或刷新后重试' });
+        return;
+      }
+    }
+    if (effort === 'persistent') {
+      const revision = this.#settingsRevision;
+      try { await this.#client.requirePersistent(this.#model); }
+      catch (error) {
+        if (this.#closed || revision !== this.#settingsRevision) return;
+        this.#emit({ type: 'error.transient', attempt: 1, reason: error instanceof AppServerError ? error.message : '无法确认 Persistent 支持' });
+        return;
+      }
+      if (this.#closed || revision !== this.#settingsRevision) return;
     }
     // turn/start 的 effort 对后续轮次都生效，不传不能撤销之前的选择，所以「默认」要写成具体值
-    this.#effort = effort === undefined ? this.#client.effortsOf(this.#model)?.defaultEffort : (this.#supportedEffort(effort) ?? this.#effort);
+    const selected = effort === undefined ? this.#client.effortsOf(this.#model)?.defaultEffort : (this.#supportedEffort(effort) ?? this.#effort);
+    if (this.#effort !== selected) this.#settingsChanged();
+    this.#effort = selected;
     if (effort === undefined && this.#effort === undefined) this.#reportedEffort = undefined;
     this.#onMeta?.(this.meta());
   }
 
   #rewindBusy(): string | undefined {
-    if (this.#running || this.#activeGoal || this.#controlling || this.#pending.size > 0 || this.#childTurns.size) return '这一轮还在进行，等它结束或先停止';
+    if (this.#running || this.#resuming || this.#unconfirmedActive || this.#activeGoal || this.#controlling ||
+        this.#pending.size > 0 || this.#childTurns.size) return '这一轮还在进行，等它结束或先停止';
     if (this.#queue.length > 0) return '还有排队的消息，先撤回或等它们发完';
     return undefined;
   }
@@ -1887,9 +2036,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
    */
   onExit(): void {
     this.#clearReconcile();
+    this.#heartbeat.stop();
+    this.#unconfirmedActive = false;
     this.#settings = undefined;
     this.#loaded = false;
     this.#cancelGoalInputs();
+    this.#cancelQueued('Codex 进程已退出');
     this.#goal.emit({ type: 'exit' });
     for (const pending of [...this.#pending.values()]) this.#invalidate(pending, 'Codex 进程已退出，这个请求已失效');
     this.#procGen += 1;
@@ -1905,7 +2057,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     }
     this.#childAgents.clear();
     if (this.#running) this.#failTurn('other', 'Codex 进程意外退出，发消息可继续');
-    else if (this.#state === 'running') this.#setState('error');
+    else if (this.#state === 'running') {
+      this.#setState('error');
+      this.#continueOrIdle();
+    }
     else this.#onMeta?.(this.meta());
   }
 
@@ -1919,6 +2074,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   async close(_reason?: string, _drainTimeoutMs?: number): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#cancelPreparing('closed');
     this.#clearReconcile();
     this.#heartbeat.stop();
     for (const dropped of this.#queue.clear()) {
@@ -1946,6 +2102,16 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   }
 
   #setState(state: SessionState): void {
+    if (state === 'idle' || state === 'error' || state === 'stopped') {
+      if (this.#resuming) {
+        this.#resuming.settled = state;
+        return;
+      }
+      if (this.#unconfirmedActive) {
+        this.#scheduleReconcile();
+        state = this.#pending.size ? 'waiting_permission' : 'running';
+      }
+    }
     if (this.#state === state) return;
     this.#state = state;
     this.#emit({ type: 'run.state', state });

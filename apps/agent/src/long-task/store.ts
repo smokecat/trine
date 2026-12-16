@@ -1,5 +1,6 @@
 import { Database } from 'bun:sqlite';
-import { closeSync, constants, fstatSync, openSync } from 'node:fs';
+import { closeSync, constants, fstatSync, fsyncSync, lstatSync, openSync, unlinkSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { z } from 'zod';
 import { LongTaskSchema, LongTaskSpecSchema, type LongTask, type LongTaskCommand, type LongTaskSummary } from '@trine/core';
 
@@ -40,7 +41,8 @@ export function summary(task: LongTask): LongTaskSummary {
  * One writer per agent home (the existing instance lock). No network or model calls inside transactions. */
 export class TaskStore {
   readonly #db: Database;
-  constructor(path: string, machine: string) {
+  #wal = false;
+  constructor(private path: string, machine: string) {
     const fd = openSync(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
     try {
       const stat = fstatSync(fd);
@@ -49,12 +51,26 @@ export class TaskStore {
     } finally { closeSync(fd); }
     const db = this.#db = new Database(path, { strict: true });
     try {
-      db.run('PRAGMA synchronous=FULL');
+      db.exec('PRAGMA busy_timeout=1000; PRAGMA synchronous=FULL');
+      const checkIdentity = () => {
+        const binding = db.query<{ machine: string; version: number }, []>('SELECT * FROM identity WHERE singleton=1').get();
+        if (binding?.machine !== machine || binding.version !== 1) throw new Error('长任务存储版本或机器不匹配');
+      };
+      if (db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='identity'").get()) {
+        checkIdentity();
+        // An old snapshot can delay the exclusive lock needed to switch
+        // journal modes. Load existing owners now and retry before writing.
+        if (db.query("SELECT 1 FROM pragma_index_list('tasks') WHERE name='task_writer' AND [unique]=1 AND partial=1").get()) {
+          try { this.#enableWal(); }
+          catch (error) { if ((error as { code?: string })?.code !== 'SQLITE_BUSY') throw error; }
+          return;
+        }
+      }
+      this.#enableWal();
       db.transaction(() => {
         db.run('CREATE TABLE IF NOT EXISTS identity (singleton INTEGER PRIMARY KEY CHECK(singleton=1), machine TEXT, version INTEGER)');
         db.run('INSERT OR IGNORE INTO identity VALUES (1, ?, 1)', [machine]);
-        const binding = db.query('SELECT * FROM identity').get() as { machine: string; version: number };
-        if (binding.machine !== machine || binding.version !== 1) throw new Error('长任务存储版本或机器不匹配');
+        checkIdentity();
         db.run(`CREATE TABLE IF NOT EXISTS tasks (
           ordinal INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, session TEXT NOT NULL, topic TEXT,
           held INTEGER NOT NULL, pending INTEGER NOT NULL, summary TEXT NOT NULL, data TEXT NOT NULL)`);
@@ -63,8 +79,45 @@ export class TaskStore {
     } catch (error) { db.close(); throw error; }
   }
 
+  #enableWal() {
+    if (this.#wal) return;
+    const mode = this.#db.query<{ journal_mode: string }, []>('PRAGMA journal_mode=WAL').get();
+    if (mode?.journal_mode !== 'wal') throw new Error('未能启用长任务存储 WAL 模式');
+    this.#wal = true;
+  }
+
+  // Only on ledger failure. This empty, private stop marker survives an
+  // unavailable database and a simultaneous App Server disconnect. A marker
+  // may require extra review, but can never grant permission to resume.
+  #marker(id: string) {
+    if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error('长任务 ID 无效');
+    return this.path + '.hold-' + id;
+  }
+
+  needsReview(id: string) {
+    return !!lstatSync(this.#marker(id), { throwIfNoEntry: false });
+  }
+
+  recordFault(id: string) {
+    try {
+      const fd = openSync(this.#marker(id), constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY, 0o600);
+      closeSync(fd);
+      const dir = openSync(dirname(this.path), constants.O_RDONLY | constants.O_DIRECTORY);
+      try { fsyncSync(dir); } finally { closeSync(dir); }
+    } catch {
+      // A full or read-only volume can also prevent the marker. The caller
+      // still fences the native goal and prevents a normal restart drain.
+    }
+  }
+
+  resolveFault(id: string) {
+    try { unlinkSync(this.#marker(id)); }
+    catch { /* Leaving a stale marker fails closed at next recovery. */ }
+  }
+
   save(row: TaskRow) {
     stored.parse(row);
+    this.#enableWal();
     const t = row.task;
     const saved = this.#db.run(`INSERT INTO tasks (id, session, topic, held, pending, summary, data) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET held=excluded.held,pending=excluded.pending,summary=excluded.summary,data=excluded.data

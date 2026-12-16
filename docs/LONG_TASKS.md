@@ -50,6 +50,12 @@ model catalog supplies reasoning efforts. Persistent is available in ordinary an
 sessions on compatible models and may increase usage. A native goal starts follow-up turns
 automatically with or without Persistent. Recheck effort after changing models.
 
+Use agent 0.33.1 or later for restart recovery. Sessions using Persistent wait for the new
+process's model catalog. If loading fails, refresh the catalog and check your settings before
+resending. In an ordinary session, a change to permissions, directory, model or effort, or a
+Codex process exit, cancels queued messages that have yet to reach Codex. Review the settings
+and session progress before resending.
+
 | Profile / `engineMode` | Model access | What can still interrupt work |
 | --- | --- | --- |
 | `read-only` | Read and analyze in a sandbox | Requests outside the sandbox go to you |
@@ -75,6 +81,11 @@ original client first. Only one writer can own a thread at a time.
 Once Codex reports the goal complete, the agent waits for the last turn, child work and approvals
 to settle. It runs up to six checks in order, stopping on the first failure. File checks that
 precede commands run again after those commands.
+
+Describe the finished artifact and how Codex can check it. Asking the model to wait for
+Trine's verdict before finishing can leave it blocked. Avoid asking it to claim completion
+after a known failure. If Codex needs more information, read the reason, supply the missing
+details and resume. Independent checks begin only after the native goal completes.
 
 - Commands are limited to 2,000 characters. They run with Bash `-e` and `pipefail`, no interactive
   input, no network, a separate home and temporary directory, and a restricted environment.
@@ -205,6 +216,15 @@ sensitive text. Confirm a new delegation before starting more work.
   checks, reports, change summaries and recovery details like local session history. Revoking
   the authorizing pairing stops automatic execution when the agent sees the change. Another
   paired device can review the task and explicitly resume.
+- Agent 0.33.1 enables SQLite WAL mode on existing ledgers in place. Protect the `-wal` and
+  `-shm` files and leave them in place. Use the SQLite backup API or `.backup` for live backups.
+  Copying only the main file can lose recent updates. After a write failure, check disk space,
+  permissions and the actual work before resuming.
+- On a write failure the agent tries to create an empty `long-tasks.sqlite.hold-*` file to
+  block recovery from an outdated checkpoint. Include these files in backups. Older releases
+  cannot read them. Let the current agent confirm a pause or clear and remove the markers
+  before downgrading. If storage and the native goal are both unavailable, verify actual
+  processes and files before assuming execution stopped.
 - Back up the private data, check for active work and use the
   [safe restart procedure](../apps/server/deploy/README.md#run-the-agent-as-a-service-and-restart-it-safely). Old clients
   cannot manage tasks. Older agents do not advertise them. Keep identity, pairing and permission

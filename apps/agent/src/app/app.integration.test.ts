@@ -27,10 +27,11 @@ import { startServer, type TrineServer } from '../../../server/src/server.ts';
 import { startEchoAgent } from '../testing/echo-session.ts';
 import { FakeTranscripts } from '../testing/fake-transcripts.ts';
 import { MockClient } from '../testing/mock-client.ts';
-import type { AgentApp, AgentAppDeps } from './app.ts';
+import { AgentApp, type AgentAppDeps } from './app.ts';
 import type { SpawnedProcess, SpawnFn } from './claude-cli.ts';
 import { runSubcommand } from '../control/commands.ts';
-import { agentPaths, parseSubcommand } from './config.ts';
+import { agentPaths, loadAgentConfig, parseSubcommand } from './config.ts';
+import { writeRestartMarker } from './restart.ts';
 import { AGENT_VERSION } from './machine-info.ts';
 import { FakeAppServer, fakeThread, rpcError } from '../engine/codex/fake-app-server.ts';
 import { FakeAcp, fakeSessionResponse } from '../engine/gemini/fake-acp.ts';
@@ -992,6 +993,64 @@ describe('agent 接线 · 端到端', () => {
 
 
 describe('AgentApp · Codex 引擎（假 app-server）', () => {
+  test('冷启动续跑等到 Persistent 目录就绪，只 resume 和开轮一次', async () => {
+    const sessionId = 'synthetic-cold-session';
+    const model = 'test-persistent';
+    const gate = Promise.withResolvers<void>();
+    const fake = new FakeAppServer({
+      'account/read': () => ({ account: { type: 'chatgpt' } }),
+      'model/list': () => gate.promise.then(() => ({
+        data: [{ id: model, isDefault: true, supportedReasoningEfforts: [{ reasoningEffort: 'persistent' }] }],
+      })),
+      'thread/goal/get': () => ({ goal: null }),
+      'thread/resume': () => ({ approvalPolicy: 'on-request', sandbox: { type: 'readOnly' } }),
+      'turn/start': () => ({ turn: { id: 'first-turn' } }),
+      'thread/unsubscribe': () => ({ status: 'unsubscribed' }),
+    });
+    const client = await pairAndConnect();
+    app.state.rememberSession(sessionId, {
+      cwd: home, model, effort: 'persistent', engine: 'codex', engineMode: 'read-only',
+      permissionMode: 'default', started: true,
+    });
+    await app.stop();
+    await writeRestartMarker(agentPaths(home).restartMarker, {
+      v: 1, fromVersion: AGENT_VERSION, requestedAt: Date.now(),
+      notices: [{ sessionId, continuePrompt: 'resume synthetic task' }],
+    });
+    try {
+      app = await createApp({ spawnCodexAppServer: fake.spawn });
+      await app.start();
+      await waitFor(() => eventsOf(client).some(e => e.type === 'run.state' && e.state === 'running' && e.sessionId === sessionId), '自动接续');
+      expect(app.manager.busyCount).toBe(1);
+      expect(eventsOf(client).some(e => e.type === 'user.message' && e.sessionId === sessionId)).toBe(false);
+      expect(fake.calls.some(c => c.method === 'thread/resume' || c.method === 'turn/start')).toBe(false);
+      gate.resolve();
+      await waitFor(() => fake.calls.some(c => c.method === 'turn/start'), '首轮');
+      expect(fake.calls.filter(c => c.method === 'model/list')).toHaveLength(1);
+      expect(fake.calls.filter(c => c.method === 'thread/resume').map(c => c.params)).toEqual([
+        expect.objectContaining({
+          threadId: sessionId, config: { model_reasoning_effort: 'persistent' }, sandbox: 'read-only',
+          approvalPolicy: 'on-request', approvalsReviewer: 'user',
+        }),
+      ]);
+      expect(fake.calls.filter(c => c.method === 'turn/start').map(c => c.params)).toEqual([
+        expect.objectContaining({
+          threadId: sessionId, model, effort: 'persistent', approvalPolicy: 'on-request', approvalsReviewer: 'user',
+          sandboxPolicy: { type: 'readOnly', networkAccess: false },
+        }),
+      ]);
+      fake.handlers!.onLine(JSON.stringify({ method: 'turn/completed', params: {
+        threadId: sessionId, turn: { id: 'first-turn', status: 'completed' },
+      } }));
+      await waitFor(() => eventsOf(client).some(e => e.type === 'run.done' && e.sessionId === sessionId), '首轮完成');
+      expect(eventsOf(client).filter(e => e.type === 'user.message' && e.sessionId === sessionId)).toHaveLength(1);
+      expect(eventsOf(client).some(e => e.type === 'error.fatal')).toBe(false);
+    } finally {
+      gate.resolve();
+      client.close();
+    }
+  });
+
   test('machine.info 带两个引擎；列表带 Codex 会话；历史可读；发消息走 resume 和 turn/start，一轮跑完', async () => {
     const fake = new FakeAppServer({
       'thread/list': () => ({ data: [fakeThread('codex-thread-1')], nextCursor: null }),
@@ -1101,6 +1160,31 @@ describe('AgentApp · Codex 引擎（假 app-server）', () => {
 });
 
 describe('AgentApp · Gemini 引擎（假 agy acp）', () => {
+  test.skipIf(process.platform === 'win32')('冷启动时 Gemini 版本先于应用初始化完成', async () => {
+    const bin = join(home, 'fake-agy');
+    await writeFile(bin, '#!/bin/sh\n[ "$1" = "--version" ] || exit 1\necho 9.8.7\n: > "$0.probed"\n', { mode: 0o700 });
+    const config = loadAgentConfig([], {
+      TRINE_HOME: join(home, 'cold'), TRINE_SERVER: `http://127.0.0.1:${server.port}`,
+      TRINE_ENGINES: 'gemini', TRINE_GEMINI_BIN: bin,
+    });
+    const early = await AgentApp.create(config, {
+      machineId: 'cold', whichFn: () => null, claudeVersion: 'test',
+      probeGeminiQuota: async () => undefined,
+      getInvitation: async () => {
+        await waitFor(() => existsSync(bin + '.probed'), '版本探测');
+        await settle();
+        return createInvitation(server.store).token;
+      },
+    });
+    try {
+      expect(early.machineInfo().engines?.find(x => x.id === 'gemini')?.version).toBe('9.8.7');
+      await early.start();
+      await waitFor(() => early.node.online, '初始化后接入');
+    } finally {
+      await early.stop();
+    }
+  });
+
   test('新建 Gemini 会话、发消息、审批；列表与历史走 reader；机器信息带模型目录', async () => {
     const sid = 'aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee';
     const common = {

@@ -27,13 +27,14 @@ export class FakeAppServer {
           message.method === 'initialize'
             ? () => ({ userAgent: 'trine/9.9.9 (synthetic)', codexHome: '/synthetic' })
             : this.routes[message.method];
-        queueMicrotask(() => {
+        queueMicrotask(async () => {
           if (route === undefined) {
             handlers.onLine(JSON.stringify({ id: message.id, error: { code: -32601, message: 'no route' } }));
             return;
           }
           try {
-            handlers.onLine(JSON.stringify({ id: message.id, result: route(message.params) }));
+            const result = route(message.params);
+            handlers.onLine(JSON.stringify({ id: message.id, result: result instanceof Promise ? await result : result }));
           } catch (err) {
             const error = err as { code?: number; message: string };
             handlers.onLine(JSON.stringify({ id: message.id, error: { code: error.code ?? -32600, message: error.message } }));
