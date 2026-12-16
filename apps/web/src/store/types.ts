@@ -7,7 +7,7 @@
  *
  * key 约定：`timelineKey(machineId, sessionId)` = `${machineId}/${sessionId}`。
  */
-import type { SessionMeta } from '@trine/core';
+import type { LongTaskSummary, SessionMeta } from '@trine/core';
 import type { ClientNotice } from '../lib/client.ts';
 import type { ConnectionSnapshot } from '../lib/connection.ts';
 import type { LeaderSnapshot } from '../lib/leader.ts';
@@ -75,6 +75,8 @@ export interface MachinesSlice {
 }
 
 export interface SessionsSlice {
+  /** 每个会话最近一项长时任务的摘要。只在内存保留，详情和验收记录按需读取。 */
+  longTasks: Record<string, LongTaskSummary>;
   /**
    * machineId → sessionId → SessionMeta。来源：`session.list.response`（全量覆盖）、
    * `session.created / session.updated / session.create.response`（按 sessionId 合并）、
@@ -119,6 +121,8 @@ export interface Notice {
   /** `${kind}:${machineId}:${scope}` 去重键 */
   id: string;
   notice: Exclude<ClientNotice, { kind: 'dropped' }>;
+  /** 与提醒属于同一版本的摘要，区分自动重试和确实需要介入。 */
+  taskStatus?: LongTaskSummary['status'];
   at: number;
 }
 

@@ -45,6 +45,7 @@ import { NewSessionSheetRoute, useNewSessionSheet } from '@/components/sheets/ne
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { useClient, useTrine } from '@/app/runtime.ts';
 import { SuperAgentSection } from '@/components/machines/SuperAgentSection.tsx';
+import { TaskHistoryButton } from '@/components/long-task/TaskSheet.tsx';
 import { MachineStatsSection } from '@/components/machines/MachineStats.tsx';
 import { TrustedDirsSection } from '@/components/files/TrustedDirsSection.tsx';
 import { DETAIL_STATS_INTERVAL_MS, supportsMachineStats } from '@/components/machines/stats-model.ts';
@@ -170,6 +171,7 @@ export function MachineDetailView(): React.JSX.Element {
         </dl>
 
         <MachineStatsSection machine={machine} now={now} intervalMs={statsInterval} />
+        {machine.info?.longTasks && <TaskHistoryButton machineId={machineId} />}
         {client && machine.info?.superAgent?.version === 1 && <>
           <Separator />
           <SuperLink filter={machineId} />

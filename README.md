@@ -119,8 +119,13 @@ your own machines, and each relay serves a single owner.
   sessions (including ones from the CLI or VS Code), streaming, approvals, stop, queued messages,
   model and permission mode, images and files, rename and delete. New sessions pick an engine and
   the list can filter by it. New Codex sessions default to full access; change it in Settings. Plan
-  mode, background tasks, cost and restoring files on rewind are Claude-only for now. Set `TRINE_ENGINES=claude` to turn
+  mode, Claude background tools, cost and restoring files on rewind are Claude-only for now. Set `TRINE_ENGINES=claude` to turn
   Codex off, `TRINE_CODEX_BIN` to choose the executable. Requires agent 0.21.0 or later.
+- [Long-running Codex tasks](docs/LONG_TASKS.md) run on the agent after you close the browser.
+  Choose a model, permissions, time and token budgets, and independent checks. When a check fails,
+  the agent sends a bounded diagnostic back to the same goal for repair. You can inspect evidence
+  and pause or resume from any paired device. Requires agent 0.33.0 and native Codex goal support.
+  Persistent effort and automatic review can increase usage. The local scripting interface is opt-in.
 - With agent 0.23.0 or later, updates and version checks follow how the engine was installed: Homebrew
   (cask or formula) and apt use the package manager, and the machine page shows the exact command. The
   latest version is what that package manager can install. apt needs passwordless `sudo` for the agent's

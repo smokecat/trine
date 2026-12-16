@@ -34,6 +34,7 @@
  * `confirmed` 之后才到（评审 C4）。
  */
 import { PermissionOptionSchema } from '@trine/core';
+import { LongTaskInputSchema } from '@trine/core/protocol';
 import { z } from 'zod';
 import type {
   AgentToClientEvent,
@@ -127,6 +128,8 @@ export const UserEntrySchema = z.object({
    * 只存元数据和引用，字节不进时间线（时间线会落盘到 IndexedDB）。**加法字段**。
    */
   attachments: z.array(HistoryAttachmentSchema).max(ATTACHMENTS_MAX_COUNT).optional(),
+  /** 保留原始目标和版本，断线、重载、附件失败后重发时禁止脱离任务。 */
+  task: LongTaskInputSchema.shape.task.optional(),
   /** input.parked 回执里的 seq，撤回（park.recall）与 park.expired 对账用 */
   parkedSeq: z.number().int().nonnegative().optional(),
   /**
@@ -740,6 +743,8 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
       return { ...next, state: event.state, heartbeat: event.state === 'running' || event.state === 'waiting_permission' ? next.heartbeat : null };
     }
     case 'run.done':
+      // 自主 turn 结束既不等于目标完成，也不等于通过验收。仍推进同步游标。
+      if (event.autonomous) return withEntries(tl, tl.entries, seq);
       // 本地斜杠命令（/usage 等）不调模型：0 轮、0 工具的完成卡只是噪音，命令卡本身就是结果
       if (event.turns === 0 && event.toolCount === 0 && lastIsCommandOutput(tl.entries)) return withEntries(tl, tl.entries, seq);
       return appendOnce(tl, {
@@ -780,7 +785,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'bgtask.snapshot':
       return { ...tl, lastAppliedSeq: Math.max(tl.lastAppliedSeq, seq), bgTasks: event.tasks };
     case 'input.rejected': {
-      // agent 没接受（附件准备失败）：本地条目转 failed，可原样重试。别的设备没有这条本地条目
+      // agent 没接受（附件准备失败、任务版本过期等）：本地条目转 failed，可原样重试。别的设备没有这条本地条目
       const idx = tl.entries.findIndex((e) => e.kind === 'user' && e.local && e.id === event.clientMsgId);
       if (idx < 0) return withEntries(tl, tl.entries, seq);
       const cur = tl.entries[idx] as UserEntry;
@@ -825,6 +830,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
       );
     }
     // 会话级但不进时间线：交给 client 的 request() 关联 / capabilities 缓存
+    case 'longTask.notice':
     case 'session.status.response':
     case 'mcp.status.response':
     // 历史页由 client.loadHistory 按 reqId 关联后经 mergeHistory 合并；这里只推进游标
@@ -861,6 +867,8 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'machine.engine.restart.response':
     case 'machine.engine.autoupdate.response':
     case 'machine.usage.response':
+    case 'longTask.response':
+    case 'longTask.updated':
     case 'super.brief.notice':
     case 'super.resource.response':
     case 'super.action.response':
@@ -960,13 +968,14 @@ export function mergeSubagentHistory(
 /** 用户点发送：立即以 sending 入时间线；同 clientMsgId 已存在（重发）则复位为 sending */
 export function addLocalUserEntry(
   tl: Timeline,
-  args: { clientMsgId: string; text: string; ts: number; attachments?: AttachmentRef[] },
+  args: { clientMsgId: string; text: string; ts: number; attachments?: AttachmentRef[]; task?: UserEntry['task'] },
 ): Timeline {
   const idx = tl.entries.findIndex((e) => e.kind === 'user' && e.local && e.id === args.clientMsgId);
   const entry: UserEntry = {
     kind: 'user',
     id: args.clientMsgId,
     text: args.text,
+    ...(args.task && { task: args.task }),
     ...(args.attachments === undefined || args.attachments.length === 0 ? {} : { attachments: args.attachments }),
     local: true,
     status: 'sending',

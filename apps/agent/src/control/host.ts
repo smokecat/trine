@@ -3,9 +3,14 @@ import type { AgentApp } from '../app/app.ts';
 import type { PairingSession } from '../net/pairing.ts';
 import { toListItem } from '../ext/commands.ts';
 import { ControlServer, type ControlHost } from './server.ts';
+import { consumeTaskAuthorization } from './task.ts';
+import { dirname } from 'node:path';
 
-export function agentControlHost(app: AgentApp): ControlHost {
+export function agentControlHost(app: AgentApp, home: string): ControlHost {
   return {
+    task: async request => consumeTaskAuthorization(home, request)
+      ? app.router.localTask(request.command, request.cwd, request.allowBypass)
+      : { ok: false, error: '本机任务写入授权未确认，请使用配套的命令行' },
     session: request => app.router.cliSession(request),
     status: () => ({
       machineId: app.node.machineId,
@@ -55,7 +60,7 @@ export async function attachControlServer(
   options: AttachControlOptions = {},
 ): Promise<ControlServer> {
   const log = options.log ?? (() => {});
-  const control = new ControlServer(agentControlHost(app), { log });
+  const control = new ControlServer(agentControlHost(app, dirname(socketPath)), { log });
   app.onPairingRequest = (session) => {
     if (!control.onPairingRequest(session)) options.onOtherPairingRequest?.(session);
   };

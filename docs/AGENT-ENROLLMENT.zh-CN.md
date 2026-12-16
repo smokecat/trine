@@ -93,6 +93,8 @@ bun run dev:agent -- restart cancel --home ~/.trine
 systemd 用户服务的示例见[部署指南](../apps/server/deploy/README.md#run-the-agent-as-a-service-and-restart-it-safely)，
 要点是 `Restart=on-failure`（退出码 75 会被拉起）与 `KillMode=control-group`。
 
+使用 [Codex 长时任务](LONG_TASKS.zh-CN.md) 时，机器应保持唤醒。维护前先核对执行和验收中的任务，需要尽快排空时可先暂停。已配对浏览器无需另开权限。本机脚本需在常驻 Agent 的环境中增加 `TRINE_LONG_TASK_CONTROL=on`，按上述流程安全重启后生效。该开关授权同一系统用户管理任务，无需脚本时保持关闭。
+
 ## 管理已配对浏览器
 
 ```bash

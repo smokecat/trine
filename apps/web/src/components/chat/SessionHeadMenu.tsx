@@ -73,6 +73,7 @@ export function SessionHeadMenu({
   onRequestRename,
   onBrowseFiles,
   onOpenSettings,
+  onOpenLongTask,
   contentWidth,
 }: {
   machineId: string;
@@ -85,6 +86,7 @@ export function SessionHeadMenu({
   onBrowseFiles?: (() => void) | undefined;
   /** 打开会话设置 sheet（模型 / 权限 / 工作目录）；会话不可交互时不给 */
   onOpenSettings?: (() => void) | undefined;
+  onOpenLongTask?: (() => void) | undefined;
   /** 本会话内容宽度（PC 才给；手机上内容本来就铺满） */
   contentWidth?: SessionContentWidthControl | undefined;
 }): React.JSX.Element | null {
@@ -95,7 +97,7 @@ export function SessionHeadMenu({
   const canLink = actions.onLink !== undefined && (actions.supportsLinks === undefined || actions.supportsLinks(machineId));
   const canBrowse = onBrowseFiles !== undefined;
   const canSettings = onOpenSettings !== undefined;
-  if (!canSettings && !canRename && !canArchive && !canCopyCwd && !canLink && !canBrowse && contentWidth === undefined) {
+  if (!canSettings && !onOpenLongTask && !canRename && !canArchive && !canCopyCwd && !canLink && !canBrowse && contentWidth === undefined) {
     return null;
   }
   const archived = meta?.archived === true;
@@ -118,6 +120,11 @@ export function SessionHeadMenu({
         </Button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="w-auto min-w-36" data-testid="session-head-menu-content">
+        {onOpenLongTask && (
+          <DropdownMenuItem data-testid="head-menu-long-task" onSelect={onOpenLongTask}>
+            长时任务…
+          </DropdownMenuItem>
+        )}
         {canSettings && (
           <>
             <DropdownMenuItem data-testid="head-menu-settings" onSelect={onOpenSettings}>

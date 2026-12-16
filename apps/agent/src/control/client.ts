@@ -15,7 +15,7 @@ export class ControlClient {
 
   private constructor(private readonly socket: Socket) {
     socket.setEncoding('utf8');
-    const decoder = new LineDecoder();
+    const decoder = new LineDecoder(4 * 1024 * 1024);
     socket.on('data', (chunk: string) => {
       const { lines, overflow } = decoder.push(chunk);
       for (const line of lines) {

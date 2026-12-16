@@ -1,3 +1,4 @@
+import { LongTaskUnavailable, ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { PushSetting } from '../PushSetting.tsx';
 /**
  * 会话设置 sheet（头部元信息行点开，原型 `openSessionSheet`）。
@@ -69,6 +70,8 @@ export function SessionSettingsSheet({
   cwd,
   actions,
   pushScope,
+  onOpenLongTask,
+  taskLocked,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -84,6 +87,8 @@ export function SessionSettingsSheet({
   cwd: { favorites: string[]; defaultCwd: string } | null;
   actions: SessionSettingsActions;
   pushScope?: [string, string];
+  onOpenLongTask?: () => void;
+  taskLocked?: boolean;
 }): React.JSX.Element {
   const [customModel, setCustomModel] = useState('');
   const [newCwd, setNewCwd] = useState('');
@@ -141,12 +146,19 @@ export function SessionSettingsSheet({
         <SheetHeader className="px-4 pt-4 pb-2">
           <SheetTitle>会话设置</SheetTitle>
           <SheetDescription className="text-text-3 text-[12px]">
-            模型与权限模式立即生效，推理强度和目录下一轮生效
+            {taskLocked ? '长时任务正在管理会话。暂停任务后可修改模型、权限和预算。' : '模型与权限模式立即生效，推理强度和目录下一轮生效'}
           </SheetDescription>
         </SheetHeader>
 
         <div className="flex flex-col gap-5 px-4 pb-6">
           {pushScope && <PushSetting scope={pushScope} />}
+          {engine?.id === 'codex' && !onOpenLongTask && <LongTaskUnavailable />}
+          {onOpenLongTask && (
+            <Button variant="outline" data-testid="open-long-task" onClick={onOpenLongTask}>
+              {taskLocked ? '管理长时任务' : '长时任务与验收记录'}
+            </Button>
+          )}
+          {!taskLocked && <>
           {/* --- 模型 --- */}
           <Section title="模型" highlight={section === 'model'}>
             <div className="flex flex-wrap gap-1.5">
@@ -218,6 +230,7 @@ export function SessionSettingsSheet({
             </Section>
           )}
 
+          <PersistentHint engine={engine} model={meta?.model} effort={meta?.effort} />
           {/* --- 权限模式 --- */}
           <Section title="权限模式" highlight={section === 'permission'}>
             <div className="flex flex-wrap gap-1.5">
@@ -255,6 +268,7 @@ export function SessionSettingsSheet({
                 );
               })}
             </div>
+            <ModeHint engine={engine} mode={meta?.engineMode} />
             {warning !== '' && (
               <div data-testid="bypass-warning" className="text-red mt-1.5 text-[11.5px]">
                 {warning}
@@ -348,6 +362,7 @@ export function SessionSettingsSheet({
             <div className="text-text-3 mt-1.5 text-[11.5px]">切换目录在下一轮消息生效</div>
           </Section>
 
+          </>}
           <Button
             variant="outline"
             data-testid="open-status"

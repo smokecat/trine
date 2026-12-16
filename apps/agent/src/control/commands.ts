@@ -8,6 +8,7 @@
  *
  * 终端交互经 `CommandIO` 注入，测试里用脚本化的输入驱动。
  */
+import { runTask, withTaskAuthorization, type TaskInvocation } from './task.ts';
 import { join } from 'node:path';
 import { sodiumReady } from '@trine/core/crypto';
 import { acquireInstanceLock, InstanceLockError, lockHolder } from '../app/instance-lock.ts';
@@ -26,6 +27,7 @@ import { AGENT_VERSION } from '../app/machine-info.ts';
 import { SELFCHECK_PREFIX } from '../app/restart.ts';
 
 export type Subcommand =
+  | TaskInvocation
   | { name: 'session'; request: import('./session.ts').SessionRequest }
   | { name: 'pair' }
   | { name: 'status' }
@@ -75,6 +77,32 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
     return runExtLocal(command, agentPaths(home).extensions, (line) => io.print(line));
   }
 
+  if (command.name === 'task') {
+    // Reopen only for reads. Replaying a mutation after an uncertain reply
+    // could authorize a second execution. The caller can query the original ID.
+    let connection: ControlClient | null = null;
+    try {
+      return await runTask(command, {
+        request: async request => {
+          if (request.op !== 'task') return null;
+          if (!connection) {
+            connection = await ControlClient.connect(controlSocketPath(home));
+            if (!connection) return null;
+            io.onConnected?.(connection);
+          }
+          const client = connection;
+          const response = await withTaskAuthorization(home, request, req => client.request(req));
+          if (!response) { client.close(); connection = null; }
+          return response;
+        },
+      }, line => io.print(line));
+    } catch {
+      const request = command.request.command;
+      io.print(JSON.stringify({ ok: false, ...('id' in request && { id: request.id }),
+        error: '无法连接或未获本机任务授权，请按 ID 核对' }));
+      return 1;
+    } finally { (connection as ControlClient | null)?.close(); }
+  }
   const client = await ControlClient.connect(controlSocketPath(home));
   if (client) {
     io.onConnected?.(client);
@@ -100,7 +128,7 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
 // agent 在运行：走控制通道
 // ---------------------------------------------------------------------------
 
-async function runOnline(command: Subcommand, client: ControlClient, io: CommandIO): Promise<number> {
+async function runOnline(command: Exclude<Subcommand, TaskInvocation>, client: ControlClient, io: CommandIO): Promise<number> {
   switch (command.name) {
     case 'session': {
       const event = await client.request(command.request);
@@ -340,6 +368,10 @@ async function pairRound(client: ControlClient, io: CommandIO): Promise<RoundRes
 // ---------------------------------------------------------------------------
 
 async function runOffline(command: Subcommand, home: string, io: CommandIO): Promise<number> {
+  if (command.name === 'task') {
+    io.print(JSON.stringify({ ok: false, error: 'agent 未运行' }));
+    return 1;
+  }
   if (command.name === 'session') {
     io.print('agent 没有在运行，请启动后再发送会话命令。');
     return 1;

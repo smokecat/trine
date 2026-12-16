@@ -42,9 +42,22 @@ is not a substitute for those controls, backups or TLS.
 - If a signed-in `codex` CLI is present, any paired device can read Codex's local sessions, account
   plan and limits through `codex app-server`, and run Codex on the machine, the same exposure as
   Claude. Ordinary sessions leave Codex credentials to the CLI. New Codex sessions default to full
-  access, which means no approval prompts and no sandbox; a default can be changed in Settings, and
-  approvals in the other modes always go to the browser, never to an automatic reviewer configured
-  for Codex. Set `TRINE_ENGINES=claude` to turn this off.
+  access, which means no approval prompts and no sandbox. Change the default in Settings.
+  Read-only and manual workspace requests go to the browser. Workspace auto-review explicitly
+  delegates eligible decisions to Codex and can approve operations outside the sandbox. Unattended
+  workspace runs decline escalation. Set `TRINE_ENGINES=claude` to turn Codex off.
+- [Long tasks](docs/LONG_TASKS.md) authorize future turns on the host, including while all browsers
+  are offline. Every paired browser can inspect and manage them. Revoking the authorizing pairing
+  stops further execution when the agent observes it. Home, database, transcripts and backups
+  require local protection. A process with full access can alter host data and checks. Use a dedicated
+  project, least privilege and trusted reproducible checks. Never rely on a passing project script
+  alone to vouch for untrusted code. Network isolation and a separate home apply to verification
+  commands even if the model was granted full access. Truncated diagnostics can reach the model and
+  paired devices. Keep secrets out of goals, commands, output and files.
+- `TRINE_LONG_TASK_CONTROL=on` lets the local OS account manage long tasks through the agent
+  socket. A mutation also requires a one-use, request-specific marker in the private agent home.
+  Anyone with that account's full privileges can grant full access. This opt-in is independent of
+  ordinary session control. Protect the account and leave both interfaces off on untrusted machines.
 - The same applies to a signed-in Antigravity CLI (`agy`, agent 0.32.0 or later): paired devices can
   list and read agy's local sessions and run agy on the machine through `agy acp`. Ordinary sessions leave agy credentials to the CLI. New Gemini sessions default to full access, which runs them in an agy
   process started with `--dangerously-skip-permissions` (no approval prompts at all); the default can

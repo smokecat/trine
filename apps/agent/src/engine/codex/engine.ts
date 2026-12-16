@@ -2,11 +2,12 @@
  * Codex 引擎（multi-engine，DECISIONS D20）：经 app-server 列会话、读历史、读限额，建和管理
  * thread；活跃会话见 session.ts。列会话、读历史不加载 thread，不占活跃名额。
  */
+import { randomUUID } from 'node:crypto';
 import type { EngineModel, EngineRateWindow, EngineSummary, HistoryItem, PermissionMode, SessionMeta, SlashCommand } from '@trine/core';
 import type { CreateSessionArgs } from '../../bridge/manager.ts';
 import { AppServerClient, AppServerError, type AppServerClientOptions, type SpawnAppServer } from './app-server.ts';
 import { codexItemsToHistory, spawnOf, subagentLabels } from './history.ts';
-import { CODEX_MODES, isCodexMode, legacyFromMode, threadModeParams, DEFAULT_CODEX_MODE } from './modes.ts';
+import { CODEX_MODES, isCodexMode, legacyFromMode, modeFromThreadResponse, threadModeParams, DEFAULT_CODEX_MODE } from './modes.ts';
 import { CODEX_DEFAULT_MODEL, CODEX_ENGINE_ID } from './ids.ts';
 import { CodexSession, type CodexSessionClient, type CodexSessionEvents, type CodexSkill } from './session.ts';
 
@@ -174,7 +175,7 @@ export function skillsFromList(response: unknown): CodexSkill[] {
 }
 
 export type CodexClient = Pick<AppServerClient, 'call' | 'userAgent' | 'dispose'> &
-  Partial<Pick<AppServerClient, 'hold' | 'release' | 'recycle' | 'restart'>>;
+  Partial<Pick<AppServerClient, 'lockOfflineGoal' | 'hold' | 'release' | 'recycle' | 'restart' | 'generation'>>;
 
 export interface CodexEngineOptions {
   /** 给了 client 就用它（只测目录时）；否则按 spawn 建一个，并接上通知与审批 */
@@ -206,6 +207,14 @@ export class CodexEngine implements CodexSessionClient {
     return this.#requestSeq;
   }
   #models: EngineModel[] = [];
+  #catalogGeneration: number | undefined;
+  #supportsGoals = false;
+  /** 仅在 startThread 到 createSession 之间保存实际设置，首次 Goal 没有 turn/start 可覆盖权限。 */
+  readonly #started = new Map<string, Rec>();
+
+  get supportsGoals(): boolean {
+    return this.#supportsGoals;
+  }
   readonly #now: () => number;
   readonly #log: (line: string) => void;
   readonly #onChange: () => void;
@@ -215,8 +224,10 @@ export class CodexEngine implements CodexSessionClient {
   readonly #notOwned = new Map<string, number>();
   #accountAt: number | undefined;
   #refreshing: Promise<void> | undefined;
+  #readingCatalog: Promise<void> | undefined;
   #unavailableReason: string | undefined;
   #windows: EngineRateWindow[] = [];
+  #readingLimits: Promise<void> | undefined;
   #rateAt = 0;
   #version: string | undefined;
   /** 更新后探测到的版本：跑着的 app-server 可能还是旧的，界面要显示磁盘上已装好的 */
@@ -239,10 +250,19 @@ export class CodexEngine implements CodexSessionClient {
         onExit: () => {
           // 子 thread 随进程一起没了：归属表、在查的归属、暂存的通知都属于旧进程（评审 高1）
           this.#procGen += 1;
+          this.#accountAt = undefined;
+          this.#refreshing = undefined;
+          this.#readingCatalog = undefined;
+          this.#readingLimits = undefined;
+          this.#models = [];
+          this.#supportsGoals = false;
+          this.#windows = [];
+          this.#started.clear();
           this.#childRoot.clear();
           this.#resolving.clear();
           this.#orphans.clear();
           for (const session of this.#sessions.values()) session.onExit();
+          this.#onChange();
         },
       });
     this.#log = options.log ?? (() => {});
@@ -265,6 +285,16 @@ export class CodexEngine implements CodexSessionClient {
 
   call(method: string, params: unknown): Promise<unknown> {
     return this.#client.call(method, params);
+  }
+
+  lockOfflineGoal(threadId: string): Promise<() => void> {
+    if (!this.#client.lockOfflineGoal) throw new AppServerError('无法确认 Codex 写入权限');
+    const witnesses: string[] = [];
+    for (const [id, session] of this.#sessions) {
+      if (session.hasProcess && id !== threadId) witnesses.push(id);
+      if (witnesses.length === 8) break;
+    }
+    return this.#client.lockOfflineGoal(threadId, witnesses);
   }
 
   attach(threadId: string, session: CodexSessionEvents): void {
@@ -472,18 +502,38 @@ export class CodexEngine implements CodexSessionClient {
     cwd: string;
     model: string;
     engineMode?: string | undefined;
+    effort?: string | undefined;
   }): Promise<{ threadId: string; model: string; engineMode: string; permissionMode: PermissionMode }> {
     const mode = isCodexMode(args.engineMode) ? args.engineMode : DEFAULT_CODEX_MODE;
+    const proc = this.#procGen;
+    if (args.effort === 'persistent') {
+      await this.requirePersistent(args.model);
+      if (proc !== this.#procGen) throw new AppServerError('Codex 进程已变化，请重新创建会话');
+      this.assertPersistent(args.model);
+    }
     const result = await this.#client.call('thread/start', {
       cwd: args.cwd,
-      approvalsReviewer: 'user',
+      ...(args.effort === undefined ? {} : { config: { model_reasoning_effort: args.effort } }),
       ...threadModeParams(mode),
       ...(args.model === CODEX_DEFAULT_MODEL || args.model === '' ? {} : { model: args.model }),
     });
+    if (proc !== this.#procGen) throw new AppServerError('Codex 进程已变化，请核对新会话');
     const thread = isRecord(result) ? result['thread'] : undefined;
     const threadId = isRecord(thread) ? str(thread['id']) : undefined;
     if (threadId === undefined) throw new AppServerError('thread/start 没有返回 thread id');
-    const model = (isRecord(result) ? str(result['model']) : undefined) ?? args.model;
+    if (!isRecord(result)) throw new AppServerError('Codex 没有返回 thread 设置');
+    const model = str(result['model']) ?? args.model;
+    if (((mode === 'workspace-auto-review' || mode === 'workspace-unattended') && modeFromThreadResponse(result) !== mode) ||
+        (args.effort === 'persistent' && (result['reasoningEffort'] !== args.effort ||
+          !this.effortsOf(model)?.efforts.includes('persistent')))) {
+      await this.#client.call('thread/unsubscribe', { threadId }).catch(() => {});
+      throw new AppServerError('Codex 未应用所选权限或 Persistent，请检查版本和模型');
+    }
+    this.#started.set(threadId, {
+      model: result['model'], cwd: result['cwd'], sandbox: result['sandbox'], approvalPolicy: result['approvalPolicy'],
+      approvalsReviewer: result['approvalsReviewer'], reasoningEffort: result['reasoningEffort'],
+    });
+    if (this.#started.size > 64) this.#started.delete(this.#started.keys().next().value!);
     return { threadId, model, engineMode: mode, permissionMode: legacyFromMode(mode) };
   }
 
@@ -511,11 +561,36 @@ export class CodexEngine implements CodexSessionClient {
   }
 
   effortsOf(model: string): { efforts: readonly string[]; defaultEffort?: string | undefined } | undefined {
+    if (this.#catalogGeneration !== this.#client.generation) return;
     const entry =
       model === CODEX_DEFAULT_MODEL || model === ''
         ? this.#models.find((m) => m.isDefault === true)
         : this.#models.find((m) => m.id === model);
     return entry === undefined ? undefined : { efforts: entry.efforts ?? [], defaultEffort: entry.defaultEffort };
+  }
+
+  /** 冷启动时接续和本机脚本可能先于 model/list 到达。与启动探测共享目录，不等可选的限额。 */
+  async ensureModelCatalog(): Promise<void> {
+    if (!this.#models.length || this.#catalogGeneration !== this.#client.generation) await this.#catalog();
+  }
+
+  async requirePersistent(model: string): Promise<void> {
+    await this.ensureModelCatalog();
+    this.assertPersistent(model);
+  }
+
+  /** 写入前同步复核，等待期间进程、模型或目录都可能改变。 */
+  assertPersistent(model: string): void {
+    if (!this.#models.length || this.#catalogGeneration !== this.#client.generation)
+      throw new AppServerError('无法读取 Codex 模型目录，未启动 Persistent，请刷新后重试');
+    if (!this.effortsOf(model)?.efforts.includes('persistent'))
+      throw new AppServerError('当前模型不支持 Persistent，请刷新目录并重新选择');
+  }
+
+  async ensureGoalCatalog(): Promise<void> {
+    if (!this.#supportsGoals || !this.#models.length || this.#catalogGeneration !== this.#client.generation) await this.#catalog();
+    if (!this.#supportsGoals || this.#catalogGeneration !== this.#client.generation)
+      throw new AppServerError('Codex 目标不可用，请检查版本和登录状态');
   }
 
   /** `codex update` 跑完：记下装好的版本；没有活跃会话就换掉 app-server，下次调用起新版 */
@@ -532,14 +607,15 @@ export class CodexEngine implements CodexSessionClient {
   async restartProcess(): Promise<void> {
     this.#client.restart?.();
     this.#log('[codex] app-server 已按请求重启');
-    // 旧进程上的刷新会被打断（记成不可用）：等它收尾，再在新进程上刷一次
-    await this.#refreshing;
     await this.refresh();
   }
 
   createSession(args: CreateSessionArgs): CodexSession {
+    const initialSettings = this.#started.get(args.sessionId);
+    this.#started.delete(args.sessionId);
     return new CodexSession({
       sessionId: args.sessionId,
+      initialSettings,
       cwd: args.cwd,
       model: args.model,
       permissionMode: args.permissionMode,
@@ -812,47 +888,112 @@ export class CodexEngine implements CodexSessionClient {
 
   /** 刷新登录状态、版本、限额；只读 app-server，不调模型。失败写进 summary，不抛 */
   refresh(): Promise<void> {
-    this.#refreshing ??= this.#refresh().finally(() => {
-      this.#refreshing = undefined;
+    if (this.#refreshing) return this.#refreshing;
+    const proc = this.#procGen;
+    const generation = this.#client.generation;
+    const before = JSON.stringify(this.summary());
+    const hadGoals = this.#supportsGoals;
+    this.#accountAt = this.#now();
+    const done = this.#catalog().then(async () => {
+      if (proc !== this.#procGen || generation !== this.#client.generation) return;
+      if (this.#unavailableReason === undefined) await this.refreshLimits();
+      else this.#windows = [];
+      if (proc !== this.#procGen || generation !== this.#client.generation) return;
+      if (hadGoals !== this.#supportsGoals || JSON.stringify(this.summary()) !== before) this.#onChange();
+    }).finally(() => {
+      if (this.#refreshing === done) this.#refreshing = undefined;
     });
-    return this.#refreshing;
+    this.#refreshing = done;
+    return done;
   }
 
-  async #refresh(): Promise<void> {
+  /** 只有已授权额度续跑且缺少重置时间时才额外等待这个查询，不让它拖住普通轮。 */
+  refreshLimits(): Promise<void> {
+    if (this.#readingLimits) return this.#readingLimits;
+    const generation = this.#client.generation;
+    const before = this.#windows;
+    const reading = this.#client.call('account/rateLimits/read', null).then(limits => {
+      if (generation !== this.#client.generation || before !== this.#windows || limits === undefined) return;
+      this.#windows = rateWindows(limits);
+      this.#rateAt = this.#now();
+      if (!this.#refreshing && JSON.stringify(before) !== JSON.stringify(this.#windows)) this.#onChange();
+    }, () => { /* API key 等账号没有订阅限额 */ }).finally(() => {
+      if (this.#readingLimits === reading) this.#readingLimits = undefined;
+    });
+    this.#readingLimits = reading;
+    return reading;
+  }
+
+  /** 只合并仍在进行的探测。上次目录失败后，即使限额查询还没结束，也能重新读取。 */
+  #catalog(): Promise<void> {
+    if (this.#readingCatalog) return this.#readingCatalog;
+    const proc = this.#procGen;
+    const generation = this.#client.generation;
     const before = JSON.stringify(this.summary());
-    this.#accountAt = this.#now();
+    const hadGoals = this.#supportsGoals;
+    const reading = this.#readCatalog(proc, generation).finally(() => {
+      if (this.#readingCatalog !== reading) return;
+      this.#readingCatalog = undefined;
+      // 完整刷新等限额一起广播。按需读取（如 Agent 恢复中）也要在能力变化时通知已连接设备。
+      if (!this.#refreshing && (hadGoals !== this.#supportsGoals || JSON.stringify(this.summary()) !== before)) this.#onChange();
+    });
+    this.#readingCatalog = reading;
+    return reading;
+  }
+
+  async #readCatalog(proc: number, generation: number | undefined): Promise<void> {
     try {
       const account = await this.#client.call('account/read', {});
+      if (proc !== this.#procGen || generation !== this.#client.generation) return;
       const signedIn = isRecord(account) && isRecord(account['account']);
       const needsAuth = isRecord(account) && account['requiresOpenaiAuth'] === true;
       this.#unavailableReason = !signedIn && needsAuth ? 'Codex 未登录：在这台机器上运行 codex login' : undefined;
       const match = /\/(\d+\.\d+\.\d+[^\s]*)/.exec(this.#client.userAgent ?? '');
       if (match !== null) this.#version = match[1]!.slice(0, 64);
       if (this.#version === this.#installedVersion) this.#installedVersion = undefined;
-      const models = await this.#client.call('model/list', { limit: 64 }).catch(() => undefined);
-      const data = isRecord(models) && Array.isArray(models['data']) ? models['data'] : [];
-      const list: EngineModel[] = [];
-      for (const raw of data) {
-        const model = modelFromList(raw);
-        if (model !== undefined) list.push(model);
-      }
-      if (list.length > 0) this.#models = list.slice(0, 64);
-      if (this.#unavailableReason === undefined) {
-        // API key 等账号没有订阅限额，这里报错是正常的
-        const limits = await this.#client.call('account/rateLimits/read', null).catch(() => undefined);
-        if (limits !== undefined) {
-          this.#windows = rateWindows(limits);
-          this.#rateAt = this.#now();
-        }
-      } else {
-        this.#windows = [];
-      }
+      // machine.info 随时可能读取能力快照。不能在目录到达前允许创建指定推理强度的任务。
+      const [goals, models] = await Promise.all([this.#probeGoals(), this.#listModels(generation).catch(() => [])]);
+      if (proc !== this.#procGen || generation !== this.#client.generation) return;
+      this.#catalogGeneration = generation;
+      this.#models = models;
+      this.#supportsGoals = goals;
     } catch (err) {
+      if (proc !== this.#procGen) return;
       const message = err instanceof Error ? err.message : String(err);
+      this.#supportsGoals = false;
+      this.#models = [];
       this.#log(`[codex] 刷新账号信息失败：${message}`);
       this.#unavailableReason = `Codex 不可用：${message}`;
     }
-    if (JSON.stringify(this.summary()) !== before) this.#onChange();
+  }
+
+  /** 以正在运行的进程为准，不能按磁盘版本猜。随机不存在的 UUID 只读探测，不载入真实 thread。 */
+  async #probeGoals(): Promise<boolean> {
+    const threadId = randomUUID();
+    try {
+      const response = await this.#client.call('thread/goal/get', { threadId });
+      return isRecord(response) && response['goal'] === null;
+    } catch (err) {
+      return err instanceof AppServerError && err.code === -32600 && /thread not found/i.test(err.message);
+    }
+  }
+
+  async #listModels(generation: number | undefined): Promise<EngineModel[]> {
+    const list = new Map<string, EngineModel>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    for (let page = 0; generation === this.#client.generation && page < 10 && list.size < 64; page++) {
+      const response = await this.#client.call('model/list', { limit: 64, ...(cursor && { cursor }) });
+      if (!isRecord(response) || !Array.isArray(response['data'])) break;
+      for (const raw of response['data']) {
+        const model = modelFromList(raw);
+        if (model !== undefined && !list.has(model.id)) list.set(model.id, model);
+      }
+      cursor = str(response['nextCursor']);
+      if (cursor === undefined || seen.has(cursor)) break;
+      seen.add(cursor);
+    }
+    return [...list.values()].slice(0, 64);
   }
 
   dispose(): void {

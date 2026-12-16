@@ -4,6 +4,8 @@
  * 用 vanilla `createStore` 而不是 React 版 `create`：store 可以在 bun test 里
  * 不带 React 构造与断言；React 侧用 `useStore(store, selector)` 订阅。
  */
+import { LongTaskSummarySchema } from '@trine/core/protocol';
+import { latestBySession } from '../lib/long-tasks.ts';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import type { TrineClient } from '../lib/client.ts';
 import type { LeaderElector } from '../lib/leader.ts';
@@ -22,6 +24,7 @@ export function createTrineStore(): TrineStore {
     paired: false,
     serverUrl: null,
     sessions: {},
+    longTasks: {},
     capabilities: {},
     syncing: {},
     timelines: {},
@@ -63,6 +66,7 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
       paired: client.isPaired,
       serverUrl: client.peer?.serverUrl ?? null,
       sessions,
+      longTasks: {},
       timelines,
       capabilities,
       prefs: client.prefs,
@@ -83,6 +87,13 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
     client.on('capabilities', (machineId, sessionId, caps) =>
       store.setState((s) => ({ capabilities: { ...s.capabilities, [timelineKey(machineId, sessionId)]: caps } })),
     ),
+    client.on('event', (machineId, event) => {
+      const result = event.type === 'longTask.response' && event.result.ok ? event.result : undefined;
+      // 详情回执也能补回丢失的广播。全局状态只保留摘要，不保留命令、输出和报告。
+      const tasks = event.type === 'longTask.updated' ? [event.task]
+        : result?.task ? [LongTaskSummarySchema.parse(result.task)] : result?.tasks;
+      if (tasks?.length) store.setState(s => ({ longTasks: latestBySession(s.longTasks, machineId, tasks) }));
+    }),
     client.on('prefs', (prefs) => store.setState({ prefs })),
     // 撤回来编辑的消息放回输入框：输入框里已有字就放在前面，不覆盖用户正在写的
     client.on('restoreDraft', (machineId, sessionId, text) =>
@@ -101,7 +112,8 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
         const { [key]: _draft, ...drafts } = s.drafts;
         const { [key]: _attachments, ...attachmentDrafts } = s.attachmentDrafts;
         const { [key]: _sync, ...syncing } = s.syncing;
-        return { timelines, capabilities, drafts, attachmentDrafts, syncing };
+        const { [key]: _task, ...longTasks } = s.longTasks;
+        return { timelines, capabilities, drafts, attachmentDrafts, syncing, longTasks };
       }),
     ),
     client.on('notice', (notice) => {
@@ -109,9 +121,16 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
         store.setState((s) => ({ droppedCount: s.droppedCount + 1 }));
         return;
       }
-      const scope = 'scope' in notice ? notice.scope : '';
+      const scope = notice.kind === 'long_task' ? notice.taskId : 'scope' in notice ? notice.scope : '';
       const id = `${notice.kind}:${notice.machineId}:${scope}`;
       const item: Notice = { id, notice, at: now() };
+      if (notice.kind === 'long_task') {
+        const latest = store.getState().longTasks[timelineKey(notice.machineId, notice.sessionId)];
+        if (latest?.id === notice.taskId && notice.revision !== undefined) {
+          if (latest.revision > notice.revision) return;
+          if (latest.revision === notice.revision) item.taskStatus = latest.status;
+        }
+      }
       store.setState((s) => ({ notices: [...s.notices.filter((n) => n.id !== id), item] }));
     }),
   ];

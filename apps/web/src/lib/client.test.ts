@@ -5,7 +5,7 @@
  */
 import { beforeAll, describe, expect, test } from 'bun:test';
 import { generateKeyPair, openJson, sodiumReady, type BoxKeyPair } from '@trine/core/crypto';
-import type { ClientToAgentEvent, TransportFrame } from '@trine/core';
+import type { ClientToAgentEvent, LongTaskSummary, TransportFrame } from '@trine/core';
 import { MemoryDocStore, MemoryKv } from './adapters.ts';
 import {
   CLAUDE_UPDATE_TIMEOUT_MS,
@@ -17,7 +17,7 @@ import {
 } from './client.ts';
 import { ensureIdentity } from './identity.ts';
 import { emptyTimeline, type UserEntry } from './reducer.ts';
-import { KV_PEER, saveTimeline, type PeerState } from './storage.ts';
+import { KV_PEER, loadTimeline, saveTimeline, type PeerState } from './storage.ts';
 import { FakeClock, FakeSocketFactory, flushMicrotasks, sealA2c, type A2cBody } from './test-utils.ts';
 
 let agent: BoxKeyPair;
@@ -71,10 +71,151 @@ async function connected(over: Partial<PeerState['machines'][string]> = {}, prep
   sockets.last.emitOpen();
   // 真服务端会紧跟着回机器级流的 sync.done（onOpen 对它发了 sinceSeq 0）
   sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
-  const a2c = (body: A2cBody, seq: number) =>
-    sealA2c(body, seq, { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box }, 'mbp', client.deviceId);
+  const a2c = (body: A2cBody, seq: number, ts?: number) =>
+    sealA2c(body, seq, { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box }, 'mbp', client.deviceId, ts);
   return { kv, docs, clock, sockets, client, events, a2c };
 }
+
+describe('client · 前台长时任务通知', () => {
+  const event = { type: 'longTask.notice', sessionId: 's1', taskId: crypto.randomUUID(), outcome: 'blocked' } as const;
+  const waiting: LongTaskSummary = {
+    id: event.taskId, sessionId: event.sessionId, title: 'test', status: 'waiting', revision: 2, createdAt: 1,
+    updatedAt: 2, deadline: 100_000, lastProgressAt: 2, tokensUsed: 0, tokenBudget: 300_000,
+    timeUsedSeconds: 0, turns: 1, retries: 0, failures: 0, reason: '等待人工决定', progress: '',
+  };
+  const update = (changes: Partial<LongTaskSummary> = {}) =>
+    ({ type: 'longTask.updated', task: { ...waiting, ...changes } } as const);
+
+  test('前台正在看其他会话时只在进入等待时提醒，重复、乱序或同一等待的进度更新不再提醒', async () => {
+    const h = await connected();
+    const seen: unknown[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n); });
+    const socket = h.sockets.last;
+    h.client.openSession('mbp', 'other');
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 'other', upTo: 0 });
+    socket.emitMessage(h.a2c(update({ status: 'running', revision: 1 }), 1));
+    socket.emitMessage(h.a2c(update(), 2));
+    socket.emitMessage(h.a2c(update({ updatedAt: 3, progress: 'new' }), 3));
+    socket.emitMessage(h.a2c(update({ revision: 3, updatedAt: 4 }), 4));
+    socket.emitMessage(h.a2c(update({ status: 'running', revision: 1 }), 5));
+    socket.emitMessage(h.a2c(update({ revision: 4 }), 6));
+    socket.emitMessage(h.a2c({ ...event, revision: 2 }, 1));
+    expect(seen).toEqual([{
+      kind: 'long_task', machineId: 'mbp', sessionId: 's1', taskId: event.taskId,
+      outcome: 'blocked', revision: 2, reason: waiting.reason,
+    }]);
+    socket.emitMessage(h.a2c(update({ status: 'running', revision: 5 }), 7));
+    socket.emitMessage(h.a2c(update({ revision: 6 }), 8));
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toMatchObject({ revision: 6 });
+    h.client.stop();
+  });
+
+  test('已打开的审批卡、后台、已删除的会话都不重复提醒，回到前台只报新的等待', async () => {
+    const h = await connected();
+    const seen: string[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n.sessionId); });
+    const socket = h.sockets.last;
+    h.client.openSession('mbp', 's1');
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 0 });
+    socket.emitMessage(h.a2c(update(), 1));
+    h.client.closeSession('mbp', 's1');
+    socket.emitMessage(h.a2c(update({ progress: 'another' }), 2));
+    socket.emitMessage(h.a2c({ ...event, revision: 2 }, 1));
+    h.client.setHidden(true);
+    socket.emitMessage(h.a2c(update({ revision: 3, status: 'running' }), 3));
+    socket.emitMessage(h.a2c(update({ revision: 4 }), 4));
+    h.client.setHidden(false);
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 4 });
+    socket.emitMessage(h.a2c(update({ revision: 4, progress: 'still waiting' }), 5));
+    socket.emitMessage(h.a2c({ type: 'session.removed', targetSessionId: 's1' }, 6));
+    socket.emitMessage(h.a2c(update({ id: crypto.randomUUID() }), 7));
+    expect(seen).toEqual([]);
+    socket.emitMessage(h.a2c(update({ id: crypto.randomUUID(), sessionId: 's2' }), 8));
+    expect(seen).toEqual(['s2']);
+    h.client.stop();
+  });
+
+  test('长任务列表和重连补发的等待只作基线，补发结束前夹带的实时更新仍触发提醒', async () => {
+    const h = await connected();
+    const seen: string[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n.sessionId); });
+    h.sockets.last.emitClose(1011);
+    await h.clock.advance(1_000);
+    const socket = h.sockets.last;
+    socket.emitOpen();
+    const now = h.clock.now();
+    const live = { id: crypto.randomUUID(), sessionId: 'live' };
+    const listed = { ...waiting, id: crypto.randomUUID(), sessionId: 'listed' };
+    socket.emitMessage(h.a2c(update(live), 2, now));
+    socket.emitMessage(h.a2c(update(), 1, now));
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 1 });
+    socket.emitMessage(h.a2c(update({ progress: 'same' }), 3, now));
+    socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'list', result: { ok: true, tasks: [listed] } }, 4, now));
+    socket.emitMessage(h.a2c(update(listed), 5, now));
+    expect(seen).toEqual(['live']);
+    h.client.stop();
+  });
+
+  test('只呈现近期前台事件，重发、倒序、后台及已删除会话不再提醒', async () => {
+    const h = await connected();
+    const seen: unknown[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n); });
+    const now = h.clock.now();
+    const socket = h.sockets.last;
+    socket.emitMessage(h.a2c({ ...event, revision: 1 }, 1, now - 120_001));
+    socket.emitMessage(h.a2c({ ...event, revision: 2, reason: '达到预算' }, 2));
+    socket.emitMessage(h.a2c({ ...event, revision: 2 }, 2));
+    socket.emitMessage(h.a2c({ ...event, revision: 2 }, 3));
+    socket.emitMessage(h.a2c({ ...event, revision: 1 }, 4));
+    expect(seen).toEqual([{
+      kind: 'long_task', machineId: 'mbp', sessionId: 's1', taskId: event.taskId,
+      outcome: 'blocked', revision: 2, reason: '达到预算',
+    }]);
+    h.client.setHidden(true);
+    socket.emitMessage(h.a2c({ ...event, revision: 3 }, 5));
+    h.client.setHidden(false);
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+    socket.emitMessage(h.a2c({ ...event, revision: 3 }, 6));
+    socket.emitMessage(h.a2c({ ...event, revision: 4, outcome: 'passed' as const }, 7));
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toMatchObject({ outcome: 'passed', revision: 4 });
+    expect(h.client.timeline('mbp', 's1')).toMatchObject({ entries: [], lastAppliedSeq: 7 });
+    socket.emitMessage(h.a2c({ type: 'session.removed', targetSessionId: 's1' }, 1));
+    socket.emitMessage(h.a2c({ ...event, revision: 5 }, 8));
+    expect(seen).toHaveLength(2);
+    h.client.stop();
+  });
+
+  test('冷启动回填和重连积压不刷屏，同批到达的新任务能正常提醒，旧版无 revision 也能去重', async () => {
+    const now = new FakeClock().now();
+    const h = await connected({ inCursors: { s1: 3 }, sessions: { s1: { lastActivityAt: now } } });
+    const seen: string[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n.outcome); });
+    h.client.openSession('mbp', 's1');
+    const socket = h.sockets.last;
+    socket.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 2));
+    socket.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 4, now - 20_000));
+    socket.emitMessage(h.a2c({ ...event, outcome: 'review' as const }, 5));
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 5 });
+    socket.emitMessage(h.a2c({ ...event, outcome: 'review' as const }, 6));
+    socket.emitMessage(h.a2c({ ...event, outcome: 'passed' as const }, 7));
+    expect(seen).toEqual(['review', 'passed']);
+    expect(h.client.timeline('mbp', 's1').lastAppliedSeq).toBe(7);
+
+    socket.emitClose(1011);
+    await h.clock.advance(1_000);
+    const next = h.sockets.last;
+    next.emitOpen();
+    next.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+    next.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 8, now + 500));
+    next.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 9, h.clock.now()));
+    next.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 9 });
+    expect(seen).toEqual(['review', 'passed', 'blocked']);
+    expect(h.client.timeline('mbp', 's1').lastAppliedSeq).toBe(9);
+    h.client.stop();
+  });
+});
 
 describe('client · 同步范围', () => {
   test('500 个只有游标的活跃会话只同步机器，新帧触发单会话回填并排序去重', async () => {
@@ -177,6 +318,39 @@ describe('client · request 关联', () => {
 describe('client · 本地消息与 parked', () => {
   const localEntry = (h: Awaited<ReturnType<typeof connected>>, sid: string, id: string) =>
     h.client.timeline('mbp', sid).entries.find((e): e is UserEntry => e.kind === 'user' && e.id === id)!;
+
+  test('长时任务追加指令在附件拒收、刷新、序号修复和过期重发后仍绑定原目标和授权版本', async () => {
+    const h = await connected();
+    const socket = h.sockets.last;
+    function read() {
+      const relay = socket.sentFrames.at(-1) as Extract<TransportFrame, { type: 'relay' }>;
+      return openJson({ nonce: relay.nonce, ciphertext: relay.ciphertext }, h.client.publicKeys.box, agent.secretKey) as ClientToAgentEvent;
+    }
+    const task = { id: crypto.randomUUID(), revision: 7 };
+    const attachments = [{ name: 'x.png', mime: 'image/png', size: 5, kind: 'image' as const,
+      blobId: 'a'.repeat(22), key: 'b'.repeat(43) }];
+    const id = h.client.sendInput('mbp', 's1', '补充', attachments, task);
+    expect(read()).toMatchObject({ type: 'longTask.input', clientMsgId: id, task, attachments });
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 0 });
+    socket.emitMessage(h.a2c({ type: 'input.rejected', sessionId: 's1', clientMsgId: id, reason: '任务版本已变化' }, 1));
+    expect(localEntry(h, 's1', id)).toMatchObject({ task, status: 'failed', failReason: '任务版本已变化' });
+    await saveTimeline(h.docs, 'mbp/s1', h.client.timeline('mbp', 's1'));
+    expect((await loadTimeline(h.docs, 'mbp/s1'))?.entries[0]).toMatchObject({ task, status: 'failed', attachments });
+    expect(h.client.retryInput('mbp', 's1', id)).toBeTrue();
+    const retry = read();
+    expect(retry).toMatchObject({ type: 'longTask.input', clientMsgId: id, task, attachments });
+    socket.emitMessage({ type: 'relay.reject', machineId: 'mbp', sessionId: 's1', reason: 'seq_not_monotonic',
+      seq: retry.seq, expectedAfter: retry.seq + 1 });
+    const repaired = read();
+    expect(repaired).toMatchObject({ seq: retry.seq + 2, clientMsgId: id, task, attachments });
+    socket.emitMessage({ type: 'input.parked', machineId: 'mbp', sessionId: 's1', seq: repaired.seq, expiresAt: h.clock.now() + 1000 });
+    socket.emitMessage({ type: 'park.expired', machineId: 'mbp', sessionId: 's1', seq: repaired.seq });
+    expect(h.client.resendPending('mbp', 's1', id)).toBeTrue();
+    expect(read()).toMatchObject({ type: 'longTask.input', task, attachments });
+    expect(read()).not.toMatchObject({ clientMsgId: id });
+    h.client.sendInput('mbp', 's2', '普通消息');
+    expect(read()).not.toHaveProperty('task');
+  });
 
   test('sendInput 立即 sending；input.parked 按 seq 关联 → parked；到 expiresAt 本地转 expired', async () => {
     const h = await connected();
@@ -1541,4 +1715,38 @@ test('reconnect requests every machine and the open timeline before cached backg
   }
   expect(Object.keys(client.syncing)).toEqual(['first/a', 'mbp/b']);
   client.stop();
+});
+
+test('长时任务只向支持该能力的在线 Agent 发出，断线后不复活旧请求', async () => {
+  const h = await connected();
+  const socket = h.sockets.last;
+  const action = () => h.client.longTask('mbp', { action: 'list' });
+  await expect(action()).rejects.toThrow('尚不支持');
+  socket.emitMessage(h.a2c({ type: 'machine.info', info: {
+    name: 'agent', platform: 'linux', osVersion: '1', agentVersion: '1', claudeVersion: '1',
+    activeSessionCount: 0, longTasks: true,
+  } }, 1));
+  await expect(action()).rejects.toThrow('断开');
+  socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 5 });
+  const result = action();
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u1', result: { ok: true, tasks: [] } }, 2));
+  expect(await result).toEqual({ ok: true, tasks: [] });
+  const inspect = () => h.client.longTask('mbp', { action: 'inspect', sessionId: 'existing' });
+  const empty = inspect();
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u2', result: { ok: true, native: null } }, 3));
+  expect(await empty).toEqual({ ok: true, native: null });
+  const existing = inspect();
+  const native = { stamp: 'a'.repeat(64), status: 'active' as const, objective: 'test', tokensUsed: 1, tokenBudget: null, timeUsedSeconds: 2 };
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u3', result: { ok: true, native } }, 4));
+  expect(await existing).toEqual({ ok: true, native });
+  const partial = inspect();
+  socket.emitMessage(h.a2c({ type: 'longTask.response', reqId: 'u4', result: { ok: true } }, 5));
+  await expect(partial).rejects.toThrow('未返回原生目标');
+  const lost = action();
+  socket.emitClose(1011);
+  await expect(lost).rejects.toThrow('核对');
+  await h.clock.advance(1000);
+  h.sockets.last.emitOpen();
+  expect(h.sockets.last.sentFrames.filter(f => f.type === 'relay')).toHaveLength(0);
+  h.client.stop();
 });

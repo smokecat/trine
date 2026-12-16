@@ -191,6 +191,8 @@ export class EchoSession implements EngineSession {
 export interface StartEchoAgentOptions {
   /** 注入假的 Codex app-server；不给 = 没有 Codex 引擎 */
   spawnCodexAppServer?: SpawnAppServer;
+  taskControl?: boolean;
+  codexBin?: string;
   /** 注入假的 Gemini（agy acp）进程；不给 = 没有 Gemini 引擎 */
   spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
   /** 注入假的 Gemini 配额探测 */
@@ -277,6 +279,8 @@ export async function startEchoAgent(
 ): Promise<EchoAgent> {
   const config: AgentConfig = {
     serverUrl: options.serverUrl,
+    taskControl: options.taskControl,
+    codexBin: options.codexBin,
     home: options.home,
     name: options.name ?? 'Test MBP',
     pair: false,

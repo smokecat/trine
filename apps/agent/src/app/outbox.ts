@@ -302,10 +302,12 @@ export function pushHintFor(event: AgentToClientEvent): PushHint | undefined {
         default:
           return 'permission_pending';
       }
+    case 'longTask.notice':
+      return event.outcome === 'passed' ? 'run_done' : event.outcome === 'review' ? 'question_pending' : 'run_error';
     case 'run.done':
-      return 'run_done';
+      return event.autonomous ? undefined : 'run_done';
     case 'error.fatal':
-      return 'run_error';
+      return event.autonomous ? undefined : 'run_error';
     default:
       return undefined;
   }

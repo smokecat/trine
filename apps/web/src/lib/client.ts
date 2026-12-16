@@ -38,6 +38,9 @@ import type {
   FsDeniedReason,
   FsErrorCode,
   FsFile,
+  LongTaskCommand,
+  LongTaskResult,
+  LongTaskSummary,
   PermissionMode,
   RewindErrorCode,
   RewindMode,
@@ -49,7 +52,7 @@ import type { Clock, DocStore, KvAdapter, SocketFactory } from './adapters.ts';
 import { Connection, type ConnectionSnapshot } from './connection.ts';
 import { PushChannel } from './push.ts';
 import { FileCache, type FileLease } from './file-cache.ts';
-import { Inbound, type DroppedInfo } from './envelope.ts';
+import { Inbound, type Delivery, type DroppedInfo } from './envelope.ts';
 import { ensureIdentity } from './identity.ts';
 import { Outbox, OutboxScopeFatalError, type OutboundBody } from './outbox.ts';
 import { PairingFlow, type PairingDeps } from './pairing.ts';
@@ -127,7 +130,10 @@ export interface ClientDeps {
   uploadBlob?: UploadFn;
 }
 
+type TaskNotice = Extract<AgentToClientEvent, { type: 'longTask.notice' }>;
+
 export type ClientNotice =
+  | ({ kind: 'long_task'; machineId: string } & Pick<TaskNotice, 'sessionId' | 'taskId' | 'outcome' | 'revision' | 'reason'>)
   | { kind: 'brief_report'; machineId: string; status: 'ready' | 'partial' }
   | { kind: 'cursor_regression'; machineId: string; scope: string }
   | { kind: 'scope_fatal'; machineId: string; scope: string; detail: string }
@@ -335,6 +341,9 @@ export class TrineClient {
   readonly #unfinished = new Map<string, { machineId: string; scope: string; sinceSeq: number; mode: SyncMode; cancel?: boolean }>();
   readonly #restartSync = new Set<string>();
   #hidden = false;
+  #foregroundSince = 0;
+  readonly #taskNotices = new Map<string, Pick<TaskNotice, 'revision' | 'outcome' | 'ts'>>();
+  readonly #taskWaits = new Map<string, { revision: number; waiting: boolean }>();
   #syncTimer: unknown = null;
   #headDeadline = 0;
   #connection: Connection | null = null;
@@ -393,7 +402,7 @@ export class TrineClient {
           this.#schedulePeerSave();
         },
       },
-      apply: (machineId, event) => this.#apply(machineId, event),
+      apply: (machineId, event, delivery) => this.#apply(machineId, event, delivery),
       beforeLive: (machineId, scope) => {
         if (this.#deferredBackfills.has(timelineKey(machineId, scope))) {
           this.#requestSync(machineId, scope, 0, 'backfill');
@@ -534,12 +543,12 @@ export class TrineClient {
     this.push.close();
     this.#connection?.stop();
     this.#connection = null;
-    this.#endSuperRequests();
+    this.#endLiveRequests();
     this.#deferredBackfills.clear();
     this.#unfinished.clear();
     this.#resetSyncing();
     for (const item of this.#outbox.dropQueue()) {
-      if (item.event.type === 'input.send' && item.event.sessionId !== undefined) {
+      if ((item.event.type === 'input.send' || item.event.type === 'longTask.input') && item.event.sessionId !== undefined) {
         this.#updateTimeline(item.machineId, item.event.sessionId, (tl) =>
           setLocalStatus(tl, (item.event as { clientMsgId: string }).clientMsgId, 'failed', { failReason: '连接断开前未能发出' }),
         );
@@ -558,6 +567,7 @@ export class TrineClient {
   setHidden(hidden: boolean): void {
     if (this.#hidden === hidden) return;
     this.#hidden = hidden;
+    if (!hidden) this.#foregroundSince = this.deps.clock.now();
     if (hidden) this.#clearSyncTimer();
     else if (this.connection.status !== 'backoff' || this.connection.nextRetryAt !== null) this.wake();
   }
@@ -629,7 +639,7 @@ export class TrineClient {
         this.#onOpen();
       },
       onFrame: (frame) => this.#onFrame(frame),
-      onClose: () => { this.push.close(); this.#endSuperRequests(); this.#resetSyncing(); },
+      onClose: () => { this.push.close(); this.#endLiveRequests(); this.#resetSyncing(); },
       onStatus: (snapshot) => {
         this.#connectionSnapshot = snapshot;
         this.#emit('connection', snapshot);
@@ -644,6 +654,7 @@ export class TrineClient {
   get liveGeneration() { return this.#liveGeneration; }
 
   #onOpen(): void {
+    this.#foregroundSince = this.deps.clock.now();
     this.push.onOpen?.();
     this.#resetSyncing();
     this.#syncMachines(Object.keys(this.#peer?.machines ?? {}));
@@ -655,14 +666,14 @@ export class TrineClient {
     this.#emitQueue();
   }
 
-  #endSuperRequests(): void {
+  #endLiveRequests(): void {
     let changed = false;
     for (const [id, pending] of this.#pending) {
       if (!pending.connectionBound) continue;
       this.#pending.delete(id);
       this.deps.clock.clearTimeout(pending.timer);
       if (this.#outbox.forgetSuperRequest(pending.machineId, id)) changed = true;
-      pending.reject(new Error('Super Agent 连接已断开，请刷新并核对操作结果'));
+      pending.reject(new Error('连接已断开，请刷新并核对操作结果'));
     }
     if (changed) this.#emitQueue();
   }
@@ -847,8 +858,44 @@ export class TrineClient {
     }
   }
 
+  // 等待人工决定只有机器级更新和会话里的审批卡。列表与补发只作为基线，
+  // 避免第一次进度更新把早已存在的等待当作新请求。
+  #observeTaskWait(machineId: string, task: LongTaskSummary, ts: number, live: boolean): void {
+    const { id: taskId, sessionId, revision, reason } = task;
+    const key = timelineKey(machineId, taskId);
+    const previous = this.#taskWaits.get(key);
+    if (previous && revision <= previous.revision) return;
+    const waiting = task.status === 'waiting';
+    this.#taskWaits.delete(key);
+    this.#taskWaits.set(key, { revision, waiting });
+    if (this.#taskWaits.size > 512) this.#taskWaits.delete(this.#taskWaits.keys().next().value!);
+    if (!waiting || previous?.waiting || !live || this.#isRemoved(machineId, sessionId)) return;
+    // 正打开的会话已显示审批卡。静默登记该版本，切换会话或重发也不再弹。
+    this.#notifyTask(machineId, { taskId, sessionId, revision, ts, outcome: 'blocked', reason },
+      this.#openSessions.has(timelineKey(machineId, sessionId)));
+  }
+
+  #notifyTask(machineId: string,
+    event: Pick<TaskNotice, 'taskId' | 'sessionId' | 'revision' | 'ts' | 'outcome' | 'reason'>,
+    silent = false): void {
+    const { taskId, sessionId, ts, revision, outcome, reason } = event;
+    const key = timelineKey(machineId, taskId);
+    const previous = this.#taskNotices.get(key);
+    // 同一状态可能因 Agent 重发而带上新 seq。旧回执没有 revision，短时按结果去重。
+    if (previous && (revision !== undefined && previous.revision !== undefined
+      ? revision <= previous.revision
+      : ts < previous.ts || (outcome === previous.outcome && ts - previous.ts < 120_000))) return;
+    this.#taskNotices.delete(key);
+    this.#taskNotices.set(key, { revision, outcome, ts });
+    if (this.#taskNotices.size > 512) this.#taskNotices.delete(this.#taskNotices.keys().next().value!);
+    // 重连时积压的状态只补进记录。同步中也可能混入刚到的实时帧，不能整批忽略。
+    if (silent || this.#hidden || Math.abs(this.deps.clock.now() - ts) >= 120_000 ||
+        (this.#syncing[timelineKey(machineId, sessionId)] && ts < this.#foregroundSince)) return;
+    this.#emit('notice', { kind: 'long_task', machineId, taskId, sessionId, revision, outcome, reason });
+  }
+
   /** Inbound 校验通过、游标已推进后的落点 */
-  #apply(machineId: string, event: AgentToClientEvent): void {
+  #apply(machineId: string, event: AgentToClientEvent, delivery: Delivery): void {
     // request() 关联：按机器和 reqId，不按 scope（machine.stats 的定时推送不带 reqId）
     if ('reqId' in event && event.reqId !== undefined) {
       const pending = this.#pending.get(event.reqId);
@@ -882,6 +929,7 @@ export class TrineClient {
       }
       this.#updateTimeline(machineId, sessionId, (tl) => applyEvent(tl, event));
       if (restore !== undefined) this.#emit('restoreDraft', machineId, sessionId, restore);
+      if (event.type === 'longTask.notice' && delivery !== 'replay') this.#notifyTask(machineId, event);
       if (event.type === 'run.state') {
         this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
       }
@@ -954,6 +1002,13 @@ export class TrineClient {
       }
     }
     this.#emit('event', machineId, event);
+    // 先把摘要同步到 store，提醒按相同的任务版本展示原因及操作。
+    if (event.type === 'longTask.updated') {
+      this.#observeTaskWait(machineId, event.task, event.ts, delivery === 'live');
+    } else if (event.type === 'longTask.response' && event.result.ok) {
+      if (event.result.task) this.#observeTaskWait(machineId, event.result.task, event.ts, false);
+      for (const task of event.result.tasks ?? []) this.#observeTaskWait(machineId, task, event.ts, false);
+    }
   }
 
   // -------------------------------------------------------------------------
@@ -964,9 +1019,9 @@ export class TrineClient {
    * 发一条用户消息：立即以 sending 入时间线，返回 clientMsgId。附件须已上传
    * （`uploadAttachment`），这里只带引用。
    */
-  sendInput(machineId: string, sessionId: string, text: string, attachments: AttachmentRef[] = []): string {
+  sendInput(machineId: string, sessionId: string, text: string, attachments: AttachmentRef[] = [], task?: UserEntry['task']): string {
     const clientMsgId = this.#uuid();
-    this.#sendInputWith(machineId, sessionId, clientMsgId, text, attachments);
+    this.#sendInputWith(machineId, sessionId, clientMsgId, text, attachments, task && { id: task.id, revision: task.revision });
     return clientMsgId;
   }
 
@@ -976,7 +1031,7 @@ export class TrineClient {
       (e): e is UserEntry => e.kind === 'user' && e.local && e.id === clientMsgId,
     );
     if (!entry || entry.status !== 'failed') return false;
-    this.#sendInputWith(machineId, sessionId, clientMsgId, entry.text, attachmentRefs(entry));
+    this.#sendInputWith(machineId, sessionId, clientMsgId, entry.text, attachmentRefs(entry), entry.task);
     return true;
   }
 
@@ -986,14 +1041,15 @@ export class TrineClient {
     clientMsgId: string,
     text: string,
     attachments: AttachmentRef[],
+    task?: UserEntry['task'],
   ): void {
     // 已删除的会话：不入时间线、不发（agent 墓碑只会忽略它，条目会永远停在「发送中」）
     if (!this.openSession(machineId, sessionId)) return;
     this.#updateTimeline(machineId, sessionId, (tl) =>
-      addLocalUserEntry(tl, { clientMsgId, text, ts: this.deps.clock.now(), attachments }),
+      addLocalUserEntry(tl, { clientMsgId, text, ts: this.deps.clock.now(), attachments, task }),
     );
     const body: OutboundBody = {
-      type: 'input.send',
+      ...(task ? { type: 'longTask.input' as const, task } : { type: 'input.send' as const }),
       sessionId,
       clientMsgId,
       text,
@@ -1093,7 +1149,7 @@ export class TrineClient {
     if (entry.status === 'failed') return this.retryInput(machineId, sessionId, clientMsgId);
     if (entry.status !== 'cancelled' && entry.status !== 'expired') return false;
     this.#updateTimeline(machineId, sessionId, (tl) => removeLocalEntry(tl, clientMsgId));
-    this.sendInput(machineId, sessionId, entry.text, attachmentRefs(entry));
+    this.sendInput(machineId, sessionId, entry.text, attachmentRefs(entry), entry.task);
     return true;
   }
 
@@ -1423,8 +1479,8 @@ export class TrineClient {
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return Promise.reject(new Error(`机器 ${machineId} 未配对`));
     if (machine.online === false) return Promise.reject(new Error(`机器 ${machine.name} 离线，请求未发送`));
-    const connectionBound = (body as { type: string }).type.startsWith('super.');
-    if (connectionBound && !this.#connection?.isOpen) return Promise.reject(new Error('Super Agent 连接已断开'));
+    const connectionBound = body.type.startsWith('super.') || body.type === 'longTask.request';
+    if (connectionBound && !this.#connection?.isOpen) return Promise.reject(new Error('连接已断开'));
     const reqId = body.reqId ?? this.#uuid();
     if (this.#pending.has(reqId)) return Promise.reject(new Error('请求 ID 正在使用'));
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs;
@@ -1449,6 +1505,24 @@ export class TrineClient {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
     });
+  }
+
+  /** 长时任务只能在线提交。断线后先重新读取记录，不能重新发出操作。 */
+  async longTask(machineId: string, command: LongTaskCommand): Promise<Extract<LongTaskResult, { ok: true }>> {
+    const machine = this.machine(machineId);
+    if (!machine?.info?.longTasks) throw new Error('这台机器尚不支持长时任务，请检查 Agent 和 Codex 版本。');
+    if (machine.online !== true || !this.#connection?.isOpen) throw new Error('连接已断开，操作未发送。');
+    const res = await this.request<Extract<OutboundBody, { type: 'longTask.request' }>>(
+      machineId, { type: 'longTask.request', command }, { timeoutMs: 45_000 },
+    );
+    if (res.type !== 'longTask.response') throw new Error('未收到长时任务回执，请刷新后核对。');
+    if (!res.result.ok) throw new Error(res.result.error);
+    if (command.action === 'inspect') {
+      if (res.result.native === undefined) throw new Error('此 Agent 未返回原生目标，无法确认是否可以接管。');
+    } else if (command.action === 'list' ? !res.result.tasks : res.result.task?.id !== command.id) {
+      throw new Error('长时任务回执不完整，请刷新后核对。');
+    }
+    return res.result;
   }
 
   async replacePrompts(machineId: string, revision: string, items: string[]): Promise<void> {

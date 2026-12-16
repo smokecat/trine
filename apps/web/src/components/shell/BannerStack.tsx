@@ -16,14 +16,13 @@
  * 什么」，排队数也并了进去）、机器卡的「离线 · 最后在线 …」、列表 chip 的
  * 排队数——所以直接删掉组件与槽位，而不是再给它编一个路由来源。
  *
- * 纯 toast 的通知（机器级 error.fatal、outbox 放弃自愈）由 `NoticeToasts`
- * 承接，它不渲染任何 DOM，挂在这里只是图个统一的生命周期。
+ * toast 由 Layout 中的 NoticeToasts 承接，切换布局时保留通知上的操作。
  */
 import { AlertTriangleIcon } from 'lucide-react';
 import { Bar } from '@/components/banners/Bar.tsx';
 import { ReconnectBar, UpgradeBar } from '@/components/banners/ConnectionBanners.tsx';
 import { LeaderBar } from '@/components/banners/LeaderBar.tsx';
-import { CursorResetBar, NoticeToasts } from '@/components/banners/NoticeBanners.tsx';
+import { CursorResetBar } from '@/components/banners/NoticeBanners.tsx';
 
 /** 存储不可用（隐私模式）——不是协议问题，但后果严重，值一条常驻细条 */
 export function StorageBar({ persistent }: { persistent: boolean }): React.JSX.Element | null {
@@ -43,7 +42,6 @@ export function BannerStack({ persistent }: { persistent: boolean }): React.JSX.
       <LeaderBar />
       <ReconnectBar />
       <CursorResetBar />
-      <NoticeToasts />
     </div>
   );
 }

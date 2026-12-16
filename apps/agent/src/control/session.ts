@@ -18,7 +18,7 @@ export const sessionNew = z.object({
 export type SessionRequest = z.infer<typeof sessionSend> | z.infer<typeof sessionNew>;
 export type SessionReceipt = { sessionId: string; clientMsgId: string; queued: boolean };
 
-function boundedFile(path: string) {
+export function boundedFile(path: string) {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const info = fstatSync(fd);

@@ -166,6 +166,13 @@ events for it and drops its messages; the relay's device record is unchanged.
 
 ### Run the agent as a service and restart it safely
 
+For [long-running Codex tasks](../../../docs/LONG_TASKS.md), use a supervised agent
+and a machine that stays awake. Browser access uses the existing pairing. If you need
+local scripts, add `Environment=TRINE_LONG_TASK_CONTROL=on` to the agent service and
+apply it with a safe restart. This gives the local OS account task control. Keep it off
+when unused. Allow for long tasks when scheduling maintenance and pause them first if
+you need the agent to drain.
+
 Sessions run as child processes of the agent, so stopping or restarting the agent ends
 every Claude Code process it started, including the one running the restart command.
 Restart the agent from trine instead (agent 0.18.0 or later):

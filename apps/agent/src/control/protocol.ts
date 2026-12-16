@@ -12,6 +12,8 @@
  * 不走 TCP 回环端口（多租户机器上任何用户都连得上）。配对仍然必须由人在终端里
  * 比对 SAS 后确认，控制通道只是把这一步从 daemon 进程挪到了子命令的终端里。
  */
+import { LongTaskResultSchema } from '@trine/core';
+import { taskRequest } from './task.ts';
 import { z } from 'zod';
 
 import { MAX_LINE_BYTES, sessionNew, sessionSend } from './session.ts';
@@ -26,7 +28,7 @@ const PeerSchema = z.object({
 });
 
 export const ControlRequestSchema = z.discriminatedUnion('op', [
-  sessionNew, sessionSend,
+  taskRequest, sessionNew, sessionSend,
   z.object({ op: z.literal('status') }),
   z.object({ op: z.literal('devices.list') }),
   z.object({ op: z.literal('devices.revoke'), deviceId: z.string().min(1).max(128) }),
@@ -76,6 +78,7 @@ export const ExtListItemSchema = z.object({
 export type ExtListItem = z.infer<typeof ExtListItemSchema>;
 
 export const ControlEventSchema = z.discriminatedUnion('ev', [
+  z.object({ ev: z.literal('task.result'), result: LongTaskResultSchema }),
   z.object({ ev: z.literal('session.accepted'), sessionId: z.string(), clientMsgId: z.string(), queued: z.boolean() }),
   z.object({
     ev: z.literal('status'),
@@ -119,6 +122,7 @@ export type ControlEvent = z.infer<typeof ControlEventSchema>;
  * 本机同用户才连得上，主要防的是自己写错的客户端把 daemon 内存撑爆。
  */
 export class LineDecoder {
+  constructor(private limit = MAX_LINE_BYTES) {}
   #buffer = '';
 
   push(chunk: string): { lines: string[]; overflow: boolean } {
@@ -130,7 +134,7 @@ export class LineDecoder {
       this.#buffer = this.#buffer.slice(nl + 1);
       if (line !== '') lines.push(line);
     }
-    return { lines, overflow: this.#buffer.length > MAX_LINE_BYTES };
+    return { lines, overflow: this.#buffer.length > this.limit };
   }
 }
 

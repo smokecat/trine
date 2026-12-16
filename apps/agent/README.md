@@ -17,6 +17,10 @@ agent 在原有会话状态中保存已确认的累计美元金额，重启后�
 
 [多引擎会话控制 #9](https://github.com/smokecat/trine/issues/9) 的前置保护适用于现有入口。显式选择的引擎不可用时创建失败。外部引擎返回空标识、已记录的标识、活动会话标识或删除记录中的标识时，agent 拒绝本次创建，保留原有设置。外部引擎已经创建的空会话可能仍留在其原生列表。
 
+### 长时任务
+
+Agent 0.33.0 支持 Codex 原生目标和独立验收。浏览器可直接管理，脚本另需在常驻进程设置 `TRINE_LONG_TASK_CONTROL=on`。例如在仓库根目录运行 `bun run dev:agent -- task list`。详见[操作、预算、权限和恢复说明](../../docs/LONG_TASKS.zh-CN.md)。
+
 ### 本机会话命令
 
 常驻 agent 设置 `TRINE_SESSION_CONTROL=on` 后，同一系统用户可以通过控制套接字向 Claude、Codex 和 Gemini 会话发送文字。默认关闭。

@@ -8,11 +8,13 @@
 import { assertEnrollmentUrl, httpBase } from '@trine/core/net';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
+import { parseTask } from '../control/task.ts';
 import { parseSession } from '../control/session.ts';
 import type { Subcommand } from '../control/commands.ts';
 
 export interface AgentConfig {
   sessionControl?: boolean;
+  taskControl?: boolean;
   /** 服务端根地址（https:// 或 wss://；本地开发允许 http://） */
   serverUrl: string;
   /** 身份 / 名册 / 状态 / 目录收藏的落盘目录，默认 `~/.trine` */
@@ -108,6 +110,14 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
       trine-agent session send --id SESSION (--text TEXT | --text-file FILE)
       完全访问需加 --allow-bypass-permissions。仅限启用 TRINE_SESSION_CONTROL=on 的 agent。
 
+      trine-agent task inspect --session SID
+      trine-agent task start (--cwd DIR | --session SID [--adopt STAMP]) --spec FILE [--id UUID]
+      trine-agent task list [--session SID] [--before CURSOR]
+      trine-agent task <get | status | result> --id UUID
+      trine-agent task <wait | events> --id UUID [--timeout SECONDS]
+      trine-agent task <pause | resume | cancel | stop | clear | archive | accept | edit> --id UUID --revision N [--spec FILE]
+      长任务需 TRINE_LONG_TASK_CONTROL=on，完全访问另加 --allow-bypass-permissions。
+
   --enroll        未注册时从隐藏终端输入（或 stdin 一行）读取短期邀请，不保存
   --pair          启动后打出配对二维码，等 client 扫码并在终端确认 SAS
                   （agent 已在运行时改用 pair 子命令，同一身份不能起两个进程）
@@ -163,6 +173,12 @@ export function parseSubcommand(
   const first = argv[0];
   if (first === undefined || first.startsWith('--')) return null;
 
+  if (first === 'task') {
+    try {
+      const { command, home } = parseTask(argv.slice(1));
+      return { command, home: home ?? env['TRINE_HOME'] ?? join(homedir(), '.trine') };
+    } catch (err) { throw new ConfigError(err instanceof Error ? err.message : '长任务参数无效'); }
+  }
   if (first === 'session') {
     try {
       const { request, home } = parseSession(argv.slice(1));
@@ -314,6 +330,7 @@ export function loadAgentConfig(
     name: name === '' ? undefined : name,
     pair: flags.has('pair'),
     enroll: flags.has('enroll'),
+    ...(env['TRINE_LONG_TASK_CONTROL'] === 'on' ? { taskControl: true } : {}),
     ...(env['TRINE_SESSION_CONTROL'] === 'on' ? { sessionControl: true } : {}),
     defaultModel: nonEmpty(env['TRINE_DEFAULT_MODEL']) ?? DEFAULT_MODEL,
     maxSessions: envInt(env, 'TRINE_MAX_SESSIONS'),

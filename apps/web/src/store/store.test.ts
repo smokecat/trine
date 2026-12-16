@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
+import { LONG_TASK_DEFAULTS, type LongTaskSummary } from '@trine/core';
 import { generateKeyPair, sodiumReady } from '@trine/core/crypto';
 import { MemoryDocStore, MemoryKv } from '../lib/adapters.ts';
 import { TrineClient } from '../lib/client.ts';
@@ -67,6 +68,44 @@ describe('store · 镜像 client', () => {
     expect(store.getState().notices).toHaveLength(0);
     store.getState().setDraft('mbp/s1', 'draft');
     expect(store.getState().drafts['mbp/s1']).toBe('draft');
+
+    // 真加密帧经正常重放检查进入 store，详情弥补遗漏的更新，只保留摘要。
+    const task: LongTaskSummary = {
+      id: crypto.randomUUID(), sessionId: 's1', title: 'test', status: 'running', revision: 1,
+      createdAt: 1, updatedAt: 2, deadline: 100_000, lastProgressAt: 2, tokensUsed: 0, tokenBudget: 300_000,
+      timeUsedSeconds: 0, turns: 1, retries: 0, failures: 0, reason: '', progress: 'running',
+    };
+    const keys = { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box };
+    sockets.last.emitMessage(sealA2c({ type: 'longTask.updated', task }, 3, keys, 'mbp', client.deviceId));
+    expect(store.getState().longTasks['mbp/s1']).toEqual(task);
+    const completed = { ...task, updatedAt: 3, status: 'passed' as const, revision: 2 };
+    sockets.last.emitMessage(sealA2c({
+      type: 'longTask.response', reqId: 'detail',
+      result: { ok: true, task: { ...completed, cwd: '/project', history: [], verifications: [],
+        report: 'unshared report', spec: { ...LONG_TASK_DEFAULTS, objective: 'test' } } },
+    }, 4, keys, 'mbp', client.deviceId));
+    sockets.last.emitMessage(sealA2c({
+      type: 'longTask.response', reqId: 'previous', result: { ok: true, tasks: [task] },
+    }, 5, keys, 'mbp', client.deviceId));
+    expect(store.getState().longTasks['mbp/s1']).toEqual(completed);
+    expect(store.getState().longTasks['mbp/s1']).not.toHaveProperty('report');
+
+    const notice = { type: 'longTask.notice', sessionId: 's1', taskId: task.id, outcome: 'blocked', revision: 1 } as const;
+    sockets.last.emitMessage(sealA2c(notice, 2, keys, 'mbp', client.deviceId));
+    expect(store.getState().notices).toHaveLength(0); // 摘要已通过，旧版受阻通知不应覆盖
+    sockets.last.emitMessage(sealA2c({ ...notice, outcome: 'passed' as const, revision: 2 }, 3, keys, 'mbp', client.deviceId));
+    const second = crypto.randomUUID();
+    sockets.last.emitMessage(sealA2c({ ...notice, sessionId: 's2', taskId: second }, 1, keys, 'mbp', client.deviceId));
+    expect(store.getState().notices.map(n => n.id)).toEqual(['long_task:mbp:' + task.id, 'long_task:mbp:' + second]);
+    expect(store.getState().notices[0]?.taskStatus).toBe('passed');
+    expect(store.getState().notices[1]?.taskStatus).toBeUndefined();
+
+    const waiting = { ...task, id: crypto.randomUUID(), sessionId: 's3', status: 'waiting' as const, reason: '等待人工决定' };
+    sockets.last.emitMessage(sealA2c({ type: 'longTask.updated', task: waiting }, 6, keys, 'mbp', client.deviceId));
+    expect(store.getState().notices.at(-1)).toMatchObject({
+      id: 'long_task:mbp:' + waiting.id, taskStatus: 'waiting',
+      notice: { sessionId: 's3', taskId: waiting.id, reason: '等待人工决定' },
+    });
     client.stop();
   });
 });
