@@ -898,3 +898,87 @@ test('quota waiting retains the loaded thread when process recovery was not auth
   await h.tick(1000);
   expect(h.get().status).toBe('running');
 });
+
+test('native goal whitespace normalization preserves the approved inputs and silent repair checks', async () => {
+  const spec = {
+    objective: '\u0085 \n  Produce a sample\n    Keep this indentation',
+    checks: [{ type: 'command' as const, command: 'test -s ready \n' }],
+  };
+  const h = harness(spec);
+  h.checks.push('failed', 'passed');
+  h.evidence.push([{ index: 0, durationMs: 1, status: 'failed', exitCode: 1, output: '' }]);
+  const set = h.session.setGoal.bind(h.session);
+  h.session.setGoal = async patch => {
+    const goal = await set(patch);
+    goal.objective = goal.objective.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+    return goal;
+  };
+  await h.start();
+  expect(h.get().status).toBe('running');
+  expect(h.get().spec).toMatchObject(spec);
+  expect(h.goal().objective.startsWith('Produce a sample\n    Keep this indentation')).toBe(true);
+  expect(h.goal().objective.endsWith('test -s ready')).toBe(true);
+  await h.finish();
+  expect(h.get().status).toBe('running');
+  expect(h.goal().objective).toContain('退出码 1');
+  expect(h.goal().objective).toContain('test -s ready');
+  await h.finish(20);
+  expect(h.get().status).toBe('passed');
+  expect(h.get().verifications.map(v => v.checks)).toEqual([spec.checks, spec.checks]);
+  await h.start();
+  expect(h.writes).toHaveLength(2);
+  const other = await h.service().command({ action: 'start', id: h.id, sessionId: h.get().sessionId,
+    spec: { ...h.spec, objective: h.spec.objective.slice(1) } }, 'device');
+  expect(other.ok).toBe(false);
+});
+
+test('upgrade normalizes an unsent edit but never takes over a different native goal', async () => {
+  const h = harness({ checks: [] });
+  await h.start();
+  await h.control('pause');
+  await h.service().command({ action: 'edit', id: h.id, revision: h.get().revision,
+    spec: { ...h.spec, objective: '  New objective' } }, 'device');
+  await h.restart(() => {
+    const db = new Database(h.db);
+    try {
+      db.run("UPDATE tasks SET data=json_set(data, '$.pendingObjective', '  ' || json_extract(data, '$.pendingObjective') || char(10))");
+    } finally { db.close(); }
+  });
+  expect(h.get().status).toBe('paused');
+  await h.control('resume');
+  expect(h.get().status).toBe('running');
+  expect(h.goal().objective.startsWith('New objective')).toBe(true);
+  expect(h.goal().objective.endsWith('\n')).toBe(false);
+  expect(h.get().spec.objective).toBe('  New objective');
+  h.goal().objective = ' ' + h.goal().objective;
+  await h.tick(16000);
+  expect(h.get().status).toBe('blocked');
+  await h.control('clear');
+  expect(h.goal().status).toBe('active');
+  expect(h.writes).toHaveLength(2);
+});
+
+test('unicode whitespace alone cannot start or replace a task even if an older client sends it', async () => {
+  const objective = '\u0085  \uFEFF\n';
+  const blank = harness({ objective });
+  expect((await blank.start()).ok).toBe(false);
+  expect(blank.writes).toHaveLength(0);
+  const h = harness();
+  await h.start();
+  await h.control('pause');
+  const edit = await h.service().command({ action: 'edit', id: h.id, revision: h.get().revision,
+    spec: { ...h.spec, objective } }, 'device');
+  expect(edit.ok).toBe(false);
+  expect(h.get().spec.objective).toBe(h.spec.objective);
+});
+
+test('a successful repair clears the failure streak but retains the retry and evidence', async () => {
+  const h = harness();
+  h.checks.push('failed', 'passed');
+  await h.start();
+  await h.finish();
+  expect(h.get().failures).toBe(1);
+  await h.finish(20);
+  expect(h.get()).toMatchObject({ status: 'passed', failures: 0, retries: 1 });
+  expect(h.get().verifications.map(v => v.status)).toEqual(['failed', 'passed']);
+});

@@ -1466,7 +1466,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
   const fixture = await createIsolatedCodex(bin, async ({ index, body }) => {
     requests = index;
     const text = JSON.stringify(body);
-    feedback ||= text.includes('MARKER_MISSING');
+    feedback ||= text.includes('独立验收未通过') && text.includes('退出码 3') && text.includes('MARKER_MISSING');
     persistent &&= text.includes('<persistent_mode>');
     switch (index) {
       case 1: return first.promise;
@@ -1492,7 +1492,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
     await waitFor(() => eventsOf(client).some(e => e.type === 'session.create.response'), 'session', 10000);
     const sessionId = app.manager.activeSessionIds[0]!;
     send(client, { type: 'longTask.request', reqId: 'job', command: { action: 'start', id, sessionId, expectedCwd: fixture.cwd, spec: {
-      ...LONG_TASK_DEFAULTS, objective: 'Make the marker', model, effort: 'persistent',
+      ...LONG_TASK_DEFAULTS, objective: '\u0085  Make the marker', model, effort: 'persistent',
       tokenBudget: 5000, autoResume: true, checks: [
         { type: 'command', command: 'test -s marker || { echo MARKER_MISSING; exit 3; }' },
         { type: 'file', path: 'marker' },
@@ -1660,8 +1660,8 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 关联原目标
     expect(reply.result.native.objective).toBe('Existing sample');
     send(client, { type: 'longTask.request', reqId: 'adopt', command: {
       action: 'start', id, sessionId, expectedCwd: fixture.cwd, adopt: reply.result.native.stamp,
-      spec: { ...LONG_TASK_DEFAULTS, objective: 'Produce result', model,
-        checks: [{ type: 'file', path: 'result' }] },
+      spec: { ...LONG_TASK_DEFAULTS, objective: '  Produce result', model,
+        checks: [{ type: 'command', command: 'test -s result\n' }, { type: 'file', path: 'result' }] },
     } });
     await waitFor(() => task()?.status === 'paused', '关联暂停', 10000);
     expect(observed).toMatchObject([{ marker: true }]);
@@ -1671,6 +1671,7 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 关联原目标
     await waitFor(() => ['passed','blocked'].includes(task()?.status ?? ''), '修复结果', 20000);
     expect(task()?.reason).toBe('独立验收通过');
     expect(task()?.verifications.map(v => v.status)).toEqual(['failed','passed']);
+    expect(task()?.verifications[0]?.results[0]).toMatchObject({ exitCode: 1, output: '' });
     expect(observed.slice(1)).toHaveLength(5);
     // Historical developer items can still contain the Persistent marker.
     expect(observed.slice(1).map(o => o.effort)).toEqual(Array(5).fill(entry.defaultEffort));

@@ -46,7 +46,15 @@ function clip(value: string, size: number) {
   return value.slice(0, part).replace(/[\uD800-\uDBFF]$/, '') + '…' +
     value.slice(value.length - part).replace(/^[\uDC00-\uDFFF]/, '');
 }
+// Codex trims Rust char::is_whitespace on write (including U+0085). Canonicalize
+// only the outgoing goal. Do not alter the approved inputs, commands or ownership comparisons.
+function nativeText(text: string) {
+  return text.replace(/^\p{White_Space}+|\p{White_Space}+$/gu, '');
+}
 function objective(spec: LongTaskSpec, failed?: LongTaskVerification): string {
+  return nativeText(composeObjective(spec, failed));
+}
+function composeObjective(spec: LongTaskSpec, failed?: LongTaskVerification): string {
   const goal = [
     spec.objective, spec.constraints && '约束：' + spec.constraints,
     '先检查已有进度和实际结果，避免重复副作用。规划、执行、自检、修复，最后报告改动、证据和未完成项。无法安全继续时说明阻塞。仅当目标实际达成且自检通过时，将原生目标标为完成。Trine 在目标完成后才启动独立验收，不要提前等待验收反馈。不得篡改检查、授权或任务记录。',
@@ -76,6 +84,9 @@ function failure(error: unknown): LongTaskResult {
   return { ok: false, error: error instanceof TaskError ? error.message.slice(0, 500) : '长任务操作未确认，请刷新核对状态' };
 }
 class TaskError extends Error {}
+function requireObjective(spec: LongTaskSpec) {
+  if (!/[^\s\u0085]/.test(spec.objective)) throw new TaskError('请填写最终目标');
+}
 class CheckpointError extends TaskError {
   constructor(readonly row: TaskRow) { super(storageFailure); }
 }
@@ -294,6 +305,7 @@ export class LongTasks {
     if (status !== 'retrying') { delete t.retryAt; delete row.quota; }
     if (status !== 'waiting') delete row.waitingSince;
     t.status = status;
+    if (status === 'passed' || status === 'accepted') t.failures = 0;
     t.revision++;
     t.reason = message.slice(0, 500);
     t.history = [...t.history.slice(-99), { at: this.host.now(), status, message: t.reason }];
@@ -347,6 +359,7 @@ export class LongTasks {
         if (existing.initial !== digest(cmd)) throw new TaskError('任务 ID 已被使用');
         return this.#localBlock(existing.task.sessionId, cmd.id) ?? existing.task;
       }
+      requireObjective(cmd.spec);
       if (this.holds(cmd.sessionId)) throw new TaskError('会话仍有关联目标，请先清除原目标');
       const s = await this.host.session(cmd.sessionId);
       if (!s || busy(s)) throw new TaskError('需要一个空闲的 Codex 会话');
@@ -445,6 +458,7 @@ export class LongTasks {
     } else {
       if (active(t.status)) throw new TaskError('请先暂停任务');
       if (cmd.action === 'edit') {
+        requireObjective(cmd.spec);
         t.spec = cmd.spec;
         t.title = cmd.spec.objective.trim().slice(0, 120);
         t.deadline = t.createdAt + cmd.spec.maxMinutes * 60000;
@@ -473,6 +487,7 @@ export class LongTasks {
     const t = row.task;
     let attempted = false;
     try {
+      requireObjective(t.spec);
       if (!this.#valid(row) || !await this.host.workspaceAllowed(t.cwd)) throw new TaskError('设备授权失效或工作目录已变化');
       if (origin === 'automatic' && !this.host.settingsMatch(t, row.appliedEffort))
         throw new TaskError('已保存的会话授权、模型或执行目录发生变化，请核对后手动恢复');
@@ -542,6 +557,9 @@ export class LongTasks {
       row.appliedEffort = s.effort;
       if (!this.#valid(row) || busy(s) || limit(t, this.host.now())) throw new TaskError('启动前授权、预算或会话已变化');
       this.#watch(row, s);
+      // Older installations can have a queued edit or repair that was not
+      // submitted yet. Checkpoint its exact outgoing value before any RPC.
+      if (row.pendingObjective && goal?.status !== 'active') row.pendingObjective = nativeText(row.pendingObjective);
       const next = row.pendingObjective ?? row.objective;
       const budget = t.tokenBudget - row.tokenOffset;
       if (recoverActive) this.#save(row, false);
