@@ -857,7 +857,9 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (!goal) {
       // 0.178：resume 一个 active 目标就会自动开轮。普通消息和回退没有恢复授权。
       const saved = await this.#goal.read().catch((err: unknown) => {
-        if (err instanceof AppServerError && err.code === METHOD_NOT_FOUND) return null;
+        // 未提供 Goal API 或明确关闭 features.goals 的版本不会自动开轮；其他错误不能跳过检查。
+        if (err instanceof AppServerError && (err.code === METHOD_NOT_FOUND ||
+            (err.code === -32600 && /^goals feature is disabled$/i.test(err.message)))) return null;
         throw err;
       });
       if (saved?.status === 'active') throw new AppServerError('会话仍有活动目标，请先在长时任务中核对并恢复或暂停');

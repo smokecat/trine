@@ -572,3 +572,41 @@ test('用户点暂停后已进入停止围栏，另一设备同时回复旧审�
     expect(h.events.find((event) => event.type === 'permission.resolved')).toMatchObject({ verdict: 'deny' });
   } finally { h.engine.dispose(); }
 });
+
+test('CLI 显式关闭 goals 时仍可续接普通会话，其他读取错误不能跳过活动目标检查', async () => {
+  for (const disabled of [true, false]) {
+    const h = makeSession('workspace', true);
+    try {
+      h.server.routes['thread/goal/get'] = () => {
+        throw rpcError(-32600, disabled ? 'goals feature is disabled' : 'failed to read goals');
+      };
+      await h.engine.refresh();
+      expect(h.engine.supportsGoals).toBe(false);
+      h.session.send('ordinary', 'ordinary input');
+      await Bun.sleep(1);
+      expect(h.calls('thread/resume')).toHaveLength(disabled ? 1 : 0);
+      expect(h.calls('turn/start')).toHaveLength(disabled ? 1 : 0);
+      if (!disabled) expect(h.events.some((e) => e.type === 'error.fatal')).toBe(true);
+    } finally { h.engine.dispose(); }
+  }
+});
+
+test('机器信息不会在模型目录尚未就绪时抢先公开 Goal 能力，刷新也原子切换', async () => {
+  const h = makeSession();
+  try {
+    const seen: [boolean, boolean][] = [];
+    const snapshot = () => seen.push([h.engine.supportsGoals, !!h.engine.effortsOf(model)?.efforts.includes('persistent')]);
+    const list = h.server.routes['model/list']!;
+    h.server.routes['model/list'] = (params) => {
+      snapshot();
+      return list(params);
+    };
+    await h.engine.refresh();
+    snapshot();
+    delete h.server.routes['thread/goal/get'];
+    h.server.routes['model/list'] = () => { snapshot(); return { data: [] }; };
+    await h.engine.refresh();
+    snapshot();
+    expect(seen).toEqual([[false, false], [true, true], [true, true], [false, false]]);
+  } finally { h.engine.dispose(); }
+});

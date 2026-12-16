@@ -867,8 +867,10 @@ export class CodexEngine implements CodexSessionClient {
       const match = /\/(\d+\.\d+\.\d+[^\s]*)/.exec(this.#client.userAgent ?? '');
       if (match !== null) this.#version = match[1]!.slice(0, 64);
       if (this.#version === this.#installedVersion) this.#installedVersion = undefined;
-      this.#supportsGoals = await this.#probeGoals();
-      this.#models = await this.#listModels().catch(() => []);
+      // machine.info 随时可能读取能力快照。不能在目录到达前允许创建指定推理强度的任务。
+      const [goals, models] = await Promise.all([this.#probeGoals(), this.#listModels().catch(() => [])]);
+      this.#models = models;
+      this.#supportsGoals = goals;
       if (this.#unavailableReason === undefined) {
         // API key 等账号没有订阅限额，这里报错是正常的
         const limits = await this.#client.call('account/rateLimits/read', null).catch(() => undefined);
