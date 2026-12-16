@@ -1428,6 +1428,96 @@ describe('web lib · 扩展（ext.*）', () => {
 });
 
 describe('Super Agent · Web', () => {
+  test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'] || process.env['TRINE_TEST_CODEX_SANDBOX'] !== '1')(
+    'delegates an approved plan over the encrypted channel and sends only the reviewed evidence from a peer',
+    async () => {
+      const { initializeAutomaticSubscriptions, pilotApi } = await import('@trine/agent/src/super-agent/pilot.ts');
+      const { createIsolatedCodex } = await import('@trine/agent/src/engine/codex/isolated-cli.fixture.ts');
+      const { LONG_TASK_DEFAULTS } = await import('@trine/core');
+      const { SuperWorkspace } = await import('./super-agent.ts');
+      const { reviewDraft } = await import('../components/long-task/task-spec.ts');
+      const peers = new ControlledSockets();
+      const other = await newClient({ kv: new MemoryKv(), docs: new MemoryDocStore(), sockets: peers });
+      const phone = new SuperWorkspace(client, 'mbp'), desktop = new SuperWorkspace(other, 'mbp');
+      const bin = process.env['TRINE_TEST_CODEX_BIN']!;
+      const plan = 'Write ready to result.txt in the selected project.';
+      let feedback = false;
+      const fixture = await createIsolatedCodex(bin, ({ index, body }) => {
+        if (index === 1 || index === 4) return { goal: 'complete' };
+        if (index === 2) return 'Check the sample';
+        if (index === 3) {
+          feedback = JSON.stringify(body).includes('PRIVATE_DIAGNOSTIC');
+          return { command: 'printf ready > result.txt' };
+        }
+        return 'Sample ready';
+      });
+      const dir = realpathSync(await mkdtemp(join(tmpdir(), 'trine-delegation-')));
+      const path = join(dir, 'operator.sqlite');
+      try {
+        await pair();
+        await pair(other, peers);
+        const owner = agent.app.node.recipients.list()[0]!;
+        await agent.stop();
+        const accounts = { codex: '1'.repeat(64), gemini: '2'.repeat(64), claude: '3'.repeat(64) };
+        initializeAutomaticSubscriptions(path, realpathSync(home), owner.deviceId, accounts);
+        const calls: string[] = [];
+        agent = await startEchoAgent({
+          home, machineId: 'mbp', serverUrl: `http://127.0.0.1:${server.port}`,
+          codexBin: bin, spawnCodexAppServer: fixture.spawn,
+          createSuperAgent: connection => pilotApi(realpathSync(home), path, connection, true, {
+            async refresh(signal) { signal.throwIfAborted(); },
+            inspect: p => ({ fingerprint: accounts[p], auth: 'subscription', quota: 'unknown', tools: false,
+              apiFallback: false, overage: 'unknown', retries: 'unknown' }),
+            async invoke(...args) {
+              calls.push(JSON.stringify(args));
+              return calls.length === 1 ? plan : 'Reviewed sample';
+            },
+          }),
+        });
+        await waitFor(() => [client, other].every(c => {
+          const info = c.machine('mbp')?.info;
+          return info?.longTaskStart && info.superAgent?.automaticText;
+        }), 'task and subscription capabilities', 15000);
+        const { chatScope, revision } = await phone.refresh();
+        const topicId = await phone.command({ type: 'conversation.create', title: 'Plan' });
+        const turn = { type: 'task.create', conversationId: topicId, projectId: chatScope!,
+          directOnly: true, environmentRevision: 1, expectedRevision: revision } as const;
+        await phone.command({ ...turn, goal: 'Plan the sample' });
+        await waitFor(async () => (await phone.refresh(topicId)).messages.some(m => m.text === plan), 'plan');
+        expect((await client.longTask('mbp', { action: 'list', topicId })).tasks).toEqual([]);
+        const { sessionId } = await client.createSession('mbp', { cwd: fixture.cwd, model: 'default',
+          engine: 'codex', engineMode: 'workspace-unattended', permissionMode: 'default' });
+        const id = crypto.randomUUID();
+        const command = 'test "$(cat result.txt)" = ready || { echo PRIVATE_DIAGNOSTIC; exit 3; }';
+        await client.longTask('mbp', { action: 'start', id, sessionId, topicId, expectedCwd: fixture.cwd,
+          spec: { ...LONG_TASK_DEFAULTS, objective: plan, checks: [{ type: 'command', command }] } });
+        client.stop();
+        await waitFor(async () => (await other.longTask('mbp', { action: 'list', topicId })).tasks?.[0]?.status === 'passed',
+          'independent check on second device', 25000);
+        const task = (await other.longTask('mbp', { action: 'get', id })).task!;
+        expect(task.topicId).toBe(topicId);
+        expect(task.verifications.map(v => v.status)).toEqual(['failed', 'passed']);
+        expect(feedback).toBe(true);
+        const draft = reviewDraft(task);
+        expect(draft).toContain('退出码 3');
+        expect(draft).toContain('退出码 0');
+        expect(draft).not.toContain(fixture.cwd);
+        expect(draft).not.toContain('PRIVATE_DIAGNOSTIC');
+        expect(calls).toHaveLength(1);
+        await desktop.refresh(topicId);
+        await desktop.command({ ...turn, goal: draft });
+        await waitFor(async () => (await desktop.refresh(topicId)).messages.some(m => m.text === 'Reviewed sample'), 'review');
+        expect(calls).toHaveLength(2);
+        expect(calls[1]).toContain('退出码 3');
+        expect(calls[1]).not.toContain('PRIVATE_DIAGNOSTIC');
+      } finally {
+        phone.close(); desktop.close(); other.stop();
+        await agent.stop();
+        await fixture.close();
+        await rm(dir, { recursive: true, force: true });
+      }
+    }, 60000);
+
   test('automatic workspace follows the agent across paired devices and deduplicates after reconnect', async () => {
     const { SuperWorkspace, taskNumber } = await import('./super-agent.ts');
     const { initializeAutomaticSubscriptions, pilotApi } = await import('@trine/agent/src/super-agent/pilot.ts');
