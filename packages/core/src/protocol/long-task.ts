@@ -18,7 +18,7 @@ export type LongTaskCheck = z.infer<typeof LongTaskCheckSchema>;
 
 // No defaults on the wire. Each start/edit carries the full authorization.
 export const LongTaskSpecSchema = z.strictObject({
-  objective: bounded(6000).refine(s => !!s.trim()),
+  objective: bounded(3000).refine(s => !!s.trim()),
   constraints: z.string().max(2000).regex(/^[^\0]*$/),
   model: bounded(160),
   effort: bounded(64).optional(),
@@ -33,6 +33,8 @@ export const LongTaskSpecSchema = z.strictObject({
   autoResume: z.boolean(),
   resumeQuota: z.boolean(),
   checks: z.array(LongTaskCheckSchema).max(6),
+}).refine(s => s.objective.length + s.constraints.length <= 3000, {
+  path: ['objective'], message: '目标和约束合计不得超过 3000 字符',
 });
 export type LongTaskSpec = z.infer<typeof LongTaskSpecSchema>;
 export const LONG_TASK_DEFAULTS: LongTaskSpec = {
@@ -44,6 +46,7 @@ export const LONG_TASK_DEFAULTS: LongTaskSpec = {
 
 const outcome = z.enum(['passed', 'failed', 'timeout', 'cancelled', 'blocked']);
 export const LongTaskVerificationSchema = z.object({
+  checks: z.array(LongTaskCheckSchema).max(6).optional(),
   status: outcome, startedAt: count, finishedAt: count,
   results: z.array(z.object({
     index: count, status: outcome, exitCode: z.number().int().optional(),
@@ -66,6 +69,7 @@ export const LongTaskSummarySchema = z.object({
   status: LongTaskStatusSchema, revision: count,
   goalStatus: z.enum(['active', 'paused', 'blocked', 'usageLimited', 'budgetLimited', 'complete']).optional(),
   createdAt: count, updatedAt: count, deadline: count, lastProgressAt: count,
+  pendingStop: z.enum(['clear', 'pause']).optional(),
   archivedAt: count.optional(), clearedAt: count.optional(), retryAt: count.optional(),
   tokensUsed: count, tokenBudget: count, timeUsedSeconds: count, turns: count,
   retries: count, failures: count, reason: z.string().max(500), progress: z.string().max(500),
@@ -87,7 +91,7 @@ export const LongTaskCommandSchema = z.discriminatedUnion('action', [
 ]);
 export type LongTaskCommand = z.infer<typeof LongTaskCommandSchema>;
 export const LongTaskResultSchema = z.discriminatedUnion('ok', [
-  z.object({ ok: z.literal(true), task: LongTaskSchema.optional(), tasks: z.array(LongTaskSummarySchema).max(40), next: count.optional() }).partial({ tasks: true }),
+  z.object({ ok: z.literal(true), task: LongTaskSchema.optional(), tasks: z.array(LongTaskSummarySchema).max(40).optional(), next: count.optional() }),
   z.object({ ok: z.literal(false), error: z.string().max(500) }),
 ]);
 export type LongTaskResult = z.infer<typeof LongTaskResultSchema>;
