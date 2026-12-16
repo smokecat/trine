@@ -18,6 +18,7 @@
  * 一切外部依赖都可注入：假 ClaudeSession 工厂（不起真子进程）、假 listSessions、
  * 假 socket、假 fetch。集成测试用进程内真服务端 + 真 AgentNode + 假会话跑整条链。
  */
+import { createTasks } from '../long-task/host.ts';
 import { CliOrigins } from '../control/origins.ts';
 import { homedir } from 'node:os';
 import { PromptStore } from './prompt-store.ts';
@@ -191,6 +192,8 @@ export class AgentApp {
   onRestart: (() => void) | undefined = undefined;
 
   #firstOpen = true;
+  #taskTimer?: ReturnType<typeof setInterval>;
+  #taskSync = 0;
   #stopped = false;
   #superAgent: SuperApi | undefined;
   #connectionGeneration = 0;
@@ -283,6 +286,8 @@ export class AgentApp {
     const emitter = new EventEmitter({
       now,
       sink: (out: OutboundEvent) => {
+        if (out.event.type === 'run.done' && out.scope && router?.tasks?.owns(out.scope))
+          out = { ...out, event: { ...out.event, autonomous: true } };
         // A buffered reply belongs to the pairing and grant at first delivery.
         if (out.to !== undefined && out.event.type.startsWith('super.')) {
           const paired = node.recipients.get(out.to);
@@ -297,6 +302,7 @@ export class AgentApp {
         } else node.publish(out.event, hint);
         state.noteOutSeq(out.scope, out.event.seq);
         capabilities.observe(out.event);
+        router?.tasks?.observe(out.event);
       },
     });
 
@@ -382,6 +388,7 @@ export class AgentApp {
       ...(gemini === undefined ? [] : [{ id: GEMINI_ENGINE_ID, engine: gemini }]),
     ];
     const manager = new SessionManager({
+      taskBusy: id => router?.tasks?.busy(id) === true,
       ...(deps.titleQueue ? { titleQueue: deps.titleQueue } : {}),
       emitter,
       now,
@@ -523,6 +530,7 @@ export class AgentApp {
     }
     router = new Router({
       cliOrigins: new CliOrigins(config.home),
+      taskControl: config.taskControl,
       sessionControl: config.sessionControl === true,
       ...(superAgent ? { superAgent } : {}),
       manager,
@@ -609,6 +617,13 @@ export class AgentApp {
     app.#codex = codex;
     app.#gemini = gemini;
     void gemini?.refresh();
+    if (codex) {
+      try {
+        router.tasks = createTasks({ config, node, state, codex, router, emitter, now });
+      } catch {
+        log('[long-task] 长任务存储不可用，已停止加载任务');
+      }
+    }
     void codex?.refresh();
     app.#files = files;
     app.#machineStats = machineStats;
@@ -797,6 +812,12 @@ export class AgentApp {
   /** 接入服务端并常驻（返回不代表已连上——WsClient 自己重连） */
   async start(): Promise<void> {
     this.#startFlagsSweeper();
+    if (this.router.tasks) {
+      this.#taskTimer = setInterval(() => {
+        if (!this.#stopped && !this.#restart.exiting) this.router.tasks?.tick();
+      }, 2000);
+      this.#taskTimer.unref();
+    }
     await this.node.connect();
   }
 
@@ -852,6 +873,8 @@ export class AgentApp {
     } catch {
       this.log('[super-agent] 关闭失败');
     }
+    clearInterval(this.#taskTimer);
+    this.router.tasks?.close();
     await this.manager.closeAll(reason, SHUTDOWN_DRAIN_TIMEOUT_MS);
     this.router.dispose();
     this.#updater.dispose();
@@ -921,6 +944,7 @@ export class AgentApp {
   async revokeDevice(deviceId: string): Promise<boolean> {
     const removed = await this.node.recipients.remove(deviceId);
     if (removed) {
+      this.router.tasks?.tick();
       this.#extensions.forgetDevice(deviceId);
       this.#superAgent?.forgetDevice(deviceId);
       this.log(`[app] 已移除配对设备 ${deviceId}`);
@@ -946,6 +970,7 @@ export class AgentApp {
         ...(this.#gemini === undefined ? [] : [this.#geminiSummary(this.#gemini)]),
       ],
     });
+    if (this.router.tasks && this.#codex?.supportsGoals) info.longTasks = true;
     return this.prompts ? { ...info, promptLibrary: this.prompts.current } : info;
   }
 
@@ -1106,6 +1131,10 @@ export class AgentApp {
   }
 
   #onTransportFrame(frame: TransportFrame): void {
+    if (frame.type === 'sync.done' && frame.sessionId === undefined && this.#taskSync > 0) {
+      if (--this.#taskSync === 0) this.router.tasks?.recover();
+      return;
+    }
     if (frame.type === 'relay.reject') {
       this.outbox.onReject(frame);
       return;
@@ -1128,6 +1157,12 @@ export class AgentApp {
    */
   #onOpen(): void {
     this.#connectionGeneration++;
+    // Wait for all machine-level controls requested by AgentNode before reviving work.
+    if (this.router.tasks) {
+      this.#taskSync = this.node.pendingMachineSync;
+      if (!this.#taskSync) this.router.tasks.recover();
+      this.router.tasks.flushNotices();
+    }
     this.#emitMachine({ type: 'machine.info', info: this.machineInfo() });
 
     for (const sessionId of this.manager.activeSessionIds) {

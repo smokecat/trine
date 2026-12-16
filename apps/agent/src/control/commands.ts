@@ -8,6 +8,7 @@
  *
  * 终端交互经 `CommandIO` 注入，测试里用脚本化的输入驱动。
  */
+import { runTask, type TaskInvocation } from './task.ts';
 import { join } from 'node:path';
 import { sodiumReady } from '@trine/core/crypto';
 import { acquireInstanceLock, InstanceLockError, lockHolder } from '../app/instance-lock.ts';
@@ -26,6 +27,7 @@ import { AGENT_VERSION } from '../app/machine-info.ts';
 import { SELFCHECK_PREFIX } from '../app/restart.ts';
 
 export type Subcommand =
+  | TaskInvocation
   | { name: 'session'; request: import('./session.ts').SessionRequest }
   | { name: 'pair' }
   | { name: 'status' }
@@ -102,6 +104,7 @@ export async function runSubcommand(command: Subcommand, home: string, io: Comma
 
 async function runOnline(command: Subcommand, client: ControlClient, io: CommandIO): Promise<number> {
   switch (command.name) {
+    case 'task': return runTask(command, client, line => io.print(line));
     case 'session': {
       const event = await client.request(command.request);
       if (event?.ev !== 'session.accepted') return unexpected(event, io);
@@ -340,6 +343,10 @@ async function pairRound(client: ControlClient, io: CommandIO): Promise<RoundRes
 // ---------------------------------------------------------------------------
 
 async function runOffline(command: Subcommand, home: string, io: CommandIO): Promise<number> {
+  if (command.name === 'task') {
+    io.print(JSON.stringify({ ok: false, error: 'agent 未运行' }));
+    return 1;
+  }
   if (command.name === 'session') {
     io.print('agent 没有在运行，请启动后再发送会话命令。');
     return 1;

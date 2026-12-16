@@ -111,6 +111,8 @@ export interface ExternalSessions {
 }
 
 export interface SessionManagerOptions {
+  /** 目标在轮次之间及独立验收期间仍占用会话。 */
+  taskBusy?: (sessionId: string) => boolean;
   titleQueue?: import('./auto-title.ts').TitleQueue;
   emitter: EventEmitter;
   externalSessions?: ExternalSessions;
@@ -275,7 +277,14 @@ export class SessionManager {
   /** 空闲回收定时器（按需起，unref） */
   #reapTimer: unknown = undefined;
 
+  readonly #taskBusy: SessionManagerOptions['taskBusy'];
+
+  #busy(session: EngineSession): boolean {
+    return isBusy(session) || this.#taskBusy?.(session.sessionId) === true;
+  }
+
   constructor(options: SessionManagerOptions) {
+    this.#taskBusy = options.taskBusy;
     this.#emitter = options.emitter;
     this.#external = options.externalSessions;
     this.#maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
@@ -321,7 +330,7 @@ export class SessionManager {
   /** 在忙的会话数：跑着轮次、有排队消息或有后台任务（agent 重启要等它们归零） */
   get busyCount(): number {
     let busy = 0;
-    for (const session of this.#sessions.values()) if (isBusy(session)) busy++;
+    for (const session of this.#sessions.values()) if (this.#busy(session)) busy++;
     return busy;
   }
 
@@ -329,7 +338,7 @@ export class SessionManager {
   busyCountOf(engine: string): number {
     let busy = 0;
     for (const [id, session] of this.#sessions) {
-      if ((this.#meta.get(id) ?? this.#external?.metaOf(id))?.engine === engine && isBusy(session)) busy++;
+      if ((this.#meta.get(id) ?? this.#external?.metaOf(id))?.engine === engine && this.#busy(session)) busy++;
     }
     return busy;
   }
@@ -543,11 +552,13 @@ export class SessionManager {
     const reaped: string[] = [];
     for (const [id, session] of this.#sessions) {
       const idleFor = now - session.lastActivityAt;
-      if (!isBusy(session) && idleFor >= this.#idleTimeoutMs) {
+      if (!this.#busy(session) && idleFor >= this.#idleTimeoutMs) {
         reaped.push(id);
       }
     }
     for (const id of reaped) {
+      const current = this.#sessions.get(id);
+      if (!current || this.#busy(current) || now - current.lastActivityAt < this.#idleTimeoutMs) continue;
       await this.release(id, '会话空闲超时，子进程已回收（可随时恢复）');
     }
     return reaped;
@@ -564,7 +575,7 @@ export class SessionManager {
     if (this.#sessions.size < this.#maxConcurrent) return undefined;
     let victim: [string, EngineSession] | undefined;
     for (const entry of this.#sessions) {
-      if (isBusy(entry[1])) continue;
+      if (this.#busy(entry[1])) continue;
       if (victim === undefined || entry[1].lastActivityAt < victim[1].lastActivityAt) victim = entry;
     }
     if (victim === undefined) return undefined;

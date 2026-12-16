@@ -1,0 +1,68 @@
+import { createHash } from 'node:crypto';
+import { join } from 'node:path';
+import type { AgentConfig } from '../app/config.ts';
+import type { Router } from '../app/router.ts';
+import type { AgentState } from '../app/state.ts';
+import type { EventEmitter } from '../bridge/emitter.ts';
+import type { CodexEngine } from '../engine/codex/engine.ts';
+import { legacyFromMode } from '../engine/codex/modes.ts';
+import type { AgentNode } from '../net/node.ts';
+import type { Recipient } from '../net/recipients.ts';
+import { LongTasks, type TaskSession } from './service.ts';
+import { TaskStore } from './store.ts';
+import { runVerification, captureRevision } from './verifier.ts';
+
+export function pairingOwner(r: Recipient) {
+  return createHash('sha256').update(JSON.stringify([r.deviceId, r.pairedAt, r.boxPubKey, r.signPubKey])).digest('hex');
+}
+
+export function createTasks(deps: {
+  config: AgentConfig; node: AgentNode; state: AgentState; codex: CodexEngine;
+  router: Router; emitter: EventEmitter; now: () => number;
+}) {
+  const { config, node, state, codex, router, emitter, now } = deps;
+  const verifier = { trineHome: config.home, codexBin: Bun.which(config.codexBin ?? 'codex') ?? undefined };
+  return new LongTasks(new TaskStore(join(config.home, 'long-tasks.sqlite'), node.machineId), {
+    now,
+    schedule: (sid, fn) => router.scheduleTask(sid, fn),
+    authorized: owner => owner === 'local' ? config.taskControl === true :
+      node.recipients.list().some(r => pairingOwner(r) === owner),
+    async session(sid) {
+      const s = await router.resolveSession(sid);
+      if (!s || !('observeGoal' in s) || state.sessionParams(sid)?.engine !== 'codex') return;
+      return s as TaskSession;
+    },
+    async configure(s, spec) {
+      if (!codex.supportsGoals) await codex.refresh();
+      if (!codex.supportsGoals || !codex.summary().modes?.some(m => m.id === spec.engineMode))
+        throw new Error('Codex 目标或权限不可用');
+      if (spec.effort && !codex.effortsOf(spec.model)?.efforts.includes(spec.effort))
+        throw new Error('模型不支持此推理强度');
+      await s.setPermissionMode(legacyFromMode(spec.engineMode), spec.engineMode);
+      await s.setModel(spec.model);
+      if (s.effort !== spec.effort) await s.setEffort?.(spec.effort);
+      if (s.meta().engineMode !== spec.engineMode || (spec.effort && s.effort !== spec.effort))
+        throw new Error('设置回读不一致');
+      state.updateSession(s.sessionId, {
+        model: spec.model, effort: s.effort, started: true, engineMode: spec.engineMode, permissionMode: s.permissionMode,
+      });
+      await state.flush();
+    },
+    quotaReset() {
+      const resets = codex.summary().rateLimits?.windows
+        .filter(w => w.percent >= 100 && w.resetsAt && w.resetsAt > now()).map(w => w.resetsAt!);
+      return resets?.length ? Math.max(...resets) : undefined;
+    },
+    capture: cwd => captureRevision({ cwd, ...verifier }),
+    verify: (t, signal, baseCommit) => runVerification({
+      cwd: t.cwd, mode: t.spec.engineMode, checks: t.spec.checks, signal, baseCommit,
+      timeoutMs: Math.max(1, Math.min(t.deadline - now(), t.spec.verifySeconds * 1000)), ...verifier,
+    }),
+    changed: task => emitter.emit({ type: 'longTask.updated', task }, null),
+    notice(task, outcome) {
+      if (!node.online || !node.recipients.size) return false;
+      emitter.emit({ type: 'longTask.notice', taskId: task.id, outcome }, task.sessionId);
+      return true;
+    },
+  });
+}

@@ -287,7 +287,11 @@ export class AgentNode {
   // 入站
   // -------------------------------------------------------------------------
 
+  /** Number of machine sync replies expected on this connection, before live task recovery. */
+  pendingMachineSync = 0;
+
   #onOpen(): void {
+    this.pendingMachineSync = 0;
     this.log(`[net] 已接入服务端 machine=${this.identity.machineId}`);
     // 重连后的补发请求：agent 要的是 client 发来的帧（c2a）。
     //
@@ -329,6 +333,7 @@ export class AgentNode {
   }
 
   #sendSync(sessionId: string | undefined, senderDeviceId: string, sinceSeq: number): void {
+    if (sessionId === undefined) this.pendingMachineSync++;
     this.sendFrame({
       type: 'sync.request',
       machineId: this.identity.machineId,
