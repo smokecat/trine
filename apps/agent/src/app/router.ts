@@ -525,14 +525,19 @@ export class Router {
     void this.#enqueue(sid, fn);
   }
 
-  async taskCommand(cmd: LongTaskCommand, owner: string): Promise<LongTaskResult> {
+  async taskCommand(cmd: LongTaskCommand, owner: string, allowBypass = false): Promise<LongTaskResult> {
     const tasks = this.tasks;
     if (!tasks) return { ok: false, error: '这台机器未启用 Codex 长任务' };
     if (cmd.action === 'list' || cmd.action === 'get') return tasks.command(cmd, owner);
     const sid = cmd.action === 'start' ? cmd.sessionId : tasks.read(cmd.id)?.sessionId;
     if (!sid) return { ok: false, error: '找不到任务' };
     return this.#onChain(sid, async () => {
+      if (owner === 'local' && !allowBypass && (
+        ((cmd.action === 'start' || cmd.action === 'edit') && cmd.spec.engineMode === 'full') ||
+        (cmd.action === 'resume' && tasks.read(cmd.id)?.spec.engineMode === 'full')))
+        return { ok: false, error: '完全访问需要 --allow-bypass-permissions' };
       if (cmd.action === 'start') {
+        if (owner !== 'local' && !cmd.expectedCwd) return { ok: false, error: '请先确认工作目录' };
         if (this.#resumeTimers.has(sid) || this.#inputPrep.has(sid) || this.#deps.flags.isDeleted(sid) ||
             this.#deps.flags.archivedAt(sid) !== undefined || this.#deps.state.pendingRewind(sid))
           return { ok: false, error: '请先核对归档、待处理消息、回退或续跑计划' };
@@ -548,8 +553,7 @@ export class Router {
 
   async localTask(cmd: LongTaskCommand, cwd?: string, allowBypass = false): Promise<LongTaskResult> {
     if (!this.#deps.taskControl) return { ok: false, error: '请先为 agent 设置 TRINE_LONG_TASK_CONTROL=on' };
-    if (!allowBypass && (((cmd.action === 'start' || cmd.action === 'edit') && cmd.spec.engineMode === 'full') ||
-        (cmd.action === 'resume' && this.tasks?.read(cmd.id)?.spec.engineMode === 'full')))
+    if (!allowBypass && cmd.action === 'start' && cmd.spec.engineMode === 'full')
       return { ok: false, error: '完全访问需要 --allow-bypass-permissions' };
     if (cwd && cmd.action === 'start') {
       return this.#onChain(MACHINE_CHAIN, async () => {
@@ -560,10 +564,10 @@ export class Router {
           return { ok: false, error: 'Codex 或工作目录不可用' };
         const { model, effort, engineMode } = cmd.spec;
         const sessionId = task?.sessionId ?? await this.#createEngineSession(entry, cwd, model, engineMode, effort);
-        return this.taskCommand({ ...cmd, sessionId }, 'local');
+        return this.taskCommand({ ...cmd, sessionId, expectedCwd: cwd }, 'local', allowBypass);
       });
     }
-    return this.taskCommand(cmd, 'local');
+    return this.taskCommand(cmd, 'local', allowBypass);
   }
 
   handle(event: ClientToAgentEvent, sender: Recipient): Promise<void> {
@@ -727,6 +731,17 @@ export class Router {
     // 在链上判：排在 delete 后面的帧要看到它刚写的墓碑
     if (this.#deps.flags.isDeleted(sessionId)) {
       this.#onTombstoned(sessionId, event);
+      return;
+    }
+    // Attachments and parked frames may arrive after a cancel or replacement.
+    // Never reinterpret a delayed steering message as a fresh ordinary turn.
+    if ((event.type === 'input.send' || event.type === 'run.stop') &&
+        !(this.tasks?.matchesInput(sessionId, event.task) ?? !event.task)) {
+      const message = '任务已变化，请刷新后重新确认操作';
+      if (event.type === 'input.send') {
+        this.#prepared.delete(sessionId + '\n' + event.clientMsgId);
+        this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId, reason: message });
+      } else this.#deps.emitter.emit({ type: 'error.fatal', kind: 'config', message }, null, { to: sender.deviceId });
       return;
     }
     if (this.tasks?.owns(sessionId)) {

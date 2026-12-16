@@ -970,7 +970,10 @@ export class AgentApp {
         ...(this.#gemini === undefined ? [] : [this.#geminiSummary(this.#gemini)]),
       ],
     });
-    if (this.router.tasks && this.#codex?.supportsGoals) info.longTasks = true;
+    if (this.router.tasks) {
+      info.longTasks = true;
+      info.longTaskStart = this.#codex?.supportsGoals === true;
+    }
     return this.prompts ? { ...info, promptLibrary: this.prompts.current } : info;
   }
 

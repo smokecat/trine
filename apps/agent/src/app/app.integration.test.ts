@@ -1299,17 +1299,25 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
   const phone = await pairAndConnect();
   const pc = await pairAndConnect('desktop');
   try {
-    await waitFor(() => !!app.machineInfo().longTasks, '原生 Goal 探测');
+    await waitFor(() => !!app.machineInfo().longTaskStart, '原生 Goal 探测');
     const spec = { ...LONG_TASK_DEFAULTS, model, objective: 'Create marker', effort: 'persistent', autoResume: true,
       checks: [{ type: 'file' as const, path: 'marker' }] };
     send(phone, { type: 'session.create', reqId: 'new', engine: 'codex', cwd, model, effort: spec.effort,
       engineMode: spec.engineMode, permissionMode: 'default' });
     await waitFor(() => app.manager.has(threadId), '建会话');
-    send(phone, { type: 'longTask.request', reqId: 'start', command: { action: 'start', id, spec, sessionId: threadId } });
+    send(phone, { type: 'longTask.request', reqId: 'wrong-cwd', command: { action: 'start', id, spec,
+      expectedCwd: join(cwd, 'other'), sessionId: threadId } });
+    await waitFor(() => eventsOf(phone).some(e => e.type === 'longTask.response' && e.reqId === 'wrong-cwd' &&
+      !e.result.ok && e.result.error.includes('目录')), '确认目录已变化');
+    expect(app.router.tasks?.read(id)).toBeUndefined();
+    send(phone, { type: 'longTask.request', reqId: 'start', command: { action: 'start', id, spec, expectedCwd: cwd, sessionId: threadId } });
     const status = () => app.router.tasks?.read(id)?.status;
     await waitFor(() => status() === 'running', '任务运行', 8000);
     phone.close();
     start(1); end(1, false); start(2);
+    const task = { id, revision: app.router.tasks!.read(id)!.revision };
+    send(pc, { type: 'input.send', sessionId: threadId, text: 'ordinary', clientMsgId: 'unbound' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'unbound'), '普通输入不进入目标');
     await app.router.idle();
     expect(app.manager.busyCountOf('codex')).toBe(1);
     expect(await app.manager.reapIdle()).toEqual([]);
@@ -1325,6 +1333,8 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
     await writeFile(join(cwd, 'marker'), 'done');
     end(3, true);
     await waitFor(() => status() === 'passed', '复验通过', 8000);
+    send(pc, { type: 'input.send', sessionId: threadId, task, text: 'late', clientMsgId: 'delayed' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'delayed'), '过期追加不触发新轮');
     end(3, true);
     await settle(100);
     expect(fake.calls.filter(c => c.method === 'turn/start')).toHaveLength(0);
@@ -1370,14 +1380,14 @@ test.skipIf(!process.env['TRINE_TEST_CODEX_BIN'])('真实 CLI · 加密任务在
   const desktop = await pairAndConnect('desktop');
   const task = () => app.router.tasks?.read(id);
   try {
-    await waitFor(() => !!app.machineInfo().longTasks, 'Goals', 10000);
+    await waitFor(() => !!app.machineInfo().longTaskStart, 'Goals', 10000);
     const model = app.machineInfo().engines?.find(e => e.id === 'codex')?.models?.find(m => m.efforts?.includes('persistent'))?.id;
     if (!model) throw new Error('Missing Persistent');
     send(client, { type: 'session.create', reqId: 'new', engine: 'codex', cwd: fixture.cwd,
       model, effort: 'persistent', engineMode: 'workspace-unattended', permissionMode: 'default' });
     await waitFor(() => eventsOf(client).some(e => e.type === 'session.create.response'), 'session', 10000);
     const sessionId = app.manager.activeSessionIds[0]!;
-    send(client, { type: 'longTask.request', reqId: 'job', command: { action: 'start', id, sessionId, spec: {
+    send(client, { type: 'longTask.request', reqId: 'job', command: { action: 'start', id, sessionId, expectedCwd: fixture.cwd, spec: {
       ...LONG_TASK_DEFAULTS, objective: 'Make the marker', model, effort: 'persistent',
       tokenBudget: 5000, autoResume: true, checks: [
         { type: 'command', command: 'test -s marker || { echo MARKER_MISSING; exit 3; }' },

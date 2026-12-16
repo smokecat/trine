@@ -14,6 +14,7 @@ type Write = Exclude<LongTaskCommand, { action: 'get' | 'list' }>;
 interface Host {
   now(): number;
   authorized(owner: string): boolean;
+  workspaceAllowed(cwd: string): Promise<boolean>;
   session(id: string): Promise<TaskSession | undefined>;
   configure(session: TaskSession, spec: LongTaskSpec): Promise<void>;
   quotaReset(): number | undefined;
@@ -57,6 +58,14 @@ function limit(t: LongTask, now: number) {
   return undefined;
 }
 
+function completeEvidence(t: LongTask, check: LongTaskVerification) {
+  return check.results.length === t.spec.checks.length && t.spec.checks.every((rule, index) => {
+    const result = check.results[index];
+    return result?.index === index && result.status === 'passed' &&
+      (rule.type === 'command' ? result.exitCode === 0 : !result.exitCode);
+  });
+}
+
 /**
  * The agent owns the authorization and verification ledger. Only the native goal
  * drives turns. All mutations, including native callbacks and async check results,
@@ -84,6 +93,11 @@ export class LongTasks {
   owns(sid: string) {
     const row = this.#held.get(sid);
     return !!row && (!!row.pendingStop || !isLongTaskTerminal(row.task.status));
+  }
+  matchesInput(sid: string, binding?: { id: string; revision: number }) {
+    if (!this.owns(sid)) return !binding;
+    const t = this.#held.get(sid)!.task;
+    return binding?.id === t.id && binding.revision === t.revision;
   }
   busy(sid: string) {
     const row = this.#held.get(sid);
@@ -156,7 +170,9 @@ export class LongTasks {
       if (!s || busy(s)) throw new TaskError('需要一个空闲的 Codex 会话');
       const { spec, id, sessionId, topicId } = cmd;
       const cwd = s.meta().cwd;
+      if (cmd.expectedCwd && cmd.expectedCwd !== cwd) throw new TaskError('工作目录已变化，请重新确认');
       const key = directory(cwd);
+      if (!await this.host.workspaceAllowed(cwd)) throw new TaskError('请选择具体的项目目录，避开用户主目录、Agent 数据和敏感路径');
       if (await s.getGoal()) throw new TaskError('Codex 已有目标，请先在原客户端处理');
       if (busy(s) || !this.host.authorized(owner)) throw new TaskError('会话或授权已变化，请刷新');
       const baseCommit = await this.host.capture?.(cwd);
@@ -194,6 +210,11 @@ export class LongTasks {
     if (row !== current) throw new TaskError('目标已清除');
     if (cmd.action === 'clear' || cmd.action === 'stop' || cmd.action === 'cancel') {
       if (isLongTaskTerminal(t.status) && cmd.action !== 'clear') throw new TaskError('任务已经结束');
+      if (isLongTaskTerminal(t.status) && !row.pendingStop) {
+        const s = await this.host.session(t.sessionId);
+        if (!s || busy(s) || (await s.getGoal())?.status === 'active')
+          throw new TaskError('会话正在处理其他工作，请稍后再清除');
+      }
       row.pendingStop = 'clear';
       this.#abort(t.sessionId);
       const status = isLongTaskTerminal(t.status) ? t.status : cmd.action === 'cancel' ? 'cancelled' : 'stopped';
@@ -239,12 +260,16 @@ export class LongTasks {
     const t = row.task;
     let attempted = false;
     try {
-      if (!this.#valid(row)) throw new TaskError('设备授权失效或工作目录已变化');
+      if (!this.#valid(row) || !await this.host.workspaceAllowed(t.cwd)) throw new TaskError('设备授权失效或工作目录已变化');
       const s = await this.host.session(t.sessionId);
       if (!s || busy(s) || s.meta().cwd !== t.cwd) throw new TaskError('会话不可用、正在使用或目录已变化');
+      if (origin === 'automatic' && !s.hasProcess && !t.spec.autoResume)
+        throw new TaskError('执行进程已变化，未授权自动恢复');
       const goal = await s.getGoal();
       if (fresh && goal) throw new TaskError('已有其他目标，未覆盖');
-      if (goal && !this.#matches(row, goal)) throw new TaskError('原生目标已在其他客户端修改，请人工核对');
+      if (goal && (!this.#matches(row, goal) ||
+          (origin === 'automatic' && goal.tokenBudget !== t.tokenBudget - row.tokenOffset)))
+        throw new TaskError('原生目标或预算已在其他客户端修改，请人工核对');
       if (!goal && !fresh && origin === 'automatic') throw new TaskError('未找到原目标，禁止自动重建');
       if (goal) this.#usage(row, goal);
       if (goal?.status === 'complete' && !row.pendingObjective && origin === 'automatic') {
@@ -273,9 +298,13 @@ export class LongTasks {
         }
       }
       delete row.pausedByRetry;
-      if (!goal) { row.tokenOffset = t.tokensUsed; row.secondsOffset = t.timeUsedSeconds; }
+      if (!goal) {
+        delete row.goalCreatedAt;
+        row.tokenOffset = t.tokensUsed;
+        row.secondsOffset = t.timeUsedSeconds;
+      }
       const exhausted = limit(t, this.host.now());
-      if (exhausted) { this.#transition(row, 'limited', exhausted, 'blocked'); return; }
+      if (exhausted) return this.#hold(row, 'limited', exhausted);
       await this.host.configure(s, t.spec);
       if (!this.#valid(row) || busy(s) || limit(t, this.host.now())) throw new TaskError('启动前授权、预算或会话已变化');
       this.#watch(row, s);
@@ -291,8 +320,9 @@ export class LongTasks {
         attempted = true;
         result = await s.setGoal({ objective: next, status: 'active', tokenBudget: budget }, origin);
       }
-      if (!result || result.objective !== next || result.tokenBudget !== budget)
+      if (!result || result.objective !== next || result.tokenBudget !== budget || !this.#matches(row, result))
         throw new TaskError('目标或预算回读不一致，请核对');
+      row.goalCreatedAt = result.createdAt;
       row.objective = next;
       delete row.pendingObjective;
       this.#usage(row, result);
@@ -309,7 +339,9 @@ export class LongTasks {
   }
 
   #matches(row: TaskRow, goal: CodexGoal) {
-    return goal.threadId === row.task.sessionId && (goal.objective === row.objective || goal.objective === row.pendingObjective);
+    return goal.threadId === row.task.sessionId &&
+      (row.goalCreatedAt === undefined || row.goalCreatedAt === goal.createdAt) &&
+      (goal.objective === row.objective || goal.objective === row.pendingObjective);
   }
   #usage(row: TaskRow, goal: CodexGoal) {
     const t = row.task;
@@ -338,9 +370,15 @@ export class LongTasks {
     const t = row.task;
     if (t.status === 'verifying') {
       if (e.type === 'started') await this.#hold(row, 'blocked', '验收期间出现新轮次，请核对');
+      if (e.type === 'exit') await this.#hold(row, 'blocked', '验收期间执行进程退出，请核实后恢复');
       return;
     }
-    if (e.type === 'exit') { await this.#retry(row, 'Codex 进程已退出', 'process'); return; }
+    if (e.type === 'exit') {
+      if (t.status === 'waiting' || t.goalStatus === 'complete')
+        await this.#hold(row, 'blocked', '审批或收尾期间进程退出，请核实后恢复');
+      else await this.#retry(row, 'Codex 进程已退出', 'process');
+      return;
+    }
     if (e.type === 'blocked') { await this.#hold(row, 'blocked', e.reason); return; }
     if (e.type === 'started') {
       if (e.turnId !== row.lastTurn && e.turnId !== row.lastEnded) {
@@ -360,6 +398,7 @@ export class LongTasks {
         else await this.#retry(row, '轮次失败，等待重试', 'network');
         return;
       }
+      if (e.status === 'completed' && row.failureKind !== 'verification') t.failures = 0;
       if (e.status === 'interrupted') { await this.#hold(row, 'paused', '执行已中断'); return; }
     }
     // Re-read after a notification. Delayed updates must not roll back a newer native state.
@@ -400,39 +439,56 @@ export class LongTasks {
   /** Persist the stop fence before the RPC, including for a crash between pause and interrupt. */
   async #settleStop(row: TaskRow, origin: GoalOrigin) {
     const t = row.task;
+    let s: TaskSession | undefined;
     try {
-      const s = await this.host.session(t.sessionId);
+      s = await this.host.session(t.sessionId);
       if (!s) throw new TaskError('暂时无法连接会话');
       const goal = await s.getGoal();
-      if (goal && !this.#matches(row, goal)) throw new TaskError('原生目标归属已变化，请人工核对');
+      if (goal && !this.#matches(row, goal)) {
+        // Never pause/clear an externally replaced goal. Stop only our known
+        // turns, then allow the user to unlink the now detached history.
+        if (busy(s)) await s.fenceGoal();
+        if (busy(s) || this.#checks.has(t.sessionId)) throw new TaskError('本地轮次尚未停止');
+        const clear = row.pendingStop === 'clear';
+        delete row.pendingStop;
+        delete t.goalStatus;
+        if (clear) this.#release(row);
+        this.#transition(row, clear ? t.status : 'blocked',
+          clear ? '已解除关联，未清除其他客户端的目标' : '目标归属已变化，未修改其他客户端的目标', 'blocked');
+        return;
+      }
       if (goal) this.#usage(row, goal);
-      if (goal?.status === 'active' || busy(s)) await s.pauseGoal(origin);
+      if (goal?.status === 'active' || busy(s)) {
+        const wasActive = goal?.status === 'active';
+        await s.pauseGoal(origin, goal ?? undefined);
+        if (wasActive && t.status === 'retrying') {
+          const paused = await s.getGoal();
+          if (paused?.status === 'paused' && this.#matches(row, paused)) {
+            row.pausedByRetry = paused.updatedAt;
+            this.#usage(row, paused);
+            this.#save(row);
+          }
+        }
+      }
       if (busy(s)) await s.reconcileGoal();
       if (busy(s) || this.#checks.has(t.sessionId)) {
         this.#lastPoll.delete(t.sessionId);
         return;
       }
       if (goal) {
-        if (row.pendingStop === 'clear') await s.clearGoal(origin);
+        if (row.pendingStop === 'clear') await s.clearGoal(origin, goal);
         const after = await s.getGoal();
         if (after?.status === 'active' || (row.pendingStop === 'clear' && after)) throw new TaskError('原生目标仍未停止');
-        if (after) {
-          this.#usage(row, after);
-          if (goal.status === 'active' && after.status === 'paused' && origin === 'automatic')
-            row.pausedByRetry = after.updatedAt;
-        }
+        if (after) this.#usage(row, after);
       }
       if (row.pendingStop === 'clear') {
-        t.clearedAt = this.host.now();
-        delete t.goalStatus;
-        this.#held.delete(t.sessionId);
-        this.#lastProgress.delete(t.sessionId);
-        this.#lastPoll.delete(t.sessionId);
+        this.#release(row);
         t.reason = t.status === 'cancelled' ? '已取消并清除目标' : '已清除目标，保留历史';
       }
       delete row.pendingStop;
       this.#save(row);
     } catch {
+      if (s && busy(s)) await s.fenceGoal().catch(() => {});
       if (!t.reason.startsWith('停止未确认')) {
         t.reason = ('停止未确认，请检查会话。' + t.reason).slice(0, 500);
         row.notice = 'blocked';
@@ -441,10 +497,20 @@ export class LongTasks {
     }
   }
 
+  #release(row: TaskRow) {
+    const t = row.task;
+    t.clearedAt = this.host.now();
+    delete t.goalStatus;
+    this.#held.delete(t.sessionId);
+    this.#lastProgress.delete(t.sessionId);
+    this.#lastPoll.delete(t.sessionId);
+  }
+
   async #retry(row: TaskRow, reason: string, kind: 'quota' | 'network' | 'process' | 'verification') {
     const t = row.task;
     const now = this.host.now();
     const reset = kind === 'quota' ? this.host.quotaReset() : undefined;
+    row.failureKind = kind;
     t.failures++;
     const exhausted = limit(t, now);
     if (exhausted) return this.#hold(row, 'limited', exhausted);
@@ -453,18 +519,13 @@ export class LongTasks {
       return this.#hold(row, 'limited', reason + '，未授权续跑或无可用重置时间');
     if (t.retries >= t.spec.maxRetries || t.failures >= t.spec.maxFailures)
       return this.#hold(row, 'blocked', reason + '，已达到重试或连续失败上限');
-    if (kind !== 'verification' && kind !== 'process') {
-      row.pendingStop = 'pause';
-      this.#unwatch(t.sessionId);
-      this.#transition(row, 'blocked', reason);
-      await this.#settleStop(row, 'automatic');
-      if (row.pendingStop) return;
-    }
     this.#unwatch(t.sessionId);
+    if (kind === 'network' || kind === 'quota') row.pendingStop = 'pause';
     t.retries++;
     row.quota = kind === 'quota';
     t.retryAt = reset ? Math.max(now + 1000, reset) : now + Math.min(300000, 5000 * 2 ** (t.failures - 1));
     this.#transition(row, 'retrying', reason, kind === 'quota' || kind === 'verification' ? 'blocked' : undefined);
+    if (row.pendingStop) await this.#settleStop(row, 'automatic');
     if (kind === 'verification') await this.#activate(row, 'automatic');
   }
 
@@ -502,8 +563,10 @@ export class LongTasks {
         this.#unwatch(t.sessionId);
         if (!t.spec.checks.length) {
           this.#transition(row, 'review', '目标已完成，请人工验收', 'review');
-        } else if (result.status === 'passed') {
+        } else if (result.status === 'passed' && completeEvidence(t, result)) {
           this.#transition(row, 'passed', '独立验收通过', 'passed');
+        } else if (result.status === 'passed') {
+          this.#transition(row, 'blocked', '验收证据不完整或返回码异常，无法确认通过', 'blocked');
         } else if (result.status === 'blocked' || result.status === 'cancelled') {
           this.#transition(row, 'blocked', '验收环境不可用或已取消，请查看记录', 'blocked');
         } else {
@@ -569,7 +632,11 @@ export class LongTasks {
       if (!this.#recovering.has(t.id)) continue;
       this.host.schedule(t.sessionId, async () => {
         if (this.#closed || !this.#recovering.delete(t.id)) return;
-        if (row.pendingStop) return this.#settleStop(row, 'automatic');
+        if (row.pendingStop) {
+          await this.#settleStop(row, 'automatic');
+          if (row.pendingStop && active(t.status))
+            this.#transition(row, 'blocked', '重启前停止未确认，暂不续跑', 'blocked');
+        }
         if (!active(t.status)) return;
         if (!t.spec.autoResume || !this.#valid(row)) return this.#hold(row, 'blocked', '重启后未获得恢复授权');
         if (t.status === 'waiting' || t.status === 'verifying' || t.status === 'starting')

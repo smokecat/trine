@@ -10,7 +10,7 @@ import type { AgentNode } from '../net/node.ts';
 import type { Recipient } from '../net/recipients.ts';
 import { LongTasks, type TaskSession } from './service.ts';
 import { TaskStore } from './store.ts';
-import { runVerification, captureRevision } from './verifier.ts';
+import { runVerification, captureRevision, taskWorkspaceAllowed } from './verifier.ts';
 
 export function pairingOwner(r: Recipient) {
   return createHash('sha256').update(JSON.stringify([r.deviceId, r.pairedAt, r.boxPubKey, r.signPubKey])).digest('hex');
@@ -24,6 +24,7 @@ export function createTasks(deps: {
   const verifier = { trineHome: config.home, codexBin: Bun.which(config.codexBin ?? 'codex') ?? undefined };
   return new LongTasks(new TaskStore(join(config.home, 'long-tasks.sqlite'), node.machineId), {
     now,
+    workspaceAllowed: cwd => taskWorkspaceAllowed({ cwd, ...verifier }),
     schedule: (sid, fn) => router.scheduleTask(sid, fn),
     authorized: owner => owner === 'local' ? config.taskControl === true :
       node.recipients.list().some(r => pairingOwner(r) === owner),

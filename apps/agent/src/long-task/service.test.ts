@@ -20,11 +20,13 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   const listeners = new Set<(e: CodexGoalEvent) => void>();
   let goal: CodexGoal | null = null;
   const notices: string[] = [], writes: GoalPatch[] = [];
-  let resumes = 0;
+  let resumes = 0, fences = 0, verified = 0;
+  let workspaceAllowed = true;
+  const evidence: LongTaskVerification['results'][] = [];
   const emit = (event: CodexGoalEvent) => { for (const f of listeners) f(event); };
   const session = {
-    sessionId, state: 'idle', queueLength: 0, bgRunningCount: 0,
-    meta: () => ({ cwd }), permissions: { snapshot: () => [] },
+    sessionId, state: 'idle', queueLength: 0, bgRunningCount: 0, hasProcess: true,
+    meta: () => ({ cwd }), permissions: { snapshot: () => session.state === 'waiting_permission' ? [{}] : [] },
     observeGoal(f: (e: CodexGoalEvent) => void) { listeners.add(f); return () => listeners.delete(f); },
     async getGoal() { return goal; }, async reconcileGoal() { return goal; },
     async setGoal(patch: GoalPatch) {
@@ -34,6 +36,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
       return goal;
     },
     async recoverGoal() { resumes++; return goal; },
+    async fenceGoal() { fences++; this.state = 'idle'; },
     async pauseGoal() { if (goal && goal.status === 'active') goal.status = 'paused'; this.state = 'idle'; },
     async clearGoal() { goal = null; return true; },
   };
@@ -42,10 +45,17 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   function create() {
     return new LongTasks(new TaskStore(db, 'machine'), {
       now: () => now, authorized: () => active, session: async () => session as unknown as TaskSession,
+      workspaceAllowed: async () => workspaceAllowed,
       configure: async () => {}, quotaReset: () => now + 1000, changed: () => {},
       notice: (_, status) => { if (online) notices.push(status); return online; },
-      verify: async () => ({ status: checks.shift() ?? 'passed', startedAt: now, finishedAt: now,
-        results: [{ index: 0, durationMs: 1, output: 'test diagnostic', status: 'failed' }] }),
+      verify: async t => {
+        verified++;
+        const status = checks.shift() ?? 'passed';
+        return { status, startedAt: now, finishedAt: now,
+          results: evidence.shift() ?? t.spec.checks.map((_, index) => ({
+            index, durationMs: 1, output: 'test diagnostic', status, exitCode: status === 'passed' ? 0 : 1,
+          })) };
+      },
       schedule: (_, f) => { queue = queue.then(f); },
     });
   }
@@ -58,6 +68,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   const start = () => service.command({ action: 'start', id, sessionId, spec }, 'device');
   return {
     id, spec, checks, notices, writes, start, get, emit, session, drain,
+    fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
     service: () => service, resumes: () => resumes, goal: () => goal!,
     async restart() { service.close(); service = create(); service.recover(); await drain(); },
     async tick(ms = 1000) { now += ms; service.tick(); await drain(); },
@@ -210,4 +221,111 @@ test('time without progress, missing goal, authentication failure and external w
   w.session.recoverGoal = async () => { throw new Error('already has an active writer'); };
   await w.restart();
   expect(w.get().status).toBe('blocked'); expect(w.goal().status).toBe('active');
+});
+
+test('disallowed workspaces and incomplete or contradictory command evidence cannot pass', async () => {
+  const unsafe = harness();
+  unsafe.denyWorkspace();
+  expect((await unsafe.start()).ok).toBe(false);
+  expect(unsafe.writes).toHaveLength(0);
+  for (const results of [[], [{ index: 0, status: 'passed' as const, output: '', durationMs: 1, exitCode: 1 }]]) {
+    const h = harness({ checks: [{ type: 'command', command: 'test -f ready' }] });
+    h.evidence.push(results);
+    await h.start(); await h.finish();
+    expect(h.get().status).toBe('blocked');
+    expect(h.notices).not.toContain('passed');
+  }
+});
+
+test('verification cannot start after external replacement or a changed token cap', async () => {
+  for (const change of [{ createdAt: 10 }, { tokenBudget: 1_000_000 }]) {
+    const h = harness();
+    await h.start(); Object.assign(h.goal(), { status: 'complete' }, change);
+    await h.restart();
+    expect(h.get().status).toBe('blocked');
+    expect(h.verified()).toBe(0);
+    expect(h.resumes()).toBe(0);
+  }
+});
+
+test('a stop fence interrupts known local turns when reading Goal fails and after replacement', async () => {
+  const h = harness({ maxMinutes: 1 });
+  await h.start();
+  h.session.state = 'running';
+  const read = h.session.getGoal;
+  h.session.getGoal = async () => { throw new Error('offline'); };
+  await h.tick(61000);
+  expect(h.fences()).toBe(1);
+  expect(h.get()).toMatchObject({ status: 'limited', pendingStop: 'pause' });
+  h.session.getGoal = read;
+  await h.restart();
+  expect(h.get().pendingStop).toBeUndefined();
+  expect(h.goal().status).toBe('paused');
+  const foreign = harness();
+  await foreign.start();
+  foreign.session.state = 'running';
+  foreign.goal().createdAt++;
+  await foreign.tick(16000);
+  expect(foreign.fences()).toBe(1);
+  expect(foreign.get().status).toBe('blocked');
+  await foreign.control('clear');
+  expect(foreign.get().clearedAt).toBeTruthy();
+  expect(foreign.goal().status).toBe('active');
+});
+
+test('an outstanding approval cannot be bypassed by process exit or a long wait', async () => {
+  for (const exit of [true, false]) {
+    const h = harness({ waitMinutes: 1 });
+    await h.start();
+    h.session.state = 'waiting_permission';
+    await h.tick(16000);
+    expect(h.get().status).toBe('waiting');
+    if (exit) { h.emit({ type: 'exit' }); await h.drain(); }
+    await h.tick(61000);
+    expect(h.get().status).toBe('blocked');
+    expect(h.resumes()).toBe(0);
+    expect(h.writes).toHaveLength(1);
+  }
+});
+
+test('mixed transient errors obey the consecutive failure limit and backoff', async () => {
+  const h = harness({ maxFailures: 2 });
+  await h.start();
+  h.emit({ type: 'exit' }); await h.drain(); await h.tick(5000);
+  expect(h.resumes()).toBe(1);
+  h.emit({ type: 'ended', status: 'failed', kind: 'other' }); await h.drain();
+  expect(h.get()).toMatchObject({ status: 'blocked', failures: 2, retries: 1 });
+  expect(h.goal().status).toBe('paused');
+});
+
+test('a retry waits for native stop confirmation, including across an Agent restart', async () => {
+  const h = harness();
+  await h.start();
+  const pause = h.session.pauseGoal;
+  h.session.state = 'running';
+  h.session.pauseGoal = async () => { h.goal().status = 'paused'; };
+  h.emit({ type: 'ended', status: 'failed', kind: 'other' }); await h.drain();
+  expect(h.get()).toMatchObject({ status: 'retrying', pendingStop: 'pause' });
+  h.session.pauseGoal = pause;
+  await h.restart();
+  expect(h.get().status).toBe('retrying');
+  await h.tick(4999);
+  expect(h.writes).toHaveLength(1);
+  await h.tick(1);
+  expect(h.writes).toHaveLength(2);
+  expect(h.get().status).toBe('running');
+});
+
+test('process loss during network and quota waits requires separate restart authorization', async () => {
+  for (const kind of ['other', 'quota'] as const) {
+    const h = harness({ autoResume: false, resumeQuota: true });
+    await h.start();
+    h.emit({ type: 'ended', status: 'failed', kind });
+    await h.drain();
+    expect(h.get().status).toBe('retrying');
+    h.session.hasProcess = false;
+    await h.tick(10000);
+    expect(h.get().status).toBe('blocked');
+    expect(h.writes).toHaveLength(1);
+  }
 });

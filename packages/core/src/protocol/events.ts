@@ -489,10 +489,12 @@ export const PermissionInvalidatedSchema = z.object({
  * 到 relay，这里只带引用；agent 下载、解密、落盘后再交给模型（agent ≥ 0.11.0，
  * 旧 agent 会因为不认识 attachments 之外的空 text 拒收，client 按版本探测）。
  */
+const taskBinding = z.strictObject({ id: z.string().uuid(), revision: z.number().int().nonnegative() }).optional();
 export const InputSendSchema = z
   .object({
     type: z.literal('input.send'),
     ...c2aBase,
+    task: taskBinding,
     clientMsgId: z.string().min(1),
     /** 以 `/` 开头即项目 slash command，原样进 SDK query，agent 不解析 */
     text: z.string(),
@@ -562,6 +564,7 @@ export const InputRecallSchema = z.object({
 export const RunStopSchema = z.object({
   type: z.literal('run.stop'),
   ...c2aBase,
+  task: taskBinding,
 });
 
 /** client → agent：额度重置后自动续跑（配合 error.fatal 的 retryAt） */

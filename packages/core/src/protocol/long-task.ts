@@ -85,7 +85,7 @@ export type LongTask = z.infer<typeof LongTaskSchema>;
 export const LongTaskCommandSchema = z.discriminatedUnion('action', [
   z.strictObject({ action: z.literal('list'), sessionId: sid.optional(), topicId: sid.optional(), before: count.optional() }),
   z.strictObject({ action: z.literal('get'), id }),
-  z.strictObject({ action: z.literal('start'), id, sessionId: sid, topicId: sid.optional(), spec: LongTaskSpecSchema }),
+  z.strictObject({ action: z.literal('start'), id, sessionId: sid, expectedCwd: bounded(4096).optional(), topicId: sid.optional(), spec: LongTaskSpecSchema }),
   z.strictObject({ action: z.literal('edit'), id, revision: count, spec: LongTaskSpecSchema }),
   z.strictObject({ action: z.enum(['pause', 'resume', 'stop', 'cancel', 'clear', 'accept', 'archive']), id, revision: count }),
 ]);

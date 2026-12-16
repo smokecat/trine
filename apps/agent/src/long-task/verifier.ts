@@ -46,6 +46,11 @@ async function workspace(options: Location) {
 }
 type Workspace = NonNullable<Awaited<ReturnType<typeof workspace>>>;
 
+/** Refuse a workspace that could write the task ledger before creating a Goal. */
+export async function taskWorkspaceAllowed(options: Location): Promise<boolean> {
+  return !!await workspace(options).catch(() => undefined);
+}
+
 /** Never follow a symlink or a file-viewer fallback into a sibling worktree. */
 async function artifact(
   { cwd, access }: Workspace, check: Extract<LongTaskCheck, { type: 'file' }>, signal: AbortSignal,
