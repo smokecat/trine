@@ -253,10 +253,14 @@ test.skipIf(!bin || !['linux', 'darwin'].includes(process.platform))('Codex CLI 
     try {
       await expect(writer.recoverGoal()).rejects.toThrow('active writer');
     } finally { release(); }
+    await writer.fenceGoal();
+    await expect(writer.releaseEmptyGoal()).rejects.toThrow('目标已变化');
     await offline.pauseGoal('automatic', goal);
     expect((await writer.getGoal())?.status).toBe('paused');
     expect(await offline.clearGoal('user', goal)).toBe(true);
     expect(await writer.getGoal()).toBeNull();
+    await writer.releaseEmptyGoal();
+    expect(writer.hasProcess).toBe(false);
     expect(calls).toBe(1);
     expect(offline.hasProcess).toBe(false);
     writer.send('ordinary', 'resume after the offline lock is released');

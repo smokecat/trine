@@ -532,6 +532,25 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return this.#stopTurns();
   }
 
+  releaseEmptyGoal(): Promise<void> {
+    const revision = this.#goalRevision;
+    return this.#control(async (check) => {
+      const checkIdle = () => {
+        check();
+        if (revision !== this.#goalRevision || this.#controlling !== 1 || this.#running || this.#childTurns.size ||
+            this.#pending.size || this.#lookups.size || this.#steering || this.#queue.length ||
+            this.#state === 'running' || this.#state === 'waiting_permission')
+          throw new AppServerError('会话仍在执行或停止状态已变化，请稍后重试');
+      };
+      checkIdle();
+      await this.#goal.confirmEmpty();
+      checkIdle();
+      if (this.#goal.current !== null) throw new AppServerError('原生目标已变化，请重新核对');
+      // 和 clearGoal 同样保留迟到轮次的停止屏障，由下一条明确的普通消息重新开轮。
+      this.#localFence = false;
+    });
+  }
+
   /** 不能用 thread/read 的 notLoaded 判断另一个进程是否持有它。原生没有目标版本条件写入，写前必须再比对。 */
   #stopGoal<T>(origin: GoalOrigin, expected: CodexGoal | undefined, change: (saved: CodexGoal | null) => Promise<T>): Promise<T> {
     this.#goalFenced = true;
@@ -923,7 +942,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (method === 'thread/status/changed' || method === 'turn/started' || method === 'turn/completed') this.#turnRevision++;
     const turnId = str(params['turnId']);
     if (turnId && this.#endedTurns.has(this.#turnKey(this.sessionId, turnId))) {
-      if (method === 'thread/goal/updated') void this.#goal.sync().catch(() => {});
+      if (method === 'thread/goal/updated') this.#goal.recheck();
       return;
     }
     if (turnId && this.#activeGoal && !this.#running && method.startsWith('item/')) this.#turnStarted(turnId);
@@ -942,13 +961,13 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
           const last = this.#goal.current;
           if (!goal || (last && (goal.updatedAt < last.updatedAt || goal.tokensUsed < last.tokensUsed)) ||
               (goal.status === 'active' && (this.#goalFenced || (last && last.status !== 'active' && !this.#controlling)))) {
-            void this.#goal.sync().catch(() => {});
+            this.#goal.recheck();
           } else this.#goal.update(goal);
-        } catch { void this.#goal.sync().catch(() => {}); }
+        } catch { this.#goal.recheck(); }
         return;
       }
       case 'thread/goal/cleared':
-        if (this.#activeGoal) void this.#goal.sync().catch(() => {});
+        if (this.#activeGoal) this.#goal.recheck();
         else this.#goal.update(null);
         return;
       case 'thread/settings/updated': {

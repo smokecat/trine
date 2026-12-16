@@ -663,3 +663,77 @@ test('旧状态读回前出现更新的开始通知，不能按迟到的 idle �
     expect(h.events.filter((e) => e.type === 'run.done')).toHaveLength(0);
   } finally { h.engine.dispose(); }
 });
+
+describe('目标已消失时恢复普通会话', () => {
+  test('外部清除后需先等父子轮结束，再只读核对空目标并解除本地围栏', async () => {
+    const h = makeSession();
+    try {
+      h.update(initial('active'));
+      h.start('root');
+      h.session.onChildNotification('child', 'turn/started', { turn: { id: 'sub', status: 'inProgress' } });
+      h.saved(null);
+      await h.session.fenceGoal();
+      await expect(h.session.releaseEmptyGoal()).rejects.toThrow();
+      h.end('root', 'interrupted');
+      await expect(h.session.releaseEmptyGoal()).rejects.toThrow();
+      h.session.onChildNotification('child', 'turn/completed', { turn: { id: 'sub', status: 'interrupted' } });
+      expect(await h.session.getGoal()).toBeNull();
+      h.session.send('rejected', 'still fenced');
+      expect(h.events.some((e) => e.type === 'input.rejected')).toBe(true);
+      await h.session.releaseEmptyGoal();
+      expect(h.calls('thread/goal/get')).toHaveLength(2);
+      h.session.send('ordinary', 'ordinary');
+      await Bun.sleep(1);
+      expect(h.calls('turn/start')).toHaveLength(1);
+      expect(h.calls('thread/goal/set')).toEqual([]);
+      expect(h.calls('thread/goal/clear')).toEqual([]);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('离线清除回包丢失，已有新目标时不得清除或释放，确认空目标后才恢复普通消息', async () => {
+    const h = makeSession('workspace', true);
+    try {
+      h.saved(initial('active'));
+      h.server.routes['thread/goal/clear'] = () => { h.saved(null); throw rpcError(-32603, 'synthetic reply lost'); };
+      await expect(h.session.clearGoal('user', initial('active'))).rejects.toThrow('reply lost');
+      expect(await h.session.getGoal()).toBeNull();
+      h.saved({ ...initial('paused'), objective: 'replacement' });
+      await expect(h.session.releaseEmptyGoal()).rejects.toThrow();
+      h.session.send('rejected', 'still fenced');
+      expect(h.events.some((e) => e.type === 'input.rejected')).toBe(true);
+      h.saved(null);
+      await h.session.releaseEmptyGoal();
+      expect(h.calls('thread/goal/clear')).toHaveLength(1);
+      expect(h.calls('thread/goal/set')).toEqual([]);
+      expect(h.calls('thread/resume')).toEqual([]);
+      h.session.send('ordinary', 'ordinary');
+      await Bun.sleep(1);
+      expect(h.calls('turn/start')).toHaveLength(1);
+    } finally { h.engine.dispose(); }
+  });
+
+  test('待审批、核对时目标变化或又一次停止，均不能解除本地围栏', async () => {
+    const h = makeSession();
+    try {
+      h.session.onServerRequest(3, 'item/commandExecution/requestApproval', { command: 'printf synthetic' }, () => {});
+      expect(h.session.permissions.snapshot()).toHaveLength(1);
+      await expect(h.session.releaseEmptyGoal()).rejects.toThrow();
+      await h.session.fenceGoal();
+      const read = h.server.routes['thread/goal/get']!;
+      for (const status of ['active', 'paused'] as const) {
+        h.server.routes['thread/goal/get'] = () => {
+          h.server.routes['thread/goal/get'] = read;
+          h.update(initial(status));
+          return { goal: null };
+        };
+        await expect(h.session.releaseEmptyGoal()).rejects.toThrow();
+      }
+      h.server.routes['thread/goal/get'] = () => { void h.session.fenceGoal(); return { goal: null }; };
+      await expect(h.session.releaseEmptyGoal()).rejects.toThrow();
+      h.session.send('rejected', 'still fenced');
+      expect(h.events.some((e) => e.type === 'input.rejected')).toBe(true);
+      expect(h.calls('thread/goal/clear')).toEqual([]);
+      expect(h.calls('turn/start')).toEqual([]);
+    } finally { h.engine.dispose(); }
+  });
+});

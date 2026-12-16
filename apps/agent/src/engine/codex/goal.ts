@@ -34,6 +34,8 @@ export interface CodexGoalSession {
   getGoal(): Promise<CodexGoal | null>;
   /** 无法核实目标时只停已持有的本地轮次，不触碰原生目标。 */
   fenceGoal(): Promise<void>;
+  /** 目标已在别处清除，只核实为空并释放本地限制。绝不代替有目标时的 clear。 */
+  releaseEmptyGoal(): Promise<void>;
   pauseGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<void>;
   clearGoal(origin: GoalOrigin, expected?: CodexGoal): Promise<boolean>;
   /** 必须先核实目标、预算、授权和唯一写入者。 */
@@ -114,6 +116,19 @@ export class GoalChannel {
   /** 未载入 thread 的只读预检不能触发本地状态变更。 */
   async read(): Promise<CodexGoal | null> {
     return goalFrom(await this.#client.call('thread/goal/get', { threadId: this.#threadId }), this.#threadId);
+  }
+
+  /** 新通知需补读时也先作废先前的读请求，迟到的空结果不能解除一条刚出现的目标。 */
+  recheck(): void {
+    this.#revision++;
+    void this.sync().catch(() => {});
+  }
+
+  async confirmEmpty(): Promise<void> {
+    const before = this.#revision;
+    if (await this.read() !== null || this.#revision !== before)
+      throw new AppServerError('原生目标已变化，请重新核对');
+    this.update(null);
   }
 
   async sync(): Promise<CodexGoal | null> {
