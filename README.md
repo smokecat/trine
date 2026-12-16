@@ -257,8 +257,7 @@ process. The web list marks such sessions as 驻留 and shows `子进程 n/max` 
 **Super Agent.** With no registration, the agent starts a shared, local
 message workspace for paired devices. It has no model or file access.
 Disable it in machine settings. Each registered mode uses separate state
-from this workspace. Existing saved switches and pairing restrictions remain
-in effect. Long topics open on the [latest page](docs/SUPER_AGENT_SUBSCRIPTIONS.md#reading-long-topics)
+from this workspace. Upgrades preserve the saved switch. Long topics open on the [latest page](docs/SUPER_AGENT_SUBSCRIPTIONS.md#reading-long-topics)
 when both ends support history paging. A Linux operator can register an
 [offline development team](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
 with `TRINE_SUPER_TEAM`. It uses three isolated native CLI processes and a
@@ -268,8 +267,11 @@ The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
 [subscription workspace](docs/SUPER_AGENT_SUBSCRIPTIONS.md) uses
 `TRINE_SUPER_SUBSCRIPTIONS` and requires a trusted host for online work.
 Manual registrations keep two approvals. With a separate automatic
-registration, only authorized pairings can submit tasks. Sending a task
-authorizes the indicated transfers. See [sharing access](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access). The
+registration, **all paired devices** share history and settings and can
+submit tasks that consume subscription quota. Review existing pairings
+before upgrading. Local resources, registered source actions and automation
+require the original pairing or an extra grant. Sending a task authorizes
+the indicated transfers. See [sharing access](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access). The
 Linux native host reuses local CLI subscriptions. An optional
 [registered source project](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
 adds a separate action for sharing selected files and producing a tested Git patch.

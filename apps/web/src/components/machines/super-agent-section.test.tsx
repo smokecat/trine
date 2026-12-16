@@ -32,7 +32,8 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   const delayed = new Promise<void>(resolve => { release = resolve; });
   const client = {
     connection: { status: 'open' },
-    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, workflow: name === 'auto' || undefined, ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
+    machine: (name: string) => ({ online: true, info: { superAgent: { version: 1, enabled, subscriptionText: name === 'subscription' || name === 'auto' || undefined, automaticText: name === 'auto' || undefined, workflow: name === 'auto' || undefined,
+      ...(name === 'desktop' && { automaticText: true, subscriptionText: true, pairedChat: true }), ...(name === 'dev' && { development: 'local', liveActions: true }), plannerUsage: name.startsWith('meter') || undefined, totalUsage: name === 'total' || undefined, fileReport: name === 'files' && fileReport || undefined } } }),
     async request(machine: string, body: { type: string; command?: { action: unknown } }) {
       switch (body.type) {
         case 'super.action.request':
@@ -247,6 +248,10 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
     expect(host.textContent).toContain('OpenAI（Codex）和 Google（Gemini）');
     expect(host.textContent).toContain('Anthropic（Claude）');
     expect(host.textContent).not.toContain('所有配对设备');
+    await act(async () => root.render(<SuperAgentSection machineId="desktop" client={client} online enabled={false} />));
+    expect(host.textContent).toContain('启用 Super Agent');
+    expect(host.textContent).toContain('本机所有配对设备');
+    expect(host.textContent).toContain('需额外授权');
     await render('second');
     expect(host.textContent).not.toContain('second message');
     expect(host.querySelector("textarea")).toBeNull();

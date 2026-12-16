@@ -232,9 +232,13 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       try {
         return db.query<{ grantId: string }, [string, string]>(
           'SELECT grantId FROM workspace_peers WHERE device=? AND pin=?'
-        ).get(sender.deviceId, pin)?.grantId;
+        ).get(sender.deviceId, pin)?.grantId ?? 'chat:' + pin;
       } catch { return; }
     };
+    // The transport validates the current pairing (keys and pairedAt). The
+    // operator database grants additional access to machine-local resources.
+    const chatOnly = (grant: string) => grant.startsWith('chat:');
+    const openedGrants = new Map<string, string>();
     // Async work inherits the submitting pairing, including across turns
     // waiting for another device's work. Reads never replace this authority.
     type Submission = { device: string; valid: () => boolean; topic?: string; reuse?: ParallelRun['reuse'] };
@@ -470,7 +474,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       if (library) store.installWatches((space, name) => library({ kind: 'note', space, name }), device => {
         const book = RecipientBookSchema.parse(JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8')));
         const sender = book.recipients.find(r => r.deviceId === device);
-        return sender && access(sender);
+        const grant = sender && access(sender);
+        return grant && !chatOnly(grant) ? grant : undefined;
       }, (task, attempt) => db.query<{ role:string; status:string },[string,string]>(
         'SELECT role,status FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
       ).all(task, attempt));
@@ -554,7 +559,20 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
       protected override mobile = mobile;
       protected override acceptsOrchestration = !!config.automaticText;
       override visibleTo(recipient: Recipient) {
-        return !closed && !!access(recipient);
+        return !closed && connection(recipient) !== undefined && !!access(recipient);
+      }
+      override capabilityFor(recipient: Recipient, info: Parameters<SuperApi['capabilityFor']>[1]) {
+        if (closed || connection(recipient) === undefined) return;
+        const grant = access(recipient);
+        if (!grant) return;
+        if (!chatOnly(grant)) return config.automaticText ? { ...info, pairedChat: false } : info;
+        const { resources, watches, briefing, briefSource, briefNotice, ...chat } = info;
+        return { ...chat, pairedChat: true as const };
+      }
+      override replayGuard(recipient: Recipient) {
+        const grant = openedGrants.get(recipient.deviceId);
+        return () => !closed && grant !== undefined && connection(recipient) !== undefined &&
+          grant === access(recipient);
       }
       override capability() {
         const info = super.capability();
@@ -567,6 +585,28 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         if (closed || generation === undefined) return;
         const grant = access(sender);
         if (!grant) return;
+        // Neither a role change nor re-pairing upgrades an old session token.
+        if (openedGrants.get(sender.deviceId) !== grant) {
+          super.forgetDevice(sender.deviceId);
+          openedGrants.set(sender.deviceId, grant);
+        }
+        const limited = chatOnly(grant);
+        if (limited) {
+          if (event.type === 'super.open.request') {
+            event = { ...event, briefing: undefined, briefNotice: undefined, watches: undefined };
+          }
+          if (event.type === 'super.command.request') {
+            const action = event.command.action;
+            const allowed = action.type === 'configure' || action.type === 'task.link' ||
+              action.type === 'task.cancel' || action.type === 'task.pause' ||
+              (action.type === 'conversation.create' && !action.brief) ||
+              (action.type === 'message.append' && !action.context) ||
+              (action.type === 'task.create' && !action.source);
+            if (!allowed) return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+          }
+          if (event.type === 'super.resource.request' && event.operation.kind !== 'stop')
+            return { type: 'super.error', reqId: event.reqId, reason: 'unavailable' } as const;
+        }
         const valid = () => !closed && generation === connection(sender) && grant === access(sender);
         if (
           (event.type === 'super.open.request' && (event.automaticText !== config.automaticText || (subscriptions ? !event.subscriptionText || event.paidText : !event.paidText || event.subscriptionText))) ||
@@ -649,7 +689,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
             }
           }
         }
-        if (config.automaticText && result?.type === 'super.open.response' && result.enabled) {
+        if (config.automaticText && !limited && result?.type === 'super.open.response' && result.enabled) {
           try {
             return { ...result, ...(config.project && { sourceProject: { pin: project.fingerprint,
               files: [...new Set([...config.project.implementation, ...config.project.tests])],
@@ -665,6 +705,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         return result;
       }
       override forgetDevice(deviceId: string) {
+        openedGrants.delete(deviceId);
         for (const [id, device] of turns) if (device === deviceId) {
           mobile?.cancel();
           cancel(db, id, config.project);
@@ -685,7 +726,8 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     }
     return new Pilot(
       store,
-      sender => !closed && access(sender) ? connection(sender) : undefined,
+      sender => !closed && openedGrants.has(sender.deviceId) && openedGrants.get(sender.deviceId) === access(sender)
+        ? connection(sender) : undefined,
       () => [project],
     );
   } catch (error) {

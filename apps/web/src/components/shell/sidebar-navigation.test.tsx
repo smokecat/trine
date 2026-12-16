@@ -47,7 +47,7 @@ test('sidebar create and cancel preserve the current session and other query par
 test('Super Agent links follow machine filters and include enabled workspaces in All', async () => {
   const { SuperLink } = await import('../machines/SuperNavigation.tsx');
   const machine = (id: string, enabled?: boolean) => ({
-    machineId: id, name: id, info: enabled === undefined ? {} : { superAgent: { version: 1, enabled } },
+    machineId: id, name: id, info: enabled === undefined ? {} : { superAgent: { version: 1, enabled, subscriptionText: true, automaticText: true, pairedChat: id === 'second' } },
   });
   store.setState({ machines: {
     first: machine('first', true), second: machine('second'), paused: machine('paused', false),

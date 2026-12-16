@@ -33,12 +33,12 @@ try {
     console.log(JSON.stringify({ registration: path, roots }, null, 2));
   } else if ((command === 'grant' || command === 'ungrant') && path && argument && !device) {
     await workspaceAccess(path, argument, command === 'grant', pin => confirm(
-      '配对摘要 ' + pin + '\n将向该配对共享全部历史、项目空间、已授权路径下的 Markdown 和接续记录、项目交付、晨报和开关，允许发送订阅任务和已登记源码，可能产生费用。', 'SHARE'));
-    console.log(command === 'grant' ? '已授权该配对。' : '已移除额外授权。');
+      '配对摘要 ' + pin + '\n该配对已可查看历史、管理开关和使用订阅。继续将允许访问项目空间、已授权路径下的 Markdown 和接续记录、管理晨报和自动化、提交已登记源码，可能产生费用。', 'SHARE'));
+    console.log(command === 'grant' ? '已授权该配对。' : '已移除额外授权。该设备仍可共享历史、管理开关和使用订阅。撤销配对可移除这些权限。');
   } else if (command === 'init-project' && path && argument && device && model) {
     const { repo, source } = briefingArgs(7);
     await initializeNativeSubscriptions(path, argument, device, repo, model, undefined, source);
-    console.log('已登记源码范围、独立验证程序、三家订阅和指定设备。');
+    console.log('已登记源码范围、独立验证程序、三家订阅和管理设备。自动模式下所有配对设备共享历史、开关和订阅额度。');
   } else if (command === 'projects' && path) {
     const { openPilotFile } = await import('./pilot.ts');
     const { db } = openPilotFile(path);
@@ -47,7 +47,7 @@ try {
   } else if (command === 'init-native' && path && argument && device) {
     const { repo, source } = briefingArgs(6);
     await initializeNativeSubscriptions(path, argument, device, repo, undefined, undefined, source);
-    console.log('已绑定本机三家订阅和指定设备。');
+    console.log('已绑定本机三家订阅和管理设备。自动模式下所有配对设备共享历史、开关和订阅额度。');
   } else if (command === 'init' && path && argument && device && model) {
     initializePilot(path, argument, device, model);
     console.log('已登记本机试点。');

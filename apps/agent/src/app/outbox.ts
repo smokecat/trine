@@ -92,6 +92,7 @@ export type RejectOutcome =
   | { kind: 'gave_up'; reason: string };
 
 interface Entry {
+  replayAllowed?: () => boolean;
   event: AgentToClientEvent;
   /** 首次发出时的 seq（全员相同）；只用来判断被拒的帧是否已滚出缓冲 */
   origSeq: number;
@@ -127,7 +128,7 @@ export class Outbox {
   }
 
   /** 每帧发出前记一笔（sink 里、publish 之前调） */
-  remember(out: OutboundEvent): void {
+  remember(out: OutboundEvent, replayAllowed?: () => boolean): void {
     const key = out.scope ?? MACHINE_SCOPE_KEY;
     let buffer = this.#buffers.get(key);
     if (buffer === undefined) {
@@ -138,7 +139,7 @@ export class Outbox {
     // 定向帧只记那一台：别的设备根本没收到它，reject 自愈时也不该补给它们
     const recipients = out.to === undefined ? this.#recipientIds() : [out.to];
     for (const id of recipients) seqFor.set(id, out.event.seq);
-    buffer.push({ event: out.event, origSeq: out.event.seq, seqFor, attempts: new Map() });
+    buffer.push({ event: out.event, origSeq: out.event.seq, seqFor, attempts: new Map(), replayAllowed });
     // 溢出静默丢最旧：正常运行时缓冲一直在滚动，逐条 warn 只会刷屏；
     // 真到需要它而它已不在时，onReject 会给出 lost 并 warn
     if (buffer.length > this.#capacity) buffer.shift();
@@ -206,7 +207,7 @@ export class Outbox {
     const buffer = this.#buffers.get(scopeKey) ?? [];
     const pending = buffer.filter((entry) => {
       const sent = entry.seqFor.get(recipient);
-      return sent !== undefined && sent >= frame.seq && sent <= expectedAfter;
+      return sent !== undefined && sent >= frame.seq && sent <= expectedAfter && (entry.replayAllowed?.() ?? true);
     });
     // 被拒的 seq 比缓冲里最旧一条**首发时**的 seq 还小 → 那一段已经滚出去了。
     // 用首发 seq 而不是 seqFor：给别的收件人重发过之后 seqFor 已经跳高，

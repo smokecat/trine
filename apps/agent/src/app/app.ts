@@ -273,15 +273,20 @@ export class AgentApp {
     function forDevice(id: string, event: AgentToClientEvent): AgentToClientEvent {
       if (event.type !== 'machine.info' || !event.info.superAgent) return event;
       const recipient = node.recipients.get(id);
-      if (recipient && superAgent?.visibleTo(recipient)) return event;
-      const { superAgent: _hidden, ...info } = event.info;
-      return { ...event, info };
+      const { superAgent: capability, ...info } = event.info;
+      const visible = recipient && superAgent?.capabilityFor(recipient, capability);
+      return { ...event, info: visible ? { ...info, superAgent: visible } : info };
     }
 
     const emitter = new EventEmitter({
       now,
       sink: (out: OutboundEvent) => {
-        outbox.remember(out);
+        // A buffered reply belongs to the pairing and grant at first delivery.
+        if (out.to !== undefined && out.event.type.startsWith('super.')) {
+          const paired = node.recipients.get(out.to);
+          if (!paired || !superAgent) return;
+          outbox.remember(out, superAgent.replayGuard(paired));
+        } else outbox.remember(out);
         const hint = pushHintFor(out.event);
         if (out.to !== undefined) node.publishTo(out.to, forDevice(out.to, out.event), hint);
         else if (out.event.type === 'machine.info' && out.event.info.superAgent) {

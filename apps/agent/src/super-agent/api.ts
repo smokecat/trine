@@ -87,6 +87,15 @@ export class SuperApi {
     return true;
   }
 
+  // Both the first announcement and retries use the recipient's current rights.
+  capabilityFor(recipient: Recipient, info: NonNullable<MachineInfo['superAgent']>): MachineInfo['superAgent'] {
+    return this.visibleTo(recipient) ? info : undefined;
+  }
+
+  replayGuard(recipient: Recipient): () => boolean {
+    return () => this.visibleTo(recipient);
+  }
+
   capability(): MachineInfo['superAgent'] {
     try {
       return {

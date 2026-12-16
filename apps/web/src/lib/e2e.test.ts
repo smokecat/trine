@@ -1405,7 +1405,7 @@ describe('web lib · 扩展（ext.*）', () => {
 });
 
 describe('Super Agent · Web', () => {
-  test('automatic workspace shares replies only with granted pairings and deduplicates after reconnect', async () => {
+  test('automatic workspace follows the agent across paired devices and deduplicates after reconnect', async () => {
     const { SuperWorkspace, taskNumber } = await import('./super-agent.ts');
     const { initializeAutomaticSubscriptions, pilotApi, workspaceAccess } = await import('@trine/agent/src/super-agent/pilot.ts');
     const peers = new ControlledSockets();
@@ -1434,12 +1434,14 @@ describe('Super Agent · Web', () => {
       });
       agent = await start();
       await waitFor(() => !!client.machine('mbp')?.info?.superAgent?.enabled, 'owner capability');
-      expect(api.visibleTo(peer!)).toBe(false);
+      await waitFor(() => !!other.machine('mbp')?.info?.superAgent?.enabled, 'peer capability without extra grant');
+      expect(other.machine('mbp')?.info?.superAgent?.pairedChat).toBe(true);
+      expect(other.machine('mbp')?.info?.superAgent?.resources).toBeUndefined();
+      expect(client.machine('mbp')?.info?.superAgent?.resources).toBe(true);
       const { revision, chatScope } = await a.refresh();
       expect(chatScope).toBeDefined();
       const conversationId = await a.command({ type: 'conversation.create', title: 'Shared' });
       expect(calls).toBe(0);
-      await workspaceAccess(path, peer!.deviceId, true, async () => true);
       expect(api.visibleTo(peer!)).toBe(true);
       expect(api.visibleTo({ ...peer!, pairedAt: peer!.pairedAt + 1 })).toBe(false);
       peers.current.close();
@@ -1486,15 +1488,27 @@ describe('Super Agent · Web', () => {
       expect(await send(reopened.token)).toMatchObject({ result: first.result });
       expect((await b.refresh(conversationId)).tasks.map(t => t.id)).toEqual([taskId]);
       expect(calls).toBe(1);
+      const reply = await b.command({ ...command.action, goal: 'From desktop' });
+      await waitFor(async () => (await a.refresh(conversationId)).messages.some(m => m.reply?.taskId === reply), 'owner sees peer reply');
+      expect(calls).toBe(2);
       await b.command({ type: 'configure', enabled: false, expectedRevision: revision });
       await waitFor(() => [client, other].every(c => c.machine('mbp')?.info?.superAgent?.enabled === false), 'both disabled');
       expect((await a.refresh()).enabled).toBe(false);
       await chat(await createSession(), 'ordinary');
       await a.command({ type: 'configure', enabled: true, expectedRevision: revision + 1 });
-      await b.refresh();
+      await workspaceAccess(path, peer!.deviceId, true, async () => true);
+      await waitFor(() => other.machine('mbp')?.info?.superAgent?.resources === true, 'peer gets local access');
+      expect(other.machine('mbp')?.info?.superAgent?.pairedChat).toBe(false);
+      expect((await b.refresh()).watches).toEqual([]);
+      await workspaceAccess(path, peer!.deviceId, false, async () => false);
+      await waitFor(() => other.machine('mbp')?.info?.superAgent?.pairedChat === true, 'peer keeps chat');
+      expect(other.machine('mbp')?.info?.superAgent?.resources).toBeUndefined();
+      const limited = await b.refresh(conversationId);
+      expect(limited.watches).toBeUndefined();
+      expect(limited.tasks.map(t => t.id)).toContain(reply);
       const live = await other.request('mbp', request);
       if (live.type !== 'super.open.response') throw Error('missing peer token');
-      await workspaceAccess(path, peer!.deviceId, false, async () => false);
+      await agent.app.revokeDevice(peer!.deviceId);
       expect(api.visibleTo(peer!)).toBe(false);
       const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: crypto.randomUUID() } as const;
       expect(api.handle({ ...base, ...request }, peer!)).toBeUndefined();
@@ -1508,8 +1522,6 @@ describe('Super Agent · Web', () => {
         commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
         action: { type: 'message.append', conversationId, text: 'Denied' },
       } }, peer!)).toBeUndefined();
-      await waitFor(() => !other.machine('mbp')?.info?.superAgent, 'grant removed');
-      await agent.app.revokeDevice(peer!.deviceId);
       await a.refresh(conversationId);
       await a.command({ type: 'message.append', conversationId, text: 'After revoke' });
       expect((await a.refresh(conversationId)).messages.at(-1)?.text).toBe('After revoke');

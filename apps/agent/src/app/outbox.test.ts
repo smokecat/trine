@@ -58,6 +58,19 @@ function reject(over: Partial<RelayRejectFrame> = {}): RelayRejectFrame {
 const delta = (text: string) => ({ type: 'assistant.delta' as const, messageId: 'm1', text });
 
 describe('Outbox · 自愈重发', () => {
+  test('授权失效的定向响应不重发，同一批其他帧仍能补发', () => {
+    const { emitter, outbox, sent } = makeHarness();
+    let authorized = true;
+    outbox.remember({ scope: 's1', to: 'phone', event: {
+      ...delta('private'), dir: 'a2c', ts: 1000, seq: 1, sessionId: 's1',
+    } }, () => authorized);
+    emitter.setNext('s1', 2);
+    emitter.emit(delta('public'), 's1');
+    authorized = false;
+    expect(outbox.onReject(reject())).toMatchObject({ kind: 'resent', count: 1, seqs: [241] });
+    expect(sent[0]?.event).toMatchObject({ text: 'public' });
+  });
+
   test('被拒后跳号并按序重发缓冲里 seq ≥ 被拒 seq 的帧，只发给该收件人', () => {
     const { emitter, outbox, sent } = makeHarness();
     // agent 重启后从 1 起发了三帧，服务端该子流高水位 240

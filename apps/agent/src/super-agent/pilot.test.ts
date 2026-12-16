@@ -1,7 +1,7 @@
 import { Database } from 'bun:sqlite';
 import { afterEach, expect, test } from 'bun:test';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import type { SuperCommand } from '@trine/core';
@@ -30,7 +30,12 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   let generation = 1;
   if (subscription) expect(() => pilotApi(home, path, () => generation)).toThrow();
   const connect = () => subscription
-    ? superAgentFactory(home, { TRINE_SUPER_SUBSCRIPTIONS: path }, host)!(() => generation)
+    ? superAgentFactory(home, { TRINE_SUPER_SUBSCRIPTIONS: path }, host)!(recipient => {
+        const book = JSON.parse(readFileSync(join(home, 'recipients.json'), 'utf8'));
+        return book.recipients.some((r: typeof sender) => r.deviceId === recipient.deviceId &&
+          r.boxPubKey === recipient.boxPubKey && r.signPubKey === recipient.signPubKey && r.pairedAt === recipient.pairedAt)
+          ? generation : undefined;
+      })
     : pilotApi(home, path, () => generation);
   let api = connect();
   cleanups.push(() => {
@@ -135,6 +140,70 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
 
 const yes = async () => true;
 const ok = { answer: 'synthetic result', usage: { input_tokens: 12, output_tokens: 5 } };
+
+test('paired chat cannot request local data or carry tokens and retries across access changes', async () => {
+  const f = fixture(true, 'example/app', {
+    async refresh() {},
+    inspect: provider => ({ fingerprint: accounts[provider], auth: 'subscription', tools: false,
+      apiFallback: false, retries: true, overage: false, quota: 'available' }),
+    async invoke() { throw Error('unexpected model request'); },
+  }, 'automatic');
+  const peer = { ...f.sender, deviceId: 'desktop', boxPubKey: 'other', signPubKey: 'other' };
+  const pair = (pairedAt: number) => writeFileSync(join(f.home, 'recipients.json'),
+    JSON.stringify({ v: 1, recipients: [f.sender, { ...peer, pairedAt }] }));
+  pair(1);
+  const api = f.api();
+  const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
+  const open = () => {
+    const response = api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true,
+      automaticText: true, briefing: true, briefNotice: true, watches: true }, peer);
+    if (response?.type !== 'super.open.response') throw Error('open');
+    return response;
+  };
+  const caps = api.capabilityFor(peer, api.capability()!);
+  expect(caps).toMatchObject({ pairedChat: true, enabled: true, automaticText: true });
+  for (const key of ['resources', 'watches', 'briefing', 'briefSource', 'briefNotice'])
+    expect(caps).not.toHaveProperty(key);
+  const chat = open();
+  for (const key of ['projectNotes', 'watches', 'briefing']) expect(chat).not.toHaveProperty(key);
+  const canRetryChat = api.replayGuard(peer);
+  expect(canRetryChat()).toBe(true);
+  const catalog = (token: string) => api.handle({ ...base, token, type: 'super.resource.request',
+    epoch: chat.epoch, expires: Date.now() + 30000, operation: { kind: 'catalog' } }, peer);
+  expect(catalog(chat.token)).toMatchObject({ type: 'super.error', reason: 'unavailable' });
+  const conversationId = f.conversationId;
+  const forbidden: SuperCommand['action'][] = [
+    { type: 'conversation.create', title: 'brief', brief: randomUUID() },
+    { type: 'brief.configure', enabled: true, revision: 0, expectedRevision: 1 },
+    { type: 'watch.control', operation: 'pause', conversationId, revision: 0, expectedRevision: 1 },
+    { type: 'message.append', conversationId, text: 'note', context: {
+      projectId: chat.projects![0]!.projectId, environmentRevision: 1, expectedRevision: 1 } },
+  ];
+  for (const action of forbidden) {
+    expect(api.handle({ ...base, type: 'super.command.request', token: chat.token,
+      command: { commandId: randomUUID(), expiresAt: Date.now() + 30000, action } }, peer))
+      .toMatchObject({ type: 'super.error', reason: 'unavailable' });
+  }
+  await workspaceAccess(f.path, peer.deviceId, true, yes);
+  expect(canRetryChat()).toBe(false);
+  expect(catalog(chat.token)).toMatchObject({ type: 'super.error', reason: 'reopen' });
+  const full = open();
+  expect(full).toHaveProperty('briefing');
+  expect(full).toHaveProperty('watches');
+  expect(catalog(full.token)?.type).toBe('super.resource.response');
+  const canRetryFull = api.replayGuard(peer);
+  expect(canRetryFull()).toBe(true);
+  await workspaceAccess(f.path, peer.deviceId, false, yes);
+  expect(canRetryFull()).toBe(false);
+  const limited = open();
+  expect(limited.token).not.toBe(full.token);
+  expect(limited).not.toHaveProperty('briefing');
+  expect(canRetryFull()).toBe(false);
+  const canRetryLimited = api.replayGuard(peer);
+  pair(2);
+  expect(canRetryLimited()).toBe(false);
+  expect(api.capabilityFor(peer, api.capability()!)).toBeUndefined();
+});
 
 test('revoked queued work cannot borrow a reader connection or a later grant', async () => {
   const gate = Promise.withResolvers<void>();
@@ -1163,7 +1232,10 @@ test('automatic watches share reports, deduplicate approval and follow the appro
   await workspaceAccess(f.path,peer.deviceId,false,yes);
   f.restart();
   expect(f.open().watches?.[0]?.status).toBe('paused');
-  expect(f.api().handle({...hello,watches:true},peer)).toBeUndefined();
+  const limited = f.api().handle({...hello,watches:true},peer);
+  expect(limited?.type).toBe('super.open.response');
+  expect(limited).not.toHaveProperty('watches');
+  expect(f.api().handle(request, peer)?.type).toBe('super.error');
   expect(calls).toBe(0);
 });
 

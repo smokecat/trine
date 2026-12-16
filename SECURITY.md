@@ -121,9 +121,17 @@ Protect both with the agent home. Any paired client can read these messages
 and change the machine switch. The default workspace has no execution policy.
 Removing a registration from startup does not transfer its history.
 
-Automatic subscription sharing requires an explicit [operator grant](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)
-per additional pairing. This gives full workspace access, including existing
-history, source reports, configured actions and potential subscription costs.
+In automatic subscription mode **every current and future paired device**
+can see existing topics, messages and task results, change the shared switch
+and send tasks that consume subscription quota and may incur charges.
+Review pairings before upgrading. Shared messages may already contain pasted
+material, briefing excerpts or source reports. Only the original pairing and
+devices with an explicit [operator grant](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)
+can access local resources, edit project memory, submit registered source
+or manage briefings and follow-up rules. Removing an extra grant retains
+chat access. Revoke the pairing to stop access. Data already delivered may
+remain on the device.
+
 In automatic subscription workspaces, [follow-up rules](docs/SUPER_AGENT_SUBSCRIPTIONS.md#local-follow-up-rules)
 can monitor linked task states and project checklists while clients are offline.
 The agent interprets a closed set of local reads and conditions. Approval
@@ -162,7 +170,7 @@ Strict registrations require available quota with native retries and overage
 disabled. New mobile registrations can opt into reviewed dispatch. Both
 previews then warn that quota and overage settings may be unknown and
 native retries may incur charges. Known exhaustion or enabled overage still
-blocks dispatch. A separate automatic registration lets each authorized device
+blocks dispatch. A separate automatic registration lets each paired device
 authorize model dispatch by sending a task. Local-rule text excludes
 history. Main-agent mode can share up to three recent turns from the
 same topic and project scope with the selected planner and any authorized

@@ -523,7 +523,7 @@ export function Workspace({
                           <TaskWorkflow state={state} task={origin} />
                         </details>
                       )}
-                      {m.context && !m.context.withdrawn && (
+                      {m.context && !m.context.withdrawn && !caps?.pairedChat && (
                         <ReferenceControls
                           key={m.context.sourceRevision}
                           text={m.text}
@@ -995,7 +995,7 @@ export function Workspace({
                   </option>
                 ))}
               </select>
-              {target?.models && (
+              {target?.models && !caps?.pairedChat && (
                 <Button
                   variant="outline"
                   disabled={busy || preparing || !!files.length || !draft.trim()}

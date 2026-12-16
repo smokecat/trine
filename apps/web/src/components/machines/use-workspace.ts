@@ -18,6 +18,8 @@ type Run = (selected?: string, action?: Action, report?: FileTarget | null, posi
 
 export function useWorkspace({ client, machineId, online, enabled }: Props, settings: boolean, standalone = true) {
   const pages = useContext(ReadingContext);
+  // Reopen on a grant change even if the machine switch stayed on.
+  const pairedChat = client.machine(machineId)?.info?.superAgent?.pairedChat;
   const [page] = useState<ReadingState>(() => (!settings && pages?.get(machineId)) || { drafts: {}, offsets: {} });
   const session = useRef<SuperWorkspace | null>(null);
   const reader = useRef<HTMLDivElement>(null);
@@ -264,7 +266,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
       document.removeEventListener('visibilitychange', sync);
       run.current = () => {};
     };
-  }, [client, machineId, online, enabled, page, pages, settings]);
+  }, [client, machineId, online, enabled, pairedChat, page, pages, settings]);
 
   return {
     page,

@@ -132,7 +132,8 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
   mkdirSync(home, { mode: 0o700 });
   const path = args.path + '.project';
   const sender = { deviceId: 'phone', boxPubKey: 'box', signPubKey: 'sign', pairedAt: 1 };
-  writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender] }));
+  const peer = { ...sender, deviceId: 'desktop', boxPubKey: 'other', signPubKey: 'other' };
+  writeFileSync(join(home, 'recipients.json'), JSON.stringify({ v: 1, recipients: [sender, peer] }));
   writeFileSync(path + '.json', JSON.stringify(spec), { mode: 0o600 });
   await initializeNativeSubscriptions(path, home, sender.deviceId, undefined, path + '.json', args.host);
   const { db } = openPilotFile(path);
@@ -146,8 +147,8 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
   try {
     expect(reviewTurns(path)).toMatchObject([{ state: 'unknown' }, { state: 'cancelled' }]);
     const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: randomUUID() } as const;
-    const open = () => {
-      const r = api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, sender);
+    const open = (recipient = sender) => {
+      const r = api.handle({ ...base, type: 'super.open.request', version: 1, subscriptionText: true, automaticText: true }, recipient);
       if (r?.type !== 'super.open.response') throw Error('Open failed');
       return r;
     };
@@ -157,6 +158,18 @@ test('source sharing requires a pinned action, recovery distinguishes review fro
     const opened = open();
     expect(opened.sourceProject?.files).toEqual(['calc.py', 'test.py']);
     expect(opened.sourceProject?.candidates).toEqual([{ phase: 'reviewed', candidate: 'a'.repeat(64) }]);
+    const chat = open(peer);
+    expect(chat).not.toHaveProperty('sourceProject');
+    const created = api.handle({ ...base, type: 'super.command.request', token: chat.token,
+      command: { commandId: randomUUID(), expiresAt: Date.now() + 5000,
+        action: { type: 'conversation.create', title: 'Shared' } } }, peer);
+    if (created?.type !== 'super.command.response' || !created.result.ok) throw Error('create');
+    expect(api.handle({ ...base, type: 'super.command.request', token: chat.token,
+      command: { commandId: randomUUID(), expiresAt: Date.now() + 5000, action: {
+        type: 'task.create', conversationId: created.result.id, projectId: opened.projects![0]!.projectId,
+        environmentRevision: 1, expectedRevision: 1, goal: 'Test',
+        source: { operation: 'develop', pin: opened.sourceProject!.pin },
+      } } }, peer)).toMatchObject({ type: 'super.error', reason: 'unavailable' });
     for (const source of [undefined, { operation: 'develop' as const, pin: '0'.repeat(64) }]) {
       const response = api.handle({ ...base, type: 'super.command.request', token: opened.token,
         command: { commandId: randomUUID(), expiresAt: Date.now() + 5000, action: {

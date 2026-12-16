@@ -15,8 +15,14 @@ a registration switches stores. Removing that startup setting returns to
 local messages without exposing registered history. A broken or conflicting
 registration disables the module.
 
-A fresh automatic subscription workspace starts enabled for its original
-pairing. Saved settings survive upgrades, including an explicit shutdown.
+A fresh automatic subscription workspace starts enabled. Saved settings
+survive upgrades, including an explicit shutdown. **Review existing pairings
+before upgrading.** Every paired client can open machine settings, change
+the shared switch and, when enabled, see previous topics, messages and task
+results and send new tasks using the registered subscriptions. This includes
+existing pairings without an extra grant. History can contain pasted
+material, briefing excerpts and delivered patches. Sending may incur charges.
+
 Manual approvals, paid pilots and offline teams retain their previous
 defaults and access rules. Use machine settings to disable a workspace
 for all its authorized devices. This keeps history and requests cancellation.
@@ -25,13 +31,14 @@ A request already sent may still incur charges.
 Only automatic registrations support extra grants. After normal pairing,
 verify the device ID and pairing digest on a trusted terminal. Run
 `bun apps/agent/src/super-agent/operator.ts grant FILE DEVICE` and confirm
-with `SHARE`. The additional pairing gets **full workspace access**, including
-past conversations, project reports, briefing controls, settings, subscription
-spending and the ability to submit registered source files. Source transfer
+with `SHARE`. Like the original pairing, this gives **full workspace access**,
+including local resources, project memory changes, briefing and automation
+controls and the ability to submit registered source files. Source transfer
 still requires its own explicit action. Never grant an untrusted device.
 Use `bun apps/agent/src/super-agent/operator.ts ungrant FILE DEVICE` to
-remove an extra grant. Revoke the underlying device pairing to remove
-ordinary access as well. Re-pairing requires a new grant.
+remove an extra grant. The device keeps shared chat, subscription and switch
+access. Revoke its pairing to remove those rights. Re-pairing restores chat
+access and requires a new grant for full access.
 
 The agent checks access on requests and while running tasks. Its two-second
 grant check refreshes the encrypted machine announcements. Revocation cannot
@@ -44,11 +51,11 @@ path. The relay requires no migration.
 
 ## Local handoffs and project documents
 
-Automatic registrations expose **本机接续与项目空间** in the composer.
+Automatic registrations expose **本机接续与项目空间** in the composer for devices with full access.
 The document editor works without a Git project. Enter a project and a
 document separated by a slash, for example `sales/plan`. Open the latest
 version, edit it or load an answer from this topic, then explicitly save.
-All authorized workspace devices can read and update these documents.
+Devices with full access can read and update these documents.
 The operator database retains each version in plaintext. A stale save
 cannot overwrite a newer one. Copy unsaved changes before reloading or
 leaving the topic. After a disconnect, check the saved version before
@@ -69,7 +76,7 @@ absolute canonical directory or Markdown file paths. Remove the variable
 and restart to revoke all external reads. A malformed configuration or
 missing root can prevent the workspace from opening.
 
-**Every workspace pairing can read Markdown under each listed directory**,
+**Every pairing with full access can read Markdown under each listed directory**,
 including hidden and untracked material. Prefer individual files or narrow
 directories. Never list a home directory, credential store or untrusted
 writable tree. Review the existing pairing grants before enabling access.
@@ -222,10 +229,13 @@ witness separate from agent backups. Do not store tokens in a pin.
 Set only `TRINE_SUPER_SUBSCRIPTIONS` to the absolute registration path on
 the intended agent. Combining it with `TRINE_SUPER_TEAM` or
 `TRINE_SUPER_PILOT` disables the optional module. Registration is separate
-from enabling the workspace on the designated device. Both endpoints must
+from enabling the workspace in machine settings. Both endpoints must
 negotiate `subscriptionText`. Old clients cannot open the workspace.
-Only authorized pairings receive the workspace capability in machine
-announcements, including retransmissions. Re-pairing invalidates access.
+The agent filters encrypted announcements per pairing, including retries.
+In automatic mode, `pairedChat` is true for chat access and false for full
+access. Older agents omit it and retain their existing pairing rules.
+A grant change or re-pairing requires a fresh workspace token. The agent
+checks permissions on requests even when a client still shows old controls.
 The briefing panel and subscription prompt describe the configured sources.
 Older agents without source metadata receive a general disclosure.
 
@@ -237,7 +247,7 @@ passed to `superAgentFactory`. Set `options` to `{ githubOnly: true }` to
 use only the configured public repository. Existing registrations retain
 their manual approval policy. Never replace a registration in place.
 
-On an authorized device, switch from **会话** to
+On any paired device, switch from **会话** to
 **Super Agent**. Start typing in **新对话**. The first submission uses up to
 48 characters of the input for the topic title. The title and topic are
 stored on the agent. Unsent drafts and reading positions stay in memory
@@ -280,7 +290,7 @@ Task numbers stay the same across pages. Opening details loads the task's
 activity and replies in the selected topic. An older running task referenced
 in an amendment can require a lookup before sending. The browser retains
 page cursors and reading positions in memory. Reopening the connection
-requires a fresh grant. The agent adds local SQLite indexes and a derived
+requires a new workspace token. The agent adds local SQLite indexes and a derived
 topic-to-task table on first open, which can take time and extra disk space.
 The old protocol remains available if either end lacks paging support.
 No history is deleted. Reading pages makes no model calls and leaves
@@ -544,14 +554,14 @@ Drain before rollback and preserve the registration, witness and store.
 
 ### Project notes across topics
 
-In the automatic workspace, choose the task project and select **保存为跨话题项目记忆**
+On a device with full access to the automatic workspace, choose the task project and select **保存为跨话题项目记忆**
 to save a note without invoking a model. The workspace shows the five most
 recently saved active notes for the registered project, environment version
 and fingerprint, with source topic, cursor and revision. Ordinary messages
 and briefing copies stay out of this list. Refresh to see corrections and
 withdrawals from the original topic. Notes use the existing plaintext
-message store and travel only to authorized devices over the encrypted
-workspace connection.
+message store. The cross-topic list requires full access. All paired devices
+can read the original messages in shared topics.
 
 **加入草稿** copies the displayed text into the current draft. This copy
 is independent. Withdrawing or editing its source does not change the
@@ -619,7 +629,9 @@ cannot authorize a subscription turn.
    markers if present, project artifacts, and the operator database with
    its independent witness. Protect the operator database and OAuth grants
    separately. Never supply a fresh witness for populated state.
-3. Confirm the owner pairing, extra grants, account pins, project files,
+3. Review **all** paired devices for access to shared history and subscription
+   spending. Revoke untrusted pairings before upgrading an automatic workspace.
+   Confirm the owner pairing, extra grants, account pins, project files,
    verifier and resource roots. Use a disposable project for new source
    sharing. Unknown overage settings can incur charges.
 
@@ -708,7 +720,7 @@ their program versions. The topic shows the latest non-silent result when
 the newest check warrants delivery. There is no external notification.
 The task database stores plans, the approving device and grant binding,
 evidence digests and counts in plaintext. Reports omit document contents.
-All authorized workspace devices can see and manage rules. Revoking the
+Only devices with full access can see and manage rules. Revoking the
 approving grant pauses its rules at the next check.
 
 Compatible clients request `watches` on the encrypted workspace channel.
@@ -722,7 +734,7 @@ in place and an older agent cannot enforce or update follow-up rules.
 A new registration can pass a fifth argument to `initializeSubscriptions`,
 the name of a public GitHub repository such as `example/app`. Omitting it
 keeps briefing unavailable. Existing registrations retain their behavior.
-The designated device must enable Super Agent and subscribe separately.
+Enable Super Agent and subscribe separately from a device with full access.
 A registration with this new field requires a compatible agent. Older
 versions reject it. Pause the rule and drain the agent before rollback,
 preserving the registration, witness and latest task store together.
