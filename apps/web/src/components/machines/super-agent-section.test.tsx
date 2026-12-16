@@ -256,7 +256,7 @@ test('Super Agent panel opens on demand, discards late reads and clears details 
   }
 });
 
-test('standalone reading state follows machine, topic and settings generation across navigation', async () => {
+for (const historyPage of [true, undefined]) test('standalone reading state follows machine, topic and settings generation across navigation, history=' + !!historyPage, async () => {
 
   const { ReadingContext } = await import('./SuperNavigation.tsx');
   const pages = new Map<string, import('./SuperNavigation.tsx').ReadingState>();
@@ -267,8 +267,8 @@ test('standalone reading state follows machine, topic and settings generation ac
   let incoming = false;
   const client = {
     connection: { status: 'open' },
-    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true } } }),
-    async request(machine: string, body: { type: string; query: { id: string; type: string } }) {
+    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, historyPage } } }),
+    async request(machine: string, body: { type: string; query: { id: string; type: string; before?: number; topic?: string | null } }) {
       switch (body.type) {
         case 'super.open.request':
           return { type: 'super.open.response', token: 'token', epoch: machine, enabled: true, revision, cursor: incoming ? 3 : 2 };
@@ -278,6 +278,18 @@ test('standalone reading state follows machine, topic and settings generation ac
           if (incoming) changes.push({ kind: 'message.append', title: '', objectId: 'a', cursor: 3 });
           return { type: 'super.sync.response', epoch: machine, cursor: changes.length, changes };
         case 'super.read.request':
+          if (body.query.type === 'history') {
+            const { topic, before } = body.query;
+            const cursor = incoming ? 3 : 2;
+            const selected = topic === null ? undefined : topic ?? 'b';
+            return { type: 'super.read.response', epoch: machine, cursor, view: {
+              type: 'history', id: machine, selected, cursor, tasks: [], activity: [],
+              topics: [{ id:'b', title:'b', cursor:2 }, { id:'a', title:'a', cursor:1 }],
+              before: selected === 'a' && !before ? 2 : undefined,
+              messages: before ? [{cursor:1,text:'Earlier message'}] :
+                incoming && selected === 'a' ? [{cursor:3,text:'Reply from A'}] : [],
+            } };
+          }
           if (body.query.type === 'messages') return { type: 'super.read.response', epoch: machine, view: {
             type: 'messages', id: 'a', messages: [{ cursor: 3, text: 'Reply from A', reply: { taskId: 'demo', type: 'answer' } }],
           } };
@@ -308,9 +320,12 @@ test('standalone reading state follows machine, topic and settings generation ac
     });
     expect(host.querySelector('textarea')!.value).toBe('');
     write('topic a');
-    const reader = host.querySelector<HTMLDivElement>('.overflow-auto')!;
-    reader.scrollTop = 42;
-    reader.dispatchEvent(new Event('scroll'));
+    function readerPosition(value: number) {
+      const reader = host.querySelector<HTMLDivElement>('.overflow-auto')!;
+      reader.scrollTop = value;
+      reader.dispatchEvent(new Event('scroll'));
+    }
+    readerPosition(42);
     await render('');
     await render('two');
     expect(host.querySelector('textarea')!.value).toBe('');
@@ -327,6 +342,20 @@ test('standalone reading state follows machine, topic and settings generation ac
     expect(host.textContent).toContain('#S1');
     expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(42);
     expect(host.querySelector('textarea')!.value).toBe('topic a');
+    if (historyPage) {
+      const earlier = Array.from(host.querySelectorAll('button')).find(b=>b.textContent === '查看更早记录');
+      await act(async () => earlier!.click());
+      expect(host.textContent).toContain('Earlier message');
+      readerPosition(67);
+      await render('one', false);
+      await render('one');
+      expect(host.textContent).toContain('Earlier message');
+      expect(host.querySelector('textarea')!.value).toBe('topic a');
+      expect(host.querySelector('.overflow-auto')!.scrollTop).toBe(67);
+      const latest = Array.from(host.querySelectorAll('button')).find(b=>b.textContent === '回到最新');
+      await act(async () => latest!.click());
+      expect(host.textContent).toContain('Reply from A');
+    }
     revision += 2;
     await render('');
     await render('one');

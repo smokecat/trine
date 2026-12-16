@@ -68,6 +68,7 @@ export function Workspace({
   } = workspace;
   const [tab, setTab] = useState('编排');
   const [pins, setPins] = useState<Record<string, PlannerOrder[number]>>({});
+  const [checked, setChecked] = useState<{ key: string; engine?: PlannerOrder[number] }>();
   const [localOnly, setLocalOnly] = useState(false);
   const [defaults, setDefaults] = useState(() => client.prefs?.plannerDefaults ?? {});
   const [snippets, setSnippets] = useState(false);
@@ -167,7 +168,9 @@ export function Workspace({
   const previous = label && state && saved?.followMatter && !pin
     ? previousPlanner(state, label, unbound || target?.projectId, target?.revision) : undefined;
   // A named matter may prefer a configured engine. Never add recipients.
-  const sticky = previous && defaultOrder.includes(previous) ? previous : undefined;
+  const plannerKey = JSON.stringify([scope,label]);
+  const known = !pin && saved?.followMatter && checked?.key === plannerKey ? checked.engine : previous;
+  const sticky = known && defaultOrder.includes(known) ? known : undefined;
   const order: PlannerOrder = pin ? [pin] : sticky
     ? [sticky, ...defaultOrder.filter(engine => engine !== sticky)] : defaultOrder;
   const route = !managed && adaptive && draft.trim() ? textRoute(draft) : undefined;
@@ -236,6 +239,11 @@ export function Workspace({
     if (value === '任务详情') setTab('编排');
     show(value);
     if (center) run.current();
+  }
+  function details(task: string) {
+    setTaskId(task);
+    openPanel('任务详情');
+    if (state?.history) run.current(id, undefined, undefined, { ...state.history.position, locate: task });
   }
   // Creation and reply cursors share one machine event stream. Never pair
   // replies by list position, as simultaneous tasks may finish out of order.
@@ -313,13 +321,15 @@ export function Workspace({
       show={openPanel}
       select={(value) => run.current(value)}
       refresh={() => run.current()}
+      topics={topicBefore => run.current(id, undefined, undefined, { ...state.history?.position, topicBefore })}
       detail={
         <WorkspaceDetail
           locate={(task, topic) => {
             setLocation({ task, topic });
             setReferences(false);
             openPanel();
-            if (topic !== id) run.current(topic);
+            if (state.history) run.current(topic, undefined, undefined, { locate: task });
+            else if (topic !== id) run.current(topic);
           }}
           workspace={workspace}
           state={state}
@@ -335,8 +345,23 @@ export function Workspace({
         key={id}
         onScroll={(e) => {
           const { scrollHeight, scrollTop, clientHeight } = e.currentTarget;
-          if (clientHeight && scrollHeight - scrollTop - clientHeight < 2) delete page.offsets[id];
-          else page.offsets[id] = scrollTop;
+          if (clientHeight && scrollHeight - scrollTop - clientHeight < 2) {
+            delete page.offsets[id];
+            if (page.anchors) delete page.anchors[id];
+            return;
+          }
+          const previous = page.offsets[id];
+          page.offsets[id] = scrollTop;
+          if (!state.history || !clientHeight) return;
+          const top = e.currentTarget.getBoundingClientRect().top;
+          const row = Array.from(e.currentTarget.querySelectorAll<HTMLElement>('[data-cursor]'))
+            .find(node => node.getBoundingClientRect().bottom > top);
+          if (row) (page.anchors ??= {})[id] = {
+            cursor: Number(row.dataset.cursor), offset: row.getBoundingClientRect().top - top,
+          };
+          if (!busy && scrollTop === 0 && previous && state.history.before) {
+            run.current(id, undefined, undefined, { ...state.history.position, locate: undefined, before: state.history.before });
+          }
         }}
         className="min-h-0 flex-1 overflow-auto px-4 py-5"
       >
@@ -412,6 +437,18 @@ export function Workspace({
                   已筛选项目记忆 · 显示全部消息
                 </button>
               )}
+              {state.history?.before && (
+                <button className="text-brand" disabled={busy} onClick={() =>
+                  run.current(id, undefined, undefined, { ...state.history?.position, locate: undefined, before: state.history?.before })}>
+                  查看更早记录
+                </button>
+              )}
+              {state.history?.position.before && (
+                <button className="text-brand ml-3" disabled={busy} onClick={() =>
+                  run.current(id, undefined, undefined, { topicBefore: state.history?.position.topicBefore })}>
+                  回到最新
+                </button>
+              )}
               {timeline.map((item, index) => {
                 if ('task' in item) {
                   const { task } = item;
@@ -419,10 +456,10 @@ export function Workspace({
                     <button
                       key={task.id}
                       data-task={task.id}
+                      data-cursor={item.cursor}
                       className="bg-surface-2 ml-auto block max-w-[90%] rounded-2xl px-4 py-3 text-left whitespace-pre-wrap"
                       onClick={() => {
-                        setTaskId(task.id);
-                        openPanel('任务详情');
+                        details(task.id);
                       }}
                     >
                       {task.goal.startsWith('[trine:accept]')
@@ -452,10 +489,13 @@ export function Workspace({
                 const origin = replyTo ? byTask.get(replyTo) : undefined;
                 const separated = replyTo && (!previous || !('task' in previous) || previous.task.id !== replyTo);
                 return (
-                  <div key={m.cursor} className="space-y-3">
+                  <div key={m.cursor} data-cursor={m.cursor} className="space-y-3">
+                    {separated && replyTo && !origin && state.history && (
+                      <button disabled={busy} className="text-brand text-xs" onClick={() => details(replyTo)}>查看原任务</button>
+                    )}
                     {separated && replyTo && origin && (
                       <button className="text-text-2 border-brand block max-w-full truncate border-l-2 pl-2 text-left text-xs"
-                        onClick={() => { setTaskId(replyTo); openPanel('任务详情'); }}>
+                        onClick={() => { details(replyTo); }}>
                         回复 · {origin.goal.replace(/^\[trine:develop\] /, '')}
                       </button>
                     )}
@@ -503,6 +543,13 @@ export function Workspace({
                 );
               })}
 
+              {state.history?.position.before && (
+                <button className="text-brand" disabled={busy} onClick={() => {
+                  const stack = page.newer?.[id];
+                  const before = stack?.at(-1);
+                  run.current(id, undefined, undefined, { ...state.history?.position, locate: undefined, before });
+                }}>查看较新记录</button>
+              )}
               {source && options && state.messages.some((m) => !visibleCursors.has(m.cursor)) && (
                 <details>
                   <summary>技术记录</summary>
@@ -669,6 +716,22 @@ export function Workspace({
                   setDraftError(caps?.matterHistory ? '请使用完整的事项标记，名称限 1 至 48 字，例如【事项：白屏】。' : '请先升级主机以使用事项历史。');
                   return;
                 }
+                if (lookup && state.history) {
+                  const number = Number(lookup[2]);
+                  if (!Number.isSafeInteger(number)) return setDraftError('本话题中没有这个编号。');
+                  run.current(id, undefined, undefined, { ...state.history.position, locate: number }, next => {
+                    const task = next.tasks.find(t => taskNumber(next, t.id) === '#T' + number);
+                    const step = lookup[3] ? task?.workflow?.steps[Number(lookup[3]) - 1] : undefined;
+                    if (!task || (lookup[1] === 'A' ? !step : !!lookup[3])) {
+                      setDraftError('本话题中没有这个编号。');
+                      return;
+                    }
+                    setStepTarget(step ? '#A' + number + '.' + lookup[3] : undefined);
+                    setTaskId(task.id);
+                    openPanel('任务详情');
+                  });
+                  return;
+                }
                 if (lookup) {
                   const task = state.tasks.find(t => taskNumber(state, t.id) === '#T' + lookup[2]);
                   const step = lookup[3] ? task?.workflow?.steps[Number(lookup[3]) - 1] : undefined;
@@ -683,6 +746,15 @@ export function Workspace({
                 }
                 if (automatic && !develop && !amendment && /^#[TA]\d.*?\s+补充[：:]/.test(draft.trim())) {
                   setDraftError('请使用单个任务编号，例如 #T2 补充：仅在弱网下复现。');
+                  return;
+                }
+                if (amendment && !prior && state.history) {
+                  const number = Number(reference[0]!.slice(2));
+                  if (!Number.isSafeInteger(number)) return setDraftError('本话题中没有这个编号。');
+                  run.current(id, undefined, undefined, { ...state.history.position, locate: number }, next => {
+                    const found = next.tasks.find(t => taskNumber(next,t.id) === '#T' + number);
+                    setDraftError(found?.status === 'running' ? '已找到更早的在途任务，请核对后发送补充。' : '本话题中没有这个在途任务。');
+                  });
                   return;
                 }
                 if (reference[1] && (!caps?.branchRevision || !branch || !prior || !prior.workflow?.mergeEngine || prior.inputNames?.length || files.length ||
@@ -700,8 +772,8 @@ export function Workspace({
                 }
                 if (!state.projects.length)
                   run.current(id, { type: 'message.append', conversationId: id, text: draft.trim() });
-                else if (target)
-                  run.current(id, {
+                else if (target) {
+                  const turn: Extract<Action, { type: 'task.create' }> = {
                     type: 'task.create',
                     conversationId: id,
                     projectId: unbound || target.projectId,
@@ -713,7 +785,15 @@ export function Workspace({
                     ...(files.length && { inputs: files.map(f => f.input) }),
                     ...(managed && { orchestrate: caps?.plannerOrder ? order : true as const }),
                     ...(route === 'direct' && { directOnly: true as const }),
-                  });
+                  };
+                  // Never query an unsent draft while typing. Check the label only
+                  // on submit if the matching planner may be outside this page.
+                  if (id && label && saved?.followMatter && !pin && defaultOrder.length > 1 &&
+                      (state.history?.before || state.history?.position.before)) {
+                    run.current(id, { type:'checked.turn', turn, label, order:defaultOrder,
+                      changed: engine => setChecked({ key:plannerKey, engine }) });
+                  } else run.current(id, turn);
+                }
               }}
             >
               {!state.projects.length ? (
@@ -747,7 +827,7 @@ export function Workspace({
         {automatic && !develop && state.tasks.some((t) => t.status === 'running' || t.status === 'queued') && (
           <p className="text-text-2 text-xs">
             {managed && running && (
-              <button className="text-brand mr-2" onClick={() => { setTaskId(running.id); openPanel('任务详情'); }}>
+              <button className="text-brand mr-2" onClick={() => { details(running.id); }}>
                 {runningSteps(running) || '执行中'} · 查看进度
               </button>
             )}

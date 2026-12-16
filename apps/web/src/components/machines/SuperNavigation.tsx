@@ -9,6 +9,9 @@ export interface ReadingState {
   railDismissed?: boolean;
   inputs?: Record<string, import('./super-inputs.ts').InputDraft[]>;
   drafts: Record<string, string>;
+  positions?: Record<string, import('@/lib/super-agent.ts').HistoryPosition>;
+  newer?: Record<string, number[]>;
+  anchors?: Record<string, { cursor: number; offset: number }>;
   offsets: Record<string, number>;
 }
 

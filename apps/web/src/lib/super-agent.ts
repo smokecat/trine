@@ -13,7 +13,11 @@ type Message = Extract<SuperView, { type: 'messages' }>['messages'][number];
 
 export type FileTarget = Pick<Task, 'id' | 'taskRevision'>;
 
+type History = Extract<SuperView, { type: 'history' }>;
+export type HistoryPosition = { before?: number; topicBefore?: number; activeBefore?: number; locate?: string | number };
+
 export interface SuperSnapshot {
+  history?: Pick<History,'moreTopics'|'moreActive'|'before'> & { position: HistoryPosition };
   modelPolicy?: Open['modelPolicy'];
   watches?: Open['watches'];
   briefing?: Open['briefing'];
@@ -27,6 +31,7 @@ export interface SuperSnapshot {
   projects: SuperProject[];
   topics: { id: string; title: string; short: string }[];
   selected?: string;
+  artifacts?: Message[];
   messages: Message[];
   tasks: Task[];
   activity?: ReadonlyMap<string, readonly Change[]>;
@@ -47,6 +52,8 @@ export class SuperWorkspace {
   #liveSession?: string;
   #liveGeneration?: number;
   #cursor = 0;
+  #detail?: { cursor: number; id: string; topic: string; changes: Change[]; artifacts: Message[] };
+  #history?: { key: string; view: History };
   #topics = new Map<string, SuperSnapshot['topics'][number]>();
   #messages = new Map<string, Message[]>();
   #latestMessage = new Map<string, number>();
@@ -59,6 +66,8 @@ export class SuperWorkspace {
   #clear() {
     this.#opened = undefined;
     this.#cursor = 0;
+    this.#history = undefined;
+    this.#detail = undefined;
     this.#topics.clear();
     this.#messages.clear();
     this.#latestMessage.clear();
@@ -121,6 +130,14 @@ export class SuperWorkspace {
     if (reply.type !== 'super.action.response' || !reply.accepted) throw Error('审批已过期或已处理，请刷新');
   }
 
+  async previousPlanner(id: string, projectId: string, environmentRevision: number, label: string) {
+    const open = this.#opened;
+    if (!open?.enabled || this.#liveGeneration !== this.client.liveGeneration) throw Error('请重新连接');
+    const view = await this.#read(open, { type: 'matterPlanner', id, projectId, environmentRevision, label, limit: 1 });
+    if (view.type !== 'matterPlanner' || this.#opened !== open) throw Error('请重新读取主控');
+    return view.engine;
+  }
+
   async command(action: SuperCommand['action']) {
     const opened = this.#opened;
     if (!opened || (!opened.enabled && action.type !== 'configure')) throw Error('请先刷新机器状态');
@@ -142,7 +159,7 @@ export class SuperWorkspace {
 
   async #read(open: Open, query: SuperQuery) {
     const { token, epoch } = open;
-    if (query.type === 'task') {
+    if (query.type === 'task' || query.type === 'history') {
       const caps = this.client.machine(this.machineId)?.info?.superAgent;
       if (caps?.workflow && caps.automaticText) query = { ...query, workflow: true, ...(caps.adaptiveText && { adaptiveText: true as const }), ...(caps.orchestrate && { orchestrate: true as const }), ...(caps.matterHistory && { matterHistory: true as const }), ...(caps.branchRevision && { branchRevision: true as const }), ...(caps.plannerOrder && { plannerOrder: true as const }) };
       if (caps?.inputFiles && caps.automaticText) query = { ...query, inputFiles: true };
@@ -157,6 +174,11 @@ export class SuperWorkspace {
       throw Error('未协商任务过程');
     if (reply.view.type === 'task' && reply.view.fileReport !== undefined &&
         (query.type !== 'task' || query.fileReport !== reply.view.taskRevision)) throw Error('文件报告与请求不符');
+    if (reply.view.type === 'history') {
+      if (query.type !== 'history' || reply.view.cursor !== reply.cursor || reply.cursor < open.cursor ||
+          reply.view.tasks.some(task => task.fileReport !== undefined || (task.workflow && !query.workflow)))
+        throw Error('历史页与请求不符');
+    }
     return reply.view;
   }
 
@@ -172,7 +194,7 @@ export class SuperWorkspace {
         first ??= view;
         if (first.taskRevision !== view.taskRevision) throw Error('任务已更新，请刷新');
       }
-      if (view.type === 'messages') throw Error('关联数据无效');
+      if (view.type !== 'conversation' && view.type !== 'task') throw Error('关联数据无效');
       const page = view.type === 'task' ? view.conversationIds : view.taskIds;
       for (const next of page) {
         if (next <= (ids.at(-1) ?? '')) throw Error('关联分页无效');
@@ -186,7 +208,71 @@ export class SuperWorkspace {
     }
   }
 
-  async refresh(selected?: string, target?: FileTarget, centerPage?: number, filter: CenterFilter = ''): Promise<SuperSnapshot> {
+  async #loadActivity(open: Open, id: string, topics?: SuperSnapshot['topics']) {
+    const changes: Change[] = [];
+    for (;;) {
+      const after = changes.at(-1)?.cursor ?? 0;
+      const view = await this.#read(open, { type: 'activity', id, after, limit: 100 });
+      if (view.type !== 'activity') throw Error('活动页无效');
+      const topic = view.topic;
+      if (topic && topics && !topics.some(t => t.id === topic.id)) {
+        topics.push({ id: topic.id, title: topic.title, short: '#S' + topic.cursor });
+      }
+      for (const item of view.changes) {
+        if (item.objectId !== id || item.cursor <= (changes.at(-1)?.cursor ?? 0)) throw Error('活动顺序无效');
+        changes.push(item);
+      }
+      if (view.changes.length < 100) break;
+    }
+    return changes;
+  }
+
+  async #taskDetail(open: Open, topic: string, id: string, cursor: number) {
+    const cached = this.#detail;
+    if (cached?.id === id && cached.topic === topic && cached.cursor === cursor) return cached;
+    const changes = await this.#loadActivity(open, id);
+    const artifacts: Message[] = [];
+    for (;;) {
+      const after = artifacts.at(-1)?.cursor ?? 0;
+      const view = await this.#read(open, { type: 'messages', id: topic, replyTo: id, after, limit: 10 });
+      if (view.type !== 'messages') throw Error('任务回复无效');
+      for (const message of view.messages) {
+        if (message.reply?.taskId !== id || message.cursor <= (artifacts.at(-1)?.cursor ?? 0)) throw Error('任务回复顺序无效');
+        artifacts.push(message);
+      }
+      if (view.messages.length < 10) break;
+    }
+    return this.#detail = { id, topic, cursor, changes, artifacts };
+  }
+
+  async #window(open: Open, selected: string | undefined, position: HistoryPosition) {
+    const query = { type: 'history', id: open.epoch, expectedRevision: open.revision, topic: selected === '' ? null : selected, limit: 60, ...position } as const;
+    const key = JSON.stringify(query);
+    const cached = this.#history;
+    const development = this.client.machine(this.machineId)?.info?.superAgent?.development;
+    if (cached && cached.key === key && !cached.view.tasks.some(task =>
+        task.status === 'running' || task.ownership === 'draining' || (development && task.status === 'delivered'))) {
+      if (open.cursor === cached.view.cursor) return cached.view;
+      // Small changes outside this window don't require retransmitting it.
+      if (open.cursor > cached.view.cursor && open.cursor - cached.view.cursor <= 100) {
+        const delta = await this.#send({ type:'super.sync.request', token:open.token, epoch:open.epoch,
+          after:cached.view.cursor, limit:100 });
+        if (delta.type === 'super.sync.response' && !delta.reset && delta.epoch === open.epoch &&
+            delta.cursor === open.cursor && delta.changes.at(-1)?.cursor === delta.cursor &&
+            delta.changes.every(change => change.kind.startsWith('message.') && change.objectId !== cached.view.selected)) {
+          cached.view = { ...cached.view, cursor: delta.cursor };
+          return cached.view;
+        }
+      }
+    }
+    const view = await this.#read(open, query);
+    if (view.type !== 'history') throw Error('历史页无效');
+    this.#history = { key, view };
+    if (position.locate === undefined) this.#detail = undefined;
+    return view;
+  }
+
+  async refresh(selected?: string, target?: FileTarget, centerPage?: number, filter: CenterFilter = '', position: HistoryPosition = {}, navigate = false): Promise<SuperSnapshot> {
     const caps = this.client.machine(this.machineId)?.info?.superAgent;
     const paidText = caps?.paidText;
     const subscriptionText = caps?.subscriptionText;
@@ -202,11 +288,16 @@ export class SuperWorkspace {
     if (automaticText && (!subscriptionText || caps?.mobileApproval)) throw Error('自动派发模式冲突');
     const mobileApproval = subscriptionText && caps?.mobileApproval;
     const liveSession = mobileApproval || (caps?.liveActions && !paidText && !subscriptionText) ? this.#liveSession ??= crypto.randomUUID() : undefined;
-    const open = await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.watches && { watches: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.briefNotice && { briefNotice: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(automaticText && { automaticText }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
+    // A page turn can reuse the current connection's grant. The agent checks
+    // both the token and the settings revision before reading the window.
+    const reuse = navigate && position.before !== undefined && position.before === this.#history?.view.before && caps?.historyPage && this.#opened?.enabled && this.#history &&
+      this.#history.view.selected === selected && !target && centerPage === undefined;
+    const open = reuse ? { ...this.#opened!, cursor: this.#history!.view.cursor } :
+      await this.#send({ type: 'super.open.request', version: 1, ...(caps?.modelPolicy && { modelPolicy: true }), ...(caps?.watches && { watches: true }), ...(caps?.briefing && { briefing: true }), ...(caps?.briefNotice && { briefNotice: true }), ...(caps?.development && { development: caps.development }), ...(liveSession && { liveSession }), ...(automaticText && { automaticText }), ...(mobileApproval && { mobileApproval }), ...(paidText ? { paidText } : {}), ...(subscriptionText && { subscriptionText }) });
     if (open.type !== 'super.open.response') throw Error('协商失败');
     const { enabled, revision, epoch, token } = open;
     if (!enabled || this.#opened?.epoch !== epoch || this.#opened.token !== token ||
-        this.#opened.revision !== revision || this.#cursor > open.cursor) {
+        this.#opened.revision !== revision || Math.max(this.#cursor, this.#history?.view.cursor ?? 0) > open.cursor) {
       this.#clear();
       target = undefined;
     }
@@ -214,6 +305,51 @@ export class SuperWorkspace {
     const snapshot: SuperSnapshot = { ...(automaticText && enabled && { projectNotes: open.projectNotes, sourceProject: open.sourceProject }), ...(mobileApproval && { mobileApproval: open.mobileApproval }), modelPolicy: open.modelPolicy, briefing: open.briefing, watches: open.watches, ...(liveSession && { liveActions: open.liveActions }), enabled, revision, projects: open.projects ?? [], topics: [], messages: [], tasks: [] };
     if (!enabled) return snapshot;
     if (automaticText && caps?.unboundChat) snapshot.chatScope = epoch;
+
+    if (caps?.historyPage) {
+      const view = await this.#window(open, selected, position);
+      const { before, moreTopics, moreActive } = view;
+      snapshot.history = { before, moreTopics, moreActive, position };
+      snapshot.topics = view.topics.map(({id,title,cursor}) => ({id,title,short:'#S'+cursor}));
+      snapshot.selected = view.selected;
+      snapshot.messages = view.messages;
+      snapshot.tasks = [...view.tasks];
+      const activity = new Map<string, Change[]>();
+      for (const change of view.activity) {
+        const rows = activity.get(change.objectId) ?? [];
+        rows.push(change);
+        activity.set(change.objectId, rows);
+      }
+      snapshot.activity = activity;
+      if (centerPage !== undefined) {
+        const page = await this.#read(open, { type:'taskPage', id:epoch, filter:filter || 'all',
+          offset:centerPage*taskPageSize, limit:taskPageSize });
+        if (page.type !== 'taskPage') throw Error('任务页无效');
+        const tasks: Task[] = [];
+        for (const id of page.taskIds) {
+          await this.#relations(open,'task',id);
+          tasks.push(this.#tasks.get(id)!);
+          this.#tasks.delete(id);
+          activity.set(id, await this.#loadActivity(open, id, snapshot.topics));
+        }
+        snapshot.center = { page:centerPage, total:page.total, tasks };
+      }
+      for (const [index, task] of snapshot.tasks.entries()) {
+        const focused = position.locate !== undefined &&
+          (position.locate === task.id || position.locate === activity.get(task.id)?.[0]?.cursor);
+        if (focused && view.selected) {
+          const detail = await this.#taskDetail(open, view.selected, task.id, view.cursor);
+          activity.set(task.id, detail.changes);
+          snapshot.artifacts = detail.artifacts;
+        }
+        if (target?.id === task.id || (focused && task.conversationIds.length === 100)) {
+          await this.#relations(open,'task',task.id,target?.id === task.id ? target.taskRevision : undefined);
+          snapshot.tasks[index] = this.#tasks.get(task.id)!;
+          this.#tasks.delete(task.id);
+        }
+      }
+      return snapshot;
+    }
 
     // 只按变更页推进游标。详情可能已看见下一轮的变更。
     while (this.#cursor < open.cursor) {

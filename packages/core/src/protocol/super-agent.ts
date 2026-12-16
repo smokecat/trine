@@ -118,12 +118,19 @@ export type SuperChange = z.infer<typeof SuperChangeSchema>;
 
 const taskStatus = z.enum(['queued', 'running', 'waiting', 'verifying', 'checking', 'cancelled', 'delivered']);
 const links = { id, afterId: id.optional(), limit: z.int().min(1).max(100) };
+const taskOptions = { workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), branchRevision: z.literal(true).optional(), matterHistory: z.literal(true).optional(), inputFiles: z.literal(true).optional(), ownership: z.literal(true).optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() };
 export const SuperQuerySchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('conversation'), ...links }),
-  z.strictObject({ type: z.literal('task'), ...links, workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), branchRevision: z.literal(true).optional(), matterHistory: z.literal(true).optional(), inputFiles: z.literal(true).optional(), ownership: z.literal(true).optional(), fileReport: revision.optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional() }),
-  z.strictObject({ type: z.literal('messages'), id, after: revision, limit: z.int().min(1).max(10) }),
+  z.strictObject({ type: z.literal('task'), ...links, ...taskOptions, fileReport: revision.optional() }),
+  z.strictObject({ type: z.literal('history'), id, expectedRevision: revision, topic: id.nullable().optional(),
+    before: revision.optional(), topicBefore: revision.optional(), activeBefore: revision.optional(),
+    locate: z.union([id, revision]).optional(), limit: z.int().min(1).max(60),
+    ...taskOptions }),
+  z.strictObject({ type: z.literal('matterPlanner'), id, ...projectScope, label: text.max(104), limit: z.literal(1) }),
+  z.strictObject({ type: z.literal('activity'), id, after: revision, limit: z.int().min(1).max(100) }),
+  z.strictObject({ type: z.literal('messages'), id, replyTo: id.optional(), after: revision, limit: z.int().min(1).max(10) }),
   z.strictObject({ type: z.literal('taskPage'), id, offset: revision, limit: z.int().min(1).max(100),
-    filter: z.union([taskStatus, z.literal('pending')]) }),
+    filter: z.union([taskStatus, z.literal('pending'), z.literal('all')]) }),
 ]);
 export type SuperQuery = z.infer<typeof SuperQuerySchema>;
 
@@ -143,11 +150,7 @@ const usageTotals = {
   initialLimitMicros: revision.nullable(),
 };
 
-export const SuperViewSchema = z.discriminatedUnion('type', [
-  z.strictObject({
-    type: z.literal('conversation'), id, title: text.max(120), taskIds: z.array(id).max(100),
-  }),
-  z.strictObject({
+const taskView = z.strictObject({
     type: z.literal('task'), id, goal: text, projectId: id, environmentRevision: revision,
     taskRevision: revision,
     inputNames: z.array(inputName).min(1).max(4).optional(),
@@ -193,14 +196,29 @@ export const SuperViewSchema = z.discriminatedUnion('type', [
     evidence: z.strictObject({ candidate: z.boolean(), independent: z.boolean(),
       review: z.boolean().optional(), tests: z.boolean().optional() }),
     conversationIds: z.array(id).max(100),
-  }),
-  z.strictObject({
+  });
+const historyTopic = z.strictObject({ id, title: text.max(120), cursor: revision });
+const messageView = z.strictObject({
     type: z.literal('messages'), id,
     messages: z.array(z.strictObject({ cursor: revision, at: revision, text,
       context: z.strictObject({ ...projectScope, sourceRevision: z.int().positive(), withdrawn: z.boolean() }).optional(),
       reply: z.strictObject({ taskId: id, type: z.enum(['answer', 'clarify']), invalid: z.boolean() }).optional(),
     })).max(10),
+  });
+
+export const SuperViewSchema = z.discriminatedUnion('type', [
+  z.strictObject({
+    type: z.literal('conversation'), id, title: text.max(120), taskIds: z.array(id).max(100),
   }),
+  taskView,
+  messageView,
+  z.strictObject({ type: z.literal('history'), id, cursor: revision, selected: id.optional(),
+    topics: z.array(historyTopic).max(51),
+    moreTopics: revision.optional(), before: revision.optional(), moreActive: revision.optional(),
+    tasks: z.array(taskView).max(66), messages: z.array(messageView.shape.messages.element).max(60),
+    activity: z.array(SuperChangeSchema).max(660) }),
+  z.strictObject({ type: z.literal('matterPlanner'), id, engine: z.enum(['codex','claude','gemini']).optional() }),
+  z.strictObject({ type: z.literal('activity'), id, topic: historyTopic.optional(), changes: z.array(SuperChangeSchema).max(100) }),
   z.strictObject({ type: z.literal('taskPage'), id, total: revision, taskIds: z.array(id).max(100) }),
 ]);
 export type SuperView = z.infer<typeof SuperViewSchema>;

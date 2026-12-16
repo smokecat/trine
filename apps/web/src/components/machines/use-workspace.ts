@@ -1,8 +1,8 @@
 import { ReadingContext, type ReadingState } from './SuperNavigation.tsx';
 import { useContext, useLayoutEffect, useEffect, useRef, useState } from 'react';
-import type { SuperCommand } from '@trine/core';
+import type { PlannerOrder, SuperCommand } from '@trine/core';
 import type { TrineClient } from '@/lib/client.ts';
-import { SuperWorkspace, type CenterFilter, type FileTarget, type SuperSnapshot } from '@/lib/super-agent.ts';
+import { SuperWorkspace, type CenterFilter, type FileTarget, type HistoryPosition, type SuperSnapshot } from '@/lib/super-agent.ts';
 import type { Panel } from './WorkspaceFrame.tsx';
 export interface Props {
   machineId: string;
@@ -11,8 +11,10 @@ export interface Props {
   enabled: boolean;
 }
 
-export type Action = SuperCommand['action'] | { type: 'live.decide'; ticket: string; allow: boolean };
-type Run = (selected?: string, action?: Action, report?: FileTarget | null) => void;
+type CheckedTurn = { type: 'checked.turn'; turn: Extract<SuperCommand['action'], {type:'task.create'}>;
+  label: string; order: PlannerOrder; changed(engine?: PlannerOrder[number]): void };
+export type Action = SuperCommand['action'] | CheckedTurn | { type: 'live.decide'; ticket: string; allow: boolean };
+type Run = (selected?: string, action?: Action, report?: FileTarget | null, position?: HistoryPosition, loaded?: (next: SuperSnapshot) => void) => void;
 
 export function useWorkspace({ client, machineId, online, enabled }: Props, settings: boolean, standalone = true) {
   const pages = useContext(ReadingContext);
@@ -48,9 +50,16 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
   }, [page, drafts]);
 
   useLayoutEffect(() => {
-    if (reader.current && state?.selected)
-      reader.current.scrollTop = page.offsets[state.selected] ?? reader.current.scrollHeight;
-  }, [page, state?.selected, state?.messages.length, state?.tasks.length]);
+    const container = reader.current;
+    if (!container || !state?.selected) return;
+    const anchor = page.anchors?.[state.selected];
+    const row = anchor && container.querySelector<HTMLElement>(`[data-cursor="${anchor.cursor}"]`);
+    if (anchor && row) {
+      container.scrollTop += row.getBoundingClientRect().top - container.getBoundingClientRect().top - anchor.offset;
+    } else {
+      container.scrollTop = page.offsets[state.selected] ?? container.scrollHeight;
+    }
+  }, [page, state?.selected, state?.history?.position.before, state?.messages.at(-1)?.cursor, state?.tasks.length]);
 
   const reportId = reportRequest?.taskId;
   const reportText =
@@ -85,6 +94,9 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
       setRevising('');
       if (!settings || !enabled) pages?.delete(machineId);
       page.offsets = {};
+      page.positions = {};
+      page.anchors = {};
+      page.newer = {};
       page.generation = undefined;
       page.selected = selected.current = undefined;
       setReportRequest(undefined);
@@ -107,12 +119,24 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
     let disposed = false;
     let pending = false;
     let target: FileTarget | undefined;
-    async function refresh(id = selected.current, action?: Action, report?: FileTarget | null) {
+    async function refresh(id = selected.current, action?: Action, report?: FileTarget | null, position?: HistoryPosition, loaded?: (next: SuperSnapshot) => void) {
       if (disposed || pending) return;
       const original = page.drafts[id ?? ''] ?? '';
       pending = true;
       setBusy(true);
       try {
+        if (action?.type === 'checked.turn') {
+          const { turn, order, label, changed } = action;
+          const engine = await workspace.previousPlanner(turn.conversationId, turn.projectId, turn.environmentRevision, label);
+          if (disposed) return;
+          const preferred = engine && order.includes(engine) ? engine : undefined;
+          if (Array.isArray(turn.orchestrate) && (preferred ?? order[0]) !== turn.orchestrate[0]) {
+            changed(preferred);
+            setDraftError('更早记录中的主控与当前顺序不同，已更新下方顺序。请核对后发送。');
+            return;
+          }
+          action = turn;
+        }
         if (action?.type === 'live.decide') {
           await workspace.decide(action.ticket, action.allow);
         } else if (action) {
@@ -165,6 +189,9 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
               setDevelop(false);
               const sent = action.conversationId;
               delete page.offsets[sent];
+              if (page.anchors) delete page.anchors[sent];
+              if (page.positions) delete page.positions[sent];
+              if (page.newer) delete page.newer[sent];
               if (action.type === 'task.create' && action.inputs) {
                 const attached = action.inputs;
                 setInputs(old => ({ ...old, [sent]: (old[sent] ?? []).filter(d => !attached.includes(d.input)) }));
@@ -175,9 +202,21 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
           }
         }
         if (report !== undefined) target = report ?? undefined;
-        const next = await workspace.refresh(id, target, centerPage.current?.index, centerPage.current?.filter);
-        if (!next.tasks.some((task) => task.fileReport !== undefined)) target = undefined;
+        const previous = page.positions?.[id ?? ''];
+        const next = await workspace.refresh(id, target, centerPage.current?.index, centerPage.current?.filter, position ?? previous, !!position && !action);
         if (disposed) return;
+        if (next.selected && next.history && position) {
+          if (position.before !== previous?.before) {
+            const stack = (page.newer ??= {})[next.selected] ??= [];
+            if (!position.before) stack.length = 0;
+            else if (position.before === stack.at(-1)) stack.pop();
+            else if (previous?.before) stack.push(previous.before);
+            delete page.offsets[next.selected];
+            if (page.anchors) delete page.anchors[next.selected];
+          }
+          (page.positions ??= {})[next.selected] = position;
+        }
+        if (!next.tasks.some((task) => task.fileReport !== undefined)) target = undefined;
         if (!next.enabled || (page.generation && page.generation !== workspace.generation)) reset();
         if (next.enabled) {
           page.generation = workspace.generation;
@@ -194,6 +233,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
         }
         page.selected = selected.current = next.selected ?? '';
         setState(next);
+        loaded?.(next);
         setError('');
       } catch (err) {
         if (!disposed) {

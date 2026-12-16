@@ -560,7 +560,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, taskPage: true, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, watches: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, historyPage: true, taskPage: true, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, watches: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         const generation = connection(sender);
@@ -602,39 +602,50 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const result = submission.run({ device: sender.deviceId, valid,
           topic: event.type === 'super.command.request' && event.command.action.type === 'task.create' &&
             event.command.action.orchestrate ? event.command.action.conversationId : undefined }, () => super.handle(event, sender));
-        if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
-            event.query.inputFiles && result?.type === 'super.read.response' && result.view.type === 'task') {
-          const row = db.query<{ names: string }, [string]>('SELECT names FROM input_names WHERE task=?').get(result.view.id);
-          if (row) result.view.inputNames = JSON.parse(row.names);
+        if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'matterPlanner' &&
+            result?.type === 'super.read.response' && result.view.type === 'matterPlanner') {
+          result.view.engine = store.previousPlanner(event.query, (task, attempt) => db.query<{engine: Provider},[string,string]>(
+            `SELECT engine FROM workflow_steps WHERE task=? AND attempt=? AND role IN ('planner','fallback1','fallback2')
+              AND status='returned' AND engine!='local' ORDER BY rowid LIMIT 1`
+          ).get(task, attempt)?.engine);
         }
-        if (config.automaticText && event.type === 'super.read.request' && event.query.type === 'task' &&
-            event.query.workflow && result?.type === 'super.read.response' && result.view.type === 'task') {
-          const task = store.task(result.view.id);
-          const attempt = task?.attemptId;
-          if (attempt) {
-            const rows = db.query<Step & { turn: string }, [string,string]>(
-              'SELECT turn,role,engine,started,ended,status,selection FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
-            ).all(result.view.id, attempt);
-            const first = rows[0];
-            if (first && (first.role !== 'direct' || event.query.adaptiveText) &&
-                (first.role !== 'planner' || event.query.orchestrate) &&
-                (event.query.plannerOrder || !rows.some(row => row.role.startsWith('fallback')))) {
-              const candidate = config.project && db.query<{candidate:string|null},[string]>(
-                'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
-              const source = event.query.branchRevision && store.branchRevision(result.view.id);
-              const plan = event.query.branchRevision && db.query<{ engine: Provider }, [string,string]>(
-                "SELECT json_extract(decision, '$.merge') AS engine FROM parallel_plans WHERE task=? AND attempt=?"
-              ).get(result.view.id, attempt);
-              const matterTopic = event.query.matterHistory && store.matterTopic(result.view.id);
-              result.view.workflow = { attempt,
-                ...(matterTopic && { matterTopic }),
-                ...(plan && { mergeEngine: plan.engine }),
-                ...(source && { reused: { ...source, branch: source.branch === 'branchA' ? 'branchB' : 'branchA' } }),
-                ...(candidate && { candidate }),
-                steps: rows.map(({turn, ended, selection, ...step}) => ({
-                  ...step, ...(selection && { selection }), ...(ended != null && { ended }),
-                  status: step.status === 'running' && task.status !== 'running' ? 'interrupted' : step.status,
-                })) };
+        if (config.automaticText && event.type === 'super.read.request' &&
+            (event.query.type === 'task' || event.query.type === 'history') && result?.type === 'super.read.response') {
+          const tasks = result.view.type === 'history' ? result.view.tasks : result.view.type === 'task' ? [result.view] : [];
+          for (const view of tasks) {
+            if (event.query.inputFiles) {
+              const row = db.query<{ names: string }, [string]>('SELECT names FROM input_names WHERE task=?').get(view.id);
+              if (row) view.inputNames = JSON.parse(row.names);
+            }
+            if (event.query.workflow) {
+              const task = store.task(view.id);
+              const attempt = task?.attemptId;
+              if (attempt) {
+                const rows = db.query<Step & { turn: string }, [string,string]>(
+                  'SELECT turn,role,engine,started,ended,status,selection FROM workflow_steps WHERE task=? AND attempt=? ORDER BY rowid'
+                ).all(view.id, attempt);
+                const first = rows[0];
+                if (first && (first.role !== 'direct' || event.query.adaptiveText) &&
+                    (first.role !== 'planner' || event.query.orchestrate) &&
+                    (event.query.plannerOrder || !rows.some(row => row.role.startsWith('fallback')))) {
+                  const candidate = config.project && db.query<{candidate:string|null},[string]>(
+                    'SELECT candidate FROM project_runs WHERE id=?').get(first.turn)?.candidate;
+                  const source = event.query.branchRevision && store.branchRevision(view.id);
+                  const plan = event.query.branchRevision && db.query<{ engine: Provider }, [string,string]>(
+                    "SELECT json_extract(decision, '$.merge') AS engine FROM parallel_plans WHERE task=? AND attempt=?"
+                  ).get(view.id, attempt);
+                  const matterTopic = event.query.matterHistory && store.matterTopic(view.id);
+                  view.workflow = { attempt,
+                    ...(matterTopic && { matterTopic }),
+                    ...(plan && { mergeEngine: plan.engine }),
+                    ...(source && { reused: { ...source, branch: source.branch === 'branchA' ? 'branchB' : 'branchA' } }),
+                    ...(candidate && { candidate }),
+                    steps: rows.map(({turn, ended, selection, ...step}) => ({
+                      ...step, ...(selection && { selection }), ...(ended != null && { ended }),
+                      status: step.status === 'running' && task.status !== 'running' ? 'interrupted' : step.status,
+                    })) };
+                }
+              }
             }
           }
         }

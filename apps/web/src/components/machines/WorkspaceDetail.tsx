@@ -136,7 +136,7 @@ export function WorkspaceDetail({
   const approval = state.mobileApproval;
   const center = panel === '任务中心' || panel === '待我处理' ? state.center : undefined;
   const tasks = (center?.tasks ?? state.tasks).filter((task) => {
-    if (panel === '在途任务' || (!panel && automatic)) return task.status === 'running' || task.status === 'queued';
+    if (panel === '在途任务' || (!panel && automatic)) return ['running','queued','checking','verifying'].includes(task.status);
     if (panel === '任务详情') return task.id === taskId;
     if (panel === '待我处理')
       return (
@@ -215,6 +215,12 @@ export function WorkspaceDetail({
       )}
       {center && panel === '待我处理' && !caps?.taskPage && <p>旧版主机仅筛选本页，请翻页查看其他待办。</p>}
       {panel === '待我处理' && approval && <Button onClick={() => openPanel()}>返回对话核对外发审批</Button>}
+      {panel === '在途任务' && state.history?.moreActive &&
+        <Button disabled={busy} onClick={() => run.current(id, undefined, undefined,
+          { ...state.history?.position, activeBefore: state.history?.moreActive })}>更早在途任务</Button>}
+      {panel === '在途任务' && state.history?.position.activeBefore &&
+        <Button disabled={busy} onClick={() => run.current(id, undefined, undefined,
+          { ...state.history?.position, activeBefore: undefined })}>最近在途任务</Button>}
       {!tasks.length && <p>没有匹配的任务。</p>}
       {tasks
         .slice()
@@ -428,7 +434,7 @@ const activityLabels: Record<string, string> = {
 };
 
 function TaskArtifacts({ state, taskId }: { state: SuperSnapshot; taskId: string }) {
-  const outputs = state.messages.filter((m) => m.reply?.taskId === taskId);
+  const outputs = (state.artifacts ?? state.messages).filter((m) => m.reply?.taskId === taskId);
   if (!outputs.length) return <p>当前话题暂无此任务的回复。关联话题不会复制原对话的内容。</p>;
   return (
     <>

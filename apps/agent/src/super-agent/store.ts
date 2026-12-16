@@ -1,3 +1,4 @@
+import { installHistory, readHistory } from './history.ts';
 import { ModelPolicy, type Experiment } from './model-policy.ts';
 import { Watches } from './watches.ts';
 import { Briefing, type BriefSources } from './briefing.ts';
@@ -254,6 +255,7 @@ export class SuperStore {
         db.exec('CREATE TABLE IF NOT EXISTS replacements(previous TEXT PRIMARY KEY, attempt TEXT NOT NULL, successor TEXT NOT NULL UNIQUE)');
         db.exec('CREATE TABLE IF NOT EXISTS task_matters(taskId TEXT PRIMARY KEY REFERENCES tasks, digest TEXT NOT NULL)');
         db.exec('CREATE TABLE IF NOT EXISTS branch_revisions(successor TEXT PRIMARY KEY REFERENCES replacements(successor), branch TEXT NOT NULL)');
+        installHistory(db);
         if (witness) this.#continuity = new Continuity(db, witness, storage.fresh, this.watermark().epoch, () => this.#stop());
         // 原生 ID 登记前也可能已经启动。保留尝试，人工核对前不自动重派。
         this.#expireDue();
@@ -842,6 +844,25 @@ export class SuperStore {
     ).get(id)?.topic;
   }
 
+  // Only the original controller scope counts, even for linked tasks.
+  previousPlanner(query: Extract<SuperQuery,{type:'matterPlanner'}>,
+    lookup: (task: string, attempt: string) => Extract<SuperView,{type:'matterPlanner'}>['engine']) {
+    const rows = this.#db.prepare<{id:string; attempt:string},[string,string,string,number]>(`
+      SELECT t.id, t.attemptId attempt FROM task_matters m JOIN controllers c USING(taskId)
+      JOIN tasks t ON t.id=m.taskId WHERE m.digest=? AND c.topic=? AND t.projectId=?
+        AND t.environmentRevision=? AND t.status!='cancelled' AND coalesce(t.reason,'')!='revised'
+        AND t.attemptId IS NOT NULL ORDER BY c.rowid DESC`);
+    try {
+      for (const row of rows.iterate(createHash('sha256').update(query.label).digest('hex'),
+        query.id, query.projectId, query.environmentRevision)) {
+        const engine = lookup(row.id, row.attempt);
+        if (engine) return engine;
+      }
+    } finally {
+      rows.finalize();
+    }
+  }
+
   previousTurns(id: string) {
     return this.#db.query<{ id: string; goal: string; status: string; reason: string | null; answer: string | null }, [string]>(`
       SELECT t.id,substr(t.goal,1,600) goal,t.status,t.reason,substr(m.text,1,1200) answer
@@ -1175,10 +1196,36 @@ export class SuperStore {
   read(query: SuperQuery, device?: string, live: string[] = []): SuperView | undefined {
     const { id, limit } = query;
     const db = this.#db;
+    if (query.type === 'history') {
+      return db.transaction(() => {
+        if (this.settings().revision !== query.expectedRevision) return;
+        return readHistory(db, query, this.watermark(), q => this.read(q, device));
+      })();
+    }
+    if (query.type === 'matterPlanner') return { type: 'matterPlanner', id };
+    if (query.type === 'activity') {
+      const changes = db.query<SuperChange,[string,number,number]>(
+        "SELECT cursor,kind,objectId,at FROM events WHERE objectId=? AND cursor>? AND kind LIKE 'task.%' ORDER BY cursor LIMIT ?"
+      ).all(id,query.after,limit);
+      // The task center can point into a topic outside the current sidebar page.
+      const topic = query.after === 0 && db.query<{id:string; title:string; cursor:number},[string]>(`
+        SELECT c.id,c.title,e.cursor FROM links l JOIN conversations c ON c.id=l.conversationId
+        JOIN events e ON e.objectId=c.id AND e.kind='conversation.create'
+        WHERE l.taskId=? AND NOT EXISTS (SELECT 1 FROM events a WHERE a.objectId=c.id AND a.kind='conversation.archive')
+        ORDER BY e.cursor DESC LIMIT 1`).get(id);
+      return { type:'activity', id, changes, ...(topic && {topic}) };
+    }
     if (query.type === 'taskPage') {
       if (id !== this.watermark().epoch) return;
       // Filter before paging. Links and retries never create a second entry.
       // Return IDs only, so every detail still goes through delivery validation.
+      if (query.filter === 'all') {
+        const total = db.query<{n:number},[]>("SELECT COUNT(*) n FROM tasks").get()!.n;
+        const rows = db.query<{id:string},[number,number]>(
+          "SELECT objectId id FROM events WHERE kind='task.create' ORDER BY cursor DESC LIMIT ? OFFSET ?"
+        ).all(limit,query.offset);
+        return {type:'taskPage',id,total,taskIds:rows.map(row=>row.id)};
+      }
       const pending = query.filter === 'pending';
       const match = pending ? `(t.status='waiting' AND coalesce(t.reason,'') NOT IN ('answered','revised'))
         OR t.status='verifying' OR t.id IN (SELECT value FROM json_each(?))
@@ -1245,11 +1292,12 @@ export class SuperStore {
       cursor: number; at: number; text: string; projectId: string | null; environmentRevision: number | null;
       sourceRevision: number | null; withdrawn: number | null;
       taskId: string | null; replyType: Reply['type'] | null; invalid: number | null;
-    }, [string, number, number]>(
+    }, [string, number, ...Array<string | number>]>(
       `SELECT cursor, at, text, projectId, environmentRevision, sourceRevision, withdrawn, taskId, replyType, invalid
        FROM messages JOIN events USING(cursor) LEFT JOIN message_context USING(cursor)
-       LEFT JOIN planner_replies USING(cursor) WHERE conversationId=? AND cursor>? ORDER BY cursor LIMIT ?`,
-    ).all(id, query.after, limit);
+       LEFT JOIN planner_replies USING(cursor) WHERE conversationId=? AND cursor>?
+       ${query.replyTo ? 'AND taskId=?' : ''} ORDER BY cursor LIMIT ?`,
+    ).all(id, query.after, ...(query.replyTo ? [query.replyTo] : []), limit);
     return { type: 'messages', id, messages: messages.map(
       ({ projectId, environmentRevision, sourceRevision, withdrawn, taskId, replyType, invalid, ...row }) => {
         if (taskId && replyType) return { ...row, text: invalid ? '回复已失效' : row.text,

@@ -3617,3 +3617,54 @@ test('task center filters across topics before paging and deduplicates linked an
     total: 12, taskIds: [ids[1], ids[0]],
   });
 });
+
+test('history pages preserve task numbers, active work, secondary links and epoch boundaries', () => {
+  const { id, conversationId } = setup();
+  const epoch = store.watermark().epoch;
+  const cursor = store.task(id)!.taskRevision;
+  const other = accepted(topic());
+  accepted(command({ type: 'task.link', conversationId: other, taskId: id }));
+  for (let i=0; i<7; i++) accepted(command({type:'message.append', conversationId, text:'row '+i}));
+  const query = { type:'history', expectedRevision:1, id:epoch, topic:conversationId, limit:3 } as const;
+  expect(store.read({...query,id:randomUUID()})).toBeUndefined();
+  expect(store.read({...query,expectedRevision:0})).toBeUndefined();
+  expect(SuperQuerySchema.safeParse({...query,limit:61}).success).toBeFalse();
+  expect(SuperQuerySchema.safeParse({...query,fileReport:cursor}).success).toBeFalse();
+  const page = store.read(query);
+  if (page?.type !== 'history') throw Error();
+  SuperViewSchema.parse(page);
+  expect(page.messages.map(m=>m.text)).toEqual(['row 4','row 5','row 6']);
+  expect(page.tasks.map(t=>t.id)).toEqual([id]);
+  expect(page.activity[0]?.cursor).toBe(cursor);
+  expect(page.before).toBe(page.messages[0]!.cursor);
+  const next = store.read({...query,before:page.before});
+  if (next?.type !== 'history') throw Error();
+  expect(next.messages.map(m=>m.text)).toEqual(['row 1','row 2','row 3']);
+  expect(store.read({...query,topic:other})).toMatchObject({tasks:[{id}],messages:[]});
+  expect(store.read({...query,topic:null})).toMatchObject({tasks:[],messages:[]});
+  store.close();
+  store = new SuperStore(home,()=>now);
+  expect(store.read(query)).toMatchObject({tasks:[]});
+  expect(store.read({...query,locate:cursor})).toMatchObject({tasks:[{id}]});
+  expect(store.read({...query,topic:accepted(topic()),locate:id})).toMatchObject({tasks:[]});
+  expect(store.read({type:'activity',id,after:0,limit:1})).toMatchObject({changes:[{kind:'task.create',cursor}]});
+});
+
+test('byte-limited history advances without skipping or repeating large messages', () => {
+  accepted(enable());
+  const conversationId = accepted(topic());
+  const query = {type:'history', expectedRevision:1, id:store.watermark().epoch, topic:conversationId, limit:60} as const;
+  for (let i=0;i<25;i++) accepted(command({type:'message.append',conversationId,text:String(i)+'字'.repeat(8100)}));
+  const rows: number[] = [];
+  let before: number | undefined;
+  do {
+    const page = store.read({...query,before});
+    if (page?.type !== 'history') throw Error();
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(512*1024);
+    expect(page.messages.length).toBeLessThan(25);
+    rows.unshift(...page.messages.map(m=>parseInt(m.text)));
+    if (page.before) expect(page.before).toBeLessThan(before ?? Infinity);
+    before = page.before;
+  } while (before);
+  expect(rows).toEqual(Array.from({length:25},(_,i)=>i));
+});

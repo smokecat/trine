@@ -1467,6 +1467,11 @@ describe('Super Agent · Web', () => {
       expect((await b.refresh('', undefined, 0, 'pending')).center?.total).toBe(0);
       expect((await b.refresh('', undefined, 0, 'waiting')).center?.tasks.map(t => t.id)).toEqual([taskId]);
       expect(taskNumber(shared, taskId)).toBe('#T2');
+      const found = await b.refresh(conversationId, undefined, undefined, '', { before: 2, locate: 2 });
+      expect(found.messages).toEqual([]);
+      expect(found.tasks.map(t => t.id)).toEqual([taskId]);
+      expect(found.artifacts).toEqual(shared.messages);
+      expect(found.activity?.get(taskId)?.[0]?.cursor).toBe(2);
       const peerOpen = await other.request('mbp', request);
       if (peerOpen.type !== 'super.open.response') throw Error('peer open failed');
       expect(await send(peerOpen.token, other)).toMatchObject({ result: { ok: false, reason: 'conflict' } });
@@ -1493,6 +1498,8 @@ describe('Super Agent · Web', () => {
       expect(api.visibleTo(peer!)).toBe(false);
       const base = { dir: 'c2a', ts: Date.now(), seq: 1, reqId: crypto.randomUUID() } as const;
       expect(api.handle({ ...base, ...request }, peer!)).toBeUndefined();
+      expect(api.handle({ ...base, type: 'super.read.request', token: live.token, epoch: live.epoch,
+        query: { type: 'history', expectedRevision:live.revision, id: live.epoch, topic: conversationId, limit: 60 } }, peer!)).toBeUndefined();
       expect(api.handle({ ...base, type: 'super.read.request', token: live.token, epoch: live.epoch,
         query: { type: 'taskPage', id: live.epoch, filter: 'waiting', offset: 0, limit: 10 } }, peer!)).toBeUndefined();
       expect(api.handle({ ...base, type: 'super.read.request', token: live.token, epoch: live.epoch,
@@ -1979,11 +1986,16 @@ describe('Super Agent · Web', () => {
       store.apply('synthetic', { commandId: crypto.randomUUID(), expiresAt: Date.now() + 60000,
         action: { type: 'message.append', conversationId: first, text: String(i) } });
     }
-    const view = await a.refresh(first);
+    const recent = await a.refresh(first);
+    expect(recent.messages).toHaveLength(60);
+    expect(recent.tasks[0]?.status).toBe('running');
+    const earlier = { before: recent.history!.before };
+    const readEarlier = () => a.refresh(first, undefined, undefined, '', earlier);
+    const view = await readEarlier();
     expect(packets).toHaveLength(1);
     expect(packets[0]).toContain('reference');
     expect(view.messages[0]?.context).toEqual({ projectId, environmentRevision: 2, sourceRevision: 1, withdrawn: false });
-    expect(view.messages.slice(1).map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
+    expect([...view.messages.slice(1), ...recent.messages].map(m => m.text)).toEqual(Array.from({ length: 101 }, (_, i) => String(i)));
     expect(view.tasks[0]?.conversationIds).toEqual([first]);
     expect(view.tasks[0]?.status).toBe('running');
     const usage = { synthetic: true as const, initialLimitMicros: null, pendingCalls: 0, pendingMicros: 0,
@@ -2043,7 +2055,7 @@ describe('Super Agent · Web', () => {
       if (files) {
         expect(head).toBeTruthy();
         expect(delivered).not.toHaveProperty('fileReport');
-        const fromFirst = (await a.refresh(first, delivered)).tasks[0]!;
+        const fromFirst = (await a.refresh(first, delivered, undefined, '', earlier)).tasks[0]!;
         const fromSecond = (await b.refresh(second, delivered)).tasks[0]!;
         expect(fromFirst.taskRevision).toBe(delivered.taskRevision);
         expect(fromSecond.taskRevision).toBe(delivered.taskRevision);
@@ -2058,15 +2070,15 @@ describe('Super Agent · Web', () => {
       }
       const source = { conversationId: first, source: view.messages[0]!.cursor, sourceRevision: 1, expectedRevision: shared.revision };
       await b.command({ type: 'message.correct', ...source, text: 'replacement' });
-      const corrected = await a.refresh(first);
+      const corrected = await readEarlier();
       expect(corrected.tasks[0]).not.toHaveProperty('fileReport');
       expect(corrected.messages[0]?.text).toBe('replacement');
       expect(corrected.tasks[0]).toMatchObject({ reason: 'reference_changed', evidence: { independent: false, candidate: false } });
       await expect(a.command({ type: 'message.withdraw', ...source })).rejects.toThrow('其他设备');
       await b.command({ type: 'message.withdraw', ...source, sourceRevision: 2 });
-      expect((await a.refresh(first)).messages[0]?.context?.withdrawn).toBe(true);
+      expect((await readEarlier()).messages[0]?.context?.withdrawn).toBe(true);
       await b.command({ type: 'task.revise', ...target, taskRevision: corrected.tasks[0]!.taskRevision, goal: 'Updated' });
-      const revised = (await a.refresh(first)).tasks[0]!;
+      const revised = (await readEarlier()).tasks[0]!;
       expect(revised).toMatchObject({ goal: 'Updated', status: 'waiting', evidence: { candidate: false, independent: false } });
       await a.command({ type: 'task.cancel', ...target, taskRevision: revised.taskRevision });
       expect((await b.refresh(second)).tasks[0]?.status).toBe('cancelled');
@@ -2086,7 +2098,9 @@ describe('Super Agent · Web', () => {
         status: 'waiting', reason: 'executor_unavailable', evidence: { candidate: false },
       });
       expect(goals).toEqual(['Shared']);
-      expect((await a.refresh(first)).messages).toHaveLength(103);
+      const latest = await a.refresh(first);
+      const older = await a.refresh(first, undefined, undefined, '', { before: latest.history!.before });
+      expect([...older.messages, ...latest.messages]).toHaveLength(103);
       expect(packets).toHaveLength(2);
       env.revision = -1;
       expect((await b.refresh(second)).projects).toEqual([]);

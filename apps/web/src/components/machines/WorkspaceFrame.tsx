@@ -17,6 +17,7 @@ export function WorkspaceFrame({
   busy,
   select,
   refresh,
+  topics,
   panel,
   show,
   detail,
@@ -32,6 +33,7 @@ export function WorkspaceFrame({
   busy: boolean;
   select(id: string): void;
   refresh(): void;
+  topics(before?: number): void;
   panel?: Panel;
   show(value?: Panel): void;
   detail: ReactNode;
@@ -41,7 +43,7 @@ export function WorkspaceFrame({
   const [collapsed, setCollapsed] = useState(false);
   const [search, setSearch] = useState(page.search ?? '');
   const [dismissed, setDismissed] = useState(!!page.railDismissed);
-  const active = state.tasks.filter(t => t.status === 'running' || t.status === 'queued').length;
+  const active = state.tasks.filter(t => ['running', 'queued', 'checking', 'verifying'].includes(t.status)).length;
   const auto = automatic && !!active && !dismissed;
   const nav = useRef<HTMLElement>(null);
   const drag = useSidebarResize(nav, {
@@ -129,6 +131,8 @@ export function WorkspaceFrame({
                 {page.drafts[t.id] && <small>草稿</small>}
               </button>
             ))}
+          {state.history?.moreTopics && <button disabled={busy} onClick={() => topics(state.history?.moreTopics)}>更早话题</button>}
+          {state.history?.position.topicBefore && <button disabled={busy} onClick={() => topics()}>最近话题</button>}
         </div>
         <div className="sa-drag" {...drag.handleProps} />
       </aside>
@@ -149,9 +153,9 @@ export function WorkspaceFrame({
             <span className="sr-only">刷新</span>
             <RefreshCw className={busy ? 'animate-spin' : ''} />
           </button>
-          {!!active && (
+          {(!!active || state.history?.position.activeBefore !== undefined) && (
             <button aria-label="打开在途任务" onClick={() => { setDismissed(page.railDismissed = false); show('在途任务'); }}>
-              在途 {active}
+              在途 {active}{state.history?.moreActive ? '+' : ''}
             </button>
           )}
           <button disabled={busy} aria-label="打开任务中心" onClick={() => show('任务中心')}>

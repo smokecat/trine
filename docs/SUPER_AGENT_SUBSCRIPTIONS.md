@@ -265,6 +265,27 @@ leaves the files out. Linking a task shares its status without copying the
 original conversation or dispatching it again. Use **自动化** to manage
 briefings separately.
 
+### Reading long topics
+
+With `historyPage`, opening a topic or reconnecting reads one window after
+authorization. A page contains up to 60 timeline entries, counting tasks
+and messages separately. Long text can shorten a page. Up to four active
+tasks are included independently of their age. Open **在途任务** for more.
+Scroll to the top or choose **查看更早记录** for the preceding page.
+Use **查看较新记录** or **回到最新** to return. The sidebar lists 50 topics
+at a time and keeps the selected topic accessible. Search filters the
+displayed list. Choose **更早话题** to browse older topics.
+
+Task numbers stay the same across pages. Opening details loads the task's
+activity and replies in the selected topic. An older running task referenced
+in an amendment can require a lookup before sending. The browser retains
+page cursors and reading positions in memory. Reopening the connection
+requires a fresh grant. The agent adds local SQLite indexes and a derived
+topic-to-task table on first open, which can take time and extra disk space.
+The old protocol remains available if either end lacks paging support.
+No history is deleted. Reading pages makes no model calls and leaves
+the model's context limits unchanged.
+
 ### Finding work across topics
 
 Open **任务中心** to browse ten tasks per page, newest first. With
@@ -343,10 +364,13 @@ matter filter. Older clients can display labels as ordinary text.
 When a backup is configured, **同事项优先沿用上次主控** lets the browser
 move the most recent matching planner with a returned step to the front
 of this send's list, even if it was a backup. This is off by default.
-It uses synced tasks in creation order from the original topic, project
+It uses tasks in creation order from the original topic, project
 and environment revision. It skips cancelled and superseded tasks.
 A page pin takes precedence. A planner absent from this browser's saved
-list cannot be promoted. Check the displayed order before sending.
+list cannot be promoted. If earlier pages might change this choice, pressing
+**发送** first checks the label and project scope with the authorized agent.
+If the order changes, review it and press **发送** again. This lookup
+does not send the draft body or attachments to a provider.
 The choice is local to this browser and machine. It adds no model call.
 It makes no assumption about provider cache hits.
 

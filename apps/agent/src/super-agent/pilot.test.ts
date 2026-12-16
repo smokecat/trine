@@ -43,7 +43,7 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   expect(api.visibleTo(sender)).toBe(true);
   expect(api.visibleTo({ ...sender, deviceId: 'other' })).toBe(false);
   expect(api.visibleTo({ ...sender, pairedAt: sender.pairedAt + 1 })).toBe(false);
-  expect(api.capability()).toEqual({ enabled: automatic, version: 1, taskPage: true, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, resources: true, watches: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
+  expect(api.capability()).toEqual({ enabled: automatic, version: 1, historyPage: true, taskPage: true, ...mode, ...(automatic ? { automaticText: true, unboundChat: true, workflow: true, adaptiveText: true, orchestrate: true, plannerOrder: true, branchRevision: true, matterHistory: true, resources: true, watches: true, ...(host?.withInputs && { inputFiles: true }) } : host && { mobileApproval: true }), ...(repo && { briefing: true, briefNotice: true, briefSource: 'snapshot' }) });
   if (automatic) expect(api.handle({ ...hello, automaticText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: undefined, subscriptionText: undefined }, sender)?.type).toBe('super.error');
   expect(api.handle({ ...hello, paidText: true, subscriptionText: true }, sender)?.type).toBe('super.error');
@@ -100,6 +100,12 @@ function fixture(subscription = false, repo?: string, host?: SubscriptionHost, r
   }
   return {
     path, home, sender, conversationId, api: () => api,
+    previous(label: string, id = conversationId) {
+      const response = api.handle({...base, type:'super.read.request',token:opened.token,epoch:opened.epoch,
+        query:{type:'matterPlanner',id,projectId:opened.projects![0]!.projectId,environmentRevision:1,label,limit:1}},sender);
+      if (response?.type !== 'super.read.response' || response.view.type !== 'matterPlanner') throw Error('planner read');
+      return response.view.engine;
+    },
     task(id: string, workflow?: true, adaptiveText?: true, orchestrate?: true, plannerOrder?: true) {
       const response = api.handle({ ...base, type: "super.read.request", token: opened.token, epoch: opened.epoch,
         query: { type: "task", id, limit: 10, ...(workflow && { workflow, adaptiveText, orchestrate, plannerOrder, branchRevision: true as const, matterHistory: true as const }) } }, sender);
@@ -775,6 +781,8 @@ test('orchestrated chat uses only opted-in turns and negotiates planner records'
   expect(inputs.at(-1)?.history).toEqual([]);
   expect(() => f.create(randomUUID(), '【事项：白屏', undefined, true)).toThrow('write');
   const tagged = await send('【事项：白屏】复现', true);
+  expect(f.previous('【事项：白屏】')).toBe('codex');
+  expect(f.previous('【事项：白屏】', other)).toBeUndefined();
   expect(f.task(tagged, true, true, true).workflow?.matterTopic).toBe(f.task(first).conversationIds[0]);
   expect(inputs.at(-1)?.history).toEqual([]);
   await send('【事项：销售】提纲', true);
