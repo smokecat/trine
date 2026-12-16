@@ -1,0 +1,421 @@
+/** 真实 React、Radix、路由和 store；网络只接合成回执，不会访问账号或模型。 */
+import { afterEach, expect, test } from 'bun:test';
+import type { ReactNode } from 'react';
+import type { Root } from 'react-dom/client';
+import {
+  LongTaskSummarySchema, type EngineSummary, type LongTask, type LongTaskCommand,
+  type LongTaskSummary, type SessionMeta,
+} from '@trine/core';
+import '@/lib/dom-test-env.ts';
+
+const { act } = await import('react');
+const { createRoot } = await import('react-dom/client');
+const { MemoryRouter } = await import('react-router');
+const { runtimeState, store } = await import('@/app/runtime.ts');
+const { NewSessionSheet } = await import('@/components/sheets/NewSessionSheet.tsx');
+const { Workspace } = await import('@/components/machines/Workspace.tsx');
+const { TaskSheet } = await import('./TaskSheet.tsx');
+const { TaskForm } = await import('./TaskForm.tsx');
+const { newTaskSpec, specError, reviewDraft } = await import('./task-spec.ts');
+
+const engine: EngineSummary = {
+  id: 'codex', displayName: 'Codex', available: true, capabilities: { interactive: true, effort: true },
+  modes: [
+    { id: 'read-only', label: '只读' }, { id: 'workspace', label: '工作区' },
+    { id: 'workspace-auto-review', label: '工作区 · 自动审核' },
+    { id: 'workspace-unattended', label: '工作区 · 无人值守' },
+    { id: 'full', label: '完全访问', dangerous: true, default: true },
+  ],
+  models: [
+    { id: 'basic', label: 'Basic', efforts: ['low'] },
+    { id: 'pro', label: 'Pro', isDefault: true, efforts: ['low', 'persistent'] },
+  ],
+};
+const machineId = 'machine';
+const sessionId = 'session';
+const cwd = '/project';
+const topicId = crypto.randomUUID();
+const session = { engine: 'codex', engineMode: 'read-only', sessionId, model: 'pro', cwd } as SessionMeta;
+const initial = newTaskSpec(engine, { model: 'pro', effort: 'persistent' }, '交付测试产物');
+
+function example(update: Partial<LongTask> = {}): LongTask {
+  return {
+    id: crypto.randomUUID(), sessionId, title: initial.objective, status: 'running', revision: 1,
+    createdAt: 1, updatedAt: 2, deadline: 600_000, lastProgressAt: 2, tokensUsed: 10, tokenBudget: initial.tokenBudget,
+    timeUsedSeconds: 30, turns: 2, retries: 0, failures: 0, reason: '', progress: '第一轮完成',
+    cwd, spec: initial, report: '', history: [], verifications: [], ...update,
+  };
+}
+
+let root: Root | null;
+let host: HTMLDivElement | null;
+const clean = store.getState();
+afterEach(() => {
+  act(() => root?.unmount());
+  host?.remove();
+  root = null;
+  host = null;
+  act(() => {
+    runtimeState.setState({ client: null });
+    store.setState(clean);
+  });
+});
+
+type Handler = (command: LongTaskCommand) => { task?: LongTask; tasks?: LongTaskSummary[]; next?: number };
+function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean } = {}) {
+  const actions: LongTaskCommand[] = [];
+  const events = new Set<(machineId: string, event: unknown) => void>();
+  const calls: string[] = [];
+  const reviews: unknown[] = [];
+  const machine = {
+    machineId, name: 'Synthetic', online: true, parkedCount: 0, lastSeenAt: 1, cwd: { favorites: [cwd], defaultCwd: cwd },
+    info: {
+      name: 'Synthetic', engines: [engine], longTasks: !options.legacy, cwd: { create: true },
+      superAgent: { version: 1, enabled: true, automaticText: true, subscriptionText: true, pairedChat: !!options.chatOnly },
+    },
+  };
+  const client = {
+    liveGeneration: 1,
+    machine: () => machine,
+    connection: { status: 'open' },
+    on: (type: string, handler: (machineId: string, event: unknown) => void) => {
+      if (type === 'event') events.add(handler);
+      return () => { events.delete(handler); };
+    },
+    async request(_machineId: string, body: { type: string; query?: { type: string }; command?: { action: unknown } }) {
+      if (body.type === 'cwd.list.request') return { type: 'cwd.list.response' };
+      if (body.type === 'super.command.request') {
+        reviews.push(body.command?.action);
+        return { type: 'super.command.response', result: { ok: true, id: 'review' } };
+      }
+      if (body.type === 'super.open.request') return {
+        type: 'super.open.response', enabled: true, epoch: 'a', token: 'unused', revision: 1, cursor: 2,
+        projects: [{ projectId: 'synthetic', label: 'Project', revision: 1 }],
+      };
+      if (body.type === 'super.sync.request') return {
+        type: 'super.sync.response', epoch: 'a', cursor: 2,
+        changes: [{ kind: 'conversation.create', objectId: topicId, title: 'Demo', cursor: 1 },
+          { kind: 'message.append', objectId: topicId, cursor: 2 }],
+      };
+      if (body.type === 'super.read.request') return {
+        type: 'super.read.response', epoch: 'a', view: { type: body.query?.type, id: topicId, taskIds: [],
+          messages: [{ cursor: 2, text: '先写测试', reply: { taskId: 'plan', type: 'answer' } }] },
+      };
+      calls.push(body.type);
+      throw Error('Unexpected request');
+    },
+    send: () => true,
+    prepareCwd: async (_m: string, path: string, create: boolean) => {
+      if (create) calls.push('mkdir');
+      return { path, missing: create ? [] : [cwd] };
+    },
+    createSession: async () => { calls.push('create'); return session; },
+    closeSession: () => calls.push('close'),
+    longTask: async (_m: string, command: LongTaskCommand) => {
+      actions.push(command);
+      return { ok: true, ...handle(command) };
+    },
+  };
+  act(() => {
+    runtimeState.setState({ client: client as never });
+    store.setState({
+      machines: { [machineId]: machine } as never, sessions: {}, longTasks: {},
+      connection: { ...clean.connection, status: 'open' },
+    });
+  });
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  root = createRoot(host);
+  return {
+    client, actions, calls, reviews,
+    async render(view: ReactNode) {
+      await act(async () => root!.render(<MemoryRouter>{view}</MemoryRouter>));
+    },
+    async notify(task: LongTask) {
+      await act(async () => {
+        for (const handler of events) handler(machineId, { type: 'longTask.updated', task: LongTaskSummarySchema.parse(task) });
+      });
+    },
+  };
+}
+
+const byId = (id: string) => document.querySelector<HTMLButtonElement>(`[data-testid="${id}"]`);
+const byText = (text: string) => Array.from(document.querySelectorAll('button')).find(node => node.textContent === text);
+async function click(node: HTMLElement | null | undefined) {
+  expect(node).toBeTruthy();
+  await act(async () => node!.click());
+}
+async function fill(node: Element | null, value: string) {
+  expect(node).toBeTruthy();
+  await act(async () => {
+    const prototype = node instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(node, value);
+    node!.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+}
+
+test('权限和推理能力按当前机器核对，超限时不截断目标或静默扩大访问', () => {
+  expect(newTaskSpec(engine, { mode: 'full' }).engineMode).toBe('workspace-unattended');
+  expect(newTaskSpec(engine, { mode: 'read-only' }).engineMode).toBe('read-only');
+  expect(newTaskSpec(engine, { model: 'basic', effort: 'persistent' }).effort).toBeUndefined();
+  expect(specError({ ...initial, model: 'basic' }, engine)).toContain('推理模式');
+  expect(specError({ ...initial, model: 'retired' }, engine)).toContain('模型');
+  expect(specError(initial, { ...engine, modes: [] })).toContain('权限');
+  expect(specError({ ...initial, objective: 'a'.repeat(1000), constraints: 'b'.repeat(2000) }, engine)).toBe('');
+  expect(specError({ ...initial, objective: 'a'.repeat(1001), constraints: 'b'.repeat(2000) }, engine)).toContain('3000');
+  expect(specError({ ...initial, constraints: 'b'.repeat(2001) }, engine)).toContain('2000');
+  expect(specError({ ...initial, checks: [{ type: 'file', path: '../forbidden' }] }, engine)).toContain('相对');
+  expect(specError({ ...initial, checks: [{ type: 'command', command: ' ' }] }, engine)).toContain('命令');
+  expect(specError({ ...initial, maxRetries: 0, autoResume: false }, engine)).toBe('');
+  expect(specError({ ...initial, tokenBudget: 0 }, engine)).toContain('Token');
+});
+
+test('普通会话保持默认，旧 Agent 不提供长时开关', async () => {
+  const ui = setup(() => ({}), { legacy: true });
+  await ui.render(<NewSessionSheet open onOpenChange={() => {}} />);
+  expect(byId('ns-long-task')).toBeNull();
+  expect(byId('task-form')).toBeNull();
+  expect(byId('ns-model')).toBeTruthy();
+  expect(ui.actions).toHaveLength(0);
+});
+
+test('新建时逐项确认目录、权限和验收；同一击重复提交只建一个独立会话', async () => {
+  const ui = setup(cmd => cmd.action === 'start' ? { task: example({ id: cmd.id }) } : {});
+  await ui.render(<NewSessionSheet open onOpenChange={() => {}} />);
+  expect(byId('task-form')).toBeNull();
+  await click(byId('ns-long-task'));
+  expect(byId('task-form')).toBeTruthy();
+  await fill(byId('task-objective'), '交付代码');
+  await fill(byId('task-constraints'), '仅修改测试目录');
+  await click(byText('Basic'));
+  expect(byId('persistent-hint')!.textContent).toContain('未提供');
+  await click(byText('Pro'));
+  await click(byText('persistent'));
+  await click(byText('完全访问'));
+  expect(byId('task-submit')!.disabled).toBeTrue();
+  await click(byText('工作区 · 自动审核'));
+  await click(byText('添加命令'));
+  await fill(document.querySelector('[aria-label="第 1 项验收命令"]'), 'bun test');
+  await click(byText('添加文件检查'));
+  await fill(document.querySelector('[placeholder="dist/index.html"]'), 'out/result.txt');
+  await click(byId('task-submit'));
+  const preview = byId('task-confirm')!.textContent!;
+  expect(preview).toContain('bun test');
+  expect(preview).toContain('out/result.txt');
+  expect(preview).toContain('截断');
+  expect(preview).toContain('原生目标统计');
+  expect(preview).toContain('完全访问也不例外');
+  expect(preview).toContain('将新建');
+  expect(preview).toContain('自动审核');
+  expect(ui.calls).toHaveLength(0);
+  const confirm = byId('task-confirm-confirm')!;
+  await act(async () => { confirm.click(); confirm.click(); });
+  expect(ui.calls).toEqual(['mkdir', 'create', 'close']);
+  expect(ui.actions).toHaveLength(1);
+  expect(ui.actions[0]).toMatchObject({
+    action: 'start', id: expect.any(String), sessionId, expectedCwd: cwd,
+    spec: { objective: '交付代码', constraints: '仅修改测试目录', effort: 'persistent', model: 'pro',
+      engineMode: 'workspace-auto-review', autoResume: false, resumeQuota: false, checks: [
+        { type: 'command', command: 'bun test' }, { type: 'file', path: 'out/result.txt' },
+      ] },
+  });
+});
+
+test('已存在会话复用原目录和只读权限，不创建新会话或发送额外消息', async () => {
+  const task = example();
+  const ui = setup(() => ({ task }));
+  await ui.render(<TaskSheet machineId={machineId} session={session} close={() => {}} />);
+  await fill(byId('task-objective'), '检查产物');
+  await click(byId('task-submit'));
+  await click(byId('task-confirm-confirm'));
+  expect(ui.calls).toHaveLength(0);
+  expect(ui.actions[0]).toMatchObject({
+    action: 'start', sessionId, expectedCwd: cwd,
+    spec: { objective: '检查产物', engineMode: 'read-only' },
+  });
+});
+
+test('回执丢失时核对原 ID 后才重试；重连作废旧确认', async () => {
+  let saved: LongTask | undefined;
+  let received: LongTask | undefined;
+  const ui = setup(cmd => {
+    if (cmd.action === 'start') {
+      saved = example({ id: cmd.id, spec: cmd.spec });
+      throw Error('应答超时');
+    }
+    return { task: saved };
+  });
+  await ui.render(<TaskForm machineId={machineId} cwd={cwd} engine={engine} initial={initial}
+    onSuccess={task => { received = task; }} onCancel={() => {}} />);
+  await click(byId('task-submit'));
+  ui.client.liveGeneration++;
+  await act(async () => store.setState({ connection: { ...clean.connection, status: 'idle' } }));
+  expect(byId('task-confirm-confirm')!.disabled).toBeTrue();
+  await act(async () => store.setState({ connection: { ...clean.connection, status: 'open' } }));
+  expect(byId('task-confirm-confirm')!.disabled).toBeTrue();
+  await click(Array.from(byId('task-confirm')!.querySelectorAll('button')).find(b => b.textContent === '取消'));
+  expect(ui.calls).toHaveLength(0);
+  for (let i = 0; i < 2; i++) {
+    await click(byId('task-submit'));
+    await click(byId('task-confirm-confirm'));
+  }
+  expect(ui.calls).toEqual(['mkdir', 'create', 'close']);
+  expect(ui.actions.map(c => c.action)).toEqual(['start', 'get']);
+  expect(received).toEqual(saved!);
+});
+
+test('跨设备变更使旧恢复确认失效，重复旧事件不能复活任务', async () => {
+  const original = example({ status: 'paused' });
+  let current = original;
+  const ui = setup(() => ({ task: current }));
+  await ui.render(<TaskSheet machineId={machineId} initialPage={{ id: current.id }} close={() => {}} />);
+  await click(byId('task-resume'));
+  const stale = byId('task-control-confirm-confirm')!;
+  expect(stale.disabled).toBeFalse();
+  current = { ...original, revision: 2, updatedAt: 3, status: 'stopped', pendingStop: 'clear' };
+  await ui.notify(current);
+  expect(stale.disabled).toBeTrue();
+  expect(byId('task-details')!.textContent).toContain('停止未确认');
+  await click(stale);
+  expect(ui.actions.every(command => command.action === 'get')).toBeTrue();
+  current = { ...current, pendingStop: undefined, updatedAt: 4, clearedAt: 4 };
+  await ui.notify(current);
+  await ui.notify(original);
+  expect(byId('task-details')!.textContent).toContain('目标已清除');
+  expect(byId('task-resume')).toBeNull();
+  expect(byText('修改任务')).toBeUndefined();
+});
+
+test('执行、暂停、改目标、显式恢复按版本串联，验收中不允许修改或人工通过', async () => {
+  let task = example();
+  const ui = setup(cmd => {
+    if (cmd.action === 'pause') task = { ...task, status: 'paused', revision: 2 };
+    if (cmd.action === 'edit') task = { ...task, spec: cmd.spec, title: cmd.spec.objective, revision: 3 };
+    if (cmd.action === 'resume') task = { ...task, status: 'verifying', revision: 4 };
+    return { task };
+  });
+  await ui.render(<TaskSheet machineId={machineId} session={session} initialPage={{ id: task.id }} close={() => {}} />);
+  expect(byText('修改任务')).toBeUndefined();
+  await click(byId('task-pause'));
+  await click(byText('修改任务'));
+  await fill(byId('task-objective'), '新目标');
+  await click(byId('task-submit'));
+  await click(byId('task-confirm-confirm'));
+  expect(task.status).toBe('paused');
+  expect(task.spec.objective).toBe('新目标');
+  await click(byId('task-resume'));
+  expect(byId('task-control-confirm')!.textContent).toContain('新目标');
+  await click(byId('task-control-confirm-confirm'));
+  expect(byId('task-details')!.textContent).toContain('验收中');
+  expect(byText('修改任务')).toBeUndefined();
+  expect(byText('人工验收通过')).toBeUndefined();
+  expect(ui.calls).toHaveLength(0);
+  expect(ui.actions.filter(c => c.action !== 'get')).toEqual([
+    { action: 'pause', id: task.id, revision: 1 },
+    { action: 'edit', id: task.id, revision: 2, spec: task.spec },
+    { action: 'resume', id: task.id, revision: 3 },
+  ]);
+});
+
+test('人工验收需显式确认，不能绕过用户的命令验收条件', async () => {
+  let task = example({ status: 'review', goalStatus: 'complete' });
+  const ui = setup(cmd => {
+    if (cmd.action === 'accept') task = { ...task, revision: 2, status: 'accepted' };
+    return { task };
+  });
+  await ui.render(<TaskSheet machineId={machineId} initialPage={{ id: task.id }} close={() => {}} />);
+  await click(byText('人工验收通过'));
+  expect(task.status).toBe('review');
+  await click(byId('task-control-confirm-confirm'));
+  expect(task.status).toBe('accepted');
+  expect(byText('归档任务')).toBeTruthy();
+  expect(byText('清除目标')).toBeTruthy();
+  task = example({ status: 'review', spec: { ...initial, checks: [{ type: 'command', command: 'bun test' }] } });
+  await ui.render(<TaskSheet key="automated" machineId={machineId} initialPage={{ id: task.id }} close={() => {}} />);
+  expect(byText('人工验收通过')).toBeUndefined();
+});
+
+test('历史按话题分页去重，重连后从最近页核对；归档记录保留当时的检查快照', async () => {
+  const past = example({
+    topicId, title: '已归档任务', archivedAt: 5, status: 'passed', report: '已完成',
+    spec: { ...initial, checks: [{ type: 'command', command: 'bun run build' }] },
+    verifications: [{
+      checks: [{ type: 'command', command: 'bun test' }], startedAt: 1, finishedAt: 2, status: 'failed',
+      results: [{ index: 0, durationMs: 1, status: 'failed', exitCode: 1, output: '修复前<test>' }],
+    }],
+  });
+  const recent = example({ topicId, title: '刚完成的任务', createdAt: 6 });
+  const ui = setup(cmd => {
+    if (cmd.action !== 'list') return { task: past };
+    return cmd.before ? { tasks: [past, recent] } : { tasks: [recent], next: 3 };
+  });
+  await ui.render(<TaskSheet machineId={machineId} topicId={topicId} initialPage="history" close={() => {}} />);
+  await click(byText('查看更早任务'));
+  expect(ui.actions.at(-1)).toMatchObject({ action: 'list', topicId, before: 3 });
+  await ui.notify(example({ topicId: 'another-topic', title: '其他话题' }));
+  expect(byId('task-sheet')!.textContent).not.toContain('其他话题');
+  const rows = () => Array.from(document.querySelectorAll('[aria-label="任务历史"] button')).filter(b => b.querySelector('svg'));
+  expect(rows()).toHaveLength(2);
+  await act(async () => store.setState({ connection: { ...clean.connection, status: 'idle' } }));
+  await act(async () => store.setState({ connection: { ...clean.connection, status: 'open' } }));
+  expect(ui.actions.at(-1)).toMatchObject({ action: 'list', topicId });
+  expect(ui.actions.at(-1)).not.toHaveProperty('before');
+  await click(rows()[1] as HTMLElement);
+  const evidence = document.querySelector('[aria-label="验收记录"]')!;
+  expect(evidence.textContent).toContain('bun test');
+  expect(evidence.textContent).not.toContain('bun run build');
+  expect(evidence.textContent).toContain('退出码 1');
+  expect(evidence.textContent).toContain('修复前<test>');
+  expect(evidence.querySelector('test')).toBeNull();
+});
+
+test('Super Agent 从一条规划显式委派独立会话，结果回到原话题的可编辑草稿，不自动发送', async () => {
+  let task = example({
+    topicId, status: 'passed', report: '产物已生成',
+    verifications: [{
+      checks: [{ type: 'command', command: 'bun run private' }], startedAt: 1, finishedAt: 2, status: 'passed',
+      results: [{ index: 0, durationMs: 1, status: 'passed', exitCode: 0, output: 'local-check-output' }],
+    }],
+  });
+  const ui = setup(cmd => {
+    if (cmd.action === 'list') return { tasks: [] };
+    if (cmd.action === 'start') task = { ...task, id: cmd.id, spec: cmd.spec };
+    return { task };
+  });
+  await ui.render(<Workspace machineId={machineId} client={ui.client as never} online enabled />);
+  const composer = document.querySelector<HTMLTextAreaElement>('[aria-label="话题消息"]')!;
+  await fill(composer, '原有草稿');
+  await click(byText('按此回复委派长时任务'));
+  expect((byId('task-objective') as unknown as HTMLTextAreaElement).value).toBe('先写测试');
+  expect(ui.calls).toHaveLength(0);
+  await click(byId('task-submit'));
+  await click(byId('task-confirm-confirm'));
+  expect(ui.actions.find(c => c.action === 'start')).toMatchObject({
+    action: 'start', topicId, sessionId, spec: { objective: '先写测试' },
+  });
+  await click(byText('生成复核草稿'));
+  expect(composer.value).toContain('原有草稿');
+  expect(composer.value).toContain('产物已生成');
+  expect(composer.value).toContain('第 1 项通过');
+  expect(composer.value).not.toContain('local-check-output');
+  expect(composer.value).not.toContain('bun run private');
+  expect(ui.calls).toEqual(['mkdir', 'create', 'close']);
+  expect(reviewDraft({ ...task, report: 'r'.repeat(12_000) }).length).toBeLessThan(8192);
+  expect(ui.reviews).toHaveLength(0);
+  const draft = composer.value;
+  await click(host!.querySelector<HTMLButtonElement>('[aria-label="发送"]'));
+  expect(ui.reviews).toHaveLength(1);
+  expect(ui.reviews[0]).toMatchObject({ type: 'task.create', conversationId: topicId, goal: draft });
+  expect(ui.reviews[0]).not.toHaveProperty('source');
+  expect(ui.reviews[0]).not.toHaveProperty('inputs');
+});
+
+test('仅聊天权限不展示独立执行或查看长时任务入口', async () => {
+  const ui = setup(() => ({}), { chatOnly: true });
+  await ui.render(<Workspace machineId={machineId} client={ui.client as never} online enabled />);
+  expect(document.querySelector('[aria-label="话题消息"]')).toBeTruthy();
+  expect(document.querySelector('[aria-label="委派长时任务"]')).toBeNull();
+  expect(byText('按此回复委派长时任务')).toBeUndefined();
+  expect(byText('长时任务')).toBeUndefined();
+  expect(ui.actions).toHaveLength(0);
+});
