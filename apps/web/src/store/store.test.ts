@@ -99,6 +99,13 @@ describe('store · 镜像 client', () => {
     expect(store.getState().notices.map(n => n.id)).toEqual(['long_task:mbp:' + task.id, 'long_task:mbp:' + second]);
     expect(store.getState().notices[0]?.taskStatus).toBe('passed');
     expect(store.getState().notices[1]?.taskStatus).toBeUndefined();
+
+    const waiting = { ...task, id: crypto.randomUUID(), sessionId: 's3', status: 'waiting' as const, reason: '等待人工决定' };
+    sockets.last.emitMessage(sealA2c({ type: 'longTask.updated', task: waiting }, 6, keys, 'mbp', client.deviceId));
+    expect(store.getState().notices.at(-1)).toMatchObject({
+      id: 'long_task:mbp:' + waiting.id, taskStatus: 'waiting',
+      notice: { sessionId: 's3', taskId: waiting.id, reason: '等待人工决定' },
+    });
     client.stop();
   });
 });

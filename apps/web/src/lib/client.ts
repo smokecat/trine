@@ -40,6 +40,7 @@ import type {
   FsFile,
   LongTaskCommand,
   LongTaskResult,
+  LongTaskSummary,
   PermissionMode,
   RewindErrorCode,
   RewindMode,
@@ -51,7 +52,7 @@ import type { Clock, DocStore, KvAdapter, SocketFactory } from './adapters.ts';
 import { Connection, type ConnectionSnapshot } from './connection.ts';
 import { PushChannel } from './push.ts';
 import { FileCache, type FileLease } from './file-cache.ts';
-import { Inbound, type DroppedInfo } from './envelope.ts';
+import { Inbound, type Delivery, type DroppedInfo } from './envelope.ts';
 import { ensureIdentity } from './identity.ts';
 import { Outbox, OutboxScopeFatalError, type OutboundBody } from './outbox.ts';
 import { PairingFlow, type PairingDeps } from './pairing.ts';
@@ -342,6 +343,7 @@ export class TrineClient {
   #hidden = false;
   #foregroundSince = 0;
   readonly #taskNotices = new Map<string, Pick<TaskNotice, 'revision' | 'outcome' | 'ts'>>();
+  readonly #taskWaits = new Map<string, { revision: number; waiting: boolean }>();
   #syncTimer: unknown = null;
   #headDeadline = 0;
   #connection: Connection | null = null;
@@ -400,7 +402,7 @@ export class TrineClient {
           this.#schedulePeerSave();
         },
       },
-      apply: (machineId, event, replay) => this.#apply(machineId, event, replay),
+      apply: (machineId, event, delivery) => this.#apply(machineId, event, delivery),
       beforeLive: (machineId, scope) => {
         if (this.#deferredBackfills.has(timelineKey(machineId, scope))) {
           this.#requestSync(machineId, scope, 0, 'backfill');
@@ -856,7 +858,26 @@ export class TrineClient {
     }
   }
 
-  #notifyTask(machineId: string, event: TaskNotice): void {
+  // 等待人工决定只有机器级更新和会话里的审批卡。列表与补发只作为基线，
+  // 避免第一次进度更新把早已存在的等待当作新请求。
+  #observeTaskWait(machineId: string, task: LongTaskSummary, ts: number, live: boolean): void {
+    const { id: taskId, sessionId, revision, reason } = task;
+    const key = timelineKey(machineId, taskId);
+    const previous = this.#taskWaits.get(key);
+    if (previous && revision <= previous.revision) return;
+    const waiting = task.status === 'waiting';
+    this.#taskWaits.delete(key);
+    this.#taskWaits.set(key, { revision, waiting });
+    if (this.#taskWaits.size > 512) this.#taskWaits.delete(this.#taskWaits.keys().next().value!);
+    if (!waiting || previous?.waiting || !live || this.#isRemoved(machineId, sessionId)) return;
+    // 正打开的会话已显示审批卡。静默登记该版本，切换会话或重发也不再弹。
+    this.#notifyTask(machineId, { taskId, sessionId, revision, ts, outcome: 'blocked', reason },
+      this.#openSessions.has(timelineKey(machineId, sessionId)));
+  }
+
+  #notifyTask(machineId: string,
+    event: Pick<TaskNotice, 'taskId' | 'sessionId' | 'revision' | 'ts' | 'outcome' | 'reason'>,
+    silent = false): void {
     const { taskId, sessionId, ts, revision, outcome, reason } = event;
     const key = timelineKey(machineId, taskId);
     const previous = this.#taskNotices.get(key);
@@ -868,13 +889,13 @@ export class TrineClient {
     this.#taskNotices.set(key, { revision, outcome, ts });
     if (this.#taskNotices.size > 512) this.#taskNotices.delete(this.#taskNotices.keys().next().value!);
     // 重连时积压的状态只补进记录。同步中也可能混入刚到的实时帧，不能整批忽略。
-    if (this.#hidden || Math.abs(this.deps.clock.now() - ts) >= 120_000 ||
+    if (silent || this.#hidden || Math.abs(this.deps.clock.now() - ts) >= 120_000 ||
         (this.#syncing[timelineKey(machineId, sessionId)] && ts < this.#foregroundSince)) return;
     this.#emit('notice', { kind: 'long_task', machineId, taskId, sessionId, revision, outcome, reason });
   }
 
   /** Inbound 校验通过、游标已推进后的落点 */
-  #apply(machineId: string, event: AgentToClientEvent, replay: boolean): void {
+  #apply(machineId: string, event: AgentToClientEvent, delivery: Delivery): void {
     // request() 关联：按机器和 reqId，不按 scope（machine.stats 的定时推送不带 reqId）
     if ('reqId' in event && event.reqId !== undefined) {
       const pending = this.#pending.get(event.reqId);
@@ -908,7 +929,7 @@ export class TrineClient {
       }
       this.#updateTimeline(machineId, sessionId, (tl) => applyEvent(tl, event));
       if (restore !== undefined) this.#emit('restoreDraft', machineId, sessionId, restore);
-      if (event.type === 'longTask.notice' && !replay) this.#notifyTask(machineId, event);
+      if (event.type === 'longTask.notice' && delivery !== 'replay') this.#notifyTask(machineId, event);
       if (event.type === 'run.state') {
         this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
       }
@@ -981,6 +1002,13 @@ export class TrineClient {
       }
     }
     this.#emit('event', machineId, event);
+    // 先把摘要同步到 store，提醒按相同的任务版本展示原因及操作。
+    if (event.type === 'longTask.updated') {
+      this.#observeTaskWait(machineId, event.task, event.ts, delivery === 'live');
+    } else if (event.type === 'longTask.response' && event.result.ok) {
+      if (event.result.task) this.#observeTaskWait(machineId, event.result.task, event.ts, false);
+      for (const task of event.result.tasks ?? []) this.#observeTaskWait(machineId, task, event.ts, false);
+    }
   }
 
   // -------------------------------------------------------------------------
