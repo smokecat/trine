@@ -202,6 +202,7 @@ test('新建时逐项确认目录、权限和验收；同一击重复提交只�
   await fill(document.querySelector('[placeholder="dist/index.html"]'), 'out/result.txt');
   await click(byId('task-submit'));
   const preview = byId('task-confirm')!.textContent!;
+  expect(preview).toContain('结束后不会自动放宽权限');
   expect(preview).toContain('bun test');
   expect(preview).toContain('out/result.txt');
   expect(preview).toContain('截断');
@@ -633,4 +634,39 @@ test('选择用户主目录、上级、根目录或最终解析到主目录时�
   expect(byId('task-confirm')).toBeNull();
   expect(ui.calls).toHaveLength(0);
   expect(ui.actions).toHaveLength(0);
+});
+
+test('前台提醒区分受阻、待验收和通过，点击直达对应任务详情，未发送的草稿不丢失', async () => {
+  const { NoticeToasts } = await import('@/components/banners/NoticeBanners.tsx');
+  const { toast } = await import('sonner');
+  const task = example({ status: 'passed', report: '目标任务的结果' });
+  const h = setup(() => ({ task }));
+  const id = 'long_task:machine:' + task.id;
+  const notification = () => toast.getToasts().find(t => t.id === id && 'action' in t);
+  await h.render(<><textarea defaultValue="已有内容" data-testid="draft" /><NoticeToasts /></>);
+  for (const [outcome, type, label] of [
+    ['blocked', 'warning', '需要处理'],
+    ['review', 'info', '待人工验收'],
+    ['passed', 'success', '验收通过'],
+  ] as const) {
+    await act(async () => {
+      store.setState({ notices: [{ id, at: Date.now(), notice: {
+        kind: 'long_task', machineId, sessionId, taskId: task.id, outcome, reason: '状态提示 '.repeat(50),
+      } }] });
+    });
+    expect(notification()).toMatchObject({ type, title: 'Synthetic · 长时任务' + label });
+    const entry = notification()!;
+    expect('description' in entry && String(entry.description).length).toBeLessThan(80);
+    expect(store.getState().notices).toHaveLength(0);
+  }
+  const entry = notification()!;
+  if (!('action' in entry) || !entry.action || typeof entry.action !== 'object' || !('onClick' in entry.action)) throw Error('没有查看操作');
+  const action = entry.action;
+  expect(action.label).toBe('查看任务');
+  await act(async () => action.onClick({} as never));
+  expect(h.actions).toEqual([{ action: 'get', id: task.id }]);
+  expect(byId('task-details')?.textContent).toContain('目标任务的结果');
+  expect(byId('draft')?.value).toBe('已有内容');
+  expect(document.querySelector('[data-testid="task-details"] a')?.getAttribute('href')).toBe('/s/machine/session');
+  toast.dismiss(id);
 });

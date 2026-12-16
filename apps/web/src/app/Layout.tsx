@@ -22,6 +22,7 @@
 import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { Outlet, useLocation, useNavigate } from 'react-router';
 import { trackVisualViewport } from './viewport.ts';
+import { NoticeToasts } from '@/components/banners/NoticeBanners.tsx';
 import { Toaster } from '@/components/ui/sonner.tsx';
 import { ExtDialogsHost } from '@/components/ext/ExtDialogs.tsx';
 import { TooltipProvider } from '@/components/ui/tooltip.tsx';
@@ -207,6 +208,7 @@ export function Layout(): React.JSX.Element {
         richColors
         closeButton
       />
+      <NoticeToasts />
       <ExtDialogsHost />
     </TooltipProvider>
   );

@@ -121,6 +121,8 @@ export interface Notice {
   /** `${kind}:${machineId}:${scope}` 去重键 */
   id: string;
   notice: Exclude<ClientNotice, { kind: 'dropped' }>;
+  /** 与提醒属于同一版本的摘要，区分自动重试和确实需要介入。 */
+  taskStatus?: LongTaskSummary['status'];
   at: number;
 }
 

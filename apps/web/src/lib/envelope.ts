@@ -58,7 +58,8 @@ export interface InboundOptions {
     /** 调用方负责「落盘取 max」 */
     set(machineId: string, scope: string, seq: number): void;
   };
-  apply: (machineId: string, event: AgentToClientEvent) => void;
+  /** 历史回填可重建时间线，但已见过的帧不能再触发实时提醒。 */
+  apply: (machineId: string, event: AgentToClientEvent, replay: boolean) => void;
   onSyncProgress?: (progress: 'frame' | 'headChanged') => void;
   onDropped?: (info: DroppedInfo) => void;
   onCursorRegression?: (machineId: string, scope: string) => void;
@@ -217,7 +218,7 @@ export class Inbound {
     }
     this.#regressionDrops.delete(key);
     if (seq > cursor) this.options.cursor.set(machineId, scope, seq);
-    this.options.apply(machineId, event);
+    this.options.apply(machineId, event, seq <= cursor);
   }
 
   #noteRegression(key: string, machineId: string, scope: string, seq: number, cursor: number): void {

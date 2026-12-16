@@ -121,9 +121,16 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
         store.setState((s) => ({ droppedCount: s.droppedCount + 1 }));
         return;
       }
-      const scope = 'scope' in notice ? notice.scope : '';
+      const scope = notice.kind === 'long_task' ? notice.taskId : 'scope' in notice ? notice.scope : '';
       const id = `${notice.kind}:${notice.machineId}:${scope}`;
       const item: Notice = { id, notice, at: now() };
+      if (notice.kind === 'long_task') {
+        const latest = store.getState().longTasks[timelineKey(notice.machineId, notice.sessionId)];
+        if (latest?.id === notice.taskId && notice.revision !== undefined) {
+          if (latest.revision > notice.revision) return;
+          if (latest.revision === notice.revision) item.taskStatus = latest.status;
+        }
+      }
       store.setState((s) => ({ notices: [...s.notices.filter((n) => n.id !== id), item] }));
     }),
   ];

@@ -13,6 +13,7 @@ export function TaskAuthorization({ spec, cwd, engine }: {
         {spec.model === 'default' ? '跟随配置' : spec.model} · {spec.effort ?? '默认推理'} · {engineModeLabel(engine, spec.engineMode)}
       </p>
       <ModeHint engine={engine} mode={spec.engineMode} />
+      <p className="text-text-2 text-xs leading-relaxed">修改将应用到这个会话。结束后不会自动放宽权限，也不会更改普通会话的默认偏好。</p>
       <p className="text-text font-medium">{spec.checks.length ? spec.checks.length + ' 项独立验收' : '人工验收'} · 从首次启动计时，暂停和等待计入期限</p>
       <p>
         {spec.maxMinutes} 分钟 · {spec.tokenBudget.toLocaleString()} Token · 最多重试 {spec.maxRetries} 次

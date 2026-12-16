@@ -129,7 +129,10 @@ export interface ClientDeps {
   uploadBlob?: UploadFn;
 }
 
+type TaskNotice = Extract<AgentToClientEvent, { type: 'longTask.notice' }>;
+
 export type ClientNotice =
+  | ({ kind: 'long_task'; machineId: string } & Pick<TaskNotice, 'sessionId' | 'taskId' | 'outcome' | 'revision' | 'reason'>)
   | { kind: 'brief_report'; machineId: string; status: 'ready' | 'partial' }
   | { kind: 'cursor_regression'; machineId: string; scope: string }
   | { kind: 'scope_fatal'; machineId: string; scope: string; detail: string }
@@ -337,6 +340,8 @@ export class TrineClient {
   readonly #unfinished = new Map<string, { machineId: string; scope: string; sinceSeq: number; mode: SyncMode; cancel?: boolean }>();
   readonly #restartSync = new Set<string>();
   #hidden = false;
+  #foregroundSince = 0;
+  readonly #taskNotices = new Map<string, Pick<TaskNotice, 'revision' | 'outcome' | 'ts'>>();
   #syncTimer: unknown = null;
   #headDeadline = 0;
   #connection: Connection | null = null;
@@ -395,7 +400,7 @@ export class TrineClient {
           this.#schedulePeerSave();
         },
       },
-      apply: (machineId, event) => this.#apply(machineId, event),
+      apply: (machineId, event, replay) => this.#apply(machineId, event, replay),
       beforeLive: (machineId, scope) => {
         if (this.#deferredBackfills.has(timelineKey(machineId, scope))) {
           this.#requestSync(machineId, scope, 0, 'backfill');
@@ -560,6 +565,7 @@ export class TrineClient {
   setHidden(hidden: boolean): void {
     if (this.#hidden === hidden) return;
     this.#hidden = hidden;
+    if (!hidden) this.#foregroundSince = this.deps.clock.now();
     if (hidden) this.#clearSyncTimer();
     else if (this.connection.status !== 'backoff' || this.connection.nextRetryAt !== null) this.wake();
   }
@@ -646,6 +652,7 @@ export class TrineClient {
   get liveGeneration() { return this.#liveGeneration; }
 
   #onOpen(): void {
+    this.#foregroundSince = this.deps.clock.now();
     this.push.onOpen?.();
     this.#resetSyncing();
     this.#syncMachines(Object.keys(this.#peer?.machines ?? {}));
@@ -849,8 +856,25 @@ export class TrineClient {
     }
   }
 
+  #notifyTask(machineId: string, event: TaskNotice): void {
+    const { taskId, sessionId, ts, revision, outcome, reason } = event;
+    const key = timelineKey(machineId, taskId);
+    const previous = this.#taskNotices.get(key);
+    // 同一状态可能因 Agent 重发而带上新 seq。旧回执没有 revision，短时按结果去重。
+    if (previous && (revision !== undefined && previous.revision !== undefined
+      ? revision <= previous.revision
+      : ts < previous.ts || (outcome === previous.outcome && ts - previous.ts < 120_000))) return;
+    this.#taskNotices.delete(key);
+    this.#taskNotices.set(key, { revision, outcome, ts });
+    if (this.#taskNotices.size > 512) this.#taskNotices.delete(this.#taskNotices.keys().next().value!);
+    // 重连时积压的状态只补进记录。同步中也可能混入刚到的实时帧，不能整批忽略。
+    if (this.#hidden || Math.abs(this.deps.clock.now() - ts) >= 120_000 ||
+        (this.#syncing[timelineKey(machineId, sessionId)] && ts < this.#foregroundSince)) return;
+    this.#emit('notice', { kind: 'long_task', machineId, taskId, sessionId, revision, outcome, reason });
+  }
+
   /** Inbound 校验通过、游标已推进后的落点 */
-  #apply(machineId: string, event: AgentToClientEvent): void {
+  #apply(machineId: string, event: AgentToClientEvent, replay: boolean): void {
     // request() 关联：按机器和 reqId，不按 scope（machine.stats 的定时推送不带 reqId）
     if ('reqId' in event && event.reqId !== undefined) {
       const pending = this.#pending.get(event.reqId);
@@ -884,6 +908,7 @@ export class TrineClient {
       }
       this.#updateTimeline(machineId, sessionId, (tl) => applyEvent(tl, event));
       if (restore !== undefined) this.#emit('restoreDraft', machineId, sessionId, restore);
+      if (event.type === 'longTask.notice' && !replay) this.#notifyTask(machineId, event);
       if (event.type === 'run.state') {
         this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
       }

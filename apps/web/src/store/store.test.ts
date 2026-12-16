@@ -89,6 +89,16 @@ describe('store · 镜像 client', () => {
     }, 5, keys, 'mbp', client.deviceId));
     expect(store.getState().longTasks['mbp/s1']).toEqual(completed);
     expect(store.getState().longTasks['mbp/s1']).not.toHaveProperty('report');
+
+    const notice = { type: 'longTask.notice', sessionId: 's1', taskId: task.id, outcome: 'blocked', revision: 1 } as const;
+    sockets.last.emitMessage(sealA2c(notice, 2, keys, 'mbp', client.deviceId));
+    expect(store.getState().notices).toHaveLength(0); // 摘要已通过，旧版受阻通知不应覆盖
+    sockets.last.emitMessage(sealA2c({ ...notice, outcome: 'passed' as const, revision: 2 }, 3, keys, 'mbp', client.deviceId));
+    const second = crypto.randomUUID();
+    sockets.last.emitMessage(sealA2c({ ...notice, sessionId: 's2', taskId: second }, 1, keys, 'mbp', client.deviceId));
+    expect(store.getState().notices.map(n => n.id)).toEqual(['long_task:mbp:' + task.id, 'long_task:mbp:' + second]);
+    expect(store.getState().notices[0]?.taskStatus).toBe('passed');
+    expect(store.getState().notices[1]?.taskStatus).toBeUndefined();
     client.stop();
   });
 });

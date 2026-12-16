@@ -71,10 +71,72 @@ async function connected(over: Partial<PeerState['machines'][string]> = {}, prep
   sockets.last.emitOpen();
   // 真服务端会紧跟着回机器级流的 sync.done（onOpen 对它发了 sinceSeq 0）
   sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
-  const a2c = (body: A2cBody, seq: number) =>
-    sealA2c(body, seq, { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box }, 'mbp', client.deviceId);
+  const a2c = (body: A2cBody, seq: number, ts?: number) =>
+    sealA2c(body, seq, { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box }, 'mbp', client.deviceId, ts);
   return { kv, docs, clock, sockets, client, events, a2c };
 }
+
+describe('client · 前台长时任务通知', () => {
+  const event = { type: 'longTask.notice', sessionId: 's1', taskId: crypto.randomUUID(), outcome: 'blocked' } as const;
+  test('只呈现近期前台事件，重发、倒序、后台及已删除会话不再提醒', async () => {
+    const h = await connected();
+    const seen: unknown[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n); });
+    const now = h.clock.now();
+    const socket = h.sockets.last;
+    socket.emitMessage(h.a2c({ ...event, revision: 1 }, 1, now - 120_001));
+    socket.emitMessage(h.a2c({ ...event, revision: 2, reason: '达到预算' }, 2));
+    socket.emitMessage(h.a2c({ ...event, revision: 2 }, 2));
+    socket.emitMessage(h.a2c({ ...event, revision: 2 }, 3));
+    socket.emitMessage(h.a2c({ ...event, revision: 1 }, 4));
+    expect(seen).toEqual([{
+      kind: 'long_task', machineId: 'mbp', sessionId: 's1', taskId: event.taskId,
+      outcome: 'blocked', revision: 2, reason: '达到预算',
+    }]);
+    h.client.setHidden(true);
+    socket.emitMessage(h.a2c({ ...event, revision: 3 }, 5));
+    h.client.setHidden(false);
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+    socket.emitMessage(h.a2c({ ...event, revision: 3 }, 6));
+    socket.emitMessage(h.a2c({ ...event, revision: 4, outcome: 'passed' as const }, 7));
+    expect(seen).toHaveLength(2);
+    expect(seen[1]).toMatchObject({ outcome: 'passed', revision: 4 });
+    expect(h.client.timeline('mbp', 's1')).toMatchObject({ entries: [], lastAppliedSeq: 7 });
+    socket.emitMessage(h.a2c({ type: 'session.removed', targetSessionId: 's1' }, 1));
+    socket.emitMessage(h.a2c({ ...event, revision: 5 }, 8));
+    expect(seen).toHaveLength(2);
+    h.client.stop();
+  });
+
+  test('冷启动回填和重连积压不刷屏，同批到达的新任务能正常提醒，旧版无 revision 也能去重', async () => {
+    const now = new FakeClock().now();
+    const h = await connected({ inCursors: { s1: 3 }, sessions: { s1: { lastActivityAt: now } } });
+    const seen: string[] = [];
+    h.client.on('notice', n => { if (n.kind === 'long_task') seen.push(n.outcome); });
+    h.client.openSession('mbp', 's1');
+    const socket = h.sockets.last;
+    socket.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 2));
+    socket.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 4, now - 20_000));
+    socket.emitMessage(h.a2c({ ...event, outcome: 'review' as const }, 5));
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 5 });
+    socket.emitMessage(h.a2c({ ...event, outcome: 'review' as const }, 6));
+    socket.emitMessage(h.a2c({ ...event, outcome: 'passed' as const }, 7));
+    expect(seen).toEqual(['review', 'passed']);
+    expect(h.client.timeline('mbp', 's1').lastAppliedSeq).toBe(7);
+
+    socket.emitClose(1011);
+    await h.clock.advance(1_000);
+    const next = h.sockets.last;
+    next.emitOpen();
+    next.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+    next.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 8, now + 500));
+    next.emitMessage(h.a2c({ ...event, taskId: crypto.randomUUID() }, 9, h.clock.now()));
+    next.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 9 });
+    expect(seen).toEqual(['review', 'passed', 'blocked']);
+    expect(h.client.timeline('mbp', 's1').lastAppliedSeq).toBe(9);
+    h.client.stop();
+  });
+});
 
 describe('client · 同步范围', () => {
   test('500 个只有游标的活跃会话只同步机器，新帧触发单会话回填并排序去重', async () => {
