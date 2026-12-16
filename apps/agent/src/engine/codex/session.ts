@@ -574,12 +574,17 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return this.#stopTurns();
   }
 
+  get needsGoalRelease(): boolean {
+    return this.#localFence || (this.#goalFenced && !!this.#goal.current);
+  }
+
   releaseEmptyGoal(): Promise<void> {
     const revision = this.#goalRevision;
     return this.#control(async (check) => {
       const checkIdle = () => {
         check();
-        if (revision !== this.#goalRevision || this.#controlling !== 1 || this.#running || this.#childTurns.size ||
+        if (revision !== this.#goalRevision || this.#controlling !== 1 || this.#running || this.#resuming ||
+            this.#unconfirmedActive || this.#childTurns.size ||
             this.#pending.size || this.#lookups.size || this.#steering || this.#queue.length ||
             this.#state === 'running' || this.#state === 'waiting_permission')
           throw new AppServerError('会话仍在执行或停止状态已变化，请稍后重试');

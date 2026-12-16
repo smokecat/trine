@@ -876,6 +876,14 @@ export class Router {
             return;
           }
         }
+        if (event.type === 'input.send' && 'needsGoalRelease' in session && session.needsGoalRelease) {
+          try { await this.#releaseDetached(session); }
+          catch {
+            this.#emitSession(sessionId, { type: 'input.rejected', clientMsgId: event.clientMsgId,
+              reason: '无法确认会话已停止且原生目标已清除，请核对后重发' });
+            return;
+          }
+        }
         // duplicate 由 session 内部回执处理，这里不区分
         const sent = session.send(event.clientMsgId, event.text, prepared);
         if (prepared !== undefined && sent.uuid !== undefined) {
@@ -2262,6 +2270,15 @@ export class Router {
     }
   }
 
+  /** The previous task can be unlinked before another client clears its
+   * replacement. Recheck both owners on the session chain before sending. */
+  async #releaseDetached(session: EngineSession) {
+    if (!this.tasks || this.tasks.owns(session.sessionId) || this.tasks.holds(session.sessionId) ||
+        !('releaseEmptyGoal' in session) || typeof session.releaseEmptyGoal !== 'function')
+      throw new Error('长时任务还未解除关联');
+    await session.releaseEmptyGoal();
+  }
+
   /** 代发一条消息（调用方已在该会话链上）：与 input.send 相同的路径 */
   async #sendNow(sessionId: string, text: string, cli?: SessionRequest): Promise<{ clientMsgId: string; queued: boolean }> {
     if (this.#deps.flags.isDeleted(sessionId)) throw new Error('会话已删除');
@@ -2276,6 +2293,7 @@ export class Router {
     }
     const session = await this.resolveSession(sessionId);
     if (session === undefined) throw new Error('无法打开这个会话（会话不存在，或活跃会话已达上限）');
+    if ('needsGoalRelease' in session && session.needsGoalRelease) await this.#releaseDetached(session);
     const clientMsgId = randomUUID();
     const queued = session.state === 'running' || session.state === 'waiting_permission';
     if (cli) {

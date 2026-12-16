@@ -1063,6 +1063,7 @@ describe('目标已消失时恢复普通会话', () => {
       h.session.send('rejected', 'still fenced');
       expect(h.events.some((e) => e.type === 'input.rejected')).toBe(true);
       await h.session.releaseEmptyGoal();
+      expect(h.session.needsGoalRelease).toBe(false);
       expect(h.calls('thread/goal/get')).toHaveLength(2);
       h.session.send('ordinary', 'ordinary');
       await Bun.sleep(1);

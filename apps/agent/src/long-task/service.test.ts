@@ -959,6 +959,34 @@ test('upgrade normalizes an unsent edit but never takes over a different native 
   expect(h.writes).toHaveLength(2);
 });
 
+test('an older pending edit below the token offset requires review without a storage fault', async () => {
+  const h = harness({ tokenBudget: 600 });
+  await h.start();
+  h.goal().tokensUsed = 300;
+  await h.control('pause');
+  await h.session.clearGoal();
+  await h.control('resume');
+  expect(h.goal().tokenBudget).toBe(300);
+  await h.control('pause');
+  const edit = (tokenBudget: number) => h.service().command({ action: 'edit', id: h.id, revision: h.get().revision,
+    spec: { ...h.spec, tokenBudget } }, 'device');
+  expect((await edit(100)).ok).toBe(true);
+  await h.restart(() => {
+    const db = new Database(h.db);
+    try { db.run("UPDATE tasks SET data=json_remove(data, '$.pendingWrite')"); }
+    finally { db.close(); }
+  });
+  const result = await edit(700);
+  expect(result.ok).toBe(false);
+  if (!result.ok) expect(result.error).toContain('升级前');
+  expect(h.get().status).toBe('paused');
+  expect(h.get().pendingStop).toBeUndefined();
+  expect(h.get().spec.tokenBudget).toBe(100);
+  await h.control('stop');
+  expect(h.get().clearedAt).toBeTruthy();
+  expect(h.goal()?.status).toBe('paused');
+});
+
 test('unicode whitespace alone cannot start or replace a task even if an older client sends it', async () => {
   const objective = '\u0085  \uFEFF\n';
   const blank = harness({ objective });

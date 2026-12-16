@@ -465,6 +465,10 @@ export class LongTasks {
       if (cmd.action === 'edit') {
         requireObjective(cmd.spec);
         const priorBudget = row.pendingWrite ? row.pendingWrite.priorBudget : t.tokenBudget - row.tokenOffset;
+        // Older ledgers did not store the pre-edit budget. A pending edit
+        // below the carried usage cannot identify the previous native goal.
+        if (priorBudget !== null && priorBudget < 0)
+          throw new TaskError('无法核对升级前的目标预算，请先终止任务，再重新核对原生目标');
         row.pendingWrite = { priorBudget, submitted: false };
         t.spec = cmd.spec;
         t.title = cmd.spec.objective.trim().slice(0, 120);
@@ -741,7 +745,7 @@ export class LongTasks {
     }
     // Never pause/clear an externally replaced goal. Fence local and
     // late turns even in the gap between two native turns.
-    if (s.hasProcess || busy(s)) await s.fenceGoal();
+    await s.fenceGoal();
     if (busy(s) || this.#checks.has(t.sessionId)) throw new TaskError('本地轮次尚未停止');
     const clear = row.pendingStop === 'clear';
     if (clear) await this.#release(row);

@@ -1447,6 +1447,30 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
     send(pc, { type: 'longTask.request', reqId: 'view', command: { action: 'get', id } });
     await waitFor(() => eventsOf(pc).some(e => e.type === 'longTask.response' && e.result.ok &&
       e.result.task?.report === 'report 3' && e.result.task.verifications.length === 2), '完整证据');
+    // The old task is unlinked first. Only the other client can clear its
+    // replacement, and its cleared notification might never arrive.
+    goal = { ...goal!, createdAt: 2, objective: 'external', status: 'paused' };
+    fake.routes['turn/start'] = () => ({ turn: { id: 'ordinary' } });
+    const writes = () => fake.calls.filter(c => c.method === 'thread/goal/set' || c.method === 'thread/goal/clear');
+    const prior = writes().length;
+    send(pc, { type: 'longTask.request', reqId: 'unlink', command: {
+      action: 'clear', id, revision: app.router.tasks!.read(id)!.revision,
+    } });
+    await waitFor(() => !!app.router.tasks?.read(id)?.clearedAt, '解除原任务关联');
+    send(pc, { type: 'input.send', sessionId: threadId, text: 'before', clientMsgId: 'before' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'before'), '其他目标仍在');
+    expect(fake.calls.filter(c => c.method === 'turn/start')).toHaveLength(0);
+    goal = null;
+    send(pc, { type: 'longTask.input', sessionId: threadId, task, text: 'late', clientMsgId: 'detached' });
+    await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'detached'), '脱离后仍拒绝旧消息');
+    const before = fake.calls.filter(c => c.method === 'thread/goal/get').length;
+    send(pc, { type: 'input.send', sessionId: threadId, text: 'again', clientMsgId: 'after' });
+    await waitFor(() => fake.calls.some(c => c.method === 'turn/start') ||
+      eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'after'), '恢复普通会话');
+    expect(fake.calls.filter(c => c.method === 'turn/start')).toHaveLength(1);
+    expect(fake.calls.filter(c => c.method === 'thread/goal/get').length).toBeGreaterThan(before);
+    expect(writes()).toHaveLength(prior);
+    notify('turn/completed', { turn: { id: 'ordinary', status: 'completed' } });
   } finally {
     pc.close(); phone.close();
     await rm(cwd, { recursive: true, force: true });
