@@ -610,3 +610,56 @@ test('机器信息不会在模型目录尚未就绪时抢先公开 Goal 能力�
     expect(seen).toEqual([[false, false], [true, true], [true, true], [false, false]]);
   } finally { h.engine.dispose(); }
 });
+
+test('漏掉整页自主轮次，不在未核对时结束父子轮；确认空闲后回收，不生成成功结果', async () => {
+  const h = makeSession();
+  try {
+    h.observe();
+    h.update(initial('active'));
+    h.start('lost');
+    h.session.onChildNotification('child', 'turn/started', { turn: { id: 'lost-child', status: 'inProgress' } });
+    h.saved(initial('complete'));
+    h.server.routes['thread/turns/list'] = () => ({
+      data: Array.from({ length: 4 }, (_, i) => ({ id: 'recent-' + i, status: 'completed' })),
+    });
+    let status = 'active';
+    h.server.routes['thread/read'] = (params) => ({
+      thread: { id: (params as { threadId: string }).threadId, status: { type: status } },
+    });
+    await h.session.reconcileGoal();
+    expect(h.session.ownsTurn('lost')).toBe(true);
+    expect(h.session.bgRunningCount).toBe(1);
+    status = 'idle';
+    await h.session.reconcileGoal();
+    expect(h.session.state).toBe('idle');
+    expect(h.session.bgRunningCount).toBe(0);
+    h.start('lost');
+    h.session.onChildNotification('child', 'turn/started', { turn: { id: 'lost-child', status: 'inProgress' } });
+    expect(h.session.state).toBe('idle');
+    expect(h.session.bgRunningCount).toBe(0);
+    expect(h.events.filter((e) => e.type === 'run.done')).toHaveLength(0);
+    expect(h.signals.filter((e) => e.type === 'ended')).toHaveLength(0);
+  } finally { h.engine.dispose(); }
+});
+
+test('旧状态读回前出现更新的开始通知，不能按迟到的 idle 结算', async () => {
+  const h = makeSession();
+  try {
+    h.update(initial('active'));
+    h.start('lost');
+    h.saved(initial('complete'));
+    h.server.routes['thread/turns/list'] = () => ({
+      data: Array.from({ length: 4 }, (_, i) => ({ id: 'recent-' + i, status: 'completed' })),
+    });
+    h.server.routes['thread/read'] = () => {
+      h.start('new');
+      return { thread: { id: threadId, status: { type: 'idle' } } };
+    };
+    await h.session.reconcileGoal();
+    expect(h.session.state).toBe('running');
+    h.server.routes['thread/turns/list'] = () => ({ data: [{ id: 'new', status: 'inProgress' }] });
+    await h.session.reconcileGoal();
+    expect(h.session.ownsTurn('new')).toBe(true);
+    expect(h.events.filter((e) => e.type === 'run.done')).toHaveLength(0);
+  } finally { h.engine.dispose(); }
+});

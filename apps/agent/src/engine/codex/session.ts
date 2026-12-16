@@ -152,6 +152,7 @@ interface ChildAgent {
 
 /** 子 agent 记录上限（超了丢最早的） */
 const MAX_CHILD_AGENTS = 200;
+const TURN_STATUS_PAGE = 4;
 
 /** 审批请求属于哪个 thread / turn，来自子 agent 时挂哪张派生卡 */
 interface RequestOrigin {
@@ -326,6 +327,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   readonly #goalInputs = new Set<string>();
   #reconcileTimer: ReturnType<typeof setTimeout> | undefined;
   #interrupting: string | undefined;
+  #turnRevision = 0;
 
   constructor(options: CodexSessionOptions) {
     this.sessionId = options.sessionId;
@@ -719,9 +721,17 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   }
 
   async #turnSummaries(threadId: string): Promise<Rec[]> {
-    const response = await this.#client.call('thread/turns/list', { threadId, limit: 4, sortDirection: 'desc', itemsView: 'summary' });
+    const response = await this.#client.call('thread/turns/list', { threadId, limit: TURN_STATUS_PAGE, sortDirection: 'desc', itemsView: 'summary' });
     if (!isRecord(response) || !Array.isArray(response['data'])) throw new AppServerError('Codex 没有返回轮次状态');
     return response['data'].filter(isRecord);
+  }
+
+  /** 跟踪的轮次已不在最近一页，且整页都已结束时，再核对实时状态。不能据此推断执行成功。 */
+  async #idleBeyondPage(threadId: string, turns: Rec[]): Promise<boolean> {
+    if (turns.length < TURN_STATUS_PAGE || !turns.every((t) => str(t['id']) && terminalTurn(t['status']))) return false;
+    const response = await this.#client.call('thread/read', { threadId, includeTurns: false }).catch(() => undefined);
+    const thread = isRecord(response) ? response['thread'] : undefined;
+    return isRecord(thread) && thread['id'] === threadId && isRecord(thread['status']) && thread['status']['type'] === 'idle';
   }
 
   /** 中断回包并非子轮结束。每次轮询核对至多八个子轮，未能核实的保留 busy，避免误验收或重启。 */
@@ -736,6 +746,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       const turn = turns.find((t) => t['id'] === turnId);
       if (turn && terminalTurn(turn['status'])) this.onChildNotification(threadId, 'turn/completed', { turn });
       const active = turns.find((t) => t['status'] === 'inProgress');
+      if (!turn && (active || await this.#idleBeyondPage(threadId, turns))) {
+        if (proc !== this.#procGen || this.#closed || this.#childTurns.get(threadId) !== turnId) return;
+        this.#endChildTurn(threadId, turnId, 'unknown');
+      }
       if (active && active['id'] !== turnId) this.onChildNotification(threadId, 'turn/started', { turn: active });
     }));
   }
@@ -744,11 +758,18 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     const generation = this.#generation;
     const id = this.#turnId;
     const proc = this.#procGen;
+    const revision = this.#turnRevision;
+    const stale = () => this.#closed || !this.#loaded || generation !== this.#generation || id !== this.#turnId ||
+      proc !== this.#procGen || revision !== this.#turnRevision;
     const turns = await this.#turnSummaries(this.sessionId);
-    if (this.#closed || !this.#loaded || generation !== this.#generation || id !== this.#turnId || proc !== this.#procGen) return;
+    if (stale()) return;
     const current = turns.find((t) => t['id'] === id);
     const active = turns.find((t) => t['status'] === 'inProgress');
     const runningId = active && str(active['id']);
+    if (id && !current && !runningId && await this.#idleBeyondPage(this.sessionId, turns)) {
+      if (stale()) return;
+      this.#endTurn();
+    }
     if (id && current && terminalTurn(current['status'])) this.#turnCompleted(current);
     if (runningId) {
       if (id && !current && this.#turnId === id) {
@@ -899,6 +920,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
 
   onNotification(method: string, params: Rec): void {
     if (this.#closed) return;
+    if (method === 'thread/status/changed' || method === 'turn/started' || method === 'turn/completed') this.#turnRevision++;
     const turnId = str(params['turnId']);
     if (turnId && this.#endedTurns.has(this.#turnKey(this.sessionId, turnId))) {
       if (method === 'thread/goal/updated') void this.#goal.sync().catch(() => {});
@@ -1068,6 +1090,24 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     return this.#running && this.#turnId !== undefined && this.#turnId === turnId;
   }
 
+  #endChildTurn(childThreadId: string, turnId: string, state: SubagentState): void {
+    if (this.#endedTurns.has(this.#turnKey(childThreadId, turnId))) return;
+    const direct = this.#childAgents.has(childThreadId) ? childThreadId : this.#descendants.get(childThreadId);
+    this.#rememberEnd(childThreadId, turnId);
+    if (this.#childTurns.has(childThreadId) && this.#childTurns.get(childThreadId) !== turnId) return;
+    this.#childTurns.delete(childThreadId);
+    // 这一轮挂着的审批 Codex 不会再要了
+    for (const pending of [...this.#pending.values()]) {
+      if (pending.threadId === childThreadId && (pending.turnId === undefined || pending.turnId === turnId)) {
+        this.#invalidate(pending, '子 agent 的这一轮已结束');
+      }
+    }
+    for (const [id, item] of this.#childFileChanges) if (item['__thread'] === childThreadId) this.#childFileChanges.delete(id);
+    this.#noteChildState(childThreadId, direct, state);
+    this.#touch();
+    this.#onMeta?.(this.meta());
+  }
+
   /**
    * 子 agent thread 的通知（spike S2：同一连接、带子 threadId）。只做三件事：派生卡上的子 agent
    * 状态、子 thread 审批的撤销 / 作废、子 thread 改文件的 diff。**不结束本会话的轮**——子 thread
@@ -1097,21 +1137,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
         const turn = params['turn'];
         const turnId = isRecord(turn) ? str(turn['id']) : undefined;
         const status = isRecord(turn) ? turn['status'] : undefined;
-        if (!turnId || !terminalTurn(status) || this.#endedTurns.has(this.#turnKey(childThreadId, turnId))) return;
-        this.#rememberEnd(childThreadId, turnId);
-        if (this.#childTurns.has(childThreadId) && this.#childTurns.get(childThreadId) !== turnId) return;
-        this.#childTurns.delete(childThreadId);
-        // 这一轮挂着的审批 Codex 不会再要了
-        for (const pending of [...this.#pending.values()]) {
-          if (pending.threadId === childThreadId && (pending.turnId === undefined || pending.turnId === turnId)) {
-            this.#invalidate(pending, '子 agent 的这一轮已结束');
-          }
-        }
-        for (const [id, item] of this.#childFileChanges) if (item['__thread'] === childThreadId) this.#childFileChanges.delete(id);
-        const state: SubagentState = status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'completed';
-        this.#noteChildState(childThreadId, direct, state);
-        this.#touch();
-        this.#onMeta?.(this.meta());
+        if (!turnId || !terminalTurn(status)) return;
+        this.#endChildTurn(childThreadId, turnId, status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'completed');
         return;
       }
       case 'thread/status/changed': {
