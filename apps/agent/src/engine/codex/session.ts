@@ -2,11 +2,11 @@
  * 一个活跃的 Codex 会话：trine 的会话语义 ↔ app-server 的 thread / turn / item。
  *
  * 帧序列对齐 ClaudeSession（client 不区分引擎）：user.message 在消息出队时发，
- * running → 工具与文本 → run.done → idle。排队用 trine 自己的 InputQueue，不用 turn/steer：
- * 与 Claude 语义一致，排队的消息可撤回。
+ * running → 工具与文本 → run.done → idle。普通消息排队可撤回；活动 Goal 不另开轮，
+ * 向明确的当前 turn 追加，轮间消息排队等下一次 started。
  *
  * 权限模式缺省时不传覆盖：续接 CLI 里开的 thread 不能悄悄改掉它自己的沙箱设置。
- * 审批一律显式路由给用户（approvalsReviewer: user），否则会继承配置里的自动审核，绕过浏览器。
+ * 仅在明确选择自动审核时才交给审核者，避免隐式继承自动审核。
  */
 import { randomUUID } from 'node:crypto';
 import type {
@@ -24,6 +24,7 @@ import type { RewindDone, RewindFailure, RewindPreview } from '../../app/rewind.
 import type { PreparedInput } from '../../bridge/attachments.ts';
 import { Heartbeat } from '../../bridge/heartbeat.ts';
 import { AppServerError } from './app-server.ts';
+import { GoalChannel, goalFrom, type CodexGoal, type CodexGoalEvent, type CodexGoalSession, type GoalOrigin, type GoalPatch } from './goal.ts';
 import type { PendingPermissionSnapshot, PermissionVerdict } from '../../bridge/permission.ts';
 import { InputQueue } from '../../bridge/queue.ts';
 import type { SessionRuntimeMeta, StopBgTaskResult } from '../../bridge/session.ts';
@@ -110,6 +111,7 @@ export interface CodexSessionOptions {
   /** true = 磁盘上已有的 thread，要先 thread/resume；false = 刚 thread/start 的，已加载 */
   resume: boolean;
   client: CodexSessionClient;
+  initialSettings?: Rec | undefined;
   emit: (body: EventBody) => void;
   onMeta?: ((meta: SessionRuntimeMeta) => void) | undefined;
   onIdle?: (() => void) | undefined;
@@ -181,6 +183,10 @@ function optionsFrom(available: unknown): PermissionOption[] {
   return out;
 }
 
+function terminalTurn(status: unknown): boolean {
+  return status === 'completed' || status === 'failed' || status === 'interrupted';
+}
+
 function errorKind(info: unknown): 'quota' | 'auth' | 'config' | 'other' {
   if (info === 'usageLimitExceeded' || info === 'rateLimitExceeded' || info === 'sessionBudgetExceeded') return 'quota';
   if (info === 'unauthorized') return 'auth';
@@ -216,7 +222,7 @@ export function toUserInput(text: string, prepared: PreparedInput['content'] | u
   return out.length === 0 ? [textInput(text)] : out;
 }
 
-export class CodexSession implements EngineSession, CodexSessionEvents {
+export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoalSession {
   readonly sessionId: string;
   readonly #client: CodexSessionClient;
   readonly #emit: (body: EventBody) => void;
@@ -304,7 +310,19 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   #firstPrompt: string | undefined;
   /** 每轮结束加一：await 回来发现代际变了，说明那一轮已结束（退出、关闭），不能再动状态 */
   #generation = 0;
-  #lastCompletedTurnId: string | undefined;
+  readonly #goal: GoalChannel;
+  #settings: Rec | undefined;
+  #goalFenced = false;
+  #goalRevision = 0;
+  #controls: Promise<void> = Promise.resolve();
+  #controlling = 0;
+  #stagingGoal = false;
+  #hasTurn = false;
+  #steering = false;
+  /** 这些消息只能追加给授权的活动 Goal，绝不能降级成普通 turn/start。 */
+  readonly #goalInputs = new Set<string>();
+  #reconcileTimer: ReturnType<typeof setTimeout> | undefined;
+  #interrupting: string | undefined;
 
   constructor(options: CodexSessionOptions) {
     this.sessionId = options.sessionId;
@@ -320,8 +338,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     this.#model = options.model;
     this.#mode = isCodexMode(options.engineMode) ? options.engineMode : undefined;
     this.#legacyMode = this.#mode === undefined ? options.permissionMode : legacyFromMode(this.#mode);
-    this.#effort = this.#supportedEffort(options.effort);
+    this.#effort = options.effort === 'persistent' ? options.effort : this.#supportedEffort(options.effort);
     this.#loaded = !options.resume;
+    this.#settings = options.initialSettings;
+    this.#goal = new GoalChannel(this.sessionId, this.#client, (goal) => this.#goalChanged(goal));
     this.#lastActivityAt = this.#now();
     this.#client.attach(this.sessionId, this);
   }
@@ -342,7 +362,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     return this.#loaded;
   }
   get bgRunningCount(): number {
-    return 0;
+    return this.#childTurns.size;
   }
   get permissionMode(): PermissionMode {
     return this.#legacyMode;
@@ -377,8 +397,164 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     return { ok: false, code: 'not_found', message: '这个引擎没有后台任务' };
   }
 
+  observeGoal(handler: (event: CodexGoalEvent) => void): () => void {
+    return this.#goal.observe(handler);
+  }
+
+  getGoal(): Promise<CodexGoal | null> {
+    return this.#goal.sync();
+  }
+
+  /** 运行授权与磁盘目标分开：例如重启后仅查看 active 目标不能加载它。 */
+  get #activeGoal(): boolean {
+    return this.#loaded && !this.#goalFenced && this.#goal.current?.status === 'active';
+  }
+
+  #goalChanged(goal: CodexGoal | null): void {
+    if (!this.#activeGoal) this.#cancelGoalInputs();
+    if (this.#closed || !this.#loaded) return;
+    this.#touch();
+    if (goal?.status === 'active' && !this.#goalFenced) {
+      if (this.#pending.size === 0) this.#setState('running');
+    } else if (!this.#running && !this.#controlling && this.#state === 'running') {
+      this.#setState(this.#goalFenced ? 'stopped' : 'idle');
+      this.#continueOrIdle();
+    }
+  }
+
+  /** 所有可能写目标的操作串行。pause/clear 发起时立即设停止屏障，等待中的激活也必须重检。 */
+  #control<T>(run: (check: () => void) => Promise<T>, activate = false): Promise<T> {
+    const revision = this.#goalRevision;
+    const proc = this.#procGen;
+    const check = () => {
+      if (this.#closed || proc !== this.#procGen || (activate && revision !== this.#goalRevision))
+        throw new AppServerError('会话进程已变化或目标已停止');
+    };
+    this.#controlling++;
+    if (activate && this.#pending.size === 0) this.#setState('running');
+    const promise = this.#controls.then(async () => {
+      check();
+      return run(check);
+    }).finally(() => {
+      this.#controlling--;
+      if (!this.#closed && !this.#controlling && !this.#running && !this.#activeGoal) {
+        if (this.#state === 'running') this.#setState(this.#goalFenced ? 'stopped' : 'idle');
+        this.#continueOrIdle();
+      }
+    });
+    this.#controls = promise.then(() => {}, () => {});
+    return promise;
+  }
+
+  #matchesSettings(settings: Rec | undefined): boolean {
+    if (!settings || !this.#mode || modeFromThreadResponse(settings) !== this.#mode) return false;
+    const reviewer = settings['approvalsReviewer'];
+    if (this.#mode === 'workspace-auto-review' ? reviewer !== 'auto_review' && reviewer !== 'guardian_subagent' : reviewer !== 'user') return false;
+    if (settings['cwd'] !== this.#cwd) return false;
+    if (this.#model !== CODEX_DEFAULT_MODEL && this.#model !== '' && settings['model'] !== this.#model) return false;
+    return this.#effort === undefined || this.#effort === (settings['reasoningEffort'] ?? settings['effort']);
+  }
+
+  #assertGoalMode(): void {
+    if (!this.#mode) throw new AppServerError('请先明确选择长时任务的权限模式');
+    this.#checkPersistent();
+  }
+
+  /** 已加载的 thread 直接 resume 会忽略覆盖。新建未发过消息的 thread 先用 paused 目标落盘。 */
+  async #prepareGoal(patch: GoalPatch, origin: GoalOrigin, check: () => void): Promise<void> {
+    this.#assertGoalMode();
+    if (this.#running || this.#pending.size || this.#childTurns.size) throw new AppServerError('请先暂停正在执行的任务');
+    if (this.#loaded && this.#matchesSettings(this.#settings)) return;
+    const prior = await this.#goal.read();
+    check();
+    if (prior?.status === 'active') throw new AppServerError('这个会话有活动目标，请先核对后恢复或暂停');
+    if (this.#loaded) {
+      if (!prior && !this.#hasTurn) {
+        if (!patch.objective) throw new AppServerError('请先设置目标');
+        this.#stagingGoal = true;
+        try {
+          const staged = await this.#goal.set({ ...patch, status: 'paused' }, origin, false);
+          if (staged.status !== 'paused') throw new AppServerError('Codex 未确认暂停目标');
+        } finally { this.#stagingGoal = false; }
+        check();
+      }
+      await this.#client.call('thread/unsubscribe', { threadId: this.sessionId });
+      this.#loaded = false;
+      check();
+    }
+    await this.#ensureLoaded('inactive');
+    check();
+  }
+
+  setGoal(patch: GoalPatch, origin: GoalOrigin): Promise<CodexGoal> {
+    return this.#control(async (check) => {
+      await this.#prepareGoal(patch, origin, check);
+      check();
+      this.#goalFenced = false;
+      this.#stopping = false;
+      const goal = await this.#goal.set(patch, origin);
+      check();
+      return goal;
+    }, true);
+  }
+
+  /** 已由管理器核实自动恢复授权。只续接 active，避免用 set 篡改其他写入者的目标。 */
+  recoverGoal(): Promise<CodexGoal | null> {
+    return this.#control(async (check) => {
+      this.#assertGoalMode();
+      const saved = await this.#goal.read();
+      check();
+      if (saved?.status !== 'active') {
+        this.#goal.update(saved);
+        return saved;
+      }
+      if (this.#loaded && !this.#matchesSettings(this.#settings)) throw new AppServerError('请暂停并核对执行设置后再恢复');
+      this.#goalFenced = false;
+      this.#stopping = false;
+      if (!this.#loaded) await this.#ensureLoaded('active');
+      check();
+      return this.reconcileGoal();
+    }, true);
+  }
+
+  pauseGoal(origin: GoalOrigin): Promise<void> {
+    this.#goalFenced = true;
+    this.#goalRevision++;
+    return this.#control(async () => {
+      try {
+        const saved = await this.#goal.read();
+        if (saved?.status === 'active') {
+          const paused = await this.#goal.set({ status: 'paused' }, origin);
+          if (paused.status === 'active') throw new AppServerError('Codex 未暂停目标');
+        } else this.#goal.update(saved);
+      } finally { await this.#stopTurns(); }
+    });
+  }
+
+  clearGoal(origin: GoalOrigin): Promise<boolean> {
+    this.#goalFenced = true;
+    this.#goalRevision++;
+    return this.#control(async () => {
+      try { return await this.#goal.clear(origin); }
+      finally { await this.#stopTurns(); }
+    });
+  }
+
+  async reconcileGoal(): Promise<CodexGoal | null> {
+    await this.#goal.sync();
+    if (this.#loaded && !this.#closed) {
+      await this.#reconcileTurns();
+      await this.#reconcileChildren();
+    }
+    return this.#goal.current ?? null;
+  }
+
   send(clientMsgId: string, text: string, prepared?: PreparedInput): { duplicate: boolean; uuid?: string } {
     this.#touch();
+    if ((!this.#activeGoal && (this.#goal.observed || this.#controlling)) || (this.#goalFenced && this.#goal.current)) {
+      this.#emit({ type: 'input.rejected', clientMsgId, reason: '目标正在暂停、收尾或恢复，请核对任务状态后再追加指令' });
+      return { duplicate: false };
+    }
     // 停止还在进行时（turn id 没到、中断没回）不能撤销它，否则原来那一轮会接着跑
     if (!this.#running) this.#stopping = false;
     const result = this.#queue.enqueue(clientMsgId, text, prepared?.content);
@@ -386,9 +562,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       this.#emit({ type: 'input.queued', clientMsgId });
       return { duplicate: true };
     }
+    if (this.#activeGoal) this.#goalInputs.add(clientMsgId);
     this.#attachments.set(clientMsgId, { attachments: prepared?.attachments ?? [], cli: !!prepared?.cliId });
-    if (this.#running) this.#emit({ type: 'input.queued', clientMsgId });
-    else void this.#runNext();
+    if (this.#running || this.#activeGoal || this.#controlling) {
+      this.#emit({ type: 'input.queued', clientMsgId });
+      void this.#steer();
+    } else void this.#runNext();
     return { duplicate: false };
   }
 
@@ -397,21 +576,160 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   recall(clientMsgId: string): boolean {
     this.#touch();
     if (!this.#queue.recall(clientMsgId)) return false;
+    this.#goalInputs.delete(clientMsgId);
     this.#attachments.delete(clientMsgId);
     this.#emit({ type: 'input.cancelled', clientMsgId, reason: 'recalled' });
     return true;
   }
 
-  async #runNext(): Promise<void> {
-    if (this.#running || this.#closed) return;
-    const next = this.#queue.takeNext();
-    if (next === undefined) return;
+  #cancelGoalInputs(): void {
+    for (const clientMsgId of this.#goalInputs) {
+      if (!this.#queue.recall(clientMsgId)) continue;
+      this.#attachments.delete(clientMsgId);
+      this.#emit({ type: 'input.cancelled', clientMsgId, reason: 'stopped' });
+    }
+    this.#goalInputs.clear();
+  }
+
+  /** 不把活跃目标的追加指令变成第二个写入者。只向已知的当前轮 steer，轮间先排队。 */
+  async #steer(): Promise<void> {
+    if (!this.#activeGoal || !this.#turnId || this.#steering || this.#closed || this.#stopping) return;
+    const next = this.#queue.items[0];
+    if (!next) return;
+    this.#steering = true;
+    try {
+      const input = await this.#withSkill(toUserInput(next.text, next.content));
+      if (this.#queue.items[0] !== next || !this.#activeGoal || this.#closed || this.#stopping || !this.#turnId) return;
+      const turnId = this.#turnId;
+      this.#queue.takeNext();
+      this.#goalInputs.delete(next.clientMsgId);
+      const prepared = this.#attachments.get(next.clientMsgId);
+      this.#attachments.delete(next.clientMsgId);
+      try {
+        const result = await this.#client.call('turn/steer', {
+          threadId: this.sessionId, expectedTurnId: turnId, clientUserMessageId: next.clientMsgId, input,
+        });
+        if (!isRecord(result) || result['turnId'] !== turnId) throw new AppServerError('Codex 返回了不同的轮次');
+        this.#emit({
+          type: 'user.message', messageId: next.clientMsgId, clientMsgId: next.clientMsgId, text: next.text,
+          ...(prepared?.cli && { origin: 'cli' as const }),
+          ...(prepared?.attachments.length ? { attachments: prepared.attachments } : {}),
+        });
+      } catch {
+        // 轮次可能刚切换，也可能仅回包丢失。不能盲目重发有副作用的指令。
+        this.#emit({ type: 'input.rejected', clientMsgId: next.clientMsgId, reason: '追加指令未获确认，请先查看会话再决定是否重发' });
+      }
+    } finally {
+      this.#steering = false;
+      if (this.#queue.length) void this.#steer();
+    }
+  }
+
+  #beginTurn(): void {
+    this.#touch();
     this.#running = true;
+    this.#hasTurn = true;
     this.#queue.setRunning(true);
     this.#turnId = undefined;
     this.#turnStartedAt = this.#now();
     this.#toolCount = 0;
     this.#permissionCount = 0;
+  }
+
+  #turnStarted(id: string, alreadyEnded = false): void {
+    if (this.#closed || !id || this.#endedTurns.has(this.#turnKey(this.sessionId, id))) return;
+    if (this.#turnId === id) return;
+    if (this.#turnId !== undefined) {
+      // 看见新轮却没看到上一轮结束，或是迟到的旧 started。查询当前轮，不能直接换掉中断目标。
+      this.#scheduleReconcile();
+      return;
+    }
+    this.#clearReconcile();
+    if (!this.#running) {
+      this.#beginTurn();
+      this.#heartbeat.start();
+      if (this.#pending.size) this.#heartbeat.setPhase('wait');
+      this.#setState(this.#pending.size ? 'waiting_permission' : 'running');
+    }
+    this.#turnId = id;
+    this.#goal.emit({ type: 'started', turnId: id });
+    if (alreadyEnded) return;
+    if (this.#stopping || this.#goalFenced) {
+      this.#stopping = true;
+      void this.#interrupt();
+    } else void this.#steer();
+  }
+
+  #rememberEnd(threadId: string, id: string): void {
+    this.#endedTurns.add(this.#turnKey(threadId, id));
+    while (this.#endedTurns.size > MAX_HANDLED) this.#endedTurns.delete(this.#endedTurns.values().next().value!);
+  }
+
+  #clearReconcile(): void {
+    if (this.#reconcileTimer !== undefined) clearTimeout(this.#reconcileTimer);
+    this.#reconcileTimer = undefined;
+  }
+
+  #scheduleReconcile(): void {
+    if (this.#reconcileTimer !== undefined || this.#closed) return;
+    // status 通知一般比同一轮的 started/completed 先到，等配套通知，不为每一轮多读历史。
+    this.#reconcileTimer = setTimeout(() => {
+      this.#reconcileTimer = undefined;
+      void this.#reconcileTurns().catch(() => {});
+    }, 250);
+    this.#reconcileTimer.unref?.();
+  }
+
+  async #turnSummaries(threadId: string): Promise<Rec[]> {
+    const response = await this.#client.call('thread/turns/list', { threadId, limit: 4, sortDirection: 'desc', itemsView: 'summary' });
+    if (!isRecord(response) || !Array.isArray(response['data'])) throw new AppServerError('Codex 没有返回轮次状态');
+    return response['data'].filter(isRecord);
+  }
+
+  /** 中断回包并非子轮结束。每次轮询核对至多八个子轮，未能核实的保留 busy，避免误验收或重启。 */
+  async #reconcileChildren(): Promise<void> {
+    if (this.#closed || !this.#loaded) return;
+    const proc = this.#procGen;
+    await Promise.all([...this.#childTurns].slice(0, 8).map(async ([threadId, turnId]) => {
+      this.#childTurns.delete(threadId);
+      this.#childTurns.set(threadId, turnId);
+      const turns = await this.#turnSummaries(threadId).catch(() => []);
+      if (proc !== this.#procGen || this.#closed || this.#childTurns.get(threadId) !== turnId) return;
+      const turn = turns.find((t) => t['id'] === turnId);
+      if (turn && terminalTurn(turn['status'])) this.onChildNotification(threadId, 'turn/completed', { turn });
+      const active = turns.find((t) => t['status'] === 'inProgress');
+      if (active && active['id'] !== turnId) this.onChildNotification(threadId, 'turn/started', { turn: active });
+    }));
+  }
+
+  async #reconcileTurns(): Promise<void> {
+    const generation = this.#generation;
+    const id = this.#turnId;
+    const proc = this.#procGen;
+    const turns = await this.#turnSummaries(this.sessionId);
+    if (this.#closed || !this.#loaded || generation !== this.#generation || id !== this.#turnId || proc !== this.#procGen) return;
+    const current = turns.find((t) => t['id'] === id);
+    const active = turns.find((t) => t['status'] === 'inProgress');
+    const runningId = active && str(active['id']);
+    if (id && current && terminalTurn(current['status'])) this.#turnCompleted(current);
+    if (runningId) {
+      if (id && !current && this.#turnId === id) {
+        // 已落后超过一页，旧轮没有可核实的完成结果。只收掉它的工具和审批，不宣称成功。
+        this.#endTurn();
+      }
+      this.#turnStarted(runningId);
+    } else if (!this.#running && !this.#activeGoal && !this.#controlling && this.#state === 'running') {
+      this.#setState(this.#goalFenced ? 'stopped' : 'idle');
+      this.#continueOrIdle();
+    }
+  }
+
+  async #runNext(): Promise<void> {
+    if (this.#running || this.#closed || this.#activeGoal || this.#controlling) return;
+    const next = this.#queue.takeNext();
+    if (next === undefined) return;
+    this.#goalFenced = false;
+    this.#beginTurn();
     const prepared = this.#attachments.get(next.clientMsgId);
     const attachments = prepared?.attachments ?? [];
     // 带附件就是普通消息：压缩接口不接受输入，附件会被吞掉
@@ -431,8 +749,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     const generation = this.#generation;
     const stale = (): boolean => generation !== this.#generation || this.#closed;
     try {
+      this.#checkPersistent();
       await this.#ensureLoaded();
       if (stale()) return;
+      if (this.#stopping) { this.#turnCompleted({ status: 'interrupted' }); return; }
       if (compact) {
         // 回 {}，这一轮的 id 从 turn/started 来；之后和普通一轮一样以 turn/completed 结束
         await this.#client.call('thread/compact/start', { threadId: this.sessionId });
@@ -442,22 +762,21 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       }
       const input = await this.#withSkill(toUserInput(next.text, next.content));
       if (stale()) return;
+      if (this.#stopping) { this.#turnCompleted({ status: 'interrupted' }); return; }
+      this.#settings = undefined; // 普通轮可能覆盖 thread 设置。下次开目标前重新验证。
       const result = await this.#client.call('turn/start', {
         threadId: this.sessionId,
         clientUserMessageId: next.clientMsgId,
         cwd: this.#cwd,
         input,
-        approvalsReviewer: 'user',
         ...(this.#model === CODEX_DEFAULT_MODEL || this.#model === '' ? {} : { model: this.#model }),
         ...(this.#effort === undefined ? {} : { effort: this.#effort }),
-        ...(this.#mode === undefined ? {} : turnModeParams(this.#mode)),
+        ...(this.#mode === undefined ? { approvalsReviewer: 'user' } : turnModeParams(this.#mode)),
       });
       if (stale()) return;
       const turn = isRecord(result) ? result['turn'] : undefined;
       const id = isRecord(turn) ? str(turn['id']) : undefined;
-      if (id !== undefined) this.#turnId ??= id;
-      // turn/start 的 await 期间用户点了停止：那时还没有 turnId，补一次中断
-      if (this.#stopping) await this.#interrupt();
+      if (id !== undefined) this.#turnStarted(id);
     } catch (err) {
       // 这一轮已经结束了（比如进程退出时已报过），迟到的异常不能算到下一轮头上
       if (stale()) return;
@@ -489,17 +808,42 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     return catalog === undefined || catalog.efforts.includes(effort) ? effort : undefined;
   }
 
-  async #ensureLoaded(): Promise<void> {
+  #checkPersistent(): void {
+    if (this.#effort === 'persistent' && this.#client.effortsOf(this.#model)?.efforts.includes('persistent') !== true)
+      throw new AppServerError('当前模型不支持 Persistent，请刷新目录并重新选择');
+  }
+
+  async #ensureLoaded(goal?: 'active' | 'inactive'): Promise<void> {
     if (this.#loaded) return;
+    const proc = this.#procGen;
+    if (!goal) {
+      // 0.178：resume 一个 active 目标就会自动开轮。普通消息和回退没有恢复授权。
+      const saved = await this.#goal.read().catch((err: unknown) => {
+        if (err instanceof AppServerError && err.code === METHOD_NOT_FOUND) return null;
+        throw err;
+      });
+      if (saved?.status === 'active') throw new AppServerError('会话仍有活动目标，请先在长时任务中核对并恢复或暂停');
+    }
+    if (this.#closed || this.#procGen !== proc) throw new AppServerError('会话进程已变化');
     const response = await this.#client.call('thread/resume', {
       threadId: this.sessionId,
       excludeTurns: true,
       cwd: this.#cwd,
-      approvalsReviewer: 'user',
+      ...(this.#effort === undefined ? {} : { config: { model_reasoning_effort: this.#effort } }),
       ...(this.#model === CODEX_DEFAULT_MODEL || this.#model === '' ? {} : { model: this.#model }),
-      ...(this.#mode === undefined ? {} : threadModeParams(this.#mode)),
+      ...(this.#mode === undefined ? { approvalsReviewer: 'user' } : threadModeParams(this.#mode)),
     });
+    if (this.#closed || this.#procGen !== proc) throw new AppServerError('会话进程已变化');
     this.#loaded = true;
+    this.#settings = isRecord(response) ? response : undefined;
+    if (goal && !this.#matchesSettings(this.#settings)) {
+      if (goal === 'active') {
+        this.#goalFenced = true;
+        try { await this.#goal.set({ status: 'paused' }, 'automatic'); }
+        finally { await this.#stopTurns(); }
+      }
+      throw new AppServerError('Codex 实际权限、目录、模型或推理强度与任务授权不符，已阻止执行');
+    }
     // 没指定模式时如实回报这个 thread 自己的设置，但不拿它去覆盖：它可能比标准档更严
     // （如禁写 /tmp），按档位重发会放宽。对不上任何一档就不带 engineMode
     if (this.#mode === undefined) {
@@ -514,13 +858,59 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   }
 
   onNotification(method: string, params: Rec): void {
+    if (this.#closed) return;
+    const turnId = str(params['turnId']);
+    if (turnId && this.#endedTurns.has(this.#turnKey(this.sessionId, turnId))) {
+      if (method === 'thread/goal/updated') void this.#goal.sync().catch(() => {});
+      return;
+    }
+    if (turnId && this.#activeGoal && !this.#running && method.startsWith('item/')) this.#turnStarted(turnId);
     switch (method) {
+      case 'item/autoApprovalReview/started':
+      case 'item/autoApprovalReview/completed':
+        this.#autoReview(method, params);
+        return;
+      case 'autoApprovalReview/strictReviewRequired':
+        this.#emit({ type: 'error.transient', attempt: 1, reason: 'Codex 正在进行严格审核' });
+        return;
+      case 'thread/goal/updated': {
+        if (this.#stagingGoal) return;
+        try {
+          const goal = goalFrom(params, this.sessionId);
+          const last = this.#goal.current;
+          if (!goal || (last && (goal.updatedAt < last.updatedAt || goal.tokensUsed < last.tokensUsed)) ||
+              (goal.status === 'active' && (this.#goalFenced || (last && last.status !== 'active' && !this.#controlling)))) {
+            void this.#goal.sync().catch(() => {});
+          } else this.#goal.update(goal);
+        } catch { void this.#goal.sync().catch(() => {}); }
+        return;
+      }
+      case 'thread/goal/cleared':
+        if (this.#activeGoal) void this.#goal.sync().catch(() => {});
+        else this.#goal.update(null);
+        return;
+      case 'thread/settings/updated': {
+        const settings = params['threadSettings'];
+        this.#settings = isRecord(settings) ? settings : undefined;
+        if (this.#activeGoal && !this.#matchesSettings(this.#settings)) {
+          this.#blocked('Codex 执行设置已变化，请核对任务授权');
+          void this.pauseGoal('automatic').catch(() => {});
+        }
+        return;
+      }
+      case 'thread/status/changed': {
+        const status = params['status'];
+        if (!isRecord(status)) return;
+        if (status['type'] === 'active' && !this.#running) {
+          if (this.#pending.size === 0) this.#setState('running');
+          this.#scheduleReconcile();
+        } else if (status['type'] === 'idle' || status['type'] === 'systemError') this.#scheduleReconcile();
+        return;
+      }
       case 'turn/started': {
         const turn = params['turn'];
         const id = isRecord(turn) ? str(turn['id']) : undefined;
-        if (id !== undefined) this.#turnId = id;
-        // 压缩的 turn id 只从这里来：之前点的停止当时没有 id 可中断，这里补上
-        if (this.#stopping && this.#running) void this.#interrupt();
+        if (id !== undefined) this.#turnStarted(id);
         return;
       }
       case 'item/agentMessage/delta': {
@@ -552,12 +942,53 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       case 'serverRequest/resolved':
         this.#requestResolved(this.sessionId, params['requestId']);
         return;
-      case 'turn/completed':
-        this.#turnCompleted(params['turn']);
+      case 'turn/completed': {
+        const turn = params['turn'];
+        if (isRecord(turn) && str(turn['id']) && terminalTurn(turn['status'])) this.#turnCompleted(turn);
+        else this.#scheduleReconcile();
         return;
+      }
       default:
         return;
     }
+  }
+
+  #blocked(reason: string): void {
+    this.#emit({ type: 'error.transient', attempt: 1, reason });
+    this.#goal.emit({ type: 'blocked', reason });
+  }
+
+  /** 自动审核是 Codex 独立做的决定，只展示过程与结果，不向它发送模拟的用户应答。 */
+  #autoReview(method: string, params: Rec, child?: string): void {
+    const reviewId = str(params['reviewId']);
+    if (!reviewId) return;
+    const id = `codex-review-${child ?? this.sessionId}-${reviewId}`;
+    if (this.#handled.has(id)) return;
+    const parentToolUseId = child && this.#cardOf(child);
+    const parent = parentToolUseId ? { parentToolUseId } : {};
+    this.#touch();
+    if (!this.#inFlightTools.has(id)) {
+      this.#inFlightTools.set(id, this.#now());
+      const action = params['action'];
+      const kind = (isRecord(action) && str(action['type'])) || '操作';
+      this.#emit({ type: 'tool.start', toolUseId: id, toolName: 'AutoReview', argSummary: `自动审核 · ${kind}`, ...parent });
+      this.#heartbeat.noteToolStart(id, 'AutoReview');
+    }
+    if (method.endsWith('/started')) return;
+    const started = this.#inFlightTools.get(id) ?? this.#now();
+    this.#inFlightTools.delete(id);
+    this.#remember(id, null);
+    this.#heartbeat.noteToolEnd(id);
+    const review = params['review'];
+    const status = isRecord(review) ? review['status'] : undefined;
+    const rationale = isRecord(review) ? str(review['rationale']) : undefined;
+    const result = status === 'approved' ? '自动审核通过' : status === 'denied' ? '自动审核拒绝' : status === 'timedOut' ? '自动审核超时' : '自动审核未完成';
+    this.#emit({
+      type: 'tool.end', toolUseId: id, ...parent, durationMs: Math.max(0, Math.round(this.#now() - started)),
+      status: status === 'approved' ? 'ok' : 'warn', resultSummary: result,
+      ...(rationale ? { outputPreview: rationale.slice(0, 2000) } : {}),
+    });
+    if (status !== 'approved' && !this.#goalFenced) this.#goal.emit({ type: 'blocked', reason: result });
   }
 
   /** Codex 不再等某个请求了（别处回了 / 撤了）：按 (thread, 请求 id) 找，不跨 thread 误伤 */
@@ -605,10 +1036,20 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   onChildNotification(childThreadId: string, method: string, params: Rec): void {
     const direct = this.#childAgents.has(childThreadId) ? childThreadId : this.#descendants.get(childThreadId);
     switch (method) {
+      case 'item/autoApprovalReview/started':
+      case 'item/autoApprovalReview/completed':
+        this.#autoReview(method, params, childThreadId);
+        return;
       case 'turn/started': {
         const turn = params['turn'];
         const turnId = isRecord(turn) ? str(turn['id']) : undefined;
-        if (turnId !== undefined) this.#childTurns.set(childThreadId, turnId);
+        if (turnId !== undefined) {
+          if (this.#endedTurns.has(this.#turnKey(childThreadId, turnId)) || this.#childTurns.get(childThreadId) === turnId) return;
+          this.#childTurns.set(childThreadId, turnId);
+          this.#touch();
+          this.#onMeta?.(this.meta());
+          if (this.#goalFenced) void this.#client.call('turn/interrupt', { threadId: childThreadId, turnId }).catch(() => {});
+        }
         this.#noteChildState(childThreadId, direct, 'running');
         return;
       }
@@ -616,24 +1057,21 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
         const turn = params['turn'];
         const turnId = isRecord(turn) ? str(turn['id']) : undefined;
         const status = isRecord(turn) ? turn['status'] : undefined;
-        if (turnId !== undefined) {
-          this.#endedTurns.add(this.#turnKey(childThreadId, turnId));
-          while (this.#endedTurns.size > MAX_HANDLED) {
-            const oldest = this.#endedTurns.values().next();
-            if (oldest.done === true) break;
-            this.#endedTurns.delete(oldest.value);
-          }
-        }
-        if (turnId === undefined || this.#childTurns.get(childThreadId) === turnId) this.#childTurns.delete(childThreadId);
+        if (!turnId || !terminalTurn(status) || this.#endedTurns.has(this.#turnKey(childThreadId, turnId))) return;
+        this.#rememberEnd(childThreadId, turnId);
+        if (this.#childTurns.has(childThreadId) && this.#childTurns.get(childThreadId) !== turnId) return;
+        this.#childTurns.delete(childThreadId);
         // 这一轮挂着的审批 Codex 不会再要了
         for (const pending of [...this.#pending.values()]) {
-          if (pending.threadId === childThreadId && (turnId === undefined || pending.turnId === undefined || pending.turnId === turnId)) {
+          if (pending.threadId === childThreadId && (pending.turnId === undefined || pending.turnId === turnId)) {
             this.#invalidate(pending, '子 agent 的这一轮已结束');
           }
         }
         for (const [id, item] of this.#childFileChanges) if (item['__thread'] === childThreadId) this.#childFileChanges.delete(id);
         const state: SubagentState = status === 'failed' ? 'failed' : status === 'interrupted' ? 'interrupted' : 'completed';
         this.#noteChildState(childThreadId, direct, state);
+        this.#touch();
+        this.#onMeta?.(this.meta());
         return;
       }
       case 'thread/status/changed': {
@@ -824,6 +1262,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     const id = str(item['id']);
     if (id === undefined) return;
     if (item['type'] === 'agentMessage') {
+      this.#touch();
       this.#heartbeat.noteActivity();
       this.#emit({ type: 'assistant.done', messageId: id, text: str(item['text']) ?? '' });
       return;
@@ -869,11 +1308,12 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   #turnCompleted(turn: unknown): void {
     if (!isRecord(turn)) return;
     const id = str(turn['id']);
-    // 其他轮的迟到通知（比如上一轮被中断后才到）不算这一轮结束。新一轮的 turn id 还没到时，
-    // 靠「刚结束的那一轮」认出重复通知
-    if (!this.#running || (this.#turnId !== undefined && id !== undefined && id !== this.#turnId)) return;
-    if (id !== undefined && id === this.#lastCompletedTurnId) return;
-    if (id !== undefined) this.#lastCompletedTurnId = id;
+    if (id !== undefined && this.#endedTurns.has(this.#turnKey(this.sessionId, id))) return;
+    if (id !== undefined && this.#turnId !== undefined && id !== this.#turnId) return;
+    if (!this.#running && id !== undefined && this.#activeGoal) this.#turnStarted(id, true);
+    if (!this.#running) return;
+    if (id !== undefined) this.#turnId ??= id;
+    const ended = this.#turnId;
     const status = turn['status'];
     if (status === 'failed') {
       const error = turn['error'];
@@ -884,9 +1324,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       return;
     }
     this.#endTurn();
-    if (this.#stopping || status === 'interrupted') {
+    if (this.#stopping || this.#goalFenced || status === 'interrupted') {
       this.#stopping = false;
-      this.#setState('stopped');
+      this.#setState(this.#activeGoal ? 'running' : 'stopped');
+      this.#goal.emit({ type: 'ended', status: 'interrupted', ...(ended && { turnId: ended }) });
       this.#continueOrIdle();
       return;
     }
@@ -898,22 +1339,26 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       toolCount: this.#toolCount,
       permissionCount: this.#permissionCount,
     });
-    this.#setState('idle');
-    // 子 agent 还在等批准（它的请求不随本轮作废）：仍是等待批准
-    if (this.#pending.size > 0) this.#setState('waiting_permission');
+    this.#setState(this.#pending.size ? 'waiting_permission' : this.#activeGoal ? 'running' : 'idle');
+    this.#goal.emit({ type: 'ended', status: 'completed', ...(ended && { turnId: ended }) });
     this.#continueOrIdle();
   }
 
   #failTurn(kind: 'quota' | 'auth' | 'config' | 'other', message: string): void {
-    this.#log(`[codex] 会话 ${this.sessionId} 这一轮失败：${message}`);
+    this.#log(`[codex] 会话 ${this.sessionId} 这一轮失败（${kind}）`);
+    const ended = this.#turnId;
     this.#endTurn();
     this.#emit({ type: 'error.fatal', kind, message: toSingleLine(message, 500) });
-    this.#setState('error');
+    this.#setState(this.#activeGoal ? 'running' : 'error');
+    this.#goal.emit({ type: 'ended', status: 'failed', ...(ended && { turnId: ended }), kind, message: toSingleLine(message, 500) });
     this.#continueOrIdle();
   }
 
   /** 这一轮结束的共同收尾：没跑完的工具卡收口，挂起的审批作废 */
   #endTurn(): void {
+    this.#clearReconcile();
+    if (this.#turnId) this.#rememberEnd(this.sessionId, this.#turnId);
+    this.#interrupting = undefined;
     this.#heartbeat.stop();
     for (const id of this.#inFlightTools.keys()) {
       this.#emit({ type: 'tool.end', toolUseId: id, status: 'warn', durationMs: 0, resultSummary: '已中断' });
@@ -932,7 +1377,8 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   }
 
   #continueOrIdle(): void {
-    if (this.#closed) return;
+    if (this.#closed || this.#activeGoal || this.#controlling || this.#running) return;
+    this.#cancelGoalInputs();
     if (this.#queue.length > 0) void this.#runNext();
     else this.#onIdle?.();
   }
@@ -959,8 +1405,9 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       return true;
     }
     const turnId = str(params['turnId']);
+    if (turnId && !childThreadId && this.#activeGoal && !this.#running) this.#turnStarted(turnId);
     // 子 thread 的这一轮已经结束：Codex 不会再等这个请求（评审 高2：归属查询期间轮结束了）
-    if (childThreadId !== undefined && turnId !== undefined && this.#endedTurns.has(this.#turnKey(threadId, turnId))) return true;
+    if (turnId !== undefined && this.#endedTurns.has(this.#turnKey(threadId, turnId))) return true;
     const card = childThreadId === undefined ? undefined : this.#cardOf(childThreadId);
     const origin: RequestOrigin = {
       threadId,
@@ -970,8 +1417,16 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
       subagentId: childThreadId !== undefined && card === undefined ? childThreadId.slice(-128) : undefined,
       key,
       // 停止之前就到了、归属查询完才转来的请求：按停止处理，直接拒绝（评审复审 部分4）
-      cancelled: seq !== undefined && seq <= this.#stopBarrier,
+      cancelled: this.#goalFenced || (seq !== undefined && seq <= this.#stopBarrier),
     };
+    if (this.#mode === 'workspace-unattended' &&
+        (method === 'item/commandExecution/requestApproval' || method === 'item/fileChange/requestApproval' || method === 'item/permissions/requestApproval')) {
+      const result = method === 'item/permissions/requestApproval' ? { permissions: {}, scope: 'turn' } : { decision: 'decline' };
+      this.#remember(key, result);
+      reply(result);
+      if (!origin.cancelled) this.#blocked('无人值守模式无法授予额外权限，本次请求已拒绝');
+      return true;
+    }
     switch (method) {
       case 'item/commandExecution/requestApproval': {
         const command = unwrapShellCommand(str(params['command']) ?? '');
@@ -1028,14 +1483,15 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
         );
         return true;
       }
-      case 'mcpServer/elicitation/request': {
-        // 还没有对应的界面：拒绝并留一条说明，否则这一轮会一直等下去
-        this.#emit({
-          type: 'error.transient',
-          attempt: 1,
-          reason: toSingleLine(`MCP 服务 ${str(params['serverName']) ?? ''} 请求输入，trine 暂不支持，已拒绝`, 200),
-        });
-        reply({ action: 'decline', content: null, _meta: null });
+      case 'mcpServer/elicitation/request':
+      case 'item/tool/requestUserInput': {
+        const mcp = method === 'mcpServer/elicitation/request';
+        const result = mcp ? { action: 'decline', content: null, _meta: null } : { answers: {} };
+        this.#remember(key, result);
+        reply(result);
+        if (!origin.cancelled) this.#blocked(mcp
+          ? toSingleLine(`MCP 服务 ${str(params['serverName']) ?? ''} 请求输入，暂不支持，已拒绝`, 200)
+          : 'Codex 请求用户输入，请在会话中补充说明');
         return true;
       }
       default:
@@ -1161,7 +1617,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     if (this.#pending.size > 0 || this.#state !== 'waiting_permission') return;
     // 子 agent 的审批可能在本会话没有轮在跑时到来（它比派生它的轮活得久）：了结后回到空闲
     if (!this.#running) {
-      this.#setState('idle');
+      this.#setState(this.#activeGoal ? 'running' : 'idle');
       return;
     }
     this.#heartbeat.setPhase('run');
@@ -1169,12 +1625,18 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   }
 
   async stop(): Promise<void> {
+    if (this.#activeGoal || this.#controlling) await this.pauseGoal('user');
+    else await this.#stopTurns();
+  }
+
+  async #stopTurns(): Promise<void> {
     this.#touch();
     for (const dropped of this.#queue.clear()) {
       this.#attachments.delete(dropped.clientMsgId);
       this.#emit({ type: 'input.cancelled', clientMsgId: dropped.clientMsgId, reason: 'stopped' });
     }
     // 停止之前已到、还在归属查询 / 补读 diff 的请求：之后转来时按停止处理（评审复审 部分4 / 新中1）
+    this.#goalInputs.clear();
     this.#stopGen += 1;
     this.#stopBarrier = this.#client.requestSeq?.() ?? this.#stopBarrier;
     // 中断目标：子 thread 正在进行的轮，加上挂着的审批 / 补读中的请求所属的子 thread 轮
@@ -1193,7 +1655,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     }
     // 还在跑的子 agent 轮也一并中断（中断父轮不保证带停子 thread）
     const childTurns = [...this.#childTurns];
-    this.#childTurns.clear();
+    if (!this.#goalFenced) this.#childTurns.clear();
     const interrupts = childTurns.map(([threadId, turnId]) =>
       this.#client.call('turn/interrupt', { threadId, turnId }).catch(() => {
         // 子 thread 可能已经结束 / 卸载：不打扰用户
@@ -1209,8 +1671,13 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   }
 
   async #interrupt(): Promise<void> {
-    if (this.#turnId === undefined) return;
-    await this.#client.call('turn/interrupt', { threadId: this.sessionId, turnId: this.#turnId }).catch((err: unknown) => {
+    const turnId = this.#turnId;
+    if (!turnId || this.#interrupting === turnId) return;
+    this.#interrupting = turnId;
+    await this.#client.call('turn/interrupt', { threadId: this.sessionId, turnId }).catch((err: unknown) => {
+      if (this.#interrupting !== turnId) return;
+      this.#interrupting = undefined;
+      this.#scheduleReconcile();
       this.#emit({
         type: 'error.transient',
         attempt: 1,
@@ -1235,9 +1702,15 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
 
   async setModel(model: string): Promise<void> {
     this.#touch();
+    if (this.#model !== model) {
+      this.#reportedEffort = undefined;
+      this.#settings = undefined;
+    }
     this.#model = model;
     // 新模型不支持当前强度：回到它的默认值，否则之后每一轮都会被拒绝
     if (this.#effort !== undefined && this.#supportedEffort(this.#effort) === undefined) {
+      if (this.#effort === 'persistent')
+        this.#emit({ type: 'error.transient', attempt: 1, reason: '新模型没有 Persistent，已恢复模型默认推理强度' });
       this.#effort = this.#client.effortsOf(model)?.defaultEffort;
     }
     this.#onMeta?.(this.meta());
@@ -1245,6 +1718,10 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
 
   async setEffort(effort: string | undefined): Promise<void> {
     this.#touch();
+    if (effort === 'persistent' && this.#client.effortsOf(this.#model)?.efforts.includes(effort) !== true) {
+      this.#emit({ type: 'error.transient', attempt: 1, reason: '当前模型不支持 Persistent，请先刷新目录或切换模型' });
+      return;
+    }
     // turn/start 的 effort 对后续轮次都生效，不传不能撤销之前的选择，所以「默认」要写成具体值
     this.#effort = effort === undefined ? this.#client.effortsOf(this.#model)?.defaultEffort : (this.#supportedEffort(effort) ?? this.#effort);
     if (effort === undefined && this.#effort === undefined) this.#reportedEffort = undefined;
@@ -1252,7 +1729,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   }
 
   #rewindBusy(): string | undefined {
-    if (this.#running || this.#pending.size > 0) return '这一轮还在进行，等它结束或先停止';
+    if (this.#running || this.#activeGoal || this.#controlling || this.#pending.size > 0 || this.#childTurns.size) return '这一轮还在进行，等它结束或先停止';
     if (this.#queue.length > 0) return '还有排队的消息，先撤回或等它们发完';
     return undefined;
   }
@@ -1323,7 +1800,11 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
    * 隔离。还在跑的子 agent 随进程一起没了，派生卡收口成「状态未知」，不永远转圈。
    */
   onExit(): void {
+    this.#clearReconcile();
+    this.#settings = undefined;
     this.#loaded = false;
+    this.#cancelGoalInputs();
+    this.#goal.emit({ type: 'exit' });
     for (const pending of [...this.#pending.values()]) this.#invalidate(pending, 'Codex 进程已退出，这个请求已失效');
     this.#procGen += 1;
     this.#handled.clear();
@@ -1338,6 +1819,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
     }
     this.#childAgents.clear();
     if (this.#running) this.#failTurn('other', 'Codex 进程意外退出，发消息可继续');
+    else if (this.#state === 'running') this.#setState('error');
     else this.#onMeta?.(this.meta());
   }
 
@@ -1351,6 +1833,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents {
   async close(_reason?: string, _drainTimeoutMs?: number): Promise<void> {
     if (this.#closed) return;
     this.#closed = true;
+    this.#clearReconcile();
     this.#heartbeat.stop();
     for (const dropped of this.#queue.clear()) {
       this.#emit({ type: 'input.cancelled', clientMsgId: dropped.clientMsgId, reason: 'closed' });
