@@ -55,6 +55,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
     async clearGoal() { goal = null; return true; },
   };
   const checks: LongTaskVerification['status'][] = [];
+  let quotaReset: () => Promise<number | undefined> = async () => now + 1000;
   let queue = Promise.resolve();
   function create() {
     return new LongTasks(new TaskStore(db, 'machine'), {
@@ -70,7 +71,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
         locked = true;
         return () => { locked = false; };
       },
-      configure: async () => {}, quotaReset: () => now + 1000, changed: () => {},
+      configure: async () => {}, quotaReset: () => quotaReset(), changed: () => {},
       notice: (_, status) => { if (online) notices.push(status); return online; },
       verify: async t => {
         if (!session.hasProcess && !locked) throw new Error('verification without writer');
@@ -93,6 +94,7 @@ function harness(options: Partial<LongTaskSpec> = {}) {
   const start = () => service.command({ action: 'start', id, sessionId, spec }, 'device');
   return {
     id, spec, checks, notices, writes, start, get, emit, session, drain,
+    quota(read: typeof quotaReset) { quotaReset = read; },
     fences: () => fences, verified: () => verified, evidence, denyWorkspace() { workspaceAllowed = false; },
     changeSettings() { settingsMatch = false; },
     allowRestore(value: boolean) { canRestore = value; },
@@ -119,6 +121,7 @@ test('goal completion waits for independent checks, feeds failures back, notifie
   h.checks.push('failed', 'passed');
   await h.start(); await h.start();
   expect(h.writes.length).toBe(1);
+  expect(h.writes[0]?.objective).toContain('目标完成后才启动独立验收');
   h.session.state = 'running';
   h.emit({ type: 'started', turnId: 'first' });
   h.emit({ type: 'started', turnId: 'first' });
@@ -190,6 +193,7 @@ test('agent restarts respect the shared retry and stall limits without treating 
 test('manual review is distinct from automatic verification', async () => {
   const h = harness({ checks: [] });
   await h.start(); await h.finish();
+  expect(h.writes[0]?.objective).toContain('提交完成后由用户人工验收');
   expect(h.get().status).toBe('review');
   await h.control('accept');
   expect(h.get().status).toBe('accepted');
@@ -231,6 +235,27 @@ test('subscription reset and process exit respect policy, backoff, budget and ma
   await t.tick(1); expect(t.resumes()).toBe(1);
   const no = harness({ autoResume: false }); await no.start(); await no.restart();
   expect(no.get().status).toBe('blocked'); expect(no.resumes()).toBe(0);
+});
+
+test('late quota windows only schedule a retry while still authorized, active and within budget', async () => {
+  for (const change of ['none', 'revoke', 'pause', 'deadline', 'unauthorized', 'missing']) {
+    const h = harness({ resumeQuota: change !== 'unauthorized', maxMinutes: 1 });
+    const gate = Promise.withResolvers<number | undefined>();
+    let read = 0;
+    h.quota(async () => { read++; return gate.promise; });
+    await h.start();
+    h.goal().status = 'usageLimited';
+    h.emit({ type: 'goal', goal: h.goal() });
+    await Bun.sleep(1);
+    expect(read).toBe(change === 'unauthorized' ? 0 : 1);
+    if (change === 'revoke') h.revoke();
+    if (change === 'pause') await h.control('pause');
+    if (change === 'deadline') h.elapse(60000);
+    gate.resolve(change === 'missing' ? undefined : h.get().deadline - 59000);
+    await h.drain();
+    expect(h.get().status).toBe(change === 'none' ? 'retrying' : change === 'pause' ? 'paused' : change === 'revoke' ? 'blocked' : 'limited');
+    expect(h.writes).toHaveLength(1);
+  }
 });
 
 test('an uncertain goal write is fenced and reconciled, never submitted again', async () => {

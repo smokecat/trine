@@ -70,10 +70,12 @@ export function createTasks(deps: {
       return s as TaskSession;
     },
     async configure(s, spec) {
-      if (!codex.supportsGoals) await codex.refresh();
+      await codex.ensureGoalCatalog();
       const engine = codex.summary();
-      if (!codex.supportsGoals || !engine.available || !engine.modes?.some(m => m.id === spec.engineMode))
+      if (!engine.available || !engine.modes?.some(m => m.id === spec.engineMode))
         throw new Error('Codex 目标或权限不可用');
+      if (!engine.models?.length && (spec.model !== 'default' || spec.effort))
+        throw new Error('无法读取 Codex 模型目录，请刷新后恢复任务');
       if (spec.model !== 'default' && !engine.models?.some(m => m.id === spec.model))
         throw new Error('模型不在当前目录中');
       if (spec.effort && !codex.effortsOf(spec.model)?.efforts.includes(spec.effort))
@@ -88,10 +90,16 @@ export function createTasks(deps: {
       });
       await state.flushSession(s.sessionId);
     },
-    quotaReset() {
-      const resets = codex.summary().rateLimits?.windows
-        .filter(w => w.percent >= 100 && w.resetsAt && w.resetsAt > now()).map(w => w.resetsAt!);
-      return resets?.length ? Math.max(...resets) : undefined;
+    async quotaReset() {
+      const reset = () => {
+        const resets = codex.summary().rateLimits?.windows
+          .filter(w => w.percent >= 100 && w.resetsAt && w.resetsAt > now()).map(w => w.resetsAt!);
+        return resets?.length ? Math.max(...resets) : undefined;
+      };
+      const cached = reset();
+      if (cached) return cached;
+      await codex.refreshLimits();
+      return reset();
     },
     capture: cwd => captureRevision({ cwd, ...verifier }),
     verify: (t, signal, baseCommit) => runVerification({

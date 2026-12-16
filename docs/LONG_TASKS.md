@@ -50,6 +50,11 @@ model catalog supplies reasoning efforts. Persistent is available in ordinary an
 sessions on compatible models and may increase usage. A native goal starts follow-up turns
 automatically with or without Persistent. Recheck effort after changing models.
 
+Use agent 0.33.1 or later for restart recovery. Sessions using Persistent wait for the new
+process's model catalog. If loading fails, refresh the catalog and check your settings before
+resending. In an ordinary session, changing permissions, directory, model or effort cancels
+queued messages that have yet to reach Codex. Review the new settings before resending.
+
 | Profile / `engineMode` | Model access | What can still interrupt work |
 | --- | --- | --- |
 | `read-only` | Read and analyze in a sandbox | Requests outside the sandbox go to you |
@@ -75,6 +80,11 @@ original client first. Only one writer can own a thread at a time.
 Once Codex reports the goal complete, the agent waits for the last turn, child work and approvals
 to settle. It runs up to six checks in order, stopping on the first failure. File checks that
 precede commands run again after those commands.
+
+Describe the finished artifact and how Codex can check it. Asking the model to wait for
+Trine's verdict before finishing can leave it blocked. Avoid asking it to claim completion
+after a known failure. If Codex needs more information, read the reason, supply the missing
+details and resume. Independent checks begin only after the native goal completes.
 
 - Commands are limited to 2,000 characters. They run with Bash `-e` and `pipefail`, no interactive
   input, no network, a separate home and temporary directory, and a restricted environment.

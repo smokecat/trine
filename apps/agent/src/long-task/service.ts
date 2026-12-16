@@ -22,7 +22,7 @@ interface Host {
   inspect(sessionId: string): Promise<CodexGoal | null>;
   session(id: string): Promise<TaskSession | undefined>;
   configure(session: TaskSession, spec: LongTaskSpec): Promise<void>;
-  quotaReset(): number | undefined;
+  quotaReset(): Promise<number | undefined>;
   capture?(cwd: string): Promise<string | undefined>;
   verify(task: LongTask, signal: AbortSignal, baseCommit?: string): Promise<LongTaskVerification>;
   changed(task: LongTaskSummary): void;
@@ -49,9 +49,9 @@ function clip(value: string, size: number) {
 function objective(spec: LongTaskSpec, failed?: LongTaskVerification): string {
   const goal = [
     spec.objective, spec.constraints && '约束：' + spec.constraints,
-    '先检查已有进度和实际结果，避免重复副作用。规划、执行、自检、修复，最后报告改动、证据和未完成项。无法安全继续时说明阻塞。Trine 会独立验收，不得篡改检查、授权或任务记录。',
+    '先检查已有进度和实际结果，避免重复副作用。规划、执行、自检、修复，最后报告改动、证据和未完成项。无法安全继续时说明阻塞。仅当目标实际达成且自检通过时，将原生目标标为完成。Trine 在目标完成后才启动独立验收，不要提前等待验收反馈。不得篡改检查、授权或任务记录。',
   ].filter(Boolean).join('\n');
-  if (!spec.checks.length) return goal + '\n等待用户最终验收。';
+  if (!spec.checks.length) return goal + '\n提交完成后由用户人工验收，请提供可复核的证据。';
   const descriptions = spec.checks.map((c, i) => (i + 1) + '. ' + (c.type === 'command'
     ? '命令 ' + c.command : '文件 ' + c.path + (c.sha256 ? ' SHA-256 ' + c.sha256 : '')));
   if (!failed) {
@@ -626,8 +626,14 @@ export class LongTasks {
 
   async #retry(row: TaskRow, reason: string, kind: 'quota' | 'network' | 'process' | 'verification') {
     const t = row.task;
+    let reset: number | undefined;
+    if (kind === 'quota' && t.spec.resumeQuota && !limit(t, this.host.now())) {
+      const revision = t.revision;
+      reset = await this.host.quotaReset().catch(() => undefined);
+      if (this.#closed || this.#held.get(t.sessionId) !== row || t.revision !== revision || !active(t.status)) return;
+      if (!this.#valid(row)) return this.#hold(row, 'blocked', '授权失效或目录已变化');
+    }
     const now = this.host.now();
-    const reset = kind === 'quota' ? this.host.quotaReset() : undefined;
     row.failureKind = kind;
     t.failures++;
     const exhausted = limit(t, now);
