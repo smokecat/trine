@@ -48,7 +48,7 @@ export function ConfirmDialog({
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent
         data-testid={testId}
-        className="max-w-[min(28rem,calc(100vw-2rem))]"
+        className="max-h-[90dvh] max-w-[min(28rem,calc(100vw-2rem))] overflow-y-auto overscroll-contain [overflow-wrap:anywhere]"
         onOpenAutoFocus={() => {
           // Controlled dialogs have no Radix Trigger to restore focus to.
           returnFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;

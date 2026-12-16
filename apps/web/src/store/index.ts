@@ -4,6 +4,7 @@
  * 用 vanilla `createStore` 而不是 React 版 `create`：store 可以在 bun test 里
  * 不带 React 构造与断言；React 侧用 `useStore(store, selector)` 订阅。
  */
+import { LongTaskSummarySchema } from '@trine/core';
 import { latestBySession } from '../lib/long-tasks.ts';
 import { createStore, type StoreApi } from 'zustand/vanilla';
 import type { TrineClient } from '../lib/client.ts';
@@ -87,8 +88,10 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
       store.setState((s) => ({ capabilities: { ...s.capabilities, [timelineKey(machineId, sessionId)]: caps } })),
     ),
     client.on('event', (machineId, event) => {
+      const result = event.type === 'longTask.response' && event.result.ok ? event.result : undefined;
+      // 详情回执也能补回丢失的广播。全局状态只保留摘要，不保留命令、输出和报告。
       const tasks = event.type === 'longTask.updated' ? [event.task]
-        : event.type === 'longTask.response' && event.result.ok ? event.result.tasks : undefined;
+        : result?.task ? [LongTaskSummarySchema.parse(result.task)] : result?.tasks;
       if (tasks?.length) store.setState(s => ({ longTasks: latestBySession(s.longTasks, machineId, tasks) }));
     }),
     client.on('prefs', (prefs) => store.setState({ prefs })),

@@ -1,4 +1,5 @@
 import { beforeAll, describe, expect, test } from 'bun:test';
+import { LONG_TASK_DEFAULTS, type LongTaskSummary } from '@trine/core';
 import { generateKeyPair, sodiumReady } from '@trine/core/crypto';
 import { MemoryDocStore, MemoryKv } from '../lib/adapters.ts';
 import { TrineClient } from '../lib/client.ts';
@@ -67,6 +68,27 @@ describe('store · 镜像 client', () => {
     expect(store.getState().notices).toHaveLength(0);
     store.getState().setDraft('mbp/s1', 'draft');
     expect(store.getState().drafts['mbp/s1']).toBe('draft');
+
+    // 真加密帧经正常重放检查进入 store，详情弥补遗漏的更新，只保留摘要。
+    const task: LongTaskSummary = {
+      id: crypto.randomUUID(), sessionId: 's1', title: 'test', status: 'running', revision: 1,
+      createdAt: 1, updatedAt: 2, deadline: 100_000, lastProgressAt: 2, tokensUsed: 0, tokenBudget: 300_000,
+      timeUsedSeconds: 0, turns: 1, retries: 0, failures: 0, reason: '', progress: 'running',
+    };
+    const keys = { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box };
+    sockets.last.emitMessage(sealA2c({ type: 'longTask.updated', task }, 3, keys, 'mbp', client.deviceId));
+    expect(store.getState().longTasks['mbp/s1']).toEqual(task);
+    const completed = { ...task, updatedAt: 3, status: 'passed' as const, revision: 2 };
+    sockets.last.emitMessage(sealA2c({
+      type: 'longTask.response', reqId: 'detail',
+      result: { ok: true, task: { ...completed, cwd: '/project', history: [], verifications: [],
+        report: 'unshared report', spec: { ...LONG_TASK_DEFAULTS, objective: 'test' } } },
+    }, 4, keys, 'mbp', client.deviceId));
+    sockets.last.emitMessage(sealA2c({
+      type: 'longTask.response', reqId: 'previous', result: { ok: true, tasks: [task] },
+    }, 5, keys, 'mbp', client.deviceId));
+    expect(store.getState().longTasks['mbp/s1']).toEqual(completed);
+    expect(store.getState().longTasks['mbp/s1']).not.toHaveProperty('report');
     client.stop();
   });
 });

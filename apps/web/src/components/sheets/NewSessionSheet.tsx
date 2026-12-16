@@ -18,6 +18,9 @@
  * 建好后自动关联。顺序是 建会话 → 关联（等回执，失败只提示）→ 发首条消息 → 跳转，
  * 先关联再发，扩展在这一轮结束时看得到关联。
  */
+import { Timer } from 'lucide-react';
+import { TaskForm } from '@/components/long-task/TaskForm.tsx';
+import { newTaskSpec } from '@/components/long-task/task-spec.ts';
 import { ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
@@ -111,6 +114,7 @@ export function NewSessionSheet({
   const [modeState, setModeState] = useState<ModePickerState>(() => initialModeState(defaultMode));
   const [customModel, setCustomModel] = useState('');
   const [creating, setCreating] = useState(false);
+  const [longTask, setLongTask] = useState(false);
   const [cwdRequested, setCwdRequested] = useState<string | null>(null);
   const [start, setStart] = useState<NewSessionStart | null>(null);
   const [prompt, setPrompt] = useState('');
@@ -132,6 +136,7 @@ export function NewSessionSheet({
     engines.find((e) => e.id === CLAUDE_ENGINE_ID) ??
     engines[0];
   const engineModes = engine?.modes;
+  const taskAvailable = engine?.id === 'codex' && machine?.info?.longTasks === true;
   const engineDefault = engine === undefined ? undefined : engineDefaults[engine.id];
   const offline = machine !== undefined && machine.online !== true;
   // agent 认识 cwd.prepare.request（能力位，不看版本号）；旧 agent 不预检，新建会话照旧
@@ -235,6 +240,7 @@ export function NewSessionSheet({
   useEffect(() => {
     if (!open) return;
     setEngineId(null);
+    setLongTask(false);
     setModel(defaultModel);
     setModeState(initialModeState(defaultMode));
     setStart(null);
@@ -369,8 +375,8 @@ export function NewSessionSheet({
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent side="bottom" className="max-h-[88dvh] overflow-y-auto min-[900px]:mx-auto min-[900px]:max-w-2xl" data-testid="new-session-sheet">
         <SheetHeader>
-          <SheetTitle>新建会话</SheetTitle>
-          <SheetDescription>全部字段有默认值——两击可建。</SheetDescription>
+          <SheetTitle>{longTask ? '新建长时任务' : '新建会话'}</SheetTitle>
+          <SheetDescription>{longTask ? '在服务器上持续工作，离开页面后仍会运行。' : '全部字段有默认值——两击可建。'}</SheetDescription>
         </SheetHeader>
 
         <div className="flex flex-col gap-4 px-4 pb-6">
@@ -389,6 +395,7 @@ export function NewSessionSheet({
                       selected={machineId === m.machineId}
                       onClick={() => {
                         setMachineId(m.machineId);
+                        setLongTask(false);
                         setCwd('');
                         setIntentMissing(null);
                         changeStart(null);
@@ -441,7 +448,7 @@ export function NewSessionSheet({
                 )}
               </section>
 
-              {!offline && startExts.length > 0 && (
+              {!longTask && !offline && startExts.length > 0 && (
                 <section data-testid="ns-start">
                   <Label>{startExts.length === 1 ? (startExts[0]!.contributes.newSession?.title ?? '从扩展开始') : '从扩展开始'}（可选）</Label>
                   <ExtNewSessionPicker
@@ -473,7 +480,10 @@ export function NewSessionSheet({
                         data-testid="ns-engine-chip"
                         data-engine={e.id}
                         selected={engine?.id === e.id}
-                        onClick={() => setEngineId(e.id)}
+                        onClick={() => {
+                          if (e.id !== engine?.id) setLongTask(false);
+                          setEngineId(e.id);
+                        }}
                       >
                         <EngineIcon engineId={e.id} className="size-3" />
                         {e.displayName}
@@ -483,6 +493,27 @@ export function NewSessionSheet({
                 </section>
               )}
 
+              {(taskAvailable || longTask) && (
+                <div role="group" aria-label="会话类型" className="bg-surface-2 grid grid-cols-2 gap-1 rounded-xl p-1">
+                  <Button variant="ghost" aria-pressed={!longTask} className="aria-pressed:bg-surface aria-pressed:text-brand-ink"
+                    onClick={() => setLongTask(false)}>普通会话</Button>
+                  <Button variant="ghost" aria-pressed={longTask} className="aria-pressed:bg-surface aria-pressed:text-brand-ink"
+                    data-testid="ns-long-task" onClick={() => { changeStart(null); setLongTask(true); }}>
+                    <Timer />长时任务
+                  </Button>
+                </div>
+              )}
+              {longTask ? (
+                taskAvailable && engine ? (
+                  <TaskForm key={machineId} machineId={machineId} cwd={cwd} engine={engine}
+                    initial={newTaskSpec(engine, { model, effort, mode: engineMode.value })}
+                    onCancel={() => onOpenChange(false)}
+                    onSuccess={task => {
+                      onOpenChange(false);
+                      navigate(`/s/${machineId}/${task.sessionId}`);
+                    }} />
+                ) : <p className="text-amber text-sm">这台机器暂时无法启动长时任务，请检查 Agent 和 Codex。</p>
+              ) : <>
               <section>
                 <Label>模型</Label>
                 <div className="flex flex-wrap gap-1.5">
@@ -602,6 +633,7 @@ export function NewSessionSheet({
                   取消
                 </Button>
               </div>
+              </>}
             </>
           )}
         </div>

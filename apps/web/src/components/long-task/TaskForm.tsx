@@ -1,0 +1,203 @@
+import { useEffect, useRef, useState } from 'react';
+import { Flag } from 'lucide-react';
+import type { EngineSummary, LongTask, LongTaskSpec } from '@trine/core';
+import { useClient, useTrine } from '@/app/runtime.ts';
+import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
+import { Button } from '@/components/ui/button.tsx';
+import { Textarea } from '@/components/ui/textarea.tsx';
+import { TaskExecution, TaskLimits } from './TaskOptions.tsx';
+import { TaskChecks } from './TaskChecks.tsx';
+import { TaskAuthorization } from './TaskAuthorization.tsx';
+import { useLatestTask, useTaskOnline } from './use-long-tasks.ts';
+import { commandHint, specError } from './task-spec.ts';
+
+interface Props {
+  machineId: string;
+  engine: EngineSummary;
+  initial: LongTaskSpec;
+  cwd: string;
+  sessionId?: string;
+  topicId?: string;
+  edit?: LongTask;
+  onSuccess(task: LongTask): void;
+  onCancel(): void;
+}
+
+interface Preview {
+  source: string;
+  path: string;
+  missing: string[];
+  generation: number;
+}
+
+export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, edit, onSuccess, onCancel }: Props) {
+  const client = useClient();
+  const machine = useTrine(s => s.machines[machineId]);
+  const online = useTaskOnline(machineId);
+  const latest = useLatestTask(machineId, edit?.sessionId ?? '');
+  const outdated = !!edit && !!latest && (latest.id !== edit.id || latest.revision !== edit.revision || !!latest.pendingStop);
+  const [spec, setSpec] = useState(initial);
+  const [pending, setPending] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [preview, setPreview] = useState<Preview>();
+  const [error, setError] = useState('');
+  const [id] = useState(() => edit?.id ?? crypto.randomUUID());
+  const lock = useRef(false);
+  const mounted = useRef(false);
+  // 建会话与启动是两条独立请求。即使后者没有回执也保留原会话和 ID。
+  const created = useRef<{ path: string; session: string } | null>(null);
+  const submitted = useRef(false);
+  const currentDir = useRef(cwd);
+  currentDir.current = cwd;
+  useEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  function update(changes: Partial<LongTaskSpec>) {
+    setSpec(previous => ({ ...previous, ...changes }));
+    setError('');
+  }
+
+  const invalid = specError(spec, engine);
+  async function run(confirm: boolean) {
+    if (!client || !online || outdated || lock.current || pending || !cwd.trim()) return;
+    if (invalid) return setError(invalid);
+    lock.current = true;
+    setError('');
+    setBusy(true);
+    try {
+      const generation = client.liveGeneration;
+      function checkContext() {
+        if (!mounted.current || currentDir.current !== cwd || generation !== client?.liveGeneration) {
+          throw new Error('连接或工作目录已变化，请重新核对。');
+        }
+      }
+      if (!confirm) {
+        const check = !sessionId && !edit && machine?.info?.cwd?.create
+          ? await client.prepareCwd(machineId, cwd.trim(), false) : undefined;
+        checkContext();
+        setPreview({ source: cwd, path: check?.path ?? (sessionId || edit ? cwd : cwd.trim()), missing: check?.missing ?? [], generation });
+        return;
+      }
+      if (!preview || preview.source !== cwd || preview.generation !== generation) throw new Error('连接已变化，请重新确认。');
+      if (edit) {
+        const response = await client.longTask(machineId, { action: 'edit', id, revision: edit.revision, spec });
+        if (mounted.current) onSuccess(response.task!);
+        return;
+      }
+      if (submitted.current) {
+        // 上次回执丢失时只读核对。仍有歧义也只能使用同一个 ID，不能新起一次。
+        const existing = await client.longTask(machineId, { action: 'get', id }).catch(() => undefined);
+        checkContext();
+        if (existing?.task) {
+          onSuccess(existing.task);
+          return;
+        }
+      }
+      let target = sessionId ?? created.current?.session;
+      if (created.current && created.current.path !== preview.path) {
+        throw new Error('原会话已建立，请进入该会话核对任务后再更换目录。');
+      }
+      if (!target) {
+        if (preview.missing.length) {
+          const result = await client.prepareCwd(machineId, preview.path, true);
+          checkContext();
+          if (result.path !== preview.path) throw new Error('目录发生变化，请重新核对。');
+        }
+        const meta = await client.createSession(machineId, {
+          engine: 'codex', model: spec.model, cwd: preview.path, engineMode: spec.engineMode,
+          permissionMode: 'default', ...(spec.effort && { effort: spec.effort }),
+        });
+        target = meta.sessionId;
+        client.closeSession(machineId, target);
+        checkContext();
+        if (meta.engine !== 'codex' || meta.cwd !== preview.path) throw new Error('会话目录或引擎有变化，请进入会话核对。');
+        created.current = { path: preview.path, session: target };
+      }
+      submitted.current = true;
+      const response = await client.longTask(machineId, {
+        action: 'start', id, sessionId: target, spec, expectedCwd: preview.path, ...(topicId && { topicId }),
+      });
+      if (mounted.current) onSuccess(response.task!);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : '操作失败，请检查连接和任务记录。');
+    } finally {
+      lock.current = false;
+      setBusy(false);
+      if (confirm) setPreview(undefined);
+    }
+  }
+
+  const startLabel = edit ? '保存修改' : '启动长时任务';
+  return (
+    <section className="min-w-0 space-y-4 text-sm [overflow-wrap:anywhere]" data-testid="task-form">
+      <div className="bg-brand-soft text-brand-ink flex items-start gap-2 rounded-xl p-3 text-xs leading-relaxed">
+        <Flag className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+        {edit ? '修改后保持暂停，恢复时按新设置执行。截止时间从首次启动计算，已用额度仍会计入预算。'
+          : 'Codex 将围绕目标持续工作，Agent 负责独立验收和失败重试。可在会话中追加指令、暂停或终止。'}
+      </div>
+      <fieldset disabled={busy} className="min-w-0 space-y-5">
+        <label className="block font-medium">
+          最终目标
+          <Textarea value={spec.objective} className="mt-1.5 max-h-64 min-h-24 font-normal" aria-required="true"
+            placeholder="描述交付物、完成标准，以及希望 Codex 如何验证和修复。"
+            data-testid="task-objective" onChange={event => update({ objective: event.target.value })} />
+        </label>
+        <label className="block font-medium">
+          约束条件（可选）
+          <Textarea value={spec.constraints} className="mt-1.5 max-h-40 min-h-16 font-normal"
+            placeholder="例如，只修改指定模块，遇到需对外发布的步骤先暂停。"
+            data-testid="task-constraints" onChange={event => update({ constraints: event.target.value })} />
+          <span className="text-text-3 mt-1 flex flex-wrap justify-between gap-x-2 text-xs leading-relaxed font-normal">
+            <span>给模型的指令，实际可用权限由下方设置决定。</span>
+            <span className={spec.constraints.length > 2000 || spec.constraints.length + spec.objective.length > 3000 ? 'text-red' : ''}>
+              约束 {spec.constraints.length} / 2000 · 合计 {spec.objective.length + spec.constraints.length} / 3000
+            </span>
+          </span>
+        </label>
+        <TaskExecution spec={spec} engine={engine} update={update} pending={pending} setPending={setPending} />
+        <TaskChecks checks={spec.checks} update={checks => update({ checks })} />
+        {spec.checks.some(check => check.type === 'command') && (
+          <p className="text-text-2 text-xs leading-relaxed">
+            {commandHint}遇到命令或管道失败会中止。
+          </p>
+        )}
+        <TaskLimits spec={spec} update={update} />
+      </fieldset>
+      <div className="space-y-2">
+        {!online && <p className="text-amber text-xs" role="status">离线中，恢复连接后可提交。操作不会排队。</p>}
+        {outdated && <p className="text-amber text-xs" role="alert">任务已在其他位置更新。请取消编辑，核对新状态再修改。</p>}
+        {!cwd.trim() && <p className="text-amber text-xs">请先选择工作目录。</p>}
+        {!!error && (
+          <p className="text-red text-[13px]" role="alert">
+            {error}
+            {submitted.current && <> 请先核对任务，重试会沿用同一个编号。<br />{id}</>}
+          </p>
+        )}
+        <div className="flex flex-wrap gap-2">
+          <Button data-testid="task-submit" disabled={busy || outdated || !online || !cwd.trim() || !!pending}
+            onClick={() => void run(false)}>{busy ? '处理中…' : startLabel}</Button>
+          <Button variant="ghost" disabled={busy} onClick={onCancel}>取消</Button>
+        </div>
+      </div>
+      <ConfirmDialog open={!!preview} onOpenChange={open => { if (!open && !busy) setPreview(undefined); }}
+        title={edit ? '确认修改长时任务？' : '授权并启动长时任务？'}
+        testId="task-confirm" confirmLabel={startLabel} busy={busy}
+        destructive={spec.engineMode === 'full'} confirmDisabled={!online || outdated || !!invalid || preview?.source !== cwd || preview?.generation !== client?.liveGeneration}
+        onConfirm={() => void run(true)}
+        description={
+          <>
+            <p>{machine?.name} · Codex</p>
+            {!!preview?.missing.length && (
+              <p className="text-amber break-all">将新建以下目录<br />{preview.missing.join('、')}</p>
+            )}
+            <TaskAuthorization spec={spec} cwd={preview?.path ?? cwd} engine={engine} />
+            <p>确认后可持续使用模型额度。锁屏通知需在本设备的设置中开启。</p>
+            {outdated && <p className="text-amber">任务已变化，请返回核对。</p>}
+            {(!online || preview?.source !== cwd || preview?.generation !== client?.liveGeneration) && <p className="text-amber">连接或目录已变化，请返回重新核对。</p>}
+          </>
+        } />
+    </section>
+  );
+}

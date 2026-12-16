@@ -149,8 +149,8 @@ export function SessionRow({
           )}
         >
           {task && !task.archivedAt && (
-            <span data-testid="session-long-task" className="text-brand-ink shrink-0 text-[11.5px]">
-              长时 · {taskLabels[task.status]}
+            <span data-testid="session-long-task" className={cn('shrink-0 text-[11.5px]', task.pendingStop ? 'text-red' : 'text-brand-ink')}>
+              长时 · {task.pendingStop ? '停止未确认' : taskLabels[task.status]}
             </span>
           )}
           {prefix !== '' && <span aria-hidden>{prefix}</span>}
