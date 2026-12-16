@@ -26,7 +26,7 @@ interface Host {
   capture?(cwd: string): Promise<string | undefined>;
   verify(task: LongTask, signal: AbortSignal, baseCommit?: string): Promise<LongTaskVerification>;
   changed(task: LongTaskSummary): void;
-  notice(task: LongTask, status: Notice): boolean;
+  notice(task: LongTask, status: Notice, written: string[]): boolean;
   /** The same serialization boundary as regular inputs and approvals. */
   schedule(sessionId: string, fn: () => Promise<void>): void;
 }
@@ -121,6 +121,7 @@ export class LongTasks {
   }
 
   read(id: string) { return this.store.get(id)?.task; }
+  get recovering() { return this.#recovering.size > 0; }
   holds(sid: string) { return this.store.holds(sid); }
   owns(sid: string) {
     const row = this.#held.get(sid);
@@ -152,8 +153,15 @@ export class LongTasks {
     }
   }
   #notify(row: TaskRow) {
-    if (row.notice && this.host.notice(row.task, row.notice)) {
+    if (!row.notice) return;
+    const written = row.notified ?? [];
+    const count = written.length;
+    if (this.host.notice(row.task, row.notice, written)) {
       delete row.notice;
+      delete row.notified;
+      this.store.save(row);
+    } else if (written.length !== count) {
+      row.notified = written;
       this.store.save(row);
     }
   }
@@ -179,8 +187,10 @@ export class LongTasks {
     t.revision++;
     t.reason = message.slice(0, 500);
     t.history = [...t.history.slice(-99), { at: this.host.now(), status, message: t.reason }];
-    if (notice) row.notice = notice;
-    else if (status === 'running' || status === 'starting' || status === 'cancelled' || status === 'stopped') delete row.notice;
+    if (notice || status === 'running' || status === 'starting' || status === 'cancelled' || status === 'stopped') {
+      row.notice = notice;
+      delete row.notified;
+    }
     this.#save(row);
   }
 
@@ -593,6 +603,7 @@ export class LongTasks {
       if (!t.reason.startsWith('停止未确认')) {
         t.reason = ('停止未确认，请检查会话。' + t.reason).slice(0, 500);
         row.notice = 'blocked';
+        delete row.notified;
         this.#save(row);
       }
     }

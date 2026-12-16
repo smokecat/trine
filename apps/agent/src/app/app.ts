@@ -194,6 +194,7 @@ export class AgentApp {
   #firstOpen = true;
   #taskTimer?: ReturnType<typeof setInterval>;
   #taskSync = 0;
+  #taskSyncDeadline = 0;
   #stopped = false;
   #superAgent: SuperApi | undefined;
   #connectionGeneration = 0;
@@ -296,7 +297,7 @@ export class AgentApp {
           outbox.remember(out, superAgent.replayGuard(paired));
         } else outbox.remember(out);
         const hint = pushHintFor(out.event);
-        if (out.to !== undefined) node.publishTo(out.to, forDevice(out.to, out.event), hint);
+        if (out.to !== undefined) out.written = node.publishTo(out.to, forDevice(out.to, out.event), hint);
         else if (out.event.type === 'machine.info' && out.event.info.superAgent) {
           for (const { deviceId } of node.recipients.list())
             node.publishTo(deviceId, forDevice(deviceId, out.event), hint);
@@ -815,7 +816,10 @@ export class AgentApp {
     this.#startFlagsSweeper();
     if (this.router.tasks) {
       this.#taskTimer = setInterval(() => {
-        if (!this.#stopped && !this.#restart.exiting) this.router.tasks?.tick();
+        if (this.#stopped || this.#restart.exiting) return;
+        if (this.#taskSync && this.router.tasks?.recovering && this.node.online &&
+            Date.now() >= this.#taskSyncDeadline) this.node.reconnect();
+        this.router.tasks?.tick();
       }, 2000);
       this.#taskTimer.unref();
     }
@@ -1164,6 +1168,7 @@ export class AgentApp {
     // Wait for all machine-level controls requested by AgentNode before reviving work.
     if (this.router.tasks) {
       this.#taskSync = this.node.pendingMachineSync;
+      this.#taskSyncDeadline = Date.now() + 45000;
       if (!this.#taskSync) this.router.tasks.recover();
       this.router.tasks.flushNotices();
     }

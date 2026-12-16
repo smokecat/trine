@@ -26,6 +26,8 @@ const stored = z.strictObject({
   tokenOffset: z.number().int().nonnegative(),
   secondsOffset: z.number().int().nonnegative(),
   notice: z.enum(['passed', 'review', 'blocked']).optional(),
+  // Partial socket write. Pairing fingerprints change on a new pairing.
+  notified: z.array(z.string()).optional(),
 });
 export type TaskRow = z.infer<typeof stored>;
 

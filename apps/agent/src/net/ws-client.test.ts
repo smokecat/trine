@@ -156,6 +156,28 @@ describe('建连与握手', () => {
     expect(h.client.send({ type: 'pair.abort', pairingToken: 'X' })).toBe(true);
   });
 
+  test('hello 和补发请求写入失败都要重连，迟到的旧 socket 事件不会影响新连接', async () => {
+    for (const hello of [true, false]) {
+      const h = harness({ token: 'T' });
+      await h.client.start();
+      const first = h.sockets[0]!;
+      if (!hello) first.emit('open');
+      first.send = () => { throw new Error('broken socket'); };
+      if (hello) first.emit('open');
+      else expect(h.client.send({ type: 'sync.request', machineId: 'mbp', sinceSeq: 2 })).toBe(false);
+      expect(h.client.state).toBe('reconnecting');
+      expect(h.timers.delays).toHaveLength(1);
+      h.timers.runAll();
+      h.sockets[1]!.emit('open');
+      first.emit('message', { data: JSON.stringify({ type: 'sync.done', machineId: 'mbp', upTo: 2 }) });
+      first.emit('close', { code: 1006, reason: '' });
+      expect(h.frames).toHaveLength(0);
+      expect(h.client.state).toBe('open');
+      expect(h.timers.delays).toHaveLength(0);
+      expect(h.client.send({ type: 'sync.request', machineId: 'mbp', sinceSeq: 2 })).toBe(true);
+    }
+  });
+
   test('入站帧过 schema 校验后交给回调', async () => {
     const h = harness({ token: 'T' });
     await h.client.start();

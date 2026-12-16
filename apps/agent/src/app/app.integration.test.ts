@@ -1331,9 +1331,28 @@ test('长任务 · 配对设备跨轮、验收失败后修复、重启及一次�
     await waitFor(() => fake.calls.some(c => c.method === 'thread/resume') && status() === 'running', '重启接续', 8000);
     expect(app.router.tasks?.read(id)?.retries).toBe(2);
     start(3);
+    // Fail once before delivery, then once between the two device writes.
+    const publish = app.node.publishTo.bind(app.node);
+    const delivered: string[] = [];
+    let attempt = 0;
+    app.node.publishTo = (to, event, hint) => {
+      if (event.type === 'longTask.notice' && event.outcome === 'passed') {
+        attempt++;
+        if (attempt === 1 || attempt === 3) return false;
+        delivered.push(to);
+      }
+      return publish(to, event, hint);
+    };
     await writeFile(join(cwd, 'marker'), 'done');
     end(3, true);
     await waitFor(() => status() === 'passed', '复验通过', 8000);
+    expect(delivered).toHaveLength(0);
+    app.router.tasks!.flushNotices();
+    expect(delivered).toHaveLength(1);
+    app.router.tasks!.flushNotices();
+    app.router.tasks!.flushNotices();
+    expect(delivered.sort()).toEqual(['desktop', 'phone']);
+    app.node.publishTo = publish;
     send(pc, { type: 'longTask.input', sessionId: threadId, task, text: 'late', clientMsgId: 'delayed' });
     await waitFor(() => eventsOf(pc).some(e => e.type === 'input.rejected' && e.clientMsgId === 'delayed'), '过期追加不触发新轮');
     end(3, true);

@@ -152,6 +152,10 @@ export class AgentNode {
     return this.#ws?.state === 'open';
   }
 
+  reconnect(): void {
+    if (this.online) this.#ws?.reconnect();
+  }
+
   /** Authenticate before starting retries, so enrollment failures are actionable. */
   async connect(): Promise<void> {
     const wsUrl = wsEndpoint(this.options.serverUrl);
@@ -329,18 +333,18 @@ export class AgentNode {
         if (!seen.has(deviceId)) this.#sendSync(key === '' ? undefined : key, deviceId, 0);
       }
     }
-    this.options.onOpen?.();
+    if (this.online) this.options.onOpen?.();
   }
 
   #sendSync(sessionId: string | undefined, senderDeviceId: string, sinceSeq: number): void {
-    if (sessionId === undefined) this.pendingMachineSync++;
-    this.sendFrame({
+    const sent = this.sendFrame({
       type: 'sync.request',
       machineId: this.identity.machineId,
       ...(sessionId !== undefined ? { sessionId } : {}),
       sinceSeq,
       senderDeviceId,
     });
+    if (sent && sessionId === undefined) this.pendingMachineSync++;
   }
 
   #onFrame(frame: TransportFrame): void {

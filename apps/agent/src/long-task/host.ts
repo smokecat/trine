@@ -99,10 +99,16 @@ export function createTasks(deps: {
       timeoutMs: Math.max(1, Math.min(t.deadline - now(), t.spec.verifySeconds * 1000)), ...verifier,
     }),
     changed: task => emitter.emit({ type: 'longTask.updated', task }, null),
-    notice(task, outcome) {
+    notice(task, outcome, written) {
       if (!node.online || !node.recipients.size) return false;
-      emitter.emit({ type: 'longTask.notice', taskId: task.id, outcome,
-        revision: task.revision, reason: task.reason }, task.sessionId);
+      for (const recipient of node.recipients.list()) {
+        const key = pairingOwner(recipient);
+        if (written.includes(key)) continue;
+        const out = emitter.emit({ type: 'longTask.notice', taskId: task.id, outcome,
+          revision: task.revision, reason: task.reason }, task.sessionId, { to: recipient.deviceId });
+        if (!out.written) return false;
+        written.push(key);
+      }
       return true;
     },
   });
