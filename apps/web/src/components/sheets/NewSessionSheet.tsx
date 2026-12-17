@@ -111,6 +111,7 @@ export function NewSessionSheet({
   const [model, setModel] = useState('');
   /** undefined = 模型默认 */
   const [effort, setEffort] = useState<string | undefined>(undefined);
+  const [modeSource, setModeSource] = useState('本浏览器的新会话设置');
   const [modeState, setModeState] = useState<ModePickerState>(() => initialModeState(defaultMode));
   const [customModel, setCustomModel] = useState('');
   const [creating, setCreating] = useState(false);
@@ -244,6 +245,7 @@ export function NewSessionSheet({
     setLongTask(false);
     setModel(defaultModel);
     setModeState(initialModeState(defaultMode));
+    if (!engineModes) setModeSource('本浏览器的新会话设置');
     setStart(null);
     setPrompt('');
   }, [open, defaultModel, defaultMode]);
@@ -256,9 +258,13 @@ export function NewSessionSheet({
       setModel(defaultModel);
       setModeState(initialModeState(defaultMode));
       setEngineMode({ value: undefined, pending: null });
+      setModeSource('本浏览器的新会话设置');
     } else {
       setModel(engineDefault?.model ?? ENGINE_DEFAULT_MODEL);
-      setEngineMode({ value: initialEngineMode(engineModes, engineDefault?.mode), pending: null });
+      const value = initialEngineMode(engineModes, engineDefault?.mode);
+      setEngineMode({ value, pending: null });
+      setModeSource(!engineDefault?.mode ? '机器引擎目录预选' :
+        value === engineDefault.mode ? '本浏览器的引擎偏好' : '已保存档位不可用，按当前目录回退');
     }
     setCustomModel('');
     // 目录内容变化（限额刷新带来的新 machine.info）不算换引擎，不能冲掉用户的选择
@@ -276,6 +282,7 @@ export function NewSessionSheet({
 
   const engineModels = engine?.models;
   const usesCatalog = engineModes !== undefined;
+  const unsupportedMode = usesCatalog && !engineModes.some(m => m.id === engineMode.value);
   const modelChips = useMemo(() => {
     const labels = new Map<string, string>();
     if (usesCatalog) {
@@ -291,7 +298,7 @@ export function NewSessionSheet({
   const create = async (): Promise<void> => {
     // 离线机器直接不做：`client.request()` 对 online === false 立即 reject
     // （机器级帧离线本就被服务端静默丢弃，不存在「排队等上线」这回事）
-    if (!client || offline || creating || machineId === '' || cwd.trim() === '') return;
+    if (!client || offline || creating || machineId === '' || cwd.trim() === '' || unsupportedMode) return;
     setCreating(true);
     try {
       let target = cwd.trim();
@@ -314,7 +321,7 @@ export function NewSessionSheet({
 
   /** 确认框里点了「新建并开始」：先建目录，再建会话 */
   const createCwdAndStart = async (): Promise<void> => {
-    if (!client || confirmCwd === null || creating) return;
+    if (!client || confirmCwd === null || creating || unsupportedMode) return;
     setCreating(true);
     try {
       const result = await client.prepareCwd(machineId, confirmCwd.path, true);
@@ -594,7 +601,11 @@ export function NewSessionSheet({
                         data-pending={pending}
                         title={mode.description}
                         selected={engineMode.value === mode.id}
-                        onClick={() => setEngineMode((s) => clickEngineMode(s, mode.id, engineModes))}
+                        onClick={() => {
+                          if (clickEngineMode(engineMode, mode.id, engineModes).value !== engineMode.value)
+                            setModeSource('本次手动选择');
+                          setEngineMode((s) => clickEngineMode(s, mode.id, engineModes));
+                        }}
                         className={cn(pending && 'border-red bg-red-soft text-red font-medium')}
                       >
                         {mode.label}
@@ -611,7 +622,11 @@ export function NewSessionSheet({
                         data-mode={opt.value}
                         data-pending={pending}
                         selected={selected}
-                        onClick={() => setModeState((s) => clickMode(s, opt.value))}
+                        onClick={() => {
+                          if (clickMode(modeState, opt.value).value !== modeState.value)
+                            setModeSource('本次手动选择');
+                          setModeState((s) => clickMode(s, opt.value));
+                        }}
                         className={cn(pending && 'border-red bg-red-soft text-red font-medium')}
                       >
                         {opt.label}
@@ -619,6 +634,12 @@ export function NewSessionSheet({
                     );
                   })}
                 </div>
+                <p className="text-text-2 mt-1.5 text-xs" data-testid="ns-mode-source">
+                  {unsupportedMode ? '当前目录不支持所选权限，请重新选择。' :
+                    modeSource + ' · 创建时用于新会话，已有会话不变。'}
+                  {!unsupportedMode && (usesCatalog ? engineMode.value === 'full' : modeState.value === 'bypassPermissions') &&
+                    '完全访问生效后可执行命令并读写工作目录外的文件。'}
+                </p>
                 <ModeHint engine={engine} mode={engineMode.value} />
                 {warning !== '' && (
                   <p data-testid="ns-mode-warning" className="text-red mt-1.5 text-[11.5px]">
@@ -630,7 +651,7 @@ export function NewSessionSheet({
               <div className="flex gap-2 pt-1">
                 <Button
                   data-testid="ns-create"
-                  disabled={offline || creating || machineId === '' || cwd.trim() === ''}
+                  disabled={offline || creating || machineId === '' || cwd.trim() === '' || unsupportedMode}
                   onClick={() => void create()}
                 >
                   {creating ? '创建中…' : '开始会话'}

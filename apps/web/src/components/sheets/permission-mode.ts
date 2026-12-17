@@ -7,7 +7,7 @@
  * 不生效、再击才生效、点别的档位后红色清掉、已选中的 bypass 不再要求确认」
  * 这四条任何一条错了都是安全问题。零 React，`bun test` 直接覆盖。
  */
-import type { EngineMode, PermissionMode } from '@trine/core';
+import type { EngineMode, PermissionMode, SessionMeta } from '@trine/core';
 
 /**
  * 离线机器为什么不能新建会话。
@@ -123,4 +123,32 @@ export function initialEngineMode(modes: readonly EngineMode[], preferred: strin
     return modes.find((m) => m.id === 'workspace')?.id ?? modes.find((m) => m.id === 'read-only')?.id;
   }
   return modes.find((m) => m.default === true)?.id ?? modes[0]?.id;
+}
+
+/** Session metadata can reflect the selected mode before an in-flight turn switches. */
+function permissionTiming(engine: string = 'claude'): string {
+  switch (engine) {
+    case 'claude': return '运行中由 SDK 接受后生效，空闲时用于下次启动。';
+    case 'codex': return '从下一轮开始使用新权限，当前轮继续沿用原设置。';
+    case 'gemini': return '进入或退出完全访问要在下一轮换进程。其他档位在引擎确认后生效。';
+    default: return '生效时间以引擎确认为准。';
+  }
+}
+
+export function sessionPermissionNote(
+  meta: Pick<SessionMeta,'state'|'waitingFor'|'engine'|'permissionMode'|'engineMode'> | undefined,
+  engineId?: string,
+  locked = false,
+) {
+  if (!meta) return '尚未收到会话权限信息。';
+  const engine = meta.engine ?? engineId ?? 'claude';
+  const mode = engine === 'claude' ? meta.permissionMode : meta.engineMode;
+  const pending = meta.state === 'waiting_permission'
+    ? meta.waitingFor ? {question:'正在等待答复。',plan:'正在等待计划确认。',permission:'审批状态以最新请求卡为准。'}[meta.waitingFor]
+      : '等待原因未知，请核对最新请求卡。'
+    : '';
+  const source = locked ? '长时任务管理' : '会话记录';
+  const scope = mode === 'full' || mode === 'bypassPermissions' ? '完全访问生效后可在工作目录外操作。' : '';
+  return source + ' · ' + (mode ? '已选择 '+mode : '档位未知') + '。当前轮实际权限未知。' +
+    scope + (locked ? '' : permissionTiming(engine)) + pending;
 }

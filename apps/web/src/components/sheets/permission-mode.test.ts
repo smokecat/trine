@@ -9,6 +9,7 @@ import {
   OFFLINE_HINT,
   PERMISSION_MODE_OPTIONS,
   pendingWarning,
+  sessionPermissionNote,
   WARNING_PREFIX,
 } from './permission-mode.ts';
 
@@ -184,4 +185,26 @@ test('旧版 Codex 缺少自动审核或无人值守时不扩大到完全访问'
   }
   expect(initialEngineMode(old, undefined)).toBe('full');
   expect(initialEngineMode(old, 'full')).toBe('full');
+});
+
+test('会话记录区分已选模式、生效时机、任务管理和当前等待原因', () => {
+  const meta = {state:'waiting_permission',permissionMode:'bypassPermissions'} as const;
+  expect(sessionPermissionNote(undefined)).toContain('尚未收到');
+  expect(sessionPermissionNote(meta)).toContain('SDK 接受后');
+  for (const engine of ['claude','codex','gemini']) {
+    const note = sessionPermissionNote({...meta,engine,engineMode:'full'});
+    expect(note).toContain('已选择');
+    expect(note).toContain('当前轮实际权限未知');
+    expect(note).not.toContain('完全访问，可在工作目录外操作');
+  }
+  expect(sessionPermissionNote({...meta,engine:'codex'})).toContain('档位未知');
+  const codex = {...meta,engine:'codex',engineMode:'workspace'};
+  expect(sessionPermissionNote(codex)).toContain('下一轮');
+  expect(sessionPermissionNote(codex)).not.toContain('完全访问');
+  expect(sessionPermissionNote(codex,undefined,true)).toContain('长时任务管理');
+  expect(sessionPermissionNote({...meta,waitingFor:'question'})).toContain('等待答复');
+  expect(sessionPermissionNote({...meta,waitingFor:'plan'})).toContain('等待计划确认');
+  expect(sessionPermissionNote({...meta,engine:'gemini',engineMode:'full'})).toContain('下一轮换进程');
+  expect(sessionPermissionNote(meta)).toContain('等待原因未知');
+  expect(sessionPermissionNote({...meta,waitingFor:'permission'})).toContain('最新请求卡');
 });

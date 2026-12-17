@@ -117,6 +117,10 @@ export class SuperWorkspace {
     return this.client.machine(this.machineId)?.info?.superAgent?.nativeChat === true;
   }
 
+  get nativeReworkNotice() {
+    return this.client.machine(this.machineId)?.info?.superAgent?.nativeReworkNotice === true;
+  }
+
   async native(operation: NativeOperation): Promise<NativeView> {
     const opened = this.#opened;
     if (!opened?.enabled || this.client.liveGeneration !== this.#liveGeneration ||

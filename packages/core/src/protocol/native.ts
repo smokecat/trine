@@ -61,6 +61,10 @@ const group = z.strictObject({
   calls:count,tokens:count,updatedAt:count,
 });
 export type NativeGroup = z.infer<typeof group>;
+// Older clients strictly validate group keys. These summary prefixes are
+// display hints for blocked/paused and answered groups, never authorization.
+export const NATIVE_RECOVERY_BLOCKED = '本组无法继续或替换。';
+export const NATIVE_REWORK_BLOCKED = '本组无法返工。';
 export const NativeOperationSchema = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('view'), ...scope, latest: z.literal(true).optional(), before: count.optional(),
     library: libraryQuery.optional(), lookup: id.optional(),groupsAt:count.optional(),groupId:id.optional() }),

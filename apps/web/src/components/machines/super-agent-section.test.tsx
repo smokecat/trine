@@ -751,12 +751,14 @@ test('native first, with the subscription switch hidden and long task history re
   const client = {
     connection:{status:'open'},
     machine:(id:string) => ({online:true,info:{longTasks:true,superAgent:{
-      version:1,enabled:true,nativeController:true,historyPage:true,
+      version:1,enabled:true,nativeController:true,historyPage:true,...(id === 'chat' && {nativeChat:true}),
       ...(id === 'both' && {automaticText:true,subscriptionText:true,pairedChat:false}),
     }}}),
-    async request(_:string, body:{type:string}) {
+    async request(_:string, body:{type:string;query?:{type:string}}) {
       if (body.type === 'super.open.request') return {type:'super.open.response',token,epoch,enabled:true,
         revision:1,cursor:0,projects:[]};
+      if (body.query?.type === 'taskPage') return {type:'super.read.response',epoch,cursor:0,
+        view:{type:'taskPage',id:epoch,total:0,taskIds:[]}};
       if (body.type === 'super.read.request') return {type:'super.read.response',epoch,cursor:0,
         view:{type:'history',id:epoch,cursor:0,tasks:[],activity:[],topics:[],messages:[]}};
       throw Error('unexpected operation');
@@ -775,5 +777,10 @@ test('native first, with the subscription switch hidden and long task history re
     await render('local');
     expect(host.textContent).toContain('开启原生主控话题');
     expect(host.textContent).toContain('原工作台');
+    expect(host.querySelector('.sa-detail')).not.toBeNull();
+    await render('chat');
+    expect(host.querySelector('.sa-detail')).toBeNull();
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="打开任务中心"]')!.click());
+    expect(host.querySelector('.sa-detail.shown')).not.toBeNull();
   } finally { await act(async () => root.unmount()); host.remove(); }
 });

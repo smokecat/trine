@@ -85,10 +85,34 @@ setting can block the request. No submitted prompt is retried on a different
 provider automatically.
 
 In one topic, name a project or one of its aliases. Trine matches normalized
-names with word boundaries around Latin names. Multiple matches require an
-explicit choice. Common follow-up prefixes can retain the last project.
-Other unmatched requests start unbound. The project selector overrides
-matching. Ask the controller to create a project with optional `aliases`
+names and prefers the complete label when one name contains another.
+Use the name alone, a switch such as `回到红豆`, or a project reference
+such as `小米项目：检查进度` or `帮我查一下小米最近的进展`. Latin names
+can touch Chinese text in a reference such as `mi项目的进度`. In Chinese
+requests, short Latin abbreviations and hyphenated labels need a clear
+reference or a report query such as `EU 合成商机`. The alias `mi-pro` matches
+`mi-pro项目的进度` and stays unbound in `我买了 mi-pro 手机`. With aliases `小米` and `mi`,
+`小米粥怎么煮`, `我买了mi手机`, `mi 手机怎么清除用户数据？` and
+`解释 mi-band 的用法` stay unbound. A leading engine instruction is excluded
+from project matching.
+If a project also has the alias `Codex`, use `请用 Codex，查看 Codex 项目的进度`
+to select both. Shared aliases and requests naming several projects, such as
+`小米和青松的进度` or `小米项目和青松项目进度分别如何`, require a choice
+before a model call. This includes comparisons such as `foo-mi项目和青松项目的进度`
+when only one name is registered. A follow-up such as
+`刚才的数据来自哪里`, `该项目还有哪些风险` or `请用 Codex，只读核对一下刚才的口径`
+can retain the latest submission's project in the same topic and grant.
+The router checks explicit names first. It recognizes common references
+after an engine directive, polite request or read-only qualifier. Short
+continuations such as `那上月呢` and `同比` can inherit the project.
+Asking for a definition with `请解释同比` starts unbound. A sentence opener
+such as `这个` in `请解释这个 HTTP 状态码` is insufficient. A phrase
+like `上次任务的英文怎么说` also starts unbound. The
+qualifier alone selects neither a project nor an access mode. Set **本次权限**
+to **只读** for enforced read-only access. Unmatched requests start unbound.
+Expand **项目** to override automatic matching or choose **不绑定项目**.
+Ordinary chat needs no registered task, project or repository.
+Ask the controller to create a project with optional `aliases`
 and `sources` even without a repository. Each source has a `name`, a
 non-secret `identity` label and a `description` of the metric or feed.
 These labels cannot sign in to a service. Never store tokens in them.
@@ -126,21 +150,41 @@ receive prior user messages, clarification answers, model replies and
 current project notes from other engines. Raw tool receipts and approvals
 are excluded from that handoff. Automatic recall requires matching topic,
 project revision, permission mode and machine grant. Previous manual
-threads are excluded. Project notes are shared across topics and can be
+threads are excluded. The same scope and history confirmation checks
+apply to prior tool names and outcomes in chat. Switching from full access
+to read-only can keep the project and its current authorized notes while
+excluding the earlier request, answer and action history. Project notes are shared across topics and can be
 withdrawn. Read-confirmation rules disable corresponding automatic context.
 Edits to the project binding end the current request. Review the new identity
 before continuing. File grants remain machine-wide.
 
 ## Background work in version 2
 
-Each new chat request starts a separate group. Up to five can be active
+Each new chat request starts a separate group for tracking and recovery.
+This does not register a project task. Up to five can be active
 in one topic, including groups that are winding down. Send a new request
 to start independent work. To change work already underway, open **任务组**
 and select its title, project and short ID. Details show the current run,
 version, engine, permissions, calls, job results and pending decisions.
-Expand the execution records in the timeline for the original evidence.
+The timeline shows a short progress excerpt alongside the conversation.
+Use **查看与操作** on a current approval, running group or worker-backed
+reply to open that group's controls. Expand **执行记录** for original
+evidence, **长时任务** for recovery links and **对话与任务详情** for
+past groups when none are active. The task center opens on demand.
 Older groups are available through **更早任务组**. The newest submission
 determines the current project display even if another group replies later.
+While an older detail is open, each topic refresh also checks that group
+by ID. Another topic can change the same project without changing this
+topic's revision or the project title. Controls wait for a current result
+and drafts survive a failed refresh. The next automatic refresh waits
+1.5 seconds after the page and any open older detail finish loading
+(4 seconds when nothing is running or draining). Failed reads keep controls
+locked until a successful refresh. Each read has a separate client timeout
+of 10 seconds by default. Returning to the tab locks group controls until
+the panel rechecks the page and any open older detail. Repeated returns
+during a read or submission queue one refresh after it settles. To refresh
+manually, close the detail sheet, select **刷新主控** and reopen the group.
+This can supersede a pending read.
 
 With `parallel:true`, the new composer initially selects available worker
 engines. Review the list before sending. Each attempt supports up to eight
@@ -176,6 +220,20 @@ authorizing connection or pairing also interrupts work. Late results cannot
 deliver after interruption. Check receipt status from the submitting device.
 Trine keeps the operation namespace across attempts. Identical writes and
 delegations with missing receipts remain blocked even after manual review.
+Recovery requires the original grant and a verifiable matching project
+revision for bound groups. Checks continue after a model session binds.
+An outdated project edit is rejected before approval or dispatch. A
+completed edit can still be verified, but rework cannot reuse its previous
+project revision. Review the updated project and send a new request.
+If the grant returned to its original value
+but the latest request used a different grant, review the latest actions
+and explicitly confirm the switch when sending a new request. Then check
+the original group again. A new request has separate operation records.
+Only agents advertising `nativeReworkNotice` distinguish a rework restriction
+from a model reply beginning with the same words. With an older agent,
+the browser leaves rework available for answered groups. Older clients may
+also offer unavailable actions. The agent checks each request independently
+of the displayed summary.
 Different arguments, a new group or independent native shell commands can
 still cause duplicate effects. A process outside Trine may outlive a stop.
 
@@ -305,6 +363,24 @@ instructions and can ask follow-up questions. Natural language alone is
 not an enforceable permission policy. A live approval covers one displayed
 operation. Review its complete arguments, scope and disclosure. The first
 valid device answer wins. Tickets expire after at most five minutes.
+If a tool preview appears, disappears or changes while the ticket is open,
+the agent stops before dispatch and reports the scope change.
+Within one live run and task version, repeating a denied call ID with
+the same action, arguments, project scope, rules and preview returns a
+negative receipt without another prompt, even after a different action or
+preview intervenes. A refusal never authorizes an operation. Restarting or
+resuming a run does not carry these in-memory decisions forward.
+
+After a refusal, a new call ID can request a fresh decision. Once a write
+or delegation has been dispatched, changing the call ID cannot repeat the
+same operation within its original request and recovery attempts. The
+ledger replays a recorded success or failure and blocks resubmission if
+the outcome is unknown. Check the destination before requesting further work.
+
+The composer shows the selection for the next submission. Run details
+show the recorded configuration for that attempt. Neither confirms the
+operating system permissions of a running process. Expired tickets lose
+their controls locally and the agent checks validity again on receipt.
 
 - **Projects.** Select an existing project or start unbound and describe
   the new project. `project_create` binds the run and retires the unbound
@@ -337,10 +413,14 @@ valid device answer wins. Tickets expire after at most five minutes.
   Changing arguments or starting a fresh request can create new work.
 - **Switching.** Each topic has one active writer and separate project
   threads. A model, effort, worker list or grant change requires review.
-  A switch starts a new native session. It supplies recent action names
-  and outcomes, the new request and available capabilities. The new
-  controller may still query the project and authorized roots. Recovery
-  without a switch can include previous requests, answers and receipts.
+  A switch starts a new native session. Manual recovery can include requests,
+  answers and receipts from the selected interrupted run only. Switching
+  models or workers limits this handoff to action names and outcomes.
+  A different grant, access level or project revision suppresses both forms
+  of recall and session reuse. This also applies to older project runs
+  without a recorded revision when the current revision is known.
+  Operation records still protect against repeating an uncertain write.
+  The new controller may still query the project and authorized roots.
 
 ## Workspace requirements
 

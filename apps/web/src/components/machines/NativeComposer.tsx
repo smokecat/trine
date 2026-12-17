@@ -27,11 +27,17 @@ export function draftKey(topicId: string,chat: boolean,projectId?: string) {
   return JSON.stringify([topicId,chat ? 'chat' : projectId]);
 }
 
-function initialMode({chat,run}: NativeView,autonomous: boolean,restored: boolean): Mode {
-  if (restored || run?.grantChanged) return 'read';
-  if (chat && run) return run.engineAccess === 'full' && chat.engineAccess === 'full' ? 'full' : run.access;
-  if (!autonomous) return 'read';
-  return chat?.engineAccess === 'full' ? 'full' : 'auto';
+function initialMode({chat,run}: NativeView,autonomous: boolean,restored: boolean): {mode:Mode;source:string} {
+  if (run?.grantChanged) return {mode:'read',source:'机器授权已变化，重置为只读'};
+  if (restored) return {mode:'read',source:'恢复草稿，重置为只读'};
+  if (chat && run?.engineAccess === 'full' && chat.engineAccess !== 'full')
+    return {mode:'read',source:'当前机器不允许完全访问，按只读发送'};
+  if (chat && run) return {
+    mode:run.engineAccess === 'full' && chat.engineAccess === 'full' ? 'full' : run.access,
+    source:'沿用运行 '+run.id.slice(0,8)+' 的权限',
+  };
+  if (!autonomous) return {mode:'read',source:'机器未预选自主执行'};
+  return {mode:chat?.engineAccess === 'full' ? 'full' : 'auto',source:'机器授权预选'};
 }
 
 export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,snippets,groups}: InputSettings & {
@@ -51,10 +57,21 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
     workers:chat && view.parallel && !run?.grantChanged ? run?.workers ?? engines.filter(available).map(m => m.engine) : [],
   });
   const {text:draft,controller:selected,resume:continueId,workers:allowed = [],autoController} = form;
-  const [mode,setMode] = useState(() => initialMode(view,autonomous,!!page.nativeDrafts?.[key]));
+  const [{mode,source},setMode] = useState(() => initialMode(view,autonomous,!!page.nativeDrafts?.[key]));
+  const [basis,setBasis] = useState({id:run?.id,changed:run?.grantChanged,ceiling:chat?.engineAccess,autonomous});
+  if (basis.id !== run?.id || basis.changed !== run?.grantChanged ||
+      basis.ceiling !== chat?.engineAccess || basis.autonomous !== autonomous) {
+    setBasis({id:run?.id,changed:run?.grantChanged,ceiling:chat?.engineAccess,autonomous});
+    // A refresh may revoke a choice, but must never opt into a higher mode.
+    if (run?.grantChanged || (mode === 'full' && chat?.engineAccess !== 'full')) {
+      setMode({mode:'read',source:run?.grantChanged ? '机器授权已变化，重置为只读' : '当前机器不允许完全访问，按只读发送'});
+    } else if (source !== '手动选择') {
+      setMode({mode,source:'沿用本页已选权限'});
+    }
+  }
   const [ack,acknowledge] = useState('');
   const grouped = !!view.groups;
-  const pending = !grouped && run?.pending;
+  const pending = !grouped && run?.status === 'waiting' && run.pending;
   const active = !grouped && (run?.status === 'running' || run?.status === 'waiting');
   const change = () => ({topicId,projectId,revision,commandId:crypto.randomUUID(),expires:Date.now()+30000,
     ...(chat && {chat:true as const})});
@@ -111,7 +128,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
         <details>
           <summary>
             <strong>{statuses[run.status]}</strong> · {names[run.controller.engine]} · {run.controller.model} {run.controller.effort}
-            {chat && ' · ' + (run.engineAccess === 'full' ? '完全访问' : '受限')}
+            {chat && ' · 原生配置 ' + (run.engineAccess === 'full' ? '完全访问' : run.engineAccess === 'restricted' ? '受限' : '未知')}
           </summary>
           {run.route && <p>{run.route}</p>}
           <p>{run.calls}/{view.callLimit} 次 · {run.tokens.toLocaleString()} Token
@@ -157,13 +174,16 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
             <p>机器要求确认 {view.rules.map(r => rules[r] ?? r).join('、') || '无'}。人工验收始终需要确认。</p>
             <p>每次请求上限 {view.callLimit} 次模型调用，已知用量达到 {view.tokenBudget.toLocaleString()} Token 后停止追加调用。实际费用可能更高。</p>
           </details>
-          <select aria-label="本次权限" value={full ? 'full' : access} onChange={e => setMode(e.target.value as Mode)}>
+          <select aria-label="本次权限" value={full ? 'full' : access} onChange={e => setMode({mode:e.target.value as Mode,source:'手动选择'})}>
             {chat?.engineAccess === 'full' && <option value="full">完全访问</option>}
             <option value="auto">受限 · 自主执行</option>
             <option value="confirm">受限 · 需确认</option>
             <option value="read">只读</option>
           </select>
         </div>
+        <small data-testid="native-permission-source">
+          {source}。发送时用于新请求，在途任务保持原权限。
+        </small>
         {!valid && <p role="alert">请检查引擎额度、模型标识和推理强度。</p>}
         {underway >= 5 && <p role="status">本话题已有五组工作在途，可先写草稿，或到任务详情追加指令。</p>}
         {!validProject && <p role="alert">所选项目不可用，请重新选择。</p>}
@@ -182,7 +202,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
           {delivery && (delivery.runId || delivery.checkedAt >= form.checking.expires) && <Button variant="outline"
             onClick={() => {
               edit({checking:undefined});
-              setMode('read');
+              setMode({mode:'read',source:'核对受理记录后重置为只读'});
               acknowledge('');
             }}>已核对受理记录，保留草稿</Button>}
         </div>}
@@ -191,7 +211,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
             : '起草后话题有新请求，请核对最新记录及发送范围。'}</p>
           <Button variant="outline" onClick={() => {
             edit({baseRun:run?.id,resume:''});
-            setMode('read');
+            setMode({mode:'read',source:'核对话题变化后重置为只读'});
             acknowledge('');
           }}>{staleRecovery ? '改为新请求并重置为只读' : '已核对最新记录，重置为只读'}</Button>
         </div>}
@@ -202,7 +222,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
         <small>
           {full ? '主控和执行者可直接操作本机，项目上下文和 Trine 授权不限制系统访问。'
             : access === 'read' ? '只读，可查询已授权资料，禁止写入和委派。'
-            : access === 'confirm' ? 'Trine 写入、SSH 与委派前需确认。' : 'Trine 工具在机器授权范围内自主执行。'}
+            : access === 'confirm' ? 'Trine 写入、远程读取、数据源读取和委派前需确认。' : 'Trine 工具在机器授权范围内自主执行。'}
           {disclosure && (chat ? '请求、同项目上下文及回执可发至 ' : '请求和回执会发送至 ') + disclosure + '，可能收费。'}
           {!!workers.length && '允许委派给 ' + workers.map(e => names[e]).join('、') + '。'}
           {view.delegation && access !== 'read' && '长时任务可另行调用普通 Codex 账号，关闭页面后仍可运行。'}
@@ -216,7 +236,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
       running={false} sendDisabled={!enabled} submitLabel={continueId && continueId === run?.id ? '接续' : '发送'}
       input={{label:'原生主控请求',maxLength:32768,placeholder:active ? '可先写下下一条请求…'
         : underway ? '发送新请求，或在任务详情中追加指令…'
-        : '向主控描述目标和约束…'}}
+        : chat ? '发消息，或提到项目名切换上下文…' : '向主控描述目标和约束…'}}
       sendKey={chat ? sendKey ?? 'enter' : 'mod-enter'} snippets={snippets ?? []} offlineHint={null}
       sources={{slashCommands:[],unavailable:SESSION_COMMANDS}} onSlashPick={() => {}}/>
   </>;

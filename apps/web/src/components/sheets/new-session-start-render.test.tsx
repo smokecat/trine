@@ -211,3 +211,40 @@ describe('NewSessionSheet · 从任务开始（U7）', () => {
     expect(calls.order).toEqual(['create', 'link', 'send']);
   });
 });
+
+test('同一引擎刷新目录后保留有效的手选值，失效时不再宣称该档可用',async () => {
+  setup({contributes:false});
+  const catalog = (ids:string[]) => act(() => {
+    const machine = store.getState().machines[MACHINE]!;
+    const engines = [{id:'codex',displayName:'Codex',available:true,capabilities:{interactive:true},
+      modes:ids.map(id => ({id,label:id}))}];
+    store.setState({machines:{[MACHINE]:{...machine,info:{...machine.info,engines}}} as never});
+  });
+  catalog(['read-only','workspace']);
+  await flush();
+  act(() => $$('ns-mode').find(b => b.dataset.mode === 'workspace')!.click());
+  catalog(['workspace','read-only']);
+  expect($('ns-mode-source')!.textContent).toContain('手动选择');
+  catalog(['read-only']);
+  expect($('ns-mode-source')!.textContent).toContain('当前目录不支持');
+  expect($('ns-mode-source')!.textContent).not.toContain('手动选择');
+  expect($('ns-create')!.hasAttribute('disabled')).toBeTrue();
+  act(() => $$('ns-mode').find(b => b.dataset.mode === 'read-only')!.click());
+  expect($('ns-mode-source')!.textContent).toContain('手动选择');
+  expect($('ns-create')!.hasAttribute('disabled')).toBeFalse();
+});
+
+test('权限来源随实际选择变化，完全访问首击仍保留原档位提示', async () => {
+  setup({contributes:false});
+  await flush();
+  const source = () => $('ns-mode-source')!.textContent;
+  const select = (mode:string) => act(() => $$('ns-mode').find(b => b.dataset.mode === mode)!.click());
+  expect(source()).toContain('本浏览器');
+  select('plan');
+  expect(source()).toContain('手动选择');
+  select('bypassPermissions');
+  expect(source()).not.toContain('工作目录外');
+  expect($('ns-mode-warning')).not.toBeNull();
+  select('bypassPermissions');
+  expect(source()).toContain('工作目录外');
+});

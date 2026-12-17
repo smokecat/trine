@@ -331,6 +331,7 @@ export function Workspace({
   return (
     <WorkspaceFrame
       automatic={!!automatic}
+      detailsOnDemand={!!useNative && !!caps?.nativeChat}
       longTasks={canDelegate ? () => delegate('', 'history') : undefined}
       state={state}
       page={page}

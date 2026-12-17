@@ -79,7 +79,11 @@ export function PermissionCard({
   const approved = !pending && entry.approvedInput !== undefined ? entry.approvedInput : null;
   const view = permissionParamView(entry.toolName, approved ?? entry.input);
 
-  const [editing, setEditing] = useState(false);
+  const input = approved ?? entry.input;
+  const fields = input && typeof input === 'object' ? input as Record<string, unknown> : {};
+
+  const [editRequested, setEditing] = useState(false);
+  const editing = pending && editRequested;
   const [draft, setDraft] = useState(() =>
     editorSeed(permissionParamView(entry.toolName, entry.input), entry.input),
   );
@@ -136,10 +140,19 @@ export function PermissionCard({
       <div className="flex flex-col gap-2 px-3.5 py-2.5">
         <div className="text-text-3 text-[11px] tracking-[0.06em] uppercase">{view.label}</div>
 
+        {pending && <p className="text-text-2 text-xs">
+          待处理记录 · 请求编号 <code className="break-all">{entry.id}</code>
+        </p>}
+        {view.kind !== 'json' && !editing && <div className="space-y-1 text-xs whitespace-pre-wrap break-all">
+          {typeof fields.reason === 'string' && fields.reason && <p>请求方说明 · {fields.reason}</p>}
+          {typeof fields.cwd === 'string' && fields.cwd && <p>工作目录 · {fields.cwd}</p>}
+          {typeof fields.grantRoot === 'string' && fields.grantRoot && <p>申请授权目录 · {fields.grantRoot}</p>}
+        </div>}
+
         {/* 下面的参数区不是「请求的」而是「实际批准执行的」，必须说清楚 */}
         {approved !== null && (
           <div data-testid="perm-approved-note" className="text-amber text-[11.5px]">
-            已按修改后的参数批准（下方为实际执行的参数）
+            已按修改后的参数批准，执行结果请查看工具回执
           </div>
         )}
 
@@ -205,9 +218,6 @@ export function PermissionCard({
           </Disclosure>
         )}
 
-        {pending && (
-          <div className="text-text-3 text-[11.5px]">agent 正阻塞等待这次决定</div>
-        )}
       </div>
 
       {pending && entry.options !== undefined ? (

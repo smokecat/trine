@@ -168,19 +168,29 @@ export class NativeProjects {
     return row ? JSON.parse(row.body) : undefined;
   }
 
+  private projectPreview(project:Project | undefined, workspaceFingerprint:string | null) {
+    return {
+      project: project && { id:project.id,title:project.title,revision:project.revision },
+      workspaceFingerprint,
+    };
+  }
+
   private saveProject(scope: NativeScope, fields: z.infer<typeof projectFields>, revision?: number) {
     const name = key(fields.title);
     if (fields.sources && new Set(fields.sources.map(s => key(s.name))).size !== fields.sources.length)
       throw new NativeToolError('同一项目的数据源名称必须唯一');
     const other = this.named('project', '', name);
     if (other && other.id !== scope.projectId) throw new NativeToolError('同名项目已存在，请用户选择项目');
-    if (scope.projectId) {
+    // Compare and persist a single identity read inside the write transaction.
+    const pin = this.pin(fields.workspace);
+    const previous = scope.projectId ? this.project(scope.projectId) : undefined;
+    scope.verifyPreview?.(this.projectPreview(previous,pin));
+    if (scope.projectId && previous) {
       if (!revision) throw new NativeToolError('当前已绑定项目，请读取或编辑');
-      const previous = this.project(scope.projectId);
       current(previous.revision, revision);
       this.guardChanges(scope.projectId);
       if (digest(fields.workspace) === digest(previous.workspace)) {
-        if (this.row('project', scope.projectId, scope.projectId).pin !== this.pin(previous.workspace))
+        if (this.row('project', scope.projectId, scope.projectId).pin !== pin)
           throw new NativeToolError('工作区已更换，请核对后先解除原绑定');
         if (previous.title === fields.title && previous.repository === fields.repository &&
             digest(previous.aliases ?? []) === digest(fields.aliases ?? []) &&
@@ -190,7 +200,7 @@ export class NativeProjects {
     if (!scope.projectId && this.list().length >= 1000) throw new NativeToolError('已达到项目列表上限');
     const id = scope.projectId ?? randomUUID();
     const result = this.save(scope, 'project', name,
-      { ...fields, ...stamp(scope, id, id, (revision ?? 0) + 1) }, this.pin(fields.workspace));
+      { ...fields, ...stamp(scope, id, id, (revision ?? 0) + 1) }, pin);
     if (!scope.projectId) scope.bind(id);
     return result;
   }
@@ -309,12 +319,12 @@ export class NativeProjects {
         const current = scope.projectId ? this.project(scope.projectId) : undefined;
         // A title or repository edit in another topic can change the context
         // of a pending write. Also bind the actual directory of a new grant.
-        const ref = name === 'project_create' || name === 'project_edit'
-          ? (args as { workspace?: Workspace | null }).workspace : undefined;
-        return {
-          project: current && { id: current.id, title: current.title, revision: current.revision },
-          workspaceFingerprint: ref && this.pin(ref),
-        };
+        if (name === 'project_create' || name === 'project_edit') {
+          const {workspace} = args as {workspace?:Workspace | null};
+          const ref = workspace === undefined && name === 'project_edit' ? current?.workspace : workspace;
+          return this.projectPreview(current,this.pin(ref ?? null));
+        }
+        return {project: current && {id:current.id,title:current.title,revision:current.revision}};
       },
       run: (args, scope) => {
         check(scope);

@@ -10,6 +10,7 @@ import { superAgentFactory } from './startup.ts';
 import { NativeWorkspace } from './native-workspace.ts';
 import { NativeToolError } from './native-tool.ts';
 import { codex, fixture, prompt, tool, until } from './native-controller.fixture.ts';
+import { NativeController, NativePolicySchema } from './native-controller.ts';
 
 const clean: (() => void)[] = [];
 afterEach(() => { for (const close of clean.splice(0)) close(); });
@@ -19,6 +20,199 @@ function setup(...args: Parameters<typeof fixture>) {
   return f;
 }
 const quota = () => 'unknown' as const;
+
+for (const [label,steps,expected] of [
+  ['A→A',['A','A'],[1]],
+  ['A→B→A',['A','B','A'],[1,2]],
+  ['preview restored',['A','preview','A','preview'],[1,2]],
+  ['different tool',['A','other','A'],[1,2]],
+  ['explicit retry',['A','retry','A','retry'],[1,2]],
+] as const) {
+  test('denied calls dispatch zero writes: '+label,async () => {
+    let step = 0, writes = 0;
+    const receipts: {ok:boolean;value:string}[] = [];
+    const f = setup({quota,async run(call) {
+      const receipt = prompt(call).untrustedReceipt;
+      if (receipt) receipts.push(receipt);
+      const action = steps[step++];
+      if (!action) return {text:'done'};
+      const value = action === 'B' ? 2 : 1;
+      return tool(call,action === 'retry' ? 'retry' : 'same',action === 'other' ? 'other' : 'save',
+        step === 1 ? {key:'k',value} : {value,key:'k'});
+    }},['save','other'].map(name => ({
+      name,description:'',effect:'write' as const,
+      preview:() => ({target:steps[step-1] === 'preview' ? 'second' : 'first'}),
+      run() { return ++writes; },
+    })));
+    f.handle(f.send('first'));
+    const asked:number[] = [];
+    while (f.service.busy) {
+      await until(() => !!f.view().run?.pending || !f.service.busy);
+      const v = f.view();
+      if (!v.run?.pending) break;
+      asked.push(step);
+      f.handle({...f.change(v),type:'answer',runId:v.run.id,ticket:v.run.pending.ticket,answer:false});
+    }
+    await f.idle();
+    expect(writes).toBe(0);
+    expect(f.db.query('SELECT id FROM native_calls').all()).toEqual([]);
+    expect(receipts).toHaveLength(steps.length);
+    expect(receipts.every(r => !r.ok && r.value.includes('拒绝'))).toBeTrue();
+    expect(asked).toEqual([...expected]);
+  });
+}
+
+for (const changedGrant of [false,true]) {
+  test('recovery with the same origin needs a fresh decision, changed grant: '+changedGrant,async () => {
+    let writes = 0;
+    const engine = {quota,async run(call:Parameters<typeof prompt>[0]) {
+      if (!prompt(call).untrustedReceipt) return tool(call,'same','save',{value:1});
+      throw new NativeToolError('interrupted');
+    }};
+    const tools = [{name:'save',effect:'write' as const,description:'',run() { return ++writes; }}];
+    const f = setup(engine,tools,{confirm:['write']});
+    f.handle(f.send('first'));
+    await until(() => !!f.view().run?.pending);
+    const initial = f.view(), first = initial.run!;
+    f.handle({...f.change(initial),type:'answer',runId:first.id,ticket:first.pending!.ticket,answer:false});
+    await f.idle();
+    expect(f.view().run?.status).toBe('blocked');
+    const resume = f.send('resume',{resume:first.id,...(changedGrant && {switchFrom:first.id})});
+    f.service.close();
+    const service = new NativeController(f.db,{
+      policy:NativePolicySchema.parse({version:1,pairedAccess:true,engines:[codex],confirm:['write'],
+        tokenBudget:changedGrant ? 200000 : 300000}),
+      engine,tools,projects:() => f.projects,enabled:() => true,now:() => 1000000,
+    });
+    const handle = (op:NativeOperation) => service.handle(op,'desktop',() => true);
+    const view = () => handle({type:'view',topicId:f.topicId});
+    try {
+      handle(resume);
+      await until(() => !!view().run?.pending || !service.busy);
+      const v = view(), next = v.run!;
+      expect(next.id).not.toBe(first.id);
+      expect(f.db.query("SELECT DISTINCT json_extract(data,'$.origin') AS origin FROM native_runs").all())
+        .toEqual([{origin:first.id}]);
+      expect(f.db.query("SELECT DISTINCT json_extract(data,'$.grant') AS grantId FROM native_runs").all())
+        .toHaveLength(changedGrant ? 2 : 1);
+      expect(next.pending!.ticket).not.toBe(first.pending!.ticket);
+      expect(() => handle({...f.change(v),type:'answer',runId:first.id,ticket:first.pending!.ticket,answer:true}))
+        .toThrow('失效');
+      handle({...f.change(v),type:'answer',runId:next.id,ticket:next.pending!.ticket,answer:false});
+      await until(() => !service.busy);
+      expect(writes).toBe(0);
+    } finally { service.close(); }
+  });
+}
+
+for (const change of ['appears','mutates','disappears'] as const) {
+  test('approval never dispatches when the preview '+change,async () => {
+    let writes = 0;
+    let preview = change === 'appears' ? undefined : {target:'A'};
+    const f = setup({quota,async run(call) {
+      const r = prompt(call).untrustedReceipt;
+      return r ? {text:String(r.value)} : tool(call,'same','save');
+    }},[{name:'save',effect:'write',description:'',preview:() => preview,run() { return ++writes; }}]);
+    f.handle(f.send('first'));
+    await until(() => !!f.view().run?.pending);
+    const v = f.view();
+    if (change === 'mutates') preview!.target = 'B';
+    else preview = change === 'appears' ? {target:'B'} : undefined;
+    f.handle({...f.change(v),type:'answer',runId:v.run!.id,ticket:v.run!.pending!.ticket,answer:true});
+    await f.idle();
+    expect(writes).toBe(0);
+    expect(f.view().events.at(-1)?.text).toContain('操作范围已变化');
+    expect(f.db.query('SELECT id FROM native_calls').all()).toEqual([]);
+  });
+}
+
+for (const outcome of ['success','failure'] as const) {
+  test('a fresh ID after denial needs approval, then replays the settled write: '+outcome,async () => {
+    let step = 0, attempts = 0;
+    const receipts: {ok:boolean;value:unknown;replayed?:boolean}[] = [];
+    const f = setup({quota,async run(call) {
+      const r = prompt(call).untrustedReceipt;
+      if (r) receipts.push(r);
+      const id = ['first','retry','another','first'][step++];
+      return id ? tool(call,id,'save',{value:1}) : {text:'done'};
+    }},[{name:'save',effect:'write',description:'',run(_,scope) {
+      attempts++;
+      if (!scope.approved) throw Error('unapproved');
+      if (outcome === 'failure') throw new NativeToolError('declined by tool');
+      return 'saved';
+    }}]);
+    f.handle(f.send('start'));
+    for (const answer of [false,true]) {
+      await until(() => !!f.view().run?.pending || !f.service.busy);
+      const v = f.view();
+      expect(attempts).toBe(0);
+      expect(step).toBe(answer ? 2 : 1);
+      f.handle({...f.change(v),type:'answer',runId:v.run!.id,ticket:v.run!.pending!.ticket,answer});
+    }
+    await f.idle();
+    expect(attempts).toBe(1);
+    expect(f.view().events.filter(e => e.kind === 'approval')).toHaveLength(2);
+    const settled = {ok:outcome === 'success',value:outcome === 'success' ? 'saved' : 'declined by tool'};
+    expect(receipts).toMatchObject([{ok:false},settled,{...settled,replayed:true},{...settled,replayed:true}]);
+    expect(f.db.query('SELECT id FROM native_calls').all()).toHaveLength(1);
+  });
+}
+
+test('a rejection cannot suppress a fresh ticket after the group version changes',async () => {
+  let calls = 0, writes = 0;
+  const f = setup({quota,async run(call) {
+    return ++calls <= 2 ? tool(call,'same','save',{key:'same'}) : {text:'done'};
+  }},[{name:'save',description:'',effect:'write',run() { return ++writes; }}],{version:2,confirm:['write']});
+  const view = () => f.handle({type:'view',topicId:f.topicId,chat:true});
+  f.handle(f.send('first',{chat:true,access:'auto'}));
+  await until(() => !!view().run?.pending);
+  const initial = view(), group = initial.groups![0]!;
+  const answer = {...f.change(initial),type:'answer',chat:true,runId:group.runId,ticket:group.pending!.ticket,answer:false} as const;
+  f.handle(answer);
+  f.handle({...f.change(view()),type:'control',chat:true,runId:group.runId,groupId:group.id,
+    version:group.version,action:'append',text:'reconsider'});
+  await until(() => !!view().run?.pending || !f.service.busy);
+  const next = view();
+  expect(next.groups![0]!.version).toBe(group.version+1);
+  expect(next.run!.pending!.ticket).not.toBe(answer.ticket);
+  expect(() => f.handle({...answer,...f.change(next),answer:true})).toThrow('失效');
+  f.handle({...answer,...f.change(next),ticket:next.run!.pending!.ticket});
+  await f.idle();
+  expect(writes).toBe(0);
+});
+
+test('only an identical denied call is refused again without a new ticket',async () => {
+  let step = 0, writes = 0, preview = 1;
+  const receipts: {ok:boolean;value:unknown}[] = [];
+  const f = setup({quota,async run(call) {
+    const r = prompt(call).untrustedReceipt;
+    if (r) receipts.push(r);
+    step++;
+    if (step === 4) preview++;
+    if (step === 6 || step > 7) return {text:'done'};
+    return tool(call,step === 5 ? 'retry' : 'save','save',{value:step < 3 ? 1 : 2});
+  }},[{name:'save',effect:'write',description:'',preview:() => ({preview}),run() { return ++writes; }}]);
+  const answer = async (expected:number,allow:boolean) => {
+    await until(() => !!f.view().run?.pending);
+    expect(step).toBe(expected);
+    const v = f.view();
+    f.handle({...f.change(v),type:'answer',runId:v.run!.id,ticket:v.run!.pending!.ticket,answer:allow});
+  };
+  f.handle(f.send('first'));
+  await answer(1,false);
+  await answer(3,false);
+  await answer(4,false);
+  expect(writes).toBe(0);
+  await answer(5,true);
+  await f.idle();
+  expect(receipts.map(r => r.ok)).toEqual([false,false,false,false,true]);
+  expect(receipts[1]!.value).toContain('拒绝');
+  expect(writes).toBe(1);
+  f.handle(f.send('another run'));
+  await answer(7,false);
+  await f.idle();
+  expect(writes).toBe(1);
+});
 
 test('full input reaches Codex; an actual failed receipt can change the plan, and only one write commits',async () => {
   let calls = 0, writes = 0;
@@ -168,6 +362,7 @@ test('recovery of a missing tool receipt refuses a second dispatch under a fresh
   await f.idle();
   expect(f.view().events.at(-1)?.text).toContain('禁止重投');
   expect(issued).toBe(1);
+  expect(f.db.query('SELECT result FROM native_calls').all()).toEqual([{result:null}]);
 });
 
 test('machine protocol binds the open token, settings, topic, grant and pairing generation',async () => {
@@ -331,7 +526,7 @@ test('automatic workspace upgrade and rollback preserve messages without disclos
   expect(() => api.installNative(install)).toThrow('Conflicting CLI account');
   writeFileSync(grant,JSON.stringify(reuse));
   api.installNative(install);
-  expect(api.capability()).toMatchObject({automaticText:true,nativeController:true,nativeChat:true,nativeAuto:true});
+  expect(api.capability()).toMatchObject({automaticText:true,nativeController:true,nativeChat:true,nativeAuto:true,nativeReworkNotice:true});
   const {epoch,token,revision:settingsRevision} = open();
   expect(epoch).toBe(previous.epoch);
   const request = {...base,type:'super.native.request',token,epoch,settingsRevision,
@@ -424,4 +619,50 @@ test('autonomous grant dispatches writes, remote reads and delegation directly b
   expect(actions).toEqual(steps.slice(0,3));
   const strict = setup({quota,async run() { throw Error(); }},[],{autonomous:true,confirm:['remote']});
   expect(strict.view().rules).toEqual(['remote']);
+});
+
+test('overlapping confirmation rules produce one ticket and approved calls replay only in their operation scope',async () => {
+  let writes = 0, reads = 0;
+  const f = setup({quota,async run(call) {
+    const {userRequest,untrustedReceipt:r} = prompt(call);
+    if (!r) return tool(call,'save','save',{value:1});
+    if (userRequest === 'other') return {text:'done'};
+    if (r.id === 'save' && !r.replayed) return tool(call,'save','save',{value:1});
+    if (r.id === 'save') return tool(call,'save-again','save',{value:1});
+    if (r.id === 'save-again') return tool(call,'read','source_read',{offset:0});
+    if (r.id === 'read' && !r.replayed) return tool(call,'read','source_read',{offset:0});
+    if (r.id === 'read') return tool(call,'fresh','source_read',{offset:0});
+    return {text:'done'};
+  }},[
+    {name:'save',effect:'write',description:'',run() { return ++writes; }},
+    {name:'source_read',effect:'remote',description:'',run() { return ++reads; }},
+    {name:'workspace_read',effect:'read',description:'',run() { throw Error('unused'); }},
+  ],{version:2,confirm:['write','save','remote','workspace_read']});
+  const opts = {chat:true,engineAccess:'restricted',access:'confirm'} as const;
+  const view = () => f.handle({type:'view',topicId:f.topicId,chat:true});
+  const decide = async (id:string,reason:string,answer:boolean) => {
+    await until(() => !!view().run?.pending);
+    const v = view(), pending = v.run!.pending!;
+    const payload = JSON.parse(pending.question);
+    expect(payload.id).toBe(id);
+    expect(payload.approvalReason).toContain(reason);
+    expect(payload.approvalReason).toContain('本次选择了操作前确认');
+    const op = {...f.change(v),type:'answer',chat:true,runId:v.run!.id,ticket:pending.ticket,answer} as const;
+    f.handle(op);
+    f.handle(op);
+    return pending.ticket;
+  };
+  f.handle(f.send('first',opts));
+  const first = await decide('save','write、save',true);
+  await decide('read','remote、workspace_read',true);
+  const fresh = await decide('fresh','remote、workspace_read',false);
+  await f.idle();
+  expect([writes,reads]).toEqual([1,1]);
+  expect(view().events.filter(e => e.kind === 'approval')).toHaveLength(3);
+  expect(view().events.filter(e => e.kind === 'receipt' && JSON.parse(e.text).replayed)).toHaveLength(3);
+  f.handle(f.send('other',opts));
+  const other = await decide('save','write、save',false);
+  await f.idle();
+  expect(new Set([first,fresh,other]).size).toBe(3);
+  expect([writes,reads]).toEqual([1,1]);
 });

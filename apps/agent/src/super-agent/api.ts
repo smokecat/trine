@@ -113,7 +113,8 @@ export class SuperApi {
     try {
       return {
         version: 1, enabled: this.store.settings().enabled,
-        ...(this.nativeEnabled && { nativeController: true as const, ...(this.native?.chat && {nativeChat:true as const}),
+        ...(this.nativeEnabled && { nativeController: true as const,
+          ...(this.native?.chat && {nativeChat:true as const,nativeReworkNotice:true as const}),
           ...(this.native?.autonomous && { nativeAuto: true as const }) }),
         ...(this.development && { development: this.development }),
         ...(this.actions && { liveActions: true as const }),

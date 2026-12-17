@@ -7,6 +7,8 @@ export interface NativeScope {
   callId: string;
   readOnly: boolean;
   approved?: boolean;
+  /** Recheck the exact snapshot used for a write inside the tool transaction. */
+  verifyPreview?(snapshot: unknown): void;
   signal: AbortSignal;
   guard(): void;
   /** Bind an unscoped run to a newly created project, before any other tool can run. */

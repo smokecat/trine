@@ -117,3 +117,33 @@ describe('PermissionCard · 引擎给的决定选项', () => {
     expect(html).not.toContain('已响应');
   });
 });
+
+test('另一设备已处理或作废审批时关闭本地编辑器并显示最终参数',async () => {
+  await import('@/lib/dom-test-env.ts');
+  const {act} = await import('react');
+  const {createRoot} = await import('react-dom/client');
+  for (const state of ['resolved','invalidated'] as const) {
+    const host = document.createElement('div');
+    const root = createRoot(host);
+    const show = (e:PermissionEntry) => act(() => root.render(
+      <PermissionCard entry={e} deviceId="web-1" now={T0} onRespond={() => {}}/>));
+    try {
+      show(entry());
+      act(() => host.querySelector<HTMLButtonElement>('[data-testid=perm-edit]')!.click());
+      expect(host.querySelector('textarea')).not.toBeNull();
+      show(entry(state === 'resolved' ? {state,verdict:'allow',approvedInput:APPROVED} : {state}));
+      expect(host.querySelector('textarea, [data-testid=perm-allow], [data-testid=perm-deny]')).toBeNull();
+      if (state === 'resolved') expect(host.textContent).toContain(APPROVED.command);
+    } finally { act(() => root.unmount()); }
+  }
+});
+
+test('审批卡保留请求编号、引擎说明与申请范围，按纯文本显示', () => {
+  const shell = render(entry({toolName:'Shell',input:{command:'echo sample',cwd:'demo',reason:'<img src=x>'}}));
+  expect(shell).toContain('r1');
+  expect(shell).toContain('工作目录 · demo');
+  expect(shell).toContain('&lt;img');
+  expect(shell).not.toContain('<img');
+  const edit = render(entry({toolName:'Edit',input:{file_path:'demo.txt',grantRoot:'example'}}));
+  expect(edit).toContain('申请授权目录 · example');
+});

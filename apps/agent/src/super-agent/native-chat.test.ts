@@ -95,11 +95,17 @@ test('one chat returns to the original metric after changing project, engine, co
     expect(prompt(call).untrustedHistory.compacted).toBeTrue();
     expect(JSON.stringify(prompt(call).untrustedHistory).length).toBeLessThanOrEqual(12000);
     expect(calls.every(c => c.access === 'full')).toBeTrue();
-    const manual = await send('回到虾米',{autoController:undefined,controller:{engine:'claude',model:'chosen',effort:'medium'},
+    const manual = await send('请只读核对刚才的数据',{autoController:undefined,controller:{engine:'claude',model:'chosen',effort:'medium'},
       access:'read',engineAccess:'restricted'});
     expect(manual.projectId).toBe(one);
     expect(calls.at(-1)).toMatchObject({engine:'claude',model:'chosen',effort:'medium',access:'restricted'});
+    const restricted = prompt(calls.at(-2)!);
+    expect(restricted.untrustedProject.title).toBe('Xiami');
+    expect(restricted.untrustedHistory).toEqual({});
+    expect(restricted.previousActions).toEqual([]);
     expect(calls.at(-2)?.prompt).not.toContain('sample=132');
+    expect((await send('回到虾米',{access:'read',engineAccess:'restricted'})).projectId).toBe(one);
+    expect(prompt(calls.at(-2)!).previousActions).toContainEqual({tool:'source_read',ok:true});
   } finally {
     workspace.close();
     rmSync(dir,{recursive:true});
@@ -148,4 +154,62 @@ test('a machine ceiling, confirmation mode and read-only mode each fence native 
       expect(f.view().revision).toBe(0);
     } finally { f.close(); }
   }
+});
+
+test('read-only follow-ups carry the latest project and scoped dialogue into a fresh model thread',async () => {
+  const calls:NativeEngineCall[] = [];
+  const f = fixture({quota,async run(call) {
+    calls.push(call);
+    return {text:'synthetic reply '+calls.length};
+  }},[],{version:2,engines:[...engines]});
+  const read = {...chat,access:'read',engineAccess:'restricted'} as const;
+  const send = async (text:string,fields:Partial<Extract<NativeOperation,{type:'send'}>> = {}) => {
+    const view = f.handle(f.send(text,{...read,...fields}));
+    await f.idle();
+    return view.projectId;
+  };
+  try {
+    const [xiami,eu] = f.projects;
+    xiami!.title = 'Xiami';
+    eu!.title = 'EU';
+    await send('EU 合成商机');
+    await send('xiami 用户数据');
+    f.restart();
+    expect(await send('请用 Codex，只读核对一下刚才的口径')).toBe(xiami!.id);
+    const call = calls.at(-1)!;
+    expect(call.engine).toBe('codex');
+    expect(call.sessionId).toBeUndefined();
+    expect(prompt(call)).toMatchObject({projectId:xiami!.id,access:'read',untrustedHistory:{
+      recent:[{request:'xiami 用户数据',reply:'synthetic reply 2'}],
+    }});
+    expect(call.prompt).not.toContain('合成商机');
+    expect(await send('只读，看看上一轮说的项目')).toBe(xiami!.id);
+    expect(await send('我上一轮说的是哪个项目？')).toBe(xiami!.id);
+    expect(await send('只读核对 EU 的报表')).toBe(eu!.id);
+    expect(await send('刚刚那个项目',{autoProject:undefined,projectId:xiami!.id})).toBe(xiami!.id);
+    expect(await send('继续',{autoProject:undefined})).toBeUndefined();
+    expect(await send('上一轮呢')).toBeUndefined();
+    expect(prompt(calls.at(-1)!).untrustedHistory.recent.map((t:{request:string}) => t.request)).toEqual(['继续']);
+    await send('xiami 另一个问题');
+    expect(await send('请只读解释 HTTP 缓存')).toBeUndefined();
+    expect(calls.at(-1)?.prompt).not.toContain('另一个问题');
+  } finally { f.close(); }
+});
+
+test('history confirmation suppresses automatic conversation and action recall on a follow-up',async () => {
+  const calls:NativeEngineCall[] = [];
+  const f = fixture({quota,async run(call) {
+    calls.push(call);
+    if (calls.length === 1) return tool(call,'inspect','inspect');
+    return {text:'synthetic result'};
+  }},[{name:'inspect',description:'test',effect:'read',run:() => 'example'}],{version:2,confirm:['history_search']});
+  try {
+    f.handle(f.send('Example 合成记录',chat));
+    await f.idle();
+    expect(calls).toHaveLength(2);
+    expect(f.handle(f.send('只读核对刚才的记录',chat)).projectId).toBe(f.projects[1]!.id);
+    await f.idle();
+    expect(prompt(calls.at(-1)!).previousActions).toEqual([]);
+    expect(calls.at(-1)?.prompt).not.toContain('合成记录');
+  } finally { f.close(); }
 });

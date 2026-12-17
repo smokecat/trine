@@ -60,8 +60,10 @@ test.each([1,2])('grant v%i: paired clients share state, approve one mutation an
       let seq = 0, index = 0;
       const publish = (body:A2cBody) => socket.emitMessage(sealA2c(body,++seq,
         {agentSecretKey:agent.secretKey,clientPublicKey:sender.boxPubKey},'synthetic',sender.deviceId));
+      const capabilities = {...api.capability()!};
+      if (tag === 'b') delete capabilities.nativeReworkNotice; // legacy machine snapshot
       publish({type:'machine.info',info:{name:'Synthetic',platform:'test',osVersion:'1',agentVersion:'1',
-        claudeVersion:'1',activeSessionCount:0,superAgent:api.capability()}});
+        claudeVersion:'1',activeSessionCount:0,superAgent:capabilities}});
       const ws = new SuperWorkspace(client,'synthetic');
       async function exchange<T>(promise: Promise<T>) {
         let done = false;
@@ -89,6 +91,8 @@ test.each([1,2])('grant v%i: paired clients share state, approve one mutation an
     const topicId = (await a.exchange(a.ws.command({type:'conversation.create',title:'Example'})))!;
     await b.exchange(b.ws.refresh(topicId));
     expect(a.ws.nativeChat).toBe(version === 2);
+    expect(a.ws.nativeReworkNotice).toBe(version === 2);
+    expect(b.ws.nativeReworkNotice).toBeFalse();
     const chat = a.ws.nativeChat ? {chat:true as const} : {};
     const send: NativeOperation = {type:'send',topicId,revision:0,commandId:crypto.randomUUID(),expires:Date.now()+30000,
       ...chat,...(chat.chat && {autoProject:true,autoController:true,engineAccess:'restricted'}),
@@ -114,8 +118,9 @@ test.each([1,2])('grant v%i: paired clients share state, approve one mutation an
     expect(status.delivery).toMatchObject({commandId:send.commandId,runId:first.run!.id,projectId:result.projectId});
     expect((await b.exchange(b.ws.native(lookup))).delivery?.runId).toBeUndefined();
     expect(modelCalls).toBe(2);
-    expect(await b.exchange(b.ws.native(view))).toEqual(result);
-    expect(await b.exchange(b.ws.native(view))).toEqual(result);
+    const cached = await b.exchange(b.ws.native(view));
+    expect(cached).toEqual(result);
+    expect(await b.exchange(b.ws.native(view))).toBe(cached);
     const latest = b.socket.sentFrames.filter(f => f.type === 'relay').at(-1)!;
     expect(openJson(latest,clients[1]!.publicKeys.box,agent.secretKey))
       .toMatchObject({known:expect.stringMatching(/^[a-f0-9]{64}$/)});

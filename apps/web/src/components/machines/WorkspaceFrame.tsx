@@ -8,6 +8,7 @@ import './workspace.css';
 export type Panel = '在途任务' | '任务中心' | '待我处理' | '自动化' | '模型设置' | '任务详情';
 export function WorkspaceFrame({
   automatic,
+  detailsOnDemand,
   state,
   name,
   width,
@@ -25,6 +26,7 @@ export function WorkspaceFrame({
   children,
 }: {
   automatic: boolean;
+  detailsOnDemand?: boolean;
   state: SuperSnapshot;
   name?: string;
   width?: number | null;
@@ -172,7 +174,7 @@ export function WorkspaceFrame({
         {children}
       </main>
       {panel && <button className="sa-cover" aria-label="返回对话" onClick={() => show()} />}
-      <section className={'sa-detail ' + (panel ? 'shown' : auto || !automatic ? '' : 'hidden-rail')}>
+      {(!detailsOnDemand || panel) && <section className={'sa-detail ' + (panel ? 'shown' : auto || !automatic ? '' : 'hidden-rail')}>
         <header>
           <strong className="flex-1">{panel ?? (automatic ? '在途任务' : '关联任务')}</strong>
           {(panel || auto) && (
@@ -187,7 +189,7 @@ export function WorkspaceFrame({
         <div className="space-y-3 overflow-y-auto p-4 text-sm [overflow-wrap:anywhere]" key={panel}>
           {detail}
         </div>
-      </section>
+      </section>}
     </div>
   );
 }

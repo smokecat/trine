@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type RefObject } from 'react';
 import { FolderGit2, RefreshCw } from 'lucide-react';
 import type { NativeOperation, NativeView, LongTaskStatus } from '@trine/core';
 import { taskLabels } from '@/lib/long-tasks.ts';
@@ -36,11 +36,18 @@ export default function NativePanel(props: Props) {
 
 function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
   const [view,setView] = useState<NativeView>();
+  const [readState,setReadState] = useState<'pending'|'failed'>();
   const [error,setError] = useState('');
   const [busy,setBusy] = useState(false);
   const [before,setBefore] = useState<number>();
   const [library,showLibrary] = useState<string>();
   const [task,setTask] = useState<string>();
+  const [selectedGroup,selectGroup] = useState<string>();
+  const groupOpener = useRef<HTMLButtonElement>(null);
+  function openGroup(id:string,button:HTMLButtonElement) {
+    groupOpener.current = button;
+    selectGroup(id);
+  }
   const [project,select] = useState<string>();
   // The destination only affects the next send. It must never follow
   // another device's project or hide a draft on automatic project changes.
@@ -49,22 +56,51 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
   const [request,setRequest] = useState(0);
   const sequence = useRef(0);
   const posting = useRef(false);
+  const [readingDetail,setReadingDetail] = useState(false);
+  const [foreground,setForeground] = useState<'hidden'|'recheck'>();
   const alive = useRef(true);
   const latest = useRef<NativeView | undefined>(undefined);
   const running = view?.run?.status === 'running' || view?.groups?.some(g => g.draining || g.status === 'running');
+  const refresh = useCallback(() => {
+    if (posting.current) return;
+    // Lock the current controls in the same render that requests a read.
+    setForeground(state => state === 'recheck' ? undefined : state);
+    setReadState('pending');
+    setRequest(n => n+1);
+  },[]);
+  const receive = useEffectEvent((next:NativeView) => {
+    if (foreground) return;
+    latest.current = next;
+    // Digest hits reuse the same object. An open off-page detail still
+    // needs a refresh, including after a failed group lookup.
+    const older = selectedGroup && !next.groups?.some(g => g.id === selectedGroup);
+    setView(older ? {...next} : next);
+    setError('');
+    if (!chat && (project === undefined || (project === '' && next.projectId))) select(next.projectId ?? '');
+  });
 
   useEffect(() => {
     alive.current = true;
-    return () => { alive.current = false; sequence.current++; };
+    // Observe visibility even during a read or post. A response captured
+    // before hiding cannot authorize controls in the next foreground.
+    const changed = () => setForeground(document.visibilityState === 'hidden' ? 'hidden' : 'recheck');
+    document.addEventListener('visibilitychange',changed);
+    if (document.visibilityState === 'hidden') changed();
+    return () => {
+      document.removeEventListener('visibilitychange',changed);
+      alive.current = false;
+      sequence.current++;
+    };
   },[]);
 
   useEffect(() => {
-    let disposed = false, reading = false;
+    let disposed = false;
     async function read() {
       const api = session.current;
-      if (!api || posting.current || disposed || reading) return;
-      reading = true;
+      if (posting.current) return;
+      if (!api) return setReadState('failed');
       const seq = ++sequence.current;
+      setReadState('pending');
       try {
         const run = latest.current?.run;
         // Follow a project created by this run. Never jump a deliberate
@@ -81,24 +117,28 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
           setRequest(n => n+1);
           return;
         }
-        latest.current = next;
-        setView(next);
-        setError('');
-        if (!chat && (project === undefined || (project === '' && next.projectId))) select(next.projectId ?? '');
+        receive(next);
+        setReadState(undefined);
       } catch (cause) {
-        if (!disposed && seq === sequence.current) setError(cause instanceof Error ? cause.message : '读取失败');
-      } finally { reading = false; }
+        if (!disposed && seq === sequence.current) {
+          setReadState('failed');
+          setError(cause instanceof Error ? cause.message : '读取失败');
+        }
+      }
     }
     void read();
-    const poll = () => { if (document.visibilityState !== 'hidden') void read(); };
-    const timer = setInterval(poll,running ? 1500 : 4000);
-    document.addEventListener('visibilitychange',poll);
-    return () => {
-      disposed = true;
-      clearInterval(timer);
-      document.removeEventListener('visibilitychange',poll);
-    };
-  },[session,topicId,chat,project,request,before,running,page]);
+    return () => { disposed = true; };
+  },[session,topicId,chat,project,request,before,page]);
+
+  useEffect(() => {
+    // Coalesce foreground events behind the current read (including its
+    // timeout). Only an explicit refresh can supersede an in-flight read.
+    if (busy || readState === 'pending' || readingDetail || foreground === 'hidden') return;
+    if (foreground === 'recheck') return refresh();
+    const poll = () => { if (document.visibilityState !== 'hidden') refresh(); };
+    const timer = setTimeout(poll,running ? 1500 : 4000);
+    return () => clearTimeout(timer);
+  },[busy,readState,readingDetail,running,request,refresh,foreground]);
 
   async function submit(operation: NativeOperation) {
     const api = session.current;
@@ -112,9 +152,13 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
       if (!alive.current) return undefined;
       latest.current = next;
       setView(next);
+      setReadState(undefined);
       setBefore(undefined);
       return next;
     } catch (cause) {
+      // A submission supersedes any pending refresh. Keep unrelated groups
+      // usable if the last read already completed.
+      if (alive.current) setReadState(state => state === 'pending' ? 'failed' : state);
       if (alive.current) setError((cause instanceof Error ? cause.message : '回执未确认') + '。请刷新核对，勿重复提交。');
       return undefined;
     } finally {
@@ -134,8 +178,7 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
   const destination = chat ? target : view?.projectId ?? '';
   const libraryProject = destination === 'auto' ? view?.projectId : destination;
   const active = run?.status === 'running' || run?.status === 'waiting';
-  return <section className="nc" aria-label="原生主控">
-    <div className="nc-bar">
+  const projectControls = <>
       <label>项目
         <select aria-label="项目" value={destination} disabled={!view || (!chat && active) || busy} onChange={e => {
           if (chat) {
@@ -152,7 +195,7 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
           select(e.target.value);
         }}>
           {chat && <option value="auto">自动识别</option>}
-          <option value="">未绑定 · 可新建</option>
+          <option value="">{chat ? '不绑定项目' : '未绑定 · 可新建'}</option>
           {destination && destination !== 'auto' && !view?.projects.some(p => p.id === destination) &&
             <option value={destination}>项目不可用</option>}
           {view?.projects.map(p => <option value={p.id} key={p.id}>{p.title}</option>)}
@@ -161,7 +204,15 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
       {libraryProject && <Button variant="outline" onClick={() => showLibrary(libraryProject)}>
         {destination === 'auto' ? '上次项目资料' : '项目资料'}
       </Button>}
-      <Button variant="ghost" aria-label="刷新主控" disabled={busy} onClick={() => setRequest(n => n+1)}><RefreshCw/></Button>
+  </>;
+  return <section className="nc" aria-label="原生主控">
+    <div className="nc-bar">
+      {chat ? <details className="min-w-0 flex-1">
+        <summary className="truncate text-sm">项目 · {destination === 'auto' ? '自动识别' :
+          destination ? view?.projects.find(p => p.id === destination)?.title ?? '项目不可用' : '不绑定'}</summary>
+        <div className="nc-bar">{projectControls}</div>
+      </details> : projectControls}
+      <Button variant="ghost" aria-label="刷新主控" disabled={busy} onClick={refresh}><RefreshCw/></Button>
     </div>
     {error && <p role="alert" className="text-red">{error}</p>}
     {!view && !error && <p role="status">同步话题与项目…</p>}
@@ -173,29 +224,41 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
         <div className="nc-flow">
           {view.more && <Button variant="outline" onClick={() => {follow.current = true; setBefore(view.events[0]?.seq);}}>更早记录</Button>}
           {before && <Button variant="outline" onClick={() => {follow.current = true; setBefore(undefined);}}>回到最新</Button>}
-          {!view.events.length && <article><h2>直接向原生主控发送请求</h2>
-            <p>{chat ? '消息中写出项目名或别名即可切换，也可在上方指定项目。让主控登记项目、数据源与身份时，无需关联仓库。'
+          {!view.events.length && <article><h2>{chat ? '在这里一直聊下去' : '直接向原生主控发送请求'}</h2>
+            <p>{chat ? '直接提问即可，无需建任务或选项目。提到项目名或别名即可切换，也可以在上方手动指定。'
               : '可让主控登记任务、探索已授权工作区、保存项目记忆。这里使用独立会话，原工作台的消息不会自动发给模型。'}</p>
           </article>}
-          <NativeTimeline view={view}/>
-          {view.tasks.map(t => <article key={t.id} className="nc-task">
-            <strong>长时任务 · {t.status === 'unconfirmed' ? '尚未确认' : taskLabels[t.status as LongTaskStatus]}</strong>
-            {t.projectId && <p>{view.projects.find(p => p.id === t.projectId)?.title ?? t.projectId}</p>}
-            <p>登记任务 {t.taskId.slice(0,8)} · 版本 {t.taskRevision} · 执行 {t.id.slice(0,8)}</p>
-            {!!t.deadline && <small>{t.tokensUsed} / {t.tokenBudget} Token · 截止 {new Date(t.deadline).toLocaleString()}</small>}
-            <p>{t.reason}</p>
-            <Button variant="outline" onClick={() => setTask(t.id)}>核对进度与恢复操作</Button>
-          </article>)}
+          <NativeTimeline view={view} openGroup={before ? undefined : openGroup}/>
+          {view.tasks.length > 0 && (!chat || !before) && <LongTasks view={view} inspect={setTask}/>}
         </div>
       </div>
       {library && session.current && <NativeLibrary api={session.current} topicId={topicId} projectId={library} close={() => showLibrary(undefined)}/>}
       {task && <TaskSheet machineId={machineId} topicId={topicId} initialPage={{id:task}} close={() => setTask(undefined)}/>}
       {before ? <Button onClick={() => {follow.current = true; setBefore(undefined);}}>回到最新记录后操作</Button> :
         <NativeComposer key={draftKey(topicId,!!chat,view.projectId)} page={page} view={view} target={target}
-          groups={view.groups && session.current && <NativeGroups page={page} view={view} api={session.current} busy={busy}
+          groups={view.groups && session.current && <NativeGroups page={page} view={view} api={session.current} busy={busy} readState={readState}
+            selected={selectedGroup} openGroup={openGroup} closeGroup={() => selectGroup(undefined)} opener={groupOpener}
+            setReadingDetail={setReadingDetail} stale={!!foreground}
             error={error} post={submit}/>}
           busy={busy} autonomous={!!session.current?.nativeAuto} sendKey={sendKey} snippets={snippets}
           post={op => { follow.current = true; return submit(op); }}/>}
     </>}
   </section>;
+}
+
+function LongTasks({view,inspect}: {view:NativeView;inspect(id:string):void}) {
+  const tasks = view.tasks.map(t => <article key={t.id} className="nc-task">
+    <strong>长时任务 · {taskLabels[t.status as LongTaskStatus] ?? '尚未确认'}</strong>
+    {t.projectId && <p>{view.projects.find(p => p.id === t.projectId)?.title ?? t.projectId}</p>}
+    <p>登记任务 {t.taskId.slice(0,8)} · 版本 {t.taskRevision} · 执行 {t.id.slice(0,8)}</p>
+    {!!t.deadline && <small>{t.tokensUsed} / {t.tokenBudget} Token · 截止 {new Date(t.deadline).toLocaleString()}</small>}
+    <p>{t.reason}</p>
+    <Button variant="outline" onClick={() => inspect(t.id)}>核对进度与恢复操作</Button>
+  </article>);
+  if (!view.chat) return tasks;
+  const attention = view.tasks.filter(t => ['waiting','review','blocked','limited','unconfirmed'].includes(t.status));
+  return <details className="nc-evidence">
+    <summary>长时任务 · {tasks.length} 项{attention.length > 0 && ' · '+attention.length+' 待处理'}</summary>
+    <div className="grid gap-3 pt-2">{tasks}</div>
+  </details>;
 }

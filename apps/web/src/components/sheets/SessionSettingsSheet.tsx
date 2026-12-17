@@ -40,6 +40,7 @@ import {
   engineModeWarning,
   PERMISSION_MODE_OPTIONS,
   pendingWarning,
+  sessionPermissionNote,
   type ModePickerState,
 } from './permission-mode.ts';
 
@@ -146,11 +147,14 @@ export function SessionSettingsSheet({
         <SheetHeader className="px-4 pt-4 pb-2">
           <SheetTitle>会话设置</SheetTitle>
           <SheetDescription className="text-text-3 text-[12px]">
-            {taskLocked ? '长时任务正在管理会话。暂停任务后可修改模型、权限和预算。' : '模型与权限模式立即生效，推理强度和目录下一轮生效'}
+            {taskLocked ? '长时任务正在管理会话。暂停任务后可修改模型、权限和预算。' : '权限变更时间取决于引擎，推理强度和目录下一轮生效'}
           </SheetDescription>
         </SheetHeader>
 
         <div className="flex flex-col gap-5 px-4 pb-6">
+          <p className="text-text-2 text-xs" data-testid="session-permission">
+            {sessionPermissionNote(meta,engine?.id,taskLocked)}
+          </p>
           {pushScope && <PushSetting scope={pushScope} />}
           {engine?.id === 'codex' && !onOpenLongTask && <LongTaskUnavailable />}
           {onOpenLongTask && (

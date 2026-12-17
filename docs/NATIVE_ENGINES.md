@@ -153,6 +153,39 @@ completion or identify every side effect. A CLI can execute before its
 first event arrives. Unexpected permission requests are declined in both
 modes. Supported interactive questions are sent to a paired device.
 
+### Diagnosing repeated prompts in native chat
+
+The composer shows where the next request's permission came from.
+Changing it leaves running groups unchanged. Check the group, run ID,
+worker mode and receipt before retrying. The timeline keeps approval
+records. Only a pending ticket can accept a decision. The short ticket ID
+helps identify the same prompt across devices. A controller can show
+several matching rules on one ticket. Older agents and previews near the
+size limit can omit the explanation.
+
+A completed call replayed with its original ID and arguments in the same
+run can return its recorded receipt. Writes and delegations also check
+their operation fingerprint within the same recovery lineage. A fresh
+read can return different data even with identical arguments. A new
+request, changed scope or new read ID must not inherit a previous approval.
+
+- A restored draft or changed grant starts at read-only. A previous
+  request can also carry a narrower choice into the next composer. Full
+  requires both a matching machine ceiling and an autonomous Trine request.
+  A worker inherits the request's native mode unless explicitly restricted.
+- A Trine approval is per operation. The machine's `confirm` rules still
+  apply. `source_read` counts as remote even for local exports and also
+  honors read and workspace reader rules. Separate pages can prompt again.
+  `long_accept` always requires approval. Interruption before dispatch can
+  require a fresh decision on recovery. Reconcile uncertain writes first.
+- A controller's question requests information. It cannot authorize tools.
+  Workers cannot ask the user directly. Unexpected native permission
+  requests and conflicting settings stop execution. Inspect the engine
+  receipt and profile before resuming. Repeatedly approving Trine calls
+  cannot resolve a native settings mismatch.
+
+### Provider checks
+
 The Codex CLI must support `debug models --bundled`, the
 `model_catalog_json` override and the feature switches in
 `native-engine-profile.ts`. Each invocation builds a temporary catalog

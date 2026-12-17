@@ -1,6 +1,7 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
 import type { NativeEvent, NativeGroup, NativeView } from '@trine/core';
+import { NATIVE_REWORK_BLOCKED } from '@trine/core';
 import { NativeToolError } from './native-tool.ts';
 
 export type Run = NonNullable<NativeView['run']> & {
@@ -9,6 +10,7 @@ export type Run = NonNullable<NativeView['run']> & {
   owner: string;
   grant: string;
   historyScope?: string;
+  manualProjectRevision?: number;
   group?: Pick<NativeGroup,'version'|'title'|'summary'|'jobs'|'updatedAt'|'verified'|'review'> & {
     paused?:true;
     nativePending:number;
@@ -87,7 +89,7 @@ export class NativeLedger {
         delete run.pending;
         delete run.sessionId;
         this.interrupted(run);
-        this.event(run, 'blocked', '主控进程中断。旧审批失效，请核对工具回执与长任务后继续。');
+        this.event(run, 'blocked', '主控进程中断。旧审批失效，请核对工具回执、长任务和当前可用操作。');
       }
     })();
   }
@@ -116,7 +118,8 @@ export class NativeLedger {
     return row && JSON.parse(row.data) as Run;
   }
 
-  groups(topic:string, draining:(id:string) => boolean, before = 0, id?:string) {
+  groups(topic:string, draining:(id:string) => boolean, before = 0, id?:string,
+    recoveryNotice?:(run:Run) => string | undefined) {
     // A new attempt replaces g.run without moving the original cursor.
     // Pin live work to page one, then walk the creation order.
     const rows = this.db.query<Data & {cursor:number},(string|number|null)[]>(
@@ -128,9 +131,14 @@ export class NativeLedger {
       const run:Run = JSON.parse(row.data);
       const {projectId,controller,access,workers,pending,calls,tokens} = run;
       const {title,version,summary,jobs,review,verified,paused,updatedAt} = run.group!;
+      const notice = run.status === 'blocked' || run.status === 'answered' ? recoveryNotice?.(run) : undefined;
+      // A model reply can itself start with the reserved display prefix.
+      // Keep the original event intact and quote it only in the group view.
+      const quote = run.status === 'answered' && summary.startsWith(NATIVE_REWORK_BLOCKED);
       return {id:run.origin,runId:run.id,projectId,controller,access,workers,pending,calls,tokens,
         engineAccess:run.engineAccess ?? 'restricted',status:paused ? 'paused' : run.status,
-        title,version,summary,jobs,review,verified,updatedAt,...(draining(run.id) && {draining:true as const})};
+        title,version,summary:clip((notice ? notice+'\n' : quote ? '答复：' : '')+summary,1024),
+        jobs,review,verified,updatedAt,...(draining(run.id) && {draining:true as const})};
     });
     return {groups,...(rows.length > 24 && {nextGroupsAt:rows[23]!.cursor})};
   }
@@ -248,11 +256,19 @@ export class NativeLedger {
       JOIN native_runs r ON r.id=e.run WHERE r.topic=?`).get(topic)!.n;
   }
 
-  page(topic: string, project?: string, before = Number.MAX_SAFE_INTEGER, chat = false) {
-    const rows = this.db.query<Data & { seq:number; project:string },[string,string|null,string,number]>(`SELECT e.seq,e.data,r.project
+  // A topic-wide device view must never double as a model's action history.
+  page(topic: string, project?: string, options: {
+    before?: number;
+    chat?: boolean;
+    scope?: Pick<Run,'historyScope'|'grant'>;
+  } = {}) {
+    const {before = Number.MAX_SAFE_INTEGER,chat,scope} = options;
+    const rows = this.db.query<Data & { seq:number; project:string },[string,string|null,string,number,string|null,string|null]>(`SELECT e.seq,e.data,r.project
       FROM native_events e JOIN native_runs r ON r.id=e.run
-      WHERE r.topic=? AND (? IS NULL OR r.project=?) AND e.seq<? ORDER BY e.seq DESC LIMIT 101`)
-      .all(topic,chat ? null : '',project ?? '',before);
+      WHERE r.topic=? AND (? IS NULL OR r.project=?) AND e.seq<?
+        AND (?5 IS NULL OR (json_extract(r.data,'$.historyScope')=?5 AND json_extract(r.data,'$.grant')=?6))
+      ORDER BY e.seq DESC LIMIT 101`)
+      .all(topic,chat && !scope ? null : '',project ?? '',before,scope?.historyScope ?? null,scope?.grant ?? null);
     const events: NativeEvent[] = [];
     let bytes = 0;
     for (const row of rows) {

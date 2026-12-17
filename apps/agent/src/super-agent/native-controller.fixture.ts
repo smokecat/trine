@@ -33,7 +33,7 @@ export function fixture(engine: NativeEngine, tools: NativeTool[] = [], policy: 
   let enabled = true;
   const options = {
     policy:NativePolicySchema.parse({version:1,pairedAccess:true,engines:[codex],...policy}),
-    engine,tools,projects:() => projects,enabled:() => enabled,now:() => now,
+    engine,tools,projects:() => projects,revision:() => 1,enabled:() => enabled,now:() => now,
   };
   let db = new Database(file);
   let service = new NativeController(db,options);
