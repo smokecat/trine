@@ -13,7 +13,7 @@ import { KV_PEER } from './storage.ts';
 import { SuperWorkspace } from './super-agent.ts';
 import { FakeClock, FakeSocketFactory, flushMicrotasks, sealA2c, type A2cBody } from './test-utils.ts';
 
-test('two encrypted clients share native state, approve one exact mutation and recover it without queued writes',async () => {
+test.each([1,2])('grant v%i: paired clients share state, approve one mutation and recover it without queued writes',async version => {
   await sodiumReady();
   const agent = generateKeyPair();
   const home = mkdtempSync(join(tmpdir(),'synthetic-paired-'));
@@ -23,7 +23,7 @@ test('two encrypted clients share native state, approve one exact mutation and r
   const api = superAgentFactory(home,{})(() => 1);
   const clients: TrineClient[] = [];
   try {
-    writeFileSync(path,JSON.stringify({version:1,pairedAccess:true,engines:[controller]}),{mode:0o600});
+    writeFileSync(path,JSON.stringify({version,pairedAccess:true,engines:[controller]}),{mode:0o600});
     let modelCalls = 0;
     api.installNative({
       config,machine:'synthetic',available:() => false,
@@ -88,21 +88,28 @@ test('two encrypted clients share native state, approve one exact mutation and r
     await a.exchange(a.ws.refresh());
     const topicId = (await a.exchange(a.ws.command({type:'conversation.create',title:'Example'})))!;
     await b.exchange(b.ws.refresh(topicId));
+    expect(a.ws.nativeChat).toBe(version === 2);
+    const chat = a.ws.nativeChat ? {chat:true as const} : {};
     const send: NativeOperation = {type:'send',topicId,revision:0,commandId:crypto.randomUUID(),expires:Date.now()+30000,
+      ...chat,...(chat.chat && {autoProject:true,autoController:true,engineAccess:'restricted'}),
       text:'Create Orbit',workers:[],access:'confirm',controller};
     const first = await a.exchange(a.ws.native(send));
-    const view = {type:'view',topicId,latest:true} as const;
+    const view = {type:'view',topicId,...(chat.chat ? chat : {latest:true as const})} as const;
+    if (chat.chat) {
+      expect(first.chat?.engineAccess).toBe('full');
+      expect(first.run?.engineAccess).toBe('restricted');
+    }
     const other = await b.exchange(b.ws.native(view));
     expect(other.run?.id).toBe(first.run?.id);
     expect(other.run?.pending?.question).toContain('Orbit');
-    await b.exchange(b.ws.native({type:'answer',topicId,revision:other.revision,commandId:crypto.randomUUID(),
+    await b.exchange(b.ws.native({type:'answer',topicId,...chat,revision:other.revision,commandId:crypto.randomUUID(),
       expires:Date.now()+30000,runId:other.run!.id,ticket:other.run!.pending!.ticket,answer:true}));
     await flushMicrotasks(20);
     const result = await a.exchange(a.ws.native(send));
     expect(result.projectId).toBeDefined();
     expect(result.events.at(-1)?.text).toBe('Created Orbit');
     expect(result.projects).toHaveLength(1);
-    const lookup = {type:'view',topicId,lookup:send.commandId} as const;
+    const lookup = {type:'view',topicId,...chat,lookup:send.commandId} as const;
     const status = await a.exchange(a.ws.native(lookup));
     expect(status.delivery).toMatchObject({commandId:send.commandId,runId:first.run!.id,projectId:result.projectId});
     expect((await b.exchange(b.ws.native(lookup))).delivery?.runId).toBeUndefined();
@@ -112,7 +119,7 @@ test('two encrypted clients share native state, approve one exact mutation and r
     const latest = b.socket.sentFrames.filter(f => f.type === 'relay').at(-1)!;
     expect(openJson(latest,clients[1]!.publicKeys.box,agent.secretKey))
       .toMatchObject({known:expect.stringMatching(/^[a-f0-9]{64}$/)});
-    const inspection = await b.exchange(b.ws.native({type:'view',topicId,projectId:result.projectId,
+    const inspection = await b.exchange(b.ws.native({type:'view',topicId,...chat,projectId:result.projectId,
       library:{tasksAt:0,notesAt:0,query:'synthetic'}}));
     expect(inspection.library).toMatchObject({title:'Orbit',revision:1,tasks:[],notes:[]});
     expect(modelCalls).toBe(2);

@@ -536,7 +536,8 @@ export class CodexEngine implements CodexSessionClient {
       throw new AppServerError('Codex 未应用所选权限或 Persistent，请检查版本和模型');
     }
     this.#started.set(threadId, {
-      model: result['model'], cwd: result['cwd'], sandbox: result['sandbox'], approvalPolicy: result['approvalPolicy'],
+      model: result['model'], cwd: result['cwd'], sandbox: result['sandbox'], sandboxPolicy: result['sandboxPolicy'],
+      approvalPolicy: result['approvalPolicy'],
       approvalsReviewer: result['approvalsReviewer'], reasoningEffort: result['reasoningEffort'],
     });
     if (this.#started.size > 64) this.#started.delete(this.#started.keys().next().value!);

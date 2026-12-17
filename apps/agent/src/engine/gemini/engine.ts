@@ -438,7 +438,8 @@ export class GeminiEngine implements GeminiSessionClient {
     const modes = isRecord(result) ? result['modes'] : undefined;
     const close = () => this.#clients[where].call('session/close', { sessionId }).catch(() => {});
     const initialMode = isRecord(modes) ? str(modes['currentModeId']) : undefined;
-    if (args.strictSettings && (!initialMode || !confirmsConfig(result, GEMINI_DEFAULT_MODEL, initialMode))) {
+    if (args.strictSettings && (!initialMode || (where === 'full' && initialMode !== 'default') ||
+        !confirmsConfig(result, GEMINI_DEFAULT_MODEL, initialMode))) {
       await close();
       throw new Error('agy 未确认初始配置');
     }

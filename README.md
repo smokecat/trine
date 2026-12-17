@@ -293,7 +293,9 @@ disables the optional module.
 message or automatic subscription workspace. Setting `TRINE_SUPER_NATIVE`
 grants **every pairing** access to selected models, shared project memory
 and the registered tools. Owners can [reuse CLI logins](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)
-and preselect autonomous execution within the grant. Review the [setup, costs and rollback guide](docs/NATIVE_SUPER_AGENT.md)
+and preselect autonomous execution within the grant. Version 2 adds automatic
+model and project selection, cross-engine recall and **full OS-user access
+by default** for new chat requests. Version 1 retains restricted tools. Review the [setup, costs and rollback guide](docs/NATIVE_SUPER_AGENT.md)
 before enabling workspace reads, collaboration or long tasks.
 
 **Agent startup and recovery.** A new identity creates a private `state.json`

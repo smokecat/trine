@@ -113,6 +113,10 @@ export class SuperWorkspace {
     return this.client.machine(this.machineId)?.info?.superAgent?.nativeAuto === true;
   }
 
+  get nativeChat() {
+    return this.client.machine(this.machineId)?.info?.superAgent?.nativeChat === true;
+  }
+
   async native(operation: NativeOperation): Promise<NativeView> {
     const opened = this.#opened;
     if (!opened?.enabled || this.client.liveGeneration !== this.#liveGeneration ||
@@ -127,8 +131,9 @@ export class SuperWorkspace {
         token !== this.#opened?.token || this.#opened.revision !== revision) throw Error('主控连接已变化，请刷新核对');
     if (!reply.view && !reply.error && cached && reply.digest === cached.digest) return cached.view;
     if (!reply.view || reply.error) throw Error(reply.error || '未收到主控回执');
-    if (reply.view.topicId !== operation.topicId ||
-        (operation.type === 'view' && !operation.latest && reply.view.projectId !== operation.projectId))
+    if (reply.view.topicId !== operation.topicId || (operation.chat && !reply.view.chat) ||
+        (operation.type === 'view' && operation.chat && operation.library && reply.view.library?.projectId !== operation.projectId) ||
+        (operation.type === 'view' && !operation.chat && !operation.latest && reply.view.projectId !== operation.projectId))
       throw Error('主控回执范围不符');
     if (operation.type === 'view' && reply.digest) this.#native = {key,digest:reply.digest,view:reply.view};
     return reply.view;

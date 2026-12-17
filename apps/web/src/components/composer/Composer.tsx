@@ -104,7 +104,14 @@ export function Composer({
   onEditLast,
   insertRequest,
   extraPicker,
+  sendDisabled,
+  submitLabel,
+  input,
 }: {
+  /** 回执未确认或目标已变化时仍允许保留和编辑草稿。 */
+  sendDisabled?: boolean;
+  submitLabel?: string;
+  input?: { label: string; placeholder: string; maxLength: number };
   value: string;
   onChange: (text: string) => void;
   onSend: (text: string) => void;
@@ -145,9 +152,9 @@ export function Composer({
   const drafts = attachments?.drafts ?? [];
   const hasPending = pending !== undefined && pending !== null && pending !== false;
   const canAttach = attachments !== undefined && attachments.disabledReason === undefined;
-  const sendLabel = taskInput ? '追加指令' : running ? '排队发送' : '发送';
+  const sendLabel = submitLabel ?? (taskInput ? '追加指令' : running ? '排队发送' : '发送');
   const stopLabel = taskInput ? '暂停长时任务' : '停止当前任务';
-  const canSend = taskInput !== 'blocked' && (value.trim() !== '' || drafts.length > 0) && (attachments?.ready ?? true);
+  const canSend = !sendDisabled && taskInput !== 'blocked' && (value.trim() !== '' || drafts.length > 0) && (attachments?.ready ?? true);
   const desktop = useIsDesktop();
   const touch = useMediaQuery(TOUCH_QUERY);
   const keyHint = sendKeyLabel(sendKey, touch, IS_MAC);
@@ -373,7 +380,8 @@ export function Composer({
     <textarea
       ref={textareaRef}
       data-testid="composer"
-      aria-label="消息"
+      aria-label={input?.label ?? '消息'}
+      maxLength={input?.maxLength}
       rows={1}
       // 软键盘右下角显示「换行」而不是「发送 / 前往」
       enterKeyHint="enter"
@@ -388,9 +396,9 @@ export function Composer({
             ),
       )}
       value={value}
-      placeholder={taskInput === 'append' ? '向运行中的长时任务追加指令…'
+      placeholder={input?.placeholder ?? (taskInput === 'append' ? '向运行中的长时任务追加指令…'
         : taskInput === 'blocked' ? '任务暂不能追加指令，可先写草稿…'
-        : running ? '运行中：发送即排队，任务结束后按序发出…' : '发消息，/ 呼出命令…'}
+        : running ? '运行中：发送即排队，任务结束后按序发出…' : '发消息，/ 呼出命令…')}
       onChange={(e) => onChange(e.target.value)}
       onKeyDown={onKeyDown}
       onPaste={onPaste}
@@ -633,7 +641,7 @@ export function Composer({
             size="icon"
             variant="ghost"
             data-testid="composer-more"
-            aria-label={trayOpen ? '收起' : '更多：图片、文件、prompt'}
+            aria-label={trayOpen ? '收起' : attachments ? '更多：图片、文件、prompt' : '更多：prompt'}
             aria-expanded={trayOpen}
             className={cn('text-text-2 size-[38px] shrink-0', (trayOpen || pickerOpen || extOpen) && 'text-text')}
             onPointerDown={(e) => e.preventDefault()}

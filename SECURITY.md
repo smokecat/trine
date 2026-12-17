@@ -152,6 +152,15 @@ Protect plaintext native history, audit records, engine profiles and
 project data in the agent home. Check and pause ongoing long tasks
 separately before disabling or rolling back the controller.
 
+A **version 2** native grant defaults to full OS-user access for chat
+controllers and workers. Native shells and network operations can bypass
+Trine's file reader limits and Trine confirmation rules. Set
+`engineAccess` to `restricted` to enforce those limits. Work in a dedicated
+account and treat every authorized engine and paired device as trusted
+with that account. Automatic routing can send matching project notes and
+prior turns to different providers. Identity labels select registered feeds
+and cannot authenticate the upstream data. Version 1 keeps restricted tools.
+
 The optional [CLI login binding](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)
 lets every pairing consume the selected ordinary subscriptions. The agent
 checks private login files and passes access tokens to isolated processes.

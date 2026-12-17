@@ -504,8 +504,11 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
     if (!settings || !this.#mode || modeFromThreadResponse(settings) !== this.#mode) return false;
     if (this.#strictSettings) {
       for (const sandbox of [settings['sandbox'], settings['sandboxPolicy']]) {
-        if (sandbox !== undefined && (!isRecord(sandbox) || sandbox['type'] !== 'readOnly' || sandbox['networkAccess'] !== false))
-          return false;
+        if (sandbox === undefined) continue;
+        if (!isRecord(sandbox)) return false;
+        if (this.#mode === 'full') {
+          if (sandbox['type'] !== 'dangerFullAccess' || sandbox['networkAccess'] === false) return false;
+        } else if (sandbox['type'] !== 'readOnly' || sandbox['networkAccess'] !== false) return false;
       }
     }
     const reviewer = settings['approvalsReviewer'];

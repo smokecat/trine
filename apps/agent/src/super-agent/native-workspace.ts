@@ -53,6 +53,7 @@ function storage(home: string, machine: string, epoch: string) {
 export class NativeWorkspace {
   readonly controller: NativeController;
   readonly autonomous: boolean;
+  readonly chat: boolean;
   readonly valid: () => boolean;
   private readonly db: Database;
   private closed = false;
@@ -68,6 +69,7 @@ export class NativeWorkspace {
     const reuse = input?.cliAccounts === 'subscriptions';
     const policy = NativePolicySchema.parse(reuse ? {...input,cliAccounts:undefined} : input);
     this.autonomous = policy.autonomous === true;
+    this.chat = policy.version === 2;
     if (reuse) {
       const accounts = setup.subscriptions;
       if (!accounts) throw Error('Missing CLI subscription registration');
@@ -87,7 +89,7 @@ export class NativeWorkspace {
     const active = () => this.valid() && enabled();
     const db = this.db = storage(config.home,machine,epoch);
     try {
-      const projects = new NativeProjects(db,policy.roots,policy.ssh,{home:config.home});
+      const projects = new NativeProjects(db,policy.roots,policy.ssh,{home:config.home,feeds:policy.feeds});
       const engine = setup.engine ?? new NativeEngineHost({
         home:config.home,
         logins:policy.cliAccounts && new NativeLogins(policy.cliAccounts,undefined,setup.refreshLogin),
@@ -105,8 +107,10 @@ export class NativeWorkspace {
       });
       this.controller = new NativeController(db,{
         policy,engine,enabled:active,projects:() => projects.list(),
+        labels:() => projects.labels(),context:(project,text) => projects.context(project,text),
         library:(project,query) => projects.library(project,query),
-        tasks:(topic,project) => delegation.list(topic,project),
+        revision:id => projects.project(id).revision,
+        tasks:(topic,project,chat) => delegation.list(topic,project,chat),
         tools:[...projects.tools(),...(policy.longTasks ? delegation.tools() : [])],
         unavailableTools:policy.longTasks ? [] : delegation.tools().map(tool => tool.name),
       });

@@ -21,7 +21,7 @@ export function NativeLibrary({api,topicId,projectId,close}: {
     let current = true;
     setError('');
     setData(undefined);
-    void api.native({type:'view',topicId,projectId,library:query}).then(view => {
+    void api.native({type:'view',topicId,projectId,library:query,...(api.nativeChat && {chat:true})}).then(view => {
       if (!current) return;
       if (view.library) setData(view.library);
       else setError('未收到项目资料，请重试。');
@@ -42,6 +42,14 @@ export function NativeLibrary({api,topicId,projectId,close}: {
         {error && <div role="alert">{error} <Button variant="outline" onClick={() => setQuery({...query})}>重试</Button></div>}
         {data && <>
           <p>{data.repository ?? '未关联仓库'} · 版本 {data.revision}</p>
+          {!!data.aliases?.length && <p>项目别名 · {data.aliases.join('、')}</p>}
+          {!!data.sources?.length && <>
+            <h3 className="font-semibold">数据源与身份</h3>
+            {data.sources.map((source,i) => <article key={i} className="bg-surface-2 rounded-xl p-3">
+              <strong>{source.name}</strong> · {source.identity}
+              <p className="whitespace-pre-wrap">{source.description}</p>
+            </article>)}
+          </>}
           {data.workspace && <p>{data.workspace.kind === 'ssh' ? 'SSH' : '本地'} · {data.workspace.alias} / {data.workspace.path}</p>}
           <h3 className="font-semibold">项目任务</h3>
           {data.tasks.map(t => <button key={t.id} aria-pressed={t.id === query.taskId}

@@ -8,6 +8,7 @@ export type Run = NonNullable<NativeView['run']> & {
   projectId?: string;
   owner: string;
   grant: string;
+  historyScope?: string;
   sessionId?: string;
   deadline: number;
   /** Preserve the operation namespace on explicit recovery. */
@@ -164,17 +165,17 @@ export class NativeLedger {
       JOIN native_runs r ON r.id=e.run WHERE r.topic=?`).get(topic)!.n;
   }
 
-  page(topic: string, project?: string, before = Number.MAX_SAFE_INTEGER) {
-    const rows = this.db.query<Data & { seq:number },[string,string,number]>(`SELECT e.seq,e.data
+  page(topic: string, project?: string, before = Number.MAX_SAFE_INTEGER, chat = false) {
+    const rows = this.db.query<Data & { seq:number; project:string },[string,string|null,string,number]>(`SELECT e.seq,e.data,r.project
       FROM native_events e JOIN native_runs r ON r.id=e.run
-      WHERE r.topic=? AND r.project=? AND e.seq<? ORDER BY e.seq DESC LIMIT 101`)
-      .all(topic,project ?? '',before);
+      WHERE r.topic=? AND (? IS NULL OR r.project=?) AND e.seq<? ORDER BY e.seq DESC LIMIT 101`)
+      .all(topic,chat ? null : '',project ?? '',before);
     const events: NativeEvent[] = [];
     let bytes = 0;
     for (const row of rows) {
       bytes += Buffer.byteLength(row.data);
       if ((events.length && bytes > 180000) || events.length >= 100) break;
-      events.push({seq:row.seq,...JSON.parse(row.data)});
+      events.push({seq:row.seq,...(chat && row.project && {projectId:row.project}),...JSON.parse(row.data)});
     }
     return { events:events.reverse(), more:rows.length > events.length };
   }

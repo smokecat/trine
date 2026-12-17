@@ -31,7 +31,109 @@ different meanings.
 
 Set `TRINE_SUPER_NATIVE` to the **absolute path** of a regular private JSON
 file owned by the agent user, mode 0600, at most 64 KiB. Keep its parent
-private. A symlink at the file is rejected. The smallest example uses the
+private. A symlink at the file is rejected.
+
+## Long conversations with a version 2 grant
+
+Use a **new** grant for automatic selection and project handoff. A version 1
+grant keeps the manual interface, restricted native tools and switch review.
+An older agent rejects version 2. A client without the `nativeChat` capability
+uses manual requests with restricted native tools even on a v2 machine.
+An upgrade does not change ordinary session defaults or import the original
+workspace into model context.
+
+```json
+{
+  "version": 2,
+  "pairedAccess": true,
+  "engines": [
+    { "engine": "codex", "model": "default" },
+    { "engine": "claude", "model": "default" }
+  ],
+  "routes": {
+    "fast": { "engine": "claude", "model": "sonnet", "effort": "low" },
+    "deep": { "engine": "codex", "model": "default", "effort": "high" }
+  },
+  "parallel": true
+}
+```
+
+**Version 2 defaults to full native engine access and autonomous Trine
+requests.** Review all pairings before registration. The CLI can run commands
+as the service user, reach external services, change files outside registered
+roots and read other projects or credentials. It can act before Trine receives
+a reply. Project boundaries filter the context Trine supplies. They provide
+no filesystem or network isolation. To cap native access set
+`"engineAccess":"restricted"`. To start the composer at read-only and restore
+the default Trine confirmations set `"autonomous":false`. Read-only, confirm
+and Trine-only autonomous selections all restrict native tools. Trine
+confirmation rules apply to Trine operations in every mode. They cannot
+intercept the equivalent operation in a full-access shell. Use a dedicated OS
+account. A separate profile can require a separate login.
+
+The new chat opens with automatic routing. A manual choice wins. In Auto a
+leading instruction such as `用 Codex` or `use Claude` pins that engine.
+Otherwise a local length and keyword heuristic classifies the request as
+`fast`, `standard` or `deep`. Optional matching `routes` entries override
+the defaults. Fast work prefers Gemini, standard work Claude and deep work
+Codex. Known unavailable or exhausted choices are skipped before dispatch.
+Explicit choices fail closed. The configured model and effort win, with
+Sonnet or Opus for the Claude default and low, medium or high effort for
+Claude and Codex when unspecified. Gemini follows the registered model
+and thought settings. Review the chosen route in the chat. An unsupported
+setting can block the request. No submitted prompt is retried on a different
+provider automatically.
+
+In one topic, name a project or one of its aliases. Trine matches normalized
+names with word boundaries around Latin names. Multiple matches require an
+explicit choice. Common follow-up prefixes can retain the last project.
+Other unmatched requests start unbound. The project selector overrides
+matching. Ask the controller to create a project with optional `aliases`
+and `sources` even without a repository. Each source has a `name`, a
+non-secret `identity` label and a `description` of the metric or feed.
+These labels cannot sign in to a service. Never store tokens in them.
+For a live read, bind an existing project's UUID, name and identity to a
+machine-approved local or SSH export in the grant. For example, add these
+fields and arrange for the export to be refreshed by its owner.
+
+```json
+{
+  "roots": { "reports": "/example/reports" },
+  "feeds": [{
+    "projectId": "b58d69ce-22b1-4b2e-b94e-2d8bb048df83",
+    "name": "monthly-active",
+    "identity": "sample-reader",
+    "location": { "kind": "local", "alias": "reports", "path": "active.json" }
+  }]
+}
+```
+
+`source_read` rereads a page and reports the retrieval time, source identity
+and page digest. It honours remote confirmation rules and any read or
+workspace reader confirmations. Check the export's own timestamp and
+provenance. A read cannot prove that the upstream dataset was updated.
+The model can also use approved tools directly under full access.
+
+The owner sees a topic-wide timeline across projects. Each chat request
+uses a fresh private native thread and reuses it within the tool loop.
+When the running prompt and response estimate exceeds 64,000 characters,
+the next step can start a fresh thread with bounded excerpts. Trine draws
+up to 12 recent turns and four keyword matches from the original ledger,
+within 12,000 serialized UTF-16 units. The controller can use
+`history_search` to recover a specific earlier exchange. This extractive
+compression costs no additional model call. A selected provider can
+receive prior user messages, clarification answers, model replies and
+current project notes from other engines. Raw tool receipts and approvals
+are excluded from that handoff. Automatic recall requires matching topic,
+project revision, permission mode and machine grant. Previous manual
+threads are excluded. Project notes are shared across topics and can be
+withdrawn. Read-confirmation rules disable corresponding automatic context.
+Edits to the project binding end the current request. Review the new identity
+before continuing. File grants remain machine-wide.
+
+## Version 1 registration and manual requests
+
+The smallest example uses the
 Codex profile, no workspace directories and no workers.
 
 ```json
@@ -126,7 +228,7 @@ to its bytes invalidate the live grant while they differ. For a planned
 change, drain work, replace the file and start the agent under the new
 configuration during an authorized maintenance window.
 
-## Using a topic on desktop or phone
+## Using a manual topic on desktop or phone
 
 When the machine advertises the native controller, Super Agent opens
 **原生主控** by default. Open or create a topic and check the project, model,

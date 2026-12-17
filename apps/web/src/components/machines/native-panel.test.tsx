@@ -27,7 +27,9 @@ async function render(initial: NativeView, respond: (operation: Exclude<NativeOp
   const root = createRoot(host);
   const page: ReadingState = {drafts:{},offsets:{}};
   let view = initial;
-  const api = {nativeAuto,async native(op: NativeOperation) {
+  const queries: NativeOperation[] = [];
+  const api = {nativeAuto,nativeChat:!!initial.chat,async native(op: NativeOperation) {
+    if (op.type === 'view') queries.push(op);
     if (op.type !== 'view') view = await respond(op);
     return view;
   }} as SuperWorkspace;
@@ -38,6 +40,7 @@ async function render(initial: NativeView, respond: (operation: Exclude<NativeOp
   return {
     host,
     page,
+    queries,
     show,
     async remount() {
       await act(async () => root.render(null));
@@ -53,6 +56,13 @@ async function render(initial: NativeView, respond: (operation: Exclude<NativeOp
       await act(async () => {
         Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(field,text);
         field.dispatchEvent(new Event('input',{bubbles:true}));
+      });
+    },
+    async select(label: string,value: string) {
+      const field = host.querySelector<HTMLSelectElement>('select[aria-label="' + label + '"]')!;
+      await act(async () => {
+        field.value = value;
+        field.dispatchEvent(new Event('change',{bubbles:true}));
       });
     },
     async close() { await act(async () => root.unmount()); host.remove(); },
@@ -226,5 +236,81 @@ test('machine opt-in preselects autonomous requests, restored drafts and changed
     view.run = {...started(),status:'answered',grantChanged:true};
     await ui.remount();
     expect(access().value).toBe('read');
+  } finally { await ui.close(); }
+});
+
+test('a single native chat keeps project boundaries visible across auto, explicit and resumed turns',async () => {
+  const view = state();
+  const [a,b] = view.projects = ['Xiami','EU'].map(title => ({id:crypto.randomUUID(),title}));
+  const run = {...started(),status:'answered' as const,access:'auto' as const,autoController:true as const,
+    engineAccess:'full' as const,workers:['codex' as const,'claude' as const],route:'快速问答'};
+  view.chat = {engineAccess:'full'};
+  view.projectId = b!.id;
+  view.run = run;
+  const first = crypto.randomUUID();
+  view.events = [
+    {seq:1,at:1000,runId:first,projectId:a!.id,kind:'request',text:'*Xiami* 现在用户数据是多少',engine:'claude'},
+    {seq:2,at:1001,runId:first,projectId:a!.id,kind:'progress',text:'读取中',engine:'claude'},
+    {seq:3,at:1002,runId:first,projectId:a!.id,kind:'receipt',text:'synthetic',engine:'claude'},
+    {seq:4,at:1003,runId:first,projectId:a!.id,kind:'reply',text:'**42**',engine:'claude'},
+    {seq:5,at:1004,runId:run.id,projectId:b!.id,kind:'request',text:'eu feishu 待办单香港组有哪些商机',engine:'codex'},
+  ];
+  const sends: NativeOperation[] = [];
+  const ui = await render(view,async op => {
+    sends.push(op);
+    return {...view,projectId:a!.id,revision:1,run:{...run,id:crypto.randomUUID(),status:'blocked'}};
+  },true);
+  try {
+    expect(ui.queries[0]).toMatchObject({type:'view',chat:true,topicId:view.topicId});
+    expect(ui.host.querySelector('[data-testid=entry-user]')?.textContent).toContain('*Xiami*');
+    expect(ui.host.querySelector('[data-testid=entry-assistant] [data-streamdown=strong]')?.textContent).toBe('42');
+    expect(ui.host.querySelector('[data-testid=time-divider]')).not.toBeNull();
+    expect(ui.host.querySelector('.nc-evidence summary')?.textContent).toContain('2 条');
+    expect(ui.host.querySelector('[data-testid=composer]')).not.toBeNull();
+    expect(ui.host.textContent).toContain('快速问答');
+    expect(ui.host.textContent).toContain('可直接操作本机');
+    await ui.enter('原生主控请求','Xiami 环比？');
+    await act(async () => ui.button('发送').click());
+    expect(sends[0]).toMatchObject({type:'send',chat:true,autoController:true,autoProject:true,
+      access:'auto',engineAccess:'full',workers:['codex','claude'],text:'Xiami 环比？'});
+    expect((sends[0] as {projectId?:string}).projectId).toBeUndefined();
+
+    await ui.select('项目',b!.id);
+    await ui.select('主控引擎','claude');
+    await ui.select('本次权限','confirm');
+    await ui.enter('原生主控请求','指定项目和模型');
+    await act(async () => ui.button('发送').click());
+    expect(sends[1]).toMatchObject({type:'send',projectId:b!.id,controller:claude,chat:true,access:'confirm',
+      engineAccess:'restricted'});
+    expect(sends[1]).not.toHaveProperty('autoProject');
+    expect(sends[1]).not.toHaveProperty('autoController');
+
+    await ui.select('本次权限','read');
+    await ui.enter('原生主控请求','接续上次中断');
+    await act(async () => ui.host.querySelector<HTMLInputElement>('.nc-choice input')!.click());
+    await act(async () => ui.button('接续').click());
+    expect(sends[2]).toMatchObject({type:'send',chat:true,projectId:a!.id,access:'read',
+      engineAccess:'restricted',workers:[],resume:expect.any(String)});
+  } finally { await ui.close(); }
+});
+
+test('a restricted registration cannot select full access and a draft retains its target through navigation',async () => {
+  const view = state();
+  view.chat = {engineAccess:'restricted'};
+  const projectId = view.projects[0]!.id;
+  const sends: NativeOperation[] = [];
+  const ui = await render(view,async op => { sends.push(op); return view; },true);
+  try {
+    expect(ui.host.querySelector('option[value=full]')).toBeNull();
+    await ui.enter('原生主控请求','原文保留  ');
+    await ui.select('项目',projectId);
+    await ui.remount();
+    expect(ui.host.querySelector<HTMLSelectElement>('select[aria-label=项目]')?.value).toBe(projectId);
+    expect(ui.host.querySelector<HTMLSelectElement>('select[aria-label=本次权限]')?.value).toBe('read');
+    const input = ui.host.querySelector<HTMLTextAreaElement>('[data-testid=composer]')!;
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',isComposing:true,bubbles:true})); });
+    expect(sends).toHaveLength(0);
+    await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true})); });
+    expect(sends[0]).toMatchObject({projectId,text:'原文保留  ',engineAccess:'restricted',access:'read',workers:[]});
   } finally { await ui.close(); }
 });

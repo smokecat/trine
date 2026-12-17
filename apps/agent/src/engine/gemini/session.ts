@@ -471,7 +471,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
       } catch (err) {
         if (stale()) return;
         // agy 已自更新、主进程起不了 worker：这一轮还没开始跑，换新进程后自动重来一次
-        if (attempt === 0 && isBinaryGone(err) && !this.#stopping && this.#retireStale()) {
+        if (!this.#strictSettings && attempt === 0 && isBinaryGone(err) && !this.#stopping && this.#retireStale()) {
           this.#log(`[gemini] 会话 ${this.sessionId}：agy 已更新，换新进程后重发这一轮`);
           this.#promptSent = false;
           continue;
@@ -544,7 +544,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#client.noteSessionResponse?.(response);
     const modes = isRecord(response) ? response['modes'] : undefined;
     const current = isRecord(modes) ? str(modes['currentModeId']) : undefined;
-    if (this.#strictSettings && (!current || !confirmsConfig(response, GEMINI_DEFAULT_MODEL, current) ||
+    if (this.#strictSettings && (!current || (target === 'full' && current !== 'default') ||
+        !confirmsConfig(response, GEMINI_DEFAULT_MODEL, current) ||
         (isRecord(response) && response['sessionId'] !== undefined && response['sessionId'] !== this.sessionId)))
       throw new Error('agy 未确认续接配置');
     // 完全访问进程里的会话 ACP 模式是 default，实际在用的是 full
@@ -734,7 +735,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   }
 
   #modeUpdated(mode: string | undefined): void {
-    if (this.#strictSettings && mode !== this.#mode) {
+    if (this.#strictSettings && (!this.#mode || mode !== acpModeOf(this.#mode))) {
       this.#rejectSettings();
       return;
     }

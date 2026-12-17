@@ -44,7 +44,8 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
   const [revising, setRevising] = useState('');
   const reportPanel = useRef<HTMLDivElement>(null);
   const [references, setReferences] = useState(false);
-  const selected = useRef(page.selected ?? (standalone || settings ? '' : undefined));
+  const resumeChat = client.machine(machineId)?.info?.superAgent?.nativeChat;
+  const selected = useRef(page.selected ?? ((standalone && !resumeChat) || settings ? '' : undefined));
   const run = useRef<Run>(() => {});
 
   useLayoutEffect(() => {

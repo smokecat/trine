@@ -12,6 +12,9 @@ export interface ReadingState {
   nativeDrafts?: Record<string, {
     text: string;
     controller: import('@trine/core').NativeModel;
+    autoController?: boolean;
+    workers?: import('@trine/core').NativeModel['engine'][];
+    target?: string;
     resume: string;
     baseRun?: string;
     checking?: {commandId: string; expires: number};

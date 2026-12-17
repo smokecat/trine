@@ -1,18 +1,18 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import type { CliLogin } from './native-login.ts';
-import type { NativeEngineId } from './native-engine.ts';
+import type { NativeEngineAccess, NativeEngineId } from './native-engine.ts';
 import { NativeToolError } from './native-tool.ts';
 
-// These are app-server startup options, so user-level plugins, tools and goals
-// cannot take action on behalf of the dispatcher. They do not sandbox a CLI.
-const codexOptions = [
+// Keep delegation and Goal lifecycle in Trine. Full access enables native
+// command, file and network tools without loading user hooks or extensions.
+const codexOptions = (full: boolean) => [
   '--enable', 'default_mode_request_user_input',
-  ...['shell_tool', 'unified_exec', 'multi_agent', 'multi_agent_v2', 'goals', 'hooks',
-    'apps', 'plugins', 'memories', 'image_generation', 'view_image', 'computer_use',
-    'in_app_browser', 'browser_use', 'code_mode', 'code_mode_host', 'sleep_tool'].flatMap(name => ['--disable', name]),
-  '-c', 'web_search="disabled"', '-c', 'check_for_update_on_startup=false',
+  ...['multi_agent', 'multi_agent_v2', 'goals', 'hooks', 'apps', 'plugins', 'memories',
+    'code_mode', 'code_mode_host', 'sleep_tool', ...(full ? [] : ['shell_tool', 'unified_exec',
+      'image_generation', 'view_image', 'computer_use', 'in_app_browser', 'browser_use'])].flatMap(name => ['--disable', name]),
+  ...(full ? [] : ['-c', 'web_search="disabled"']), '-c', 'check_for_update_on_startup=false',
   '-c', 'project_doc_max_bytes=0', '-c', 'project_root_markers=[]',
 ];
 
@@ -38,15 +38,19 @@ function checkConfig(path: string, expected?: unknown) {
     JSON.stringify(JSON.parse(readFileSync(path, 'utf8'))) !== required) throw new NativeToolError(unsafe);
 }
 
-/** Never mix dedicated profiles, ordinary CLI state or different account bindings. */
-export function nativeProfile(root: string, engine: NativeEngineId, bin: string, scope?: string, pin?: string) {
+/** A full process must never reuse restricted settings, history or the agy deny hook. */
+export function nativeProfile(root: string, engine: NativeEngineId, bin: string, scope?: string, pin?: string,
+    access: NativeEngineAccess = 'restricted') {
+  const full = access === 'full';
   const base = privateDir(privateDir(realpathSync(root), 'super-native'), 'engines');
-  const home = pin ? privateDir(privateDir(base, engine + '-cli'),
-    createHash('sha256').update(JSON.stringify([pin,scope])).digest('hex')) : privateDir(base,engine);
+  const name = engine + (full ? '-full' : '');
+  const home = pin ? privateDir(privateDir(base, name + '-cli'),
+    createHash('sha256').update(JSON.stringify([pin,scope])).digest('hex')) : privateDir(base,name);
   const work = privateDir(home, 'work');
   const cwd = privateDir(work, createHash('sha256').update(scope ?? '').digest('hex'));
   const env: Record<string, string> = {
-    HOME: home, PATH: dirname(resolve(bin)) + ':/usr/local/bin:/usr/bin:/bin',
+    HOME: home, PATH: [...new Set([dirname(resolve(bin)), '/usr/local/bin', '/usr/bin', '/bin',
+      ...(full ? (process.env.PATH ?? '').split(':').filter(isAbsolute) : [])])].join(':'),
     TERM: 'dumb', SHELL: '/bin/sh', LANG: 'C.UTF-8', GIT_CONFIG_NOSYSTEM: '1',
     TMPDIR: privateDir(home, 'tmp'),
   };
@@ -75,14 +79,14 @@ export function nativeProfile(root: string, engine: NativeEngineId, bin: string,
     checkConfig(join(work, '.agents'));
     checkConfig(join(cwd, '.agents'));
     const deny = ['read_file', 'write_file', 'read_url', 'execute_url', 'command', 'unsandboxed', 'mcp'];
-    checkConfig(join(cli, 'settings.json'), { permissions: { deny: deny.map(name => name + '(*)') } });
+    checkConfig(join(cli, 'settings.json'), full ? undefined : { permissions: { deny: deny.map(name => name + '(*)') } });
     const command = `printf '%s\\n' '{"decision":"deny","reason":"Use the Trine controller tools"}'`;
-    checkConfig(join(config, 'hooks.json'), {
+    checkConfig(join(config, 'hooks.json'), full ? undefined : {
       gate: { PreToolUse: [{ matcher: '*', hooks: [{ type: 'command', command }] }] },
     });
     env.AGY_CLI_DISABLE_AUTO_UPDATE = 'true';
   }
-  return { cwd, env };
+  return { cwd, env, full };
 }
 
 
@@ -107,9 +111,9 @@ export function installAgyLogin(env: Record<string,string>, login: Extract<CliLo
 // Recent Codex models can declare tools inside the model catalog even when
 // their corresponding CLI features are disabled. Derive this private catalog
 // from the installed executable offline, preserving model and effort metadata.
-export async function restrictedCodex(bin: string, profile: ReturnType<typeof nativeProfile>, signal: AbortSignal) {
-  const { cwd, env } = profile;
-  const unavailable = new NativeToolError('无法建立 Codex 受限模型目录，请检查 CLI 版本和专用配置');
+export async function nativeCodexCatalog(bin: string, profile: ReturnType<typeof nativeProfile>, signal: AbortSignal) {
+  const { cwd, env, full } = profile;
+  const unavailable = new NativeToolError('无法建立 Codex 专用模型目录，请检查 CLI 版本和专用配置');
   let encoded: string;
   try {
     signal.throwIfAborted();
@@ -123,8 +127,9 @@ export async function restrictedCodex(bin: string, profile: ReturnType<typeof na
     if (!Array.isArray(catalog?.models) || !catalog.models.length) throw unavailable;
     for (const model of catalog.models) {
       if (typeof model?.slug !== 'string' || !model.slug) throw unavailable;
-      Object.assign(model, {
-        multi_agent_version: 'disabled', experimental_supported_tools: [],
+      model.multi_agent_version = 'disabled';
+      model.experimental_supported_tools = [];
+      if (!full) Object.assign(model, {
         shell_type: 'disabled', apply_patch_tool_type: null, node_repl_disabled: true,
         supports_search_tool: false,
       });
@@ -138,7 +143,7 @@ export async function restrictedCodex(bin: string, profile: ReturnType<typeof na
   const close = () => rmSync(dir, { recursive: true, force: true });
   try {
     writeFileSync(path, encoded, { flag: 'wx', mode: 0o600 });
-    return { args: [...codexOptions, '-c', 'model_catalog_json=' + JSON.stringify(path)], close };
+    return { args: [...codexOptions(full), '-c', 'model_catalog_json=' + JSON.stringify(path)], close };
   } catch {
     close();
     throw unavailable;

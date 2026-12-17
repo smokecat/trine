@@ -9,11 +9,22 @@ export const NativeModel = z.strictObject({
   effort: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/).optional(),
 });
 export type NativeModel = z.infer<typeof NativeModel>;
+export const NativeEngineAccess = z.enum(['full','restricted']);
+export const NativeProjectInfo = z.strictObject({
+  aliases: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
+  sources: z.array(z.strictObject({
+    name: z.string().trim().min(1).max(120),
+    identity: z.string().trim().min(1).max(120),
+    description: z.string().trim().min(1).max(512),
+  })).max(12).optional(),
+});
 const libraryQuery = z.strictObject({
   tasksAt: count, notesAt: count, query: z.string().max(200).optional(), taskId: id.optional(),
 });
 export type NativeLibraryQuery = z.infer<typeof libraryQuery>;
 const library = z.strictObject({
+  projectId:id.optional(),
+  ...NativeProjectInfo.shape,
   title: z.string().max(512), revision: count,
   repository: z.string().max(512).nullable(),
   workspace: z.strictObject({kind:z.enum(['ssh','local']),alias:z.string().max(128),path:z.string().max(2048)}).nullable(),
@@ -32,7 +43,7 @@ const library = z.strictObject({
   })).max(2),
   nextNote:count.optional(),
 });
-const scope = { topicId: id, projectId: id.optional() };
+const scope = { topicId: id, projectId: id.optional(), chat: z.literal(true).optional() };
 const access = z.enum(['read', 'confirm', 'auto']);
 const change = { ...scope, revision: count, commandId: id, expires: count };
 export const NativeOperationSchema = z.discriminatedUnion('type', [
@@ -40,6 +51,8 @@ export const NativeOperationSchema = z.discriminatedUnion('type', [
     library: libraryQuery.optional(), lookup: id.optional() }),
   z.strictObject({ type: z.literal('send'), ...change, text: z.string().min(1).max(32768).refine(s => !!s.trim()),
     controller: NativeModel, access, workers: z.array(NativeProvider).max(3),
+    autoProject: z.literal(true).optional(), autoController: z.literal(true).optional(),
+    engineAccess: NativeEngineAccess.optional(),
     // A switch explicitly acknowledges the previous run and its receipts.
     switchFrom: id.optional(), resume: id.optional() }),
   z.strictObject({ type: z.literal('cancel'), ...change, runId: id }),
@@ -52,12 +65,14 @@ const engineInfo = NativeModel.extend({
   quota: z.enum(['available', 'unknown', 'exhausted', 'unavailable']),
 });
 const event = z.strictObject({
+  projectId: id.optional(),
   seq: count, at: count, runId: id, engine: NativeProvider,
   kind: z.enum(['request', 'progress', 'question', 'approval', 'answer', 'tool', 'receipt', 'reply', 'blocked', 'cancelled', 'usage']),
   text: z.string().max(65536), tokens: count.optional(), costUsd: z.number().nonnegative().optional(),
 });
 export const NativeViewSchema = z.strictObject({
-  ...scope, revision: count, library: library.optional(),
+  topicId:id, projectId:id.optional(), revision: count, library: library.optional(),
+  chat:z.strictObject({engineAccess:NativeEngineAccess}).optional(),
   delivery: z.strictObject({
     commandId: id, checkedAt: count, runId: id.optional(), projectId: id.optional(),
   }).optional(),
@@ -70,12 +85,14 @@ export const NativeViewSchema = z.strictObject({
   run: z.strictObject({
     id, grantChanged: z.literal(true).optional(), status: z.enum(['running', 'waiting', 'answered', 'blocked', 'cancelled']),
     controller: NativeModel, access, workers: z.array(NativeProvider).max(3),
+    autoController:z.literal(true).optional(), engineAccess:NativeEngineAccess.optional(), route:z.string().max(240).optional(),
     calls: count, tokens: count, costUsd: z.number().nonnegative(), unpriced: count, unmetered: count,
     pending: z.strictObject({ ticket: id, question: z.string().max(65536), expires: count,
       kind: z.enum(['question', 'approval']) }).optional(),
   }).optional(),
   events: z.array(event).max(100), more: z.boolean(),
   tasks: z.array(z.strictObject({
+    projectId:id.optional(),
     taskId: id, taskRevision: count, id, sessionId: z.string().max(128).optional(),
     status: z.string().max(64), revision: count, reason: z.string().max(1024),
     tokensUsed: count, tokenBudget: count, deadline: count,

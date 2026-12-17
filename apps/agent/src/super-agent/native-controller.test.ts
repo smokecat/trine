@@ -326,12 +326,12 @@ test('automatic workspace upgrade and rollback preserve messages without disclos
   expect(legacy({type:'message.append',conversationId:topicId,text:'private legacy body'})).toMatchObject({result:{ok:true}});
   api.close();
   api = create(() => 1);
-  const reuse = {version:1,pairedAccess:true,engines:[codex],autonomous:true,cliAccounts:'subscriptions'};
+  const reuse = {version:2,pairedAccess:true,engines:[codex],autonomous:true,cliAccounts:'subscriptions'};
   writeFileSync(grant,JSON.stringify({...reuse,cliAccounts:{codex:'9'.repeat(64)}}));
   expect(() => api.installNative(install)).toThrow('Conflicting CLI account');
   writeFileSync(grant,JSON.stringify(reuse));
   api.installNative(install);
-  expect(api.capability()).toMatchObject({automaticText:true,nativeController:true,nativeAuto:true});
+  expect(api.capability()).toMatchObject({automaticText:true,nativeController:true,nativeChat:true,nativeAuto:true});
   const {epoch,token,revision:settingsRevision} = open();
   expect(epoch).toBe(previous.epoch);
   const request = {...base,type:'super.native.request',token,epoch,settingsRevision,

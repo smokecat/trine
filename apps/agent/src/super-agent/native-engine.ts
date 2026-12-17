@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { query } from '@anthropic-ai/claude-agent-sdk';
+import type { NativeEngineAccess as NativeEngineAccessSchema } from '@trine/core';
 import { z } from 'zod';
 import { ClaudeSession } from '../bridge/session.ts';
 import type { EventBody } from '../bridge/types.ts';
@@ -11,14 +12,19 @@ import { spawnCodexAppServer, type SpawnAppServer } from '../engine/codex/app-se
 import { GeminiEngine } from '../engine/gemini/engine.ts';
 import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
 import type { NativeLogins } from './native-login.ts';
-import { installAgyLogin, restrictedCodex, nativeProfile } from './native-engine-profile.ts';
+import { installAgyLogin, nativeCodexCatalog, nativeProfile } from './native-engine-profile.ts';
 import { NativeToolError } from './native-tool.ts';
 
 export type NativeEngineId = 'codex' | 'claude' | 'gemini';
+export type NativeEngineAccess = z.infer<typeof NativeEngineAccessSchema>;
 export type NativeQuota = 'available' | 'unknown' | 'exhausted' | 'unavailable';
 
 export interface NativeEngineCall {
   engine: NativeEngineId;
+  /** Effective host authority, resolved by the dispatcher. Omission keeps legacy restrictions. */
+  access?: NativeEngineAccess;
+  /** Observed activity only. A tool may already have acted when this event arrives. */
+  onNativeTool?: (name: string) => void;
   model: string;
   effort?: string;
   sessionId?: string;
@@ -56,6 +62,13 @@ export interface NativeEngineOptions {
 }
 
 type RateWindow = { percent: number; resetsAt?: number };
+// Recent CLIs report bundled plugins even in safe mode. Reject an external
+// plugin that uses a similar name, including one with a local manifest path.
+const bundledPlugin = z.object({
+  name: z.string().regex(/^cc-plugin-[a-z0-9-]+$/),
+  path: z.literal('builtin'), source: z.string(),
+}).refine(p => p.source === p.name + '@builtin');
+const delegationTools = ['Agent', 'Task', 'TeamCreate', 'CronCreate', 'Workflow', 'Monitor', 'ScheduleWakeup', 'SendMessage'];
 const count = z.number().int().nonnegative();
 const tokenSnapshot = z.object({
   last: z.object({ totalTokens: count }),
@@ -81,7 +94,8 @@ const failed = '原生主控未返回完整结果，请核对登录、模型、�
 /**
  * One native process per call. The private thread is the continuation handle.
  * It never enters SessionManager, a session broadcast, or an ordinary CLI home.
- * Tools are dispatched by the caller only after a successful terminal receipt.
+ * Trine tools require a successful terminal receipt. A full-access CLI can
+ * already have made local and external changes before returning or failing.
  */
 export class NativeEngineHost implements NativeEngine {
   readonly #closed = new AbortController();
@@ -122,6 +136,8 @@ export class NativeEngineHost implements NativeEngine {
 
   async run(call: NativeEngineCall): Promise<NativeEngineResult> {
     const { engine, prompt, model, effort } = call;
+    const full = call.access === 'full';
+    const permissionMode = full ? 'bypassPermissions' as const : 'plan' as const;
     const signal = AbortSignal.any([call.signal, this.#closed.signal]);
     this.#check(engine, signal);
     const bin = this.options[`${engine}Bin`]!;
@@ -130,7 +146,7 @@ export class NativeEngineHost implements NativeEngine {
     void completion.promise.catch(() => {});
     let native: CodexEngine | GeminiEngine | undefined;
     let session: EngineSession | undefined;
-    let catalog: Awaited<ReturnType<typeof restrictedCodex>> | undefined;
+    let catalog: Awaited<ReturnType<typeof nativeCodexCatalog>> | undefined;
     let lock: string | undefined;
     let releaseLogin: (() => void) | undefined;
     let verifyLogin: (() => void) | undefined;
@@ -140,12 +156,14 @@ export class NativeEngineHost implements NativeEngine {
     let total = -1;
     let responding: string | undefined;
     let announced = false;
+    const observed = new Set<string>();
     const fail = (message: string) => {
       if (done) return;
       done = true;
       completion.reject(new NativeToolError(message));
     };
     const beforePrompt = () => {
+      if (done || signal.aborted) throw new NativeToolError(interrupted);
       try { verifyLogin?.(); }
       catch (error) {
         fail(error instanceof NativeToolError ? error.message : interrupted);
@@ -185,7 +203,7 @@ export class NativeEngineHost implements NativeEngine {
       if (done || responding !== requestId || signal.aborted) return;
       responding = undefined;
       beforePrompt();
-      if (!session?.respondPermission({ requestId, verdict: 'allow', updatedInput: { answers } }))
+      if (!session?.respondPermission({ requestId, verdict: 'allow', updatedInput: { ...parsed, answers } }))
         fail('原生提问已过期，请核对后继续');
     };
     const emit = (event: EventBody) => {
@@ -201,13 +219,21 @@ export class NativeEngineHost implements NativeEngine {
             if (engine !== 'claude') text = event.text;
             break;
           case 'tool.start':
-            if (engine !== 'gemini' || event.toolName !== 'AskUserQuestion')
-              fail('检测到主控以外的原生工具调用，请核对隔离设置与执行结果');
+            // A pre-tool message is interim prose. Never dispatch it as a
+            // Trine operation when the native turn ends without a final reply.
+            text = '';
+            if (engine === 'gemini' && event.toolName === 'AskUserQuestion') break;
+            if (!full) return fail('检测到主控以外的原生工具调用，请核对隔离设置与执行结果');
+            if (!observed.has(event.toolUseId)) {
+              observed.add(event.toolUseId);
+              call.onNativeTool?.(/^[A-Za-z0-9_.:-]{1,80}$/.test(event.toolName) ? event.toolName : 'native');
+            }
             break;
           case 'permission.request':
             // No native permission request, including an MCP form, grants tool authority.
             if (!responding && (
-              (engine === 'gemini' && event.toolName === 'AskUserQuestion' && !event.options) ||
+              ((engine === 'gemini' || (engine === 'claude' && full)) &&
+                event.toolName === 'AskUserQuestion' && !event.options) ||
               (engine === 'codex' && event.toolName === 'CodexUserInput' && !event.options?.length)
             )) {
               responding = event.requestId;
@@ -251,14 +277,14 @@ export class NativeEngineHost implements NativeEngine {
       const login = lease?.login;
       verifyLogin = lease?.verify;
       this.#check(engine,signal);
-      const profile = nativeProfile(this.options.home, engine, bin, call.scope, login?.pin);
+      const profile = nativeProfile(this.options.home, engine, bin, call.scope, login?.pin, call.access);
       if (login?.engine === 'claude') profile.env.CLAUDE_CODE_OAUTH_TOKEN = login.token;
       if (login?.engine === 'gemini') releaseLogin = installAgyLogin(profile.env,login);
-      const args = { cwd: profile.cwd, beforePrompt, model, effort, emit, permissionMode: 'plan' as const,
+      const args = { cwd: profile.cwd, beforePrompt, model, effort, emit, permissionMode,
         resume: call.sessionId !== undefined, log: () => {} };
       let id = call.sessionId;
       if (engine === 'codex') {
-        if (!this.options.spawnCodex) catalog = await restrictedCodex(bin, profile, signal);
+        if (!this.options.spawnCodex) catalog = await nativeCodexCatalog(bin, profile, signal);
         this.#check(engine, signal);
         const codex = new CodexEngine({
           captureStartupSettings: true,
@@ -289,10 +315,10 @@ export class NativeEngineHost implements NativeEngine {
         this.#check(engine, signal);
         if (!codex.summary().available) throw new NativeToolError('Codex 主控未就绪，请核对登录和 CLI 配置');
         const metadata = codex.effortsOf(model);
-        if (!metadata) throw new NativeToolError('所选模型不在 Codex 受限目录中，未发送请求');
+        if (!metadata) throw new NativeToolError('所选模型不在 Codex 专用目录中，未发送请求');
         if (effort && !metadata.efforts.includes(effort))
           throw new NativeToolError('Codex 模型未声明支持所选推理强度，请调整设置');
-        const engineMode = 'read-only';
+        const engineMode = full ? 'full' : 'read-only';
         id ??= (await codex.startThread({ ...args, engineMode })).threadId;
         session = codex.createSession({ ...args, sessionId: id, engineMode, strictSettings: true,
           onTokenUsage: raw => {
@@ -303,11 +329,12 @@ export class NativeEngineHost implements NativeEngine {
           },
         });
       } else if (engine === 'gemini') {
-        const gemini = new GeminiEngine({ captureStartupSettings: true, spawn: {
-          main: this.options.spawnGemini ?? spawnGeminiAcp(bin, ['--disable-telemetry'], profile),
-        } });
+        const flags = ['--disable-telemetry'];
+        if (full) flags.push('--dangerously-skip-permissions');
+        const spawn = this.options.spawnGemini ?? spawnGeminiAcp(bin, flags, profile);
+        const gemini = new GeminiEngine({ captureStartupSettings: true, spawn: full ? { full: spawn } : { main: spawn } });
         native = gemini;
-        const engineMode = 'plan';
+        const engineMode = full ? 'full' : 'plan';
         const fresh = id ? undefined : await gemini.startThread({ ...args, engineMode, strictSettings: true });
         id ??= fresh!.threadId;
         session = gemini.createSession({
@@ -344,28 +371,33 @@ export class NativeEngineHost implements NativeEngine {
             beforePrompt();
           },
           queryFn: ({ prompt, options }) => start({ prompt, options: {
-            ...options, model: model === 'default' ? undefined : model, env: profile.env, tools: [], plugins: [], strictMcpConfig: true,
-            settingSources: [], allowDangerouslySkipPermissions: false, enableFileCheckpointing: false,
+            ...options, model: model === 'default' ? undefined : model, env: profile.env, plugins: [], strictMcpConfig: true,
+            tools: full ? { type: 'preset', preset: 'claude_code' } : [],
+            ...(full && { disallowedTools: delegationTools }),
+            settingSources: [], allowDangerouslySkipPermissions: full, enableFileCheckpointing: false,
             hooks: { Stop: [{ hooks: [async input => {
-              if (input.permission_mode && input.permission_mode !== 'plan') fail(failed);
+              if (input.permission_mode && input.permission_mode !== permissionMode) fail(failed);
               observeEffort(input.effort?.level);
               return {};
             }] }] },
-            extraArgs: { 'disable-slash-commands': null, 'safe-mode': null, restricted: null },
+            extraArgs: { 'disable-slash-commands': null, 'safe-mode': null, ...(!full && { restricted: null }) },
           } }),
           onSettings: message => {
-            if (message.session_id !== id || (message.permissionMode !== undefined && message.permissionMode !== 'plan'))
+            if (message.session_id !== id || (message.permissionMode !== undefined && message.permissionMode !== permissionMode))
               return fail(failed);
             if (message.subtype !== 'init') return;
-            if (message.cwd !== profile.cwd || message.permissionMode !== 'plan' || message.tools?.length !== 0 ||
-                message.mcp_servers?.length !== 0 || message.plugins?.length || !message.model ||
+            if (message.cwd !== profile.cwd || message.permissionMode !== permissionMode ||
+                (full ? !message.tools?.includes('Bash') || message.tools.some(name => delegationTools.includes(name))
+                  : message.tools?.length !== 0) ||
+                message.mcp_servers?.length !== 0 || message.plugins?.some(p => !bundledPlugin.safeParse(p).success) ||
+                !message.model ||
                 (selected && selected !== message.model) || (model !== 'default' && !models.has(message.model)))
               return fail(failed);
             selected = message.model;
             observeEffort(message.effort);
           },
           onResult: result => {
-            if (result.subtype !== 'success' || result.is_error !== false || result.stop_reason !== 'end_turn' ||
+            if ((full && !selected) || result.subtype !== 'success' || result.is_error !== false || result.stop_reason !== 'end_turn' ||
                 result.session_id !== id || result.permission_denials?.length !== 0 || typeof result.result !== 'string')
               return fail(failed);
             if (requested && !applied) {

@@ -10,7 +10,7 @@ import { createIsolatedCodex } from '../engine/codex/isolated-cli.fixture.ts';
 import { FakeAcp, fakeConfigOptions } from '../engine/gemini/fake-acp.ts';
 import { cliAccountPin, loginPaths, NativeLogins } from './native-login.ts';
 import { NativeController, NativePolicySchema } from './native-controller.ts';
-import { restrictedCodex, nativeProfile } from './native-engine-profile.ts';
+import { nativeCodexCatalog, nativeProfile } from './native-engine-profile.ts';
 import { NativeEngineHost, type NativeEngineCall, type NativeEngineOptions } from './native-engine.ts';
 
 const cleanups: (() => void)[] = [];
@@ -36,7 +36,7 @@ function fixture(options: Omit<NativeEngineOptions, 'home'>) {
 const codexBin = process.env.TRINE_TEST_CODEX_BIN;
 test.skipIf(!codexBin)('Codex app-server flags, restricted model tools and restart on a synthetic provider', async () => {
   const { home, abort } = fixture({});
-  const catalog = await restrictedCodex(codexBin!, nativeProfile(home, 'codex', codexBin!), abort.signal);
+  const catalog = await nativeCodexCatalog(codexBin!, nativeProfile(home, 'codex', codexBin!), abort.signal);
   cleanups.unshift(catalog.close);
   const requests: unknown[] = [];
   const fake = await createIsolatedCodex(codexBin!, ({ body }) => {
@@ -76,9 +76,30 @@ test.skipIf(!codexBin)('Codex app-server flags, restricted model tools and resta
   }
 }, 30_000);
 
+test.skipIf(!codexBin)('Codex full access runs a shell command outside the engine cwd on a synthetic provider', async () => {
+  const { home, abort } = fixture({});
+  const profile = nativeProfile(home, 'codex', codexBin!, undefined, undefined, 'full');
+  const catalog = await nativeCodexCatalog(codexBin!, profile, abort.signal);
+  cleanups.unshift(catalog.close);
+  const file = join(home, 'marker');
+  const command = "printf synthetic > '" + file.replaceAll("'", "'\\''") + "'";
+  const fake = await createIsolatedCodex(codexBin!, ({ index }) =>
+    index === 1 ? { command } : 'Finished', catalog.args);
+  try {
+    const { engine, call } = fixture({ codexBin: 'synthetic', spawnCodex: fake.spawn });
+    const tools: string[] = [];
+    const result = await engine.run({ ...call, access: 'full', onNativeTool: name => tools.push(name) });
+    expect(result.text).toBe('Finished');
+    expect(tools).toEqual(['Shell']);
+    expect(readFileSync(file, 'utf8')).toBe('synthetic');
+  } finally {
+    await fake.close();
+  }
+}, 30_000);
+
 test.skipIf(!codexBin)('Codex app-server sends a native form and observes the paired answer', async () => {
   const { home, abort } = fixture({});
-  const catalog = await restrictedCodex(codexBin!, nativeProfile(home, 'codex', codexBin!), abort.signal);
+  const catalog = await nativeCodexCatalog(codexBin!, nativeProfile(home, 'codex', codexBin!), abort.signal);
   cleanups.unshift(catalog.close);
   let receipt: unknown;
   const fake = await createIsolatedCodex(codexBin!, ({ index, body }) => {
@@ -154,6 +175,30 @@ test('Codex · binding precedes one restricted send, repeated token notices coun
   expect(api.killed).toBe(1);
 });
 
+test('Codex · full access checks startup, turn and resume authority and rejects conflicting sandbox receipts', async () => {
+  const { id, api, engine, call, settings, started, send } = codexScenario();
+  const full = { ...call, access: 'full' as const };
+  const ack = (v: unknown) => ({ ...settings(v), sandbox: { type: 'dangerFullAccess' } });
+  api.routes['thread/start'] = v => ({ ...ack(v), sandboxPolicy: { type: 'readOnly', networkAccess: false } });
+  await expect(engine.run(full)).rejects.toThrow('未返回完整结果');
+  await expect(engine.run({ ...full, sessionId: id })).rejects.toThrow('未返回完整结果');
+  expect(api.calls.some(c => c.method === 'turn/start')).toBeFalse();
+  api.routes['thread/start'] = ack;
+  const tools: string[] = [];
+  const result = engine.run({ ...full, onNativeTool: name => tools.push(name) });
+  await started;
+  for (const { method, params } of api.calls) {
+    if (method === 'thread/start' || method === 'thread/resume')
+      expect(params).toMatchObject({ sandbox: 'danger-full-access', approvalPolicy: 'never', approvalsReviewer: 'user' });
+    if (method === 'turn/start')
+      expect(params).toMatchObject({ sandboxPolicy: { type: 'dangerFullAccess' }, approvalPolicy: 'never', approvalsReviewer: 'user' });
+  }
+  send('item/started', { item: { type: 'commandExecution', id: 'tool', command: 'synthetic' } });
+  send('thread/settings/updated', { threadSettings: settings(api.calls.find(c => c.method === 'thread/start')!.params) });
+  await expect(result).rejects.toThrow('未返回完整结果');
+  expect(tools).toEqual(['Shell']);
+});
+
 function askCodex(ctx: ReturnType<typeof codexScenario>, secret = false) {
   ctx.api.handlers!.onLine(JSON.stringify({
     id: 900, method: 'item/tool/requestUserInput', params: {
@@ -227,7 +272,7 @@ test('Codex · refused binding, bad permissions, unsupported effort and exhauste
   await expect(engine.run({ ...call, bind: () => { throw new Error('sensitive detail'); } })).rejects.toThrow('未返回完整结果');
   api.routes['thread/resume'] = input => ({ ...settings(input), sandbox: { type: 'dangerFullAccess' } });
   await expect(engine.run({ ...call, sessionId: id })).rejects.toThrow('未返回完整结果');
-  await expect(engine.run({ ...call, model: 'unknown' })).rejects.toThrow('受限目录');
+  await expect(engine.run({ ...call, model: 'unknown' })).rejects.toThrow('专用目录');
   await expect(engine.run({ ...call, effort: 'unavailable' })).rejects.toThrow('未声明支持');
   api.routes['account/rateLimits/read'] = () => ({ rateLimits: { primary: { usedPercent: 100 } } });
   await expect(engine.run(call)).rejects.toThrow('额度已耗尽');
@@ -278,6 +323,80 @@ test('Antigravity · no fallback from a rejected setting, native tools cannot be
     return { stopReason: 'end_turn' };
   };
   await expect(engine.run(call)).rejects.toThrow('原生工具调用');
+});
+
+test('Antigravity · full process accepts default ACP reports and rejects a mode change on resume or during execution', async () => {
+  const { id, api, engine, call } = geminiScenario();
+  const tools: string[] = [];
+  const full = { ...call, access: 'full' as const, onNativeTool: (name: string) => tools.push(name) };
+  api.routes['session/set_config_option'] = () => ({ configOptions: fakeConfigOptions() });
+  api.routes['session/prompt'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'current_mode_update', currentModeId: 'default' });
+    ctx.update(id, { sessionUpdate: 'tool_call', toolCallId: 'a', name: 'run_command',
+      status: 'in_progress', rawInput: { CommandLine: 'synthetic' } });
+    ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Done' } });
+    return { stopReason: 'end_turn' };
+  };
+  expect(await engine.run(full)).toEqual({ text: 'Done' });
+  expect(tools).toEqual(['Shell']);
+  api.routes['session/resume'] = () => ({ sessionId: id, modes: { currentModeId: 'auto' },
+    configOptions: fakeConfigOptions('synthetic-pro', 'high', 'auto') });
+  await expect(engine.run({ ...full, sessionId: id })).rejects.toThrow('未返回完整结果');
+  expect(api.calls.filter(c => c.method === 'session/prompt')).toHaveLength(1);
+  expect(api.calls.some(c => c.method === 'session/set_mode')).toBeFalse();
+  api.routes['session/prompt'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Before the tool' } });
+    ctx.update(id, { sessionUpdate: 'tool_call', toolCallId: 'b', name: 'run_command', status: 'in_progress' });
+    return { stopReason: 'end_turn' };
+  };
+  await expect(engine.run(full)).rejects.toThrow('未返回完整结果');
+  api.routes['session/prompt'] = (_, ctx) => {
+    ctx.update(id, { sessionUpdate: 'current_mode_update', currentModeId: 'plan' });
+    return { stopReason: 'end_turn' };
+  };
+  await expect(engine.run(full)).rejects.toThrow('未返回完整结果');
+});
+
+test('Claude · full access requires bypass permission and command tools, and reports tool names without arguments', async () => {
+  const seen: Options[] = [];
+  const tools: string[] = [];
+  const { engine, call } = fixture({
+    claudeBin: 'synthetic',
+    queryClaude: ({ prompt, options }) => {
+      seen.push(options!);
+      const gen = async function* () {
+        if (typeof prompt === 'string') return;
+        for await (const message of prompt) {
+          if (seen.length !== 4) yield {
+            type: 'system', subtype: 'init', session_id: options!.sessionId, cwd: options!.cwd,
+            model: 'synthetic-sonnet', permissionMode: seen.length === 2 ? 'plan' : 'bypassPermissions',
+            tools: seen.length === 3 ? [] : ['Bash', 'Edit'], mcp_servers: [],
+            plugins: [{ name: 'cc-plugin-example', path: 'builtin', source: 'cc-plugin-example@builtin' }],
+          };
+          if (seen.length === 1) yield {
+            type: 'assistant', message: { id: 'a', content: [
+              { type: 'tool_use', id: 'b', name: 'Bash', input: { command: 'synthetic' } },
+            ] },
+          };
+          yield {
+            type: 'result', subtype: 'success', is_error: false, stop_reason: 'end_turn', result: 'Done',
+            permission_denials: [], session_id: options!.sessionId, user_message_uuid: message.uuid,
+          };
+        }
+      };
+      return Object.assign(gen(), { close() {} }) as unknown as Query;
+    },
+  });
+  const full = { ...call, engine: 'claude' as const, access: 'full' as const,
+    onNativeTool: (name: string) => tools.push(name) };
+  expect((await engine.run(full)).text).toBe('Done');
+  expect(tools).toEqual(['Bash']);
+  expect(seen[0]).toMatchObject({
+    permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true,
+    tools: { type: 'preset', preset: 'claude_code' }, settingSources: [], strictMcpConfig: true,
+  });
+  expect(seen[0]?.extraArgs).toEqual({ 'disable-slash-commands': null, 'safe-mode': null });
+  for (let i = 0; i < 3; i++) await expect(engine.run(full)).rejects.toThrow('未返回完整结果');
 });
 
 test('Claude · restricted SDK, successful result, failed result and cost accounting', async () => {
@@ -339,6 +458,27 @@ test('Profiles · changed startup policy prevents dispatch and does not overwrit
   expect(nativeProfile(home, 'codex', 'synthetic', 'project1').cwd).not.toBe(codex.cwd);
   writeFileSync(join(codex.env.CODEX_HOME!, 'config.toml'), '');
   expect(() => nativeProfile(home, 'codex', 'synthetic')).toThrow('目录配置不匹配');
+});
+
+test('Profiles · separate settings and history by access, protect the existing agy deny policy', () => {
+  const { home } = fixture({});
+  for (const engine of ['gemini', 'codex', 'claude'] as const) {
+    for (const pin of [undefined, 'synthetic']) {
+      const restricted = nativeProfile(home, engine, 'synthetic', 'example', pin);
+      const full = nativeProfile(home, engine, 'synthetic', 'example', pin, 'full');
+      expect(full.cwd).not.toBe(restricted.cwd);
+      expect(full.env.HOME).not.toBe(restricted.env.HOME);
+      expect(full.env.ANTHROPIC_API_KEY).toBeUndefined();
+      if (engine !== 'gemini') continue;
+      for (const path of ['config/hooks.json', 'antigravity-cli/settings.json']) {
+        expect(existsSync(join(restricted.env.HOME!, '.gemini', path))).toBeTrue();
+        expect(existsSync(join(full.env.HOME!, '.gemini', path))).toBeFalse();
+      }
+      writeFileSync(join(full.env.HOME!, '.gemini', 'config', 'hooks.json'), '{}');
+      expect(() => nativeProfile(home, engine, 'synthetic', 'example', pin, 'full')).toThrow('目录配置不匹配');
+      expect(nativeProfile(home, engine, 'synthetic', 'example', pin, 'restricted')).toEqual(restricted);
+    }
+  }
 });
 
 test('Codex · real session and controller exchange one tool receipt, then resume the bound thread', async () => {
@@ -560,6 +700,8 @@ test('Antigravity · default pins the actual model and effort of new and resumed
 test('Claude · effective SDK permissions, tools and model must agree with the controller grant', async () => {
   const cases = [
     {}, { permissionMode: 'acceptEdits' }, { model: 'other' }, { tools: ['Bash'] },
+    { plugins: [{ name: 'cc-plugin-example', path: 'local', source: 'cc-plugin-example@builtin' }] },
+    { plugins: [{ name: 'cc-plugin-example', path: 'builtin', source: 'external' }] },
     { mcp_servers: [{ name: 'external' }] }, { effort: null }, { effort: 'low' }, { status: 'changed' },
   ];
   for (const changed of cases) {

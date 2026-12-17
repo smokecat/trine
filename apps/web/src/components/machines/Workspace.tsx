@@ -376,6 +376,7 @@ export function Workspace({
       {useNative ? (
         <Suspense fallback={<p role="status" className="p-4">正在读取主控记录…</p>}>
           <NativePanel key={taskScope} machineId={machineId} topicId={id} page={page} session={workspace.session}
+            sendKey={client.prefs?.sendKey} snippets={client.prefs?.promptSnippets}
             busy={busy} create={title => run.current('', {type:'conversation.create', title})} />
         </Suspense>
       ) : <>

@@ -10,7 +10,7 @@ if (import.meta.main) {
     if (new Set(engines).size !== engines.length) throw Error();
     const paths = loginPaths();
     const cliAccounts = Object.fromEntries(engines.map(engine => [engine,cliAccountPin(engine,paths[engine])]));
-    console.log(JSON.stringify({version:1,pairedAccess:true,autonomous:true,parallel:true,cliAccounts,
+    console.log(JSON.stringify({version:2,pairedAccess:true,engineAccess:'full',autonomous:true,parallel:true,cliAccounts,
       engines:engines.map(engine => ({engine,model:'default'}))}, null, 2));
   } catch (error) {
     console.error(error instanceof NativeToolError ? error.message : '请指定要授权的引擎（codex、claude、gemini），每种只写一次');

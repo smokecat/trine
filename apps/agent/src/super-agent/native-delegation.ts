@@ -131,7 +131,10 @@ export class NativeDelegation {
       reason: task.pendingStop ? '停止尚未确认，请等待核对' : reason, tokensUsed, tokenBudget, deadline };
   }
 
-  list(topicId: string, projectId?: string) {
+  list(topicId: string, projectId?: string, chat = false) {
+    if (chat) return this.db.query<Link,[string]>(
+      'SELECT * FROM native_delegations WHERE topicId=? ORDER BY rowid DESC LIMIT 100'
+    ).all(topicId).map(link => ({...this.#view(link),projectId:link.projectId}));
     if (!projectId) return [];
     return this.db.query<Link, [string, string]>(
       'SELECT * FROM native_delegations WHERE topicId=? AND projectId=? ORDER BY rowid DESC LIMIT 40',
