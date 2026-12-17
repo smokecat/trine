@@ -104,7 +104,8 @@ import type {
 // - 0.34.0 起由主控调用项目操作，可选授权远程只读分析，协议不变。
 // - 0.35.0 起可显式启用原生主控、项目记忆及长任务委派，旧工作台和配对授权保持不变。
 // - 0.35.1 起原生主控可复用已绑定的 CLI 登录，并可授权默认自主执行。
-export const AGENT_VERSION = '0.35.1';
+// - 0.36.0 起原生主控 v2 支持跨项目长对话、自动选型和后台任务组，v1 授权保持原样。
+export const AGENT_VERSION = '0.36.0';
 
 export function buildMachineInfo(input: {
   name: string;
