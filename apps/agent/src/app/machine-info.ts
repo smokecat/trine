@@ -105,7 +105,9 @@ import type {
 // - 0.35.0 起可显式启用原生主控、项目记忆及长任务委派，旧工作台和配对授权保持不变。
 // - 0.35.1 起原生主控可复用已绑定的 CLI 登录，并可授权默认自主执行。
 // - 0.36.0 起原生主控 v2 支持跨项目长对话、自动选型和后台任务组，v1 授权保持原样。
-export const AGENT_VERSION = '0.36.0';
+// - 0.37.0 起历史回看支持按需加载工具详情（MachineInfo.historyDetails、omitToolDetails、
+//   session.history.detail.request/response）与子工具截断统计；原生主控增强项目路由、恢复范围与返工提示（nativeReworkNotice）。
+export const AGENT_VERSION = '0.37.0';
 
 export function buildMachineInfo(input: {
   name: string;
