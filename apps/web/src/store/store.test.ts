@@ -3,9 +3,9 @@ import { LONG_TASK_DEFAULTS, type LongTaskSummary } from '@trine/core';
 import { generateKeyPair, sodiumReady } from '@trine/core/crypto';
 import { MemoryDocStore, MemoryKv } from '../lib/adapters.ts';
 import { TrineClient } from '../lib/client.ts';
-import { KV_PEER } from '../lib/storage.ts';
+import { defaultPrefs, KV_PEER, savePrefs } from '../lib/storage.ts';
 import { FakeClock, FakeSocketFactory, flushMicrotasks, sealA2c } from '../lib/test-utils.ts';
-import { bindClient, createTrineStore } from './index.ts';
+import { bindClient, createTrineStore, hydrateStoreFromKv } from './index.ts';
 
 beforeAll(async () => {
   await sodiumReady();
@@ -149,5 +149,54 @@ describe('store · 契约新增字段（阶段 1 评审）', () => {
     sockets.last.emitClose(1006);
     expect(store.getState().syncing).toEqual({});
     client.stop();
+  });
+});
+
+describe('store · 启动期同步 Kv 预水合', () => {
+  test('已配对 peer 与 prefs 在异步 client 就绪前同步水合', () => {
+    const kv = new MemoryKv();
+    kv.set(
+      KV_PEER,
+      JSON.stringify({
+        v: 1,
+        serverUrl: 'https://relay.example',
+        machines: { mbp: { agentBoxPubKey: 'pk', pairedAt: 1, outSeq: {}, inCursors: {}, sessions: {} } },
+      }),
+    );
+    savePrefs(kv, {
+      ...defaultPrefs(),
+      sidebarCollapsed: true,
+      sidebarWidth: 360,
+      contentWidth: 'wide',
+    });
+    const store = createTrineStore();
+    expect(store.getState().paired).toBe(false);
+
+    hydrateStoreFromKv(store, kv);
+    expect(store.getState().paired).toBe(true);
+    expect(store.getState().serverUrl).toBe('https://relay.example');
+    expect(store.getState().prefs).toMatchObject({
+      sidebarCollapsed: true,
+      sidebarWidth: 360,
+      contentWidth: 'wide',
+    });
+  });
+
+  test('空 machines / 缺失 / 损坏 JSON 均安全回退为未配对与默认 prefs', () => {
+    const emptyMachines = new MemoryKv();
+    emptyMachines.set(KV_PEER, JSON.stringify({ v: 1, serverUrl: 'https://relay.example', machines: {} }));
+    const s1 = createTrineStore();
+    hydrateStoreFromKv(s1, emptyMachines);
+    expect(s1.getState().paired).toBe(false);
+    expect(s1.getState().serverUrl).toBe('https://relay.example');
+
+    const corrupt = new MemoryKv();
+    corrupt.set(KV_PEER, '{bad json');
+    corrupt.set('trine.prefs', '{bad json');
+    const s2 = createTrineStore();
+    hydrateStoreFromKv(s2, corrupt);
+    expect(s2.getState().paired).toBe(false);
+    expect(s2.getState().serverUrl).toBeNull();
+    expect(s2.getState().prefs.sidebarCollapsed).toBe(false);
   });
 });

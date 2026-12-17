@@ -41,6 +41,18 @@ const TONE_CLASS: Record<UsageTone, string> = {
 };
 
 /**
+ * 窄屏（<900px）内联用量按钮的命中热区：
+ * - 严格限定在 `max-[899px]:` 内，不放大 ≥900px 触控桌面页头与侧栏；
+ * - 横向保底 44px（`min-w-11`）覆盖短标签（如 `5h 62%`、`ctx —`），纵向取 36px（`min-h-9`）
+ *   以在 320–375px 多排控件高度与触控命中率之间保持平衡。
+ */
+const NARROW_USAGE_BUTTON_CLASS =
+  'rounded max-[899px]:min-h-9 max-[899px]:min-w-11 max-[899px]:items-center max-[899px]:justify-center max-[899px]:px-1.5';
+
+/** 窄屏交互式用量按钮容器：与 36×44 按钮热区匹配垂直居中与行/列距，≥900px 维持原基线紧凑布局 */
+const NARROW_USAGE_GROUP_CLASS = 'max-[899px]:items-center max-[899px]:gap-x-1.5 max-[899px]:gap-y-1';
+
+/**
  * 一个限额窗口：「5h 62%」。悬停看详情（windowTitle）；`toggleable` 时是按钮，点一下在
  * 百分比和距重置的倒计时（「1h20m」）之间切换——手机没有悬停，靠它看重置时间。
  */
@@ -87,11 +99,14 @@ function WindowValue({
       </span>
     );
   }
+  const toggleLabel = `${title} · 点击切换百分比 / 剩余时间`;
   return (
     <button
       type="button"
-      className={cn(className, 'hover:text-text cursor-pointer')}
-      title={`${title} · 点击切换百分比 / 剩余时间`}
+      className={cn(className, 'hover:text-text cursor-pointer', NARROW_USAGE_BUTTON_CLASS)}
+      title={toggleLabel}
+      aria-label={toggleLabel}
+      aria-pressed={showCountdown}
       data-testid="usage-window-value"
       onClick={() => setCountdown((v) => !v)}
     >
@@ -117,7 +132,11 @@ function EngineLabel({ engineId, name, mode }: { engineId: string; name: string;
     );
   }
   return (
-    <span data-testid="usage-engine-label" data-engine={engineId} className="text-text-2 inline-flex self-start font-medium">
+    <span
+      data-testid="usage-engine-label"
+      data-engine={engineId}
+      className="text-text-2 inline-flex self-start font-medium max-[899px]:min-h-9 max-[899px]:items-center"
+    >
       <EngineName engineId={engineId} name={name} />
     </span>
   );
@@ -201,7 +220,7 @@ export function PlanUsageLine({
     <span
       data-testid="plan-usage"
       data-engine={CLAUDE_ENGINE_ID}
-      className={cn('inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs', className)}
+      className={cn('inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs', interactive && NARROW_USAGE_GROUP_CLASS, className)}
     >
       <EngineLabel engineId={CLAUDE_ENGINE_ID} name="Claude" mode={label} />
       <ClaudeWindows rateLimits={rateLimits} now={now} showReset={showReset} toggleable={interactive} />
@@ -249,9 +268,16 @@ export function EngineUsageLines({
   const engines = enginesWithLimits(info);
   if (engines.length === 0) return null;
   return (
-    <span data-testid="engine-usage" className={cn('inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs', className)}>
+    <span
+      data-testid="engine-usage"
+      className={cn('inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5 text-xs', interactive && NARROW_USAGE_GROUP_CLASS, className)}
+    >
       {engines.map((engine) => (
-        <span key={engine.id} className="inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5" data-engine={engine.id}>
+        <span
+          key={engine.id}
+          className={cn('inline-flex flex-wrap items-baseline gap-x-3 gap-y-0.5', interactive && NARROW_USAGE_GROUP_CLASS)}
+          data-engine={engine.id}
+        >
           <EngineLabel engineId={engine.id} name={engineTag(engine)} mode={label} />
           <EngineWindows engine={engine} now={now} toggleable={interactive} showReset={showReset} />
         </span>
@@ -282,24 +308,24 @@ export function MachineUsageRows({
   return (
     <div
       data-testid="machine-usage-rows"
-      className={cn('grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1.5 text-xs', className)}
+      className={cn('grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-baseline gap-x-3 gap-y-1.5 text-xs max-[899px]:items-start', className)}
     >
       {showClaude && (
         <div className="contents" data-testid="usage-row" data-engine={CLAUDE_ENGINE_ID}>
           <EngineLabel engineId={CLAUDE_ENGINE_ID} name={engineTag(claude)} mode="full" />
           {hasClaudeWindows(rateLimits) ? (
-            <span data-testid="plan-usage" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
+            <span data-testid="plan-usage" className={cn('flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5', NARROW_USAGE_GROUP_CLASS)}>
               <ClaudeWindows rateLimits={rateLimits} now={now} showReset toggleable />
             </span>
           ) : (
-            <span className="text-text-3">暂无数据，会话活动后更新</span>
+            <span className="text-text-3 max-[899px]:inline-flex max-[899px]:min-h-9 max-[899px]:items-center">暂无数据，会话活动后更新</span>
           )}
         </div>
       )}
       {others.map((engine) => (
         <div key={engine.id} className="contents" data-testid="usage-row" data-engine={engine.id}>
           <EngineLabel engineId={engine.id} name={engineTag(engine)} mode="full" />
-          <span data-testid="engine-usage" className="flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5">
+          <span data-testid="engine-usage" className={cn('flex min-w-0 flex-wrap items-baseline gap-x-3 gap-y-0.5', NARROW_USAGE_GROUP_CLASS)}>
             <EngineWindows engine={engine} now={now} toggleable />
           </span>
         </div>
@@ -365,7 +391,7 @@ export function PlanUsageStrip({
   );
   if (rows.length === 0) return null;
   return (
-    <div data-testid="plan-usage-strip" className={cn('flex flex-col gap-0.5', className)}>
+    <div data-testid="plan-usage-strip" className={cn('flex flex-col gap-0.5 max-[899px]:gap-1', className)}>
       {rows.map((m) => {
         const multi = hasMultipleEngines(m.info);
         // 多引擎或窗口超过两个（如带 Fable）时只给百分比，侧栏 300px 才排得下
@@ -375,7 +401,7 @@ export function PlanUsageStrip({
             {rows.length > 1 && <span className="text-text-3 max-w-[30%] shrink-0 truncate font-mono">{m.name}</span>}
             {/* 用量与资源摘要同一列：放不下时摘要换到下一行靠右（PC 侧栏只有 300px）。
                 flex-auto 而不是 flex-1：按内容宽度参与换行判断 */}
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2">
+            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-x-2 max-[899px]:gap-y-1">
               {hasClaudeWindows(m.info?.rateLimits) ? (
                 <PlanUsageLine
                   rateLimits={m.info?.rateLimits}
@@ -424,6 +450,7 @@ export function SessionUsage({
   model,
   now,
   onRefreshContext,
+  className,
 }: {
   context: ContextUsage | undefined;
   rateLimits: RateLimits | undefined;
@@ -434,6 +461,7 @@ export function SessionUsage({
   now: number;
   /** 手动刷新 context；resolve 后结束转圈（成败提示由调用方负责） */
   onRefreshContext?: (() => Promise<void>) | undefined;
+  className?: string;
 }): React.JSX.Element | null {
   const [refreshing, setRefreshing] = useState(false);
   const ctx = context === undefined ? undefined : contextView(context);
@@ -458,13 +486,25 @@ export function SessionUsage({
     ...(canRefresh ? ['点击刷新'] : []),
   ].join(' · ');
   return (
-    <span data-testid="session-usage" className="inline-flex shrink-0 items-baseline gap-2">
+    <span
+      data-testid="session-usage"
+      className={cn(
+        'inline-flex min-w-0 flex-wrap items-baseline gap-x-2 gap-y-0.5 min-[900px]:shrink-0',
+        NARROW_USAGE_GROUP_CLASS,
+        className,
+      )}
+    >
       {canRefresh ? (
         <button
           type="button"
           data-testid="session-context"
-          className="tabular hover:text-text-2 cursor-pointer whitespace-nowrap underline decoration-dotted underline-offset-2 disabled:cursor-default"
+          className={cn(
+            'tabular hover:text-text-2 inline-flex cursor-pointer items-baseline whitespace-nowrap underline decoration-dotted underline-offset-2 disabled:cursor-default',
+            NARROW_USAGE_BUTTON_CLASS,
+          )}
           title={ctxTitle}
+          aria-label={ctxTitle}
+          aria-busy={refreshing || undefined}
           disabled={refreshing}
           onClick={() => {
             setRefreshing(true);

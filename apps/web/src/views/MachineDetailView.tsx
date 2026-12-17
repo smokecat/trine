@@ -105,6 +105,8 @@ export function MachineDetailView(): React.JSX.Element {
   const archivedCount = countArchived(sessions, machine.machineId);
   const totalCount = Object.keys(sessions[machine.machineId] ?? {}).length - archivedCount;
 
+  const onlineLabel = machine.online === true ? '在线' : machine.online === false ? '离线' : '状态未知';
+
   return (
     <>
       <AppHead
@@ -112,7 +114,12 @@ export function MachineDetailView(): React.JSX.Element {
         backOnDesktop
         title={machine.name}
         meta={machine.machineId}
-        right={<StatusDot tone={machineTone(machine.online)} />}
+        right={
+          <span data-testid="detail-online-indicator" className="inline-flex shrink-0 items-center" title={onlineLabel}>
+            <StatusDot tone={machineTone(machine.online)} />
+            <span className="sr-only">{onlineLabel}</span>
+          </span>
+        }
       />
       <div className="flex min-h-0 flex-1 flex-col gap-5 overflow-y-auto px-4 py-4 text-sm">
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1.5">

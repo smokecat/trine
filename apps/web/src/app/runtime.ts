@@ -25,7 +25,7 @@ import {
 import type { TrineClient } from '../lib/client.ts';
 import { LeaderElector } from '../lib/leader.ts';
 import { ClientLifecycle } from './lifecycle.ts';
-import { bindClient, bindLeader, createTrineStore, type TrineStore } from '../store/index.ts';
+import { bindClient, bindLeader, createTrineStore, hydrateStoreFromKv, type TrineStore } from '../store/index.ts';
 
 export interface RuntimeState {
   phase: 'booting' | 'ready' | 'error';
@@ -53,6 +53,9 @@ export async function boot(): Promise<void> {
   try {
     const { kv, persistent } = browserKv();
     const docs = browserDocStore();
+    // 在放行外壳（phase: 'ready'）之前先读同步 Kv，拿到真实 paired / prefs；
+    // 否则在异步加载 libsodium 与 IndexedDB 期间，桌面端会短暂落入 `!paired` 的移动外壳。
+    hydrateStoreFromKv(store, kv);
     runtimeState.setState({ persistent });
 
     // 生命周期接线（代际号保证任何时刻最多一个 client；create 抛错进错误态）

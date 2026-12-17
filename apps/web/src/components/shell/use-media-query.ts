@@ -14,13 +14,20 @@ import { useSyncExternalStore } from 'react';
 /** PC 布局起点，与 styles.css / 原型保持一致 */
 export const DESKTOP_QUERY = '(min-width: 900px)';
 
+const subscribers = new Map<string, (onChange: () => void) => () => void>();
+
 function subscribe(query: string): (onChange: () => void) => () => void {
-  return (onChange) => {
-    if (typeof matchMedia !== 'function') return () => {};
-    const mql = matchMedia(query);
-    mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
-  };
+  let fn = subscribers.get(query);
+  if (fn === undefined) {
+    fn = (onChange) => {
+      if (typeof matchMedia !== 'function') return () => {};
+      const mql = matchMedia(query);
+      mql.addEventListener('change', onChange);
+      return () => mql.removeEventListener('change', onChange);
+    };
+    subscribers.set(query, fn);
+  }
+  return fn;
 }
 
 export function useMediaQuery(query: string): boolean {

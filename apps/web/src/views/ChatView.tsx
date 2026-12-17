@@ -77,6 +77,7 @@ import {
   agentSupportsAttachments,
   agentSupportsBgTaskStop,
   agentSupportsHistory,
+  agentSupportsHistoryDetails,
   agentSupportsPlanOptions,
   agentSupportsRewind,
   agentSupportsSubagentHistory,
@@ -113,6 +114,11 @@ import { composerPickerLabel, ExtComposerPicker, useComposerExtensions } from '@
 import { useExtRecords } from '@/components/ext/use-ext.ts';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { contentMaxWidth, effectiveContentWidth, setContentWidthOverride, type ContentWidth } from '@/lib/layout-prefs.ts';
+
+/** 首屏自动拉取本机历史的条数上限（比 agent 默认 200 小，减少初始传输，更早内容走「加载更早」按需翻页） */
+const HISTORY_INITIAL_LIMIT = 60;
+/** 点击「加载更早」时的单页条数上限 */
+const HISTORY_OLDER_LIMIT = 100;
 
 type InfoCardState =
   | { kind: 'status'; rows: { label: string; value: string }[] }
@@ -288,19 +294,24 @@ export function ChatView(): React.JSX.Element {
     listSessionsOnce(machineId);
   }, [listSessionsOnce, machineId, machine?.online, meta]);
 
+  const supportsHistoryDetails = agentSupportsHistoryDetails(machine?.info);
   const loadHistory = useCallback(
     (older: boolean) => {
       if (!client || machineId === '' || sessionId === '') return;
       setHistoryLoad({ key, state: 'loading' });
       client
-        .loadHistory(machineId, sessionId, { older })
+        .loadHistory(machineId, sessionId, {
+          older,
+          limit: older ? HISTORY_OLDER_LIMIT : HISTORY_INITIAL_LIMIT,
+          omitToolDetails: supportsHistoryDetails,
+        })
         .then(() => setHistoryLoad((cur) => (cur?.key === key ? null : cur)))
         .catch((err: unknown) => {
           const message = err instanceof Error ? err.message : String(err);
           setHistoryLoad((cur) => (cur?.key === key ? { key, state: 'error', message } : cur));
         });
     },
-    [client, machineId, sessionId, key],
+    [client, machineId, sessionId, key, supportsHistoryDetails],
   );
 
   // 同步结束后自动要一页本机历史（每条时间线一次：拉过就记在 timeline.history 上）。
@@ -550,6 +561,8 @@ export function ChatView(): React.JSX.Element {
       attachmentUrl: (blobId) => client?.attachmentUrl(blobId),
       onLoadSubagentHistory: (toolUseId) =>
         client ? client.loadSubagentHistory(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
+      onLoadToolDetail: (toolUseId) =>
+        client ? client.loadToolDetail(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
     }),
     [client, machineId, sessionId, mayResend, stop],
   );
@@ -767,6 +780,78 @@ export function ChatView(): React.JSX.Element {
         ? { kind: 'more' }
         : { kind: 'none' };
 
+  const sessionMetaSummary =
+    meta === undefined
+      ? '会话设置'
+      : engineTagText !== undefined
+        ? `${cwdTail(meta.cwd)} · ${engineTagText} · ${meta.model === '' || meta.model === 'default' ? '默认模型' : shortModel(meta.model)}${meta.effort === undefined ? '' : ` · ${meta.effort}`}${engineModeText === undefined ? '' : ` · ${engineModeText}`}`
+        : `${cwdTail(meta.cwd)} · ${shortModel(meta.model)} · ${meta.permissionMode}`;
+  const sessionMetaInteractive = engineCaps.interactive === true;
+
+  const sessionMetaButton = (
+    <button
+      type="button"
+      data-testid="session-meta"
+      disabled={!sessionMetaInteractive}
+      aria-haspopup={sessionMetaInteractive ? 'dialog' : undefined}
+      aria-label={sessionMetaInteractive ? `${sessionMetaSummary}，打开会话设置` : `${sessionMetaSummary}（只读）`}
+      // 桌面与用量同行，留 10ch 避免被挤成 0 宽；移动端位于通栏 subhead 中允许自然换行与超长无空格 token 折行（[overflow-wrap:anywhere]）并放大触控热区
+      className={
+        isDesktop
+          ? 'hover:text-text-2 disabled:hover:text-inherit min-w-[10ch] truncate text-left transition-colors'
+          : 'text-text-2 hover:text-text disabled:hover:text-text-2 inline-flex min-h-9 min-w-0 max-w-full items-center rounded px-1.5 py-1 text-left font-mono text-[11.5px] leading-snug whitespace-normal [overflow-wrap:anywhere] transition-colors [@media(pointer:coarse)]:min-h-11'
+      }
+      onClick={() => openSettings(null)}
+      title={sessionMetaInteractive ? `${sessionMetaSummary} · 会话设置：模型 / 权限模式 / 工作目录` : sessionMetaSummary}
+    >
+      <span className={isDesktop ? undefined : 'min-w-0 max-w-full [overflow-wrap:anywhere]'}>
+        {/* 多引擎机器上在最前面标出引擎图标（Claude 会话也标，两种会话一眼可分） */}
+        {meta !== undefined && hasMultipleEngines(machine?.info) && (
+          <EngineIcon
+            engineId={meta.engine ?? CLAUDE_ENGINE_ID}
+            data-testid="session-meta-engine"
+            className="mr-1 inline size-3 align-[-1px]"
+          />
+        )}
+        {sessionMetaSummary}
+        {(meta === undefined || sessionMetaInteractive) && <span aria-hidden> ▾</span>}
+      </span>
+    </button>
+  );
+
+  const sessionUsageNode = (
+    <SessionUsage
+      context={meta?.context}
+      // Claude 的限额只给确定是 Claude 的会话：多引擎机器上 meta 没到时还不知道是谁的
+      rateLimits={engineOf(machine?.info, meta)?.id === CLAUDE_ENGINE_ID ? machine?.info?.rateLimits : undefined}
+      windows={engineOf(machine?.info, meta)?.rateLimits}
+      model={meta?.model}
+      now={usageNow}
+      onRefreshContext={canRefreshContext ? refreshContext : undefined}
+      className={isDesktop ? undefined : 'text-text-2 font-mono text-[11.5px]'}
+    />
+  );
+
+  // 主回合空闲但后台任务在跑：pill 换成「后台 N」（运行中 / 等待批准优先）
+  const statePillNode =
+    timeline.state !== null || bgRunning > 0 ? (
+      <StatePill state={timeline.state ?? 'idle'} waitingFor={waitingFor} bgRunning={bgRunning} />
+    ) : null;
+
+  const machineLabel = machine?.name ?? machineId;
+  const machineOnlineLabel = machine?.online === true ? '在线' : '离线';
+  const machineChipNode = (
+    <ChipLabel
+      data-testid="session-machine-chip"
+      className={isDesktop ? undefined : 'max-w-full'}
+      title={`${machineLabel}（${machineOnlineLabel}）`}
+    >
+      <StatusDot tone={machine?.online === true ? 'on' : 'off'} />
+      <span className={isDesktop ? undefined : 'min-w-0 truncate'}>{machineLabel}</span>
+      <span className="sr-only">（{machineOnlineLabel}）</span>
+    </ChipLabel>
+  );
+
   return (
     <FileLinksContext.Provider value={fileLinks}>
       {/* display:contents 不改布局，只把内容宽度变量传给时间线与输入框（PC 上生效） */}
@@ -778,52 +863,18 @@ export function ChatView(): React.JSX.Element {
         back={backTo}
         title={meta?.title !== undefined && meta.title !== '' ? meta.title : sessionId.slice(0, 8)}
         meta={
-          <span className="flex min-w-0 items-baseline gap-2.5">
-            <button
-              type="button"
-              data-testid="session-meta"
-              disabled={engineCaps.interactive !== true}
-              // 用量徽标不收缩，窄屏上会把这里挤成 0 宽、点不到：留个最小宽度（⋯ 菜单里也有入口）
-              className="hover:text-text-2 disabled:hover:text-inherit min-w-[10ch] truncate text-left transition-colors"
-              onClick={() => openSettings(null)}
-              title="会话设置：模型 / 权限模式 / 工作目录"
-            >
-              {/* 多引擎机器上在最前面标出引擎图标（Claude 会话也标，两种会话一眼可分） */}
-              {meta !== undefined && hasMultipleEngines(machine?.info) && (
-                <EngineIcon
-                  engineId={meta.engine ?? CLAUDE_ENGINE_ID}
-                  data-testid="session-meta-engine"
-                  className="mr-1 inline size-3 align-[-1px]"
-                />
-              )}
-              {meta === undefined
-                ? '会话设置 ▾'
-                : engineTagText !== undefined
-                  ? `${cwdTail(meta.cwd)} · ${engineTagText} · ${meta.model === '' || meta.model === 'default' ? '默认模型' : shortModel(meta.model)}${meta.effort === undefined ? '' : ` · ${meta.effort}`}${engineModeText === undefined ? '' : ` · ${engineModeText}`}${engineCaps.interactive === true ? ' ▾' : ''}`
-                  : `${cwdTail(meta.cwd)} · ${shortModel(meta.model)} · ${meta.permissionMode} ▾`}
-            </button>
-            <SessionUsage
-              context={meta?.context}
-              // Claude 的限额只给确定是 Claude 的会话：多引擎机器上 meta 没到时还不知道是谁的
-              rateLimits={engineOf(machine?.info, meta)?.id === CLAUDE_ENGINE_ID ? machine?.info?.rateLimits : undefined}
-              windows={engineOf(machine?.info, meta)?.rateLimits}
-              model={meta?.model}
-              now={usageNow}
-              onRefreshContext={canRefreshContext ? refreshContext : undefined}
-            />
-          </span>
+          isDesktop ? (
+            <span className="flex min-w-0 items-baseline gap-2.5">
+              {sessionMetaButton}
+              {sessionUsageNode}
+            </span>
+          ) : undefined
         }
         right={
           <div className="flex shrink-0 items-center gap-1.5">
-            {/* 主回合空闲但后台任务在跑：pill 换成「后台 N」（运行中 / 等待批准优先） */}
-            {(timeline.state !== null || bgRunning > 0) && (
-              <StatePill state={timeline.state ?? 'idle'} waitingFor={waitingFor} bgRunning={bgRunning} />
-            )}
+            {isDesktop && statePillNode}
             <ExtHeadEntry machineId={machineId} sessionId={sessionId} meta={meta} onOpen={() => setExtOpen(true)} />
-            <ChipLabel>
-              <StatusDot tone={machine?.online === true ? 'on' : 'off'} />
-              {machine?.name ?? machineId}
-            </ChipLabel>
+            {isDesktop && machineChipNode}
             <SessionHeadMenu
               machineId={machineId}
               sessionId={sessionId}
@@ -845,6 +896,21 @@ export function ChatView(): React.JSX.Element {
             />
           </div>
         }
+        subhead={
+          isDesktop ? undefined : (
+            <div
+              data-testid="session-mobile-subhead"
+              role="group"
+              aria-label="会话状态与配置"
+              className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1"
+            >
+              {statePillNode}
+              {machineChipNode}
+              {sessionMetaButton}
+              {sessionUsageNode}
+            </div>
+          )
+        }
       />
 
       {task && !task.archivedAt && (
@@ -854,6 +920,7 @@ export function ChatView(): React.JSX.Element {
         <TimelineSkeleton />
       ) : (
         <Timeline
+          sessionKey={key}
           entries={timelineEntries}
           syncing={syncing}
           deviceId={deviceId}
@@ -871,6 +938,7 @@ export function ChatView(): React.JSX.Element {
               ? null
               : agentSupportsSubagentHistory(machine.info.agentVersion) && engineCaps.subagentHistory === true
           }
+          historyDetails={machine?.info == null ? null : supportsHistoryDetails}
           onRewind={canRewind ? openRewind : undefined}
           records={extRecords}
           recordsHideOlder={timeline.history?.hasMore === true}

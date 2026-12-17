@@ -855,7 +855,7 @@ export function SettingsView(): React.JSX.Element {
           <div className="flex min-w-0 flex-col gap-6 @min-[800px]/settings:pt-6">
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h1 className="text-lg font-semibold tracking-tight">偏好设置</h1>
+                <h2 className="text-lg font-semibold tracking-tight">偏好设置</h2>
                 <p className="text-text-3 mt-1 text-xs leading-relaxed">按你的习惯开始每一次会话。</p>
               </div>
               <span className="text-text-3 bg-surface-2 shrink-0 rounded-full px-2.5 py-1 text-[11px]">更改自动保存</span>

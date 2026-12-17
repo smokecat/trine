@@ -44,22 +44,31 @@ export function ExtHeadEntry({
   if (catalog === null || panels.length === 0) return null;
   const link = badgeExt === undefined ? undefined : meta?.links?.find((l) => l.ext === badgeExt.id);
   const value = badge.response?.ok === true ? badge.response.badge : undefined;
+  const extAriaLabel = [
+    link === undefined ? '扩展' : `扩展：${link.label}`,
+    ...(value != null && value.text !== '' ? [value.text] : []),
+    ...(badge.response?.ok === false
+      ? [`状态加载失败${badge.response.error?.message ? `：${badge.response.error.message}` : ''}`]
+      : []),
+  ].join(' · ');
   return (
     <button
       type="button"
       data-testid="ext-head-entry"
       onClick={onOpen}
+      aria-label={extAriaLabel}
       title={link === undefined ? '扩展' : `关联：${(meta?.links ?? []).map((l) => l.label).join('、')}`}
       className={cn(
-        'border-border bg-surface-2 text-text-2 hover:text-text inline-flex max-w-[16rem] shrink items-center gap-1 rounded-full border px-[9px] py-[3px] text-[11.5px]',
+        'border-border bg-surface-2 text-text-2 hover:text-text inline-flex max-w-[16rem] shrink items-center justify-center gap-1 rounded-full border px-[9px] py-[3px] text-[11.5px] max-[899px]:min-h-11 max-[899px]:min-w-11',
       )}
     >
-      <BlocksIcon className="size-3.5 shrink-0" />
-      {link !== undefined && <span className="hidden min-w-0 truncate sm:inline">{link.label}</span>}
-      {link !== undefined && <span className="bg-brand size-1.5 shrink-0 rounded-full sm:hidden" aria-hidden />}
-      {value != null && <ExtBadgeChip badge={value} className="hidden sm:inline-flex" />}
+      <BlocksIcon className="size-3.5 shrink-0" aria-hidden />
+      {/* 与 900px 桌面断点对齐：640–899px 仍在 560px 移动外壳内，展开长标签与徽章会挤压会话标题 */}
+      {link !== undefined && <span className="hidden min-w-0 truncate min-[900px]:inline">{link.label}</span>}
+      {link !== undefined && <span className="bg-brand size-1.5 shrink-0 rounded-full min-[900px]:hidden" aria-hidden />}
+      {value != null && <ExtBadgeChip badge={value} className="hidden min-[900px]:inline-flex" />}
       {badge.response?.ok === false && (
-        <span className="text-text-3" title={badge.response.error?.message}>
+        <span className="text-text-3" title={badge.response.error?.message} aria-hidden>
           !
         </span>
       )}

@@ -8,7 +8,8 @@ import '@/lib/dom-test-env.ts';
 
 const { act } = await import('react');
 const { createRoot } = await import('react-dom/client');
-const { MachineUsageRows, PlanUsageLine, SessionUsage, sessionModelWindows } = await import('./PlanUsage.tsx');
+const { EngineUsageLines, MachineUsageRows, PlanUsageLine, PlanUsageStrip, SessionUsage, sessionModelWindows } = await import('./PlanUsage.tsx');
+const { runtimeState, store } = await import('@/app/runtime.ts');
 
 let root: Root | null = null;
 let host: HTMLDivElement | null = null;
@@ -19,6 +20,39 @@ function render(node: React.ReactNode): HTMLDivElement {
   root = createRoot(host);
   act(() => root!.render(node));
   return host;
+}
+
+/** 按空白拆分 class tokens，避免 `.toContain()` 子串碰撞（如 `min-h-11` 误匹配带前缀的变体） */
+function classTokens(el: Element): Set<string> {
+  return new Set((el.getAttribute('class') ?? '').trim().split(/\s+/).filter(Boolean));
+}
+
+function assertNarrowUsageButtonClasses(el: Element): void {
+  const tokens = classTokens(el);
+  expect(tokens.has('max-[899px]:min-h-9')).toBe(true);
+  expect(tokens.has('max-[899px]:min-w-11')).toBe(true);
+  expect(tokens.has('max-[899px]:items-center')).toBe(true);
+  expect(tokens.has('max-[899px]:justify-center')).toBe(true);
+  expect(tokens.has('max-[899px]:px-1.5')).toBe(true);
+  // 不得存在无视口限制的 coarse-pointer 或无断点前缀的 min-h-*（避免撑高 ≥900px 触控桌面页头与侧栏）
+  expect([...tokens].filter((t) => t.includes('pointer:coarse') || t.includes('pointer-coarse'))).toEqual([]);
+  expect([...tokens].filter((t) => /^min-h-/.test(t))).toEqual([]);
+}
+
+function assertNarrowUsageGroupClasses(el: Element): void {
+  const tokens = classTokens(el);
+  expect(tokens.has('items-baseline')).toBe(true);
+  expect(tokens.has('max-[899px]:items-center')).toBe(true);
+  expect(tokens.has('max-[899px]:gap-x-1.5')).toBe(true);
+  expect(tokens.has('max-[899px]:gap-y-1')).toBe(true);
+}
+
+function assertNoNarrowUsageGroupClasses(el: Element): void {
+  const tokens = classTokens(el);
+  expect(tokens.has('items-baseline')).toBe(true);
+  expect(tokens.has('max-[899px]:items-center')).toBe(false);
+  expect(tokens.has('max-[899px]:gap-x-1.5')).toBe(false);
+  expect(tokens.has('max-[899px]:gap-y-1')).toBe(false);
 }
 
 afterEach(() => {
@@ -36,13 +70,22 @@ const rateLimits = {
 };
 
 describe('SessionUsage', () => {
-  test('ctx / 5h / 1w 百分比，不带重置时间', () => {
+  test('ctx / 5h / 1w 百分比，不带重置时间；窄屏可换行且桌面保持不收缩，静态 ctx 不加按钮热区', () => {
     const el = render(
       <SessionUsage context={{ usedTokens: 50_000, maxTokens: 200_000, percent: 25, at: now }} rateLimits={rateLimits} now={now} />,
     );
     expect(el.textContent).toBe('ctx 25%5h62%1w96%');
-    expect(el.querySelector('[data-testid="session-context"]')?.getAttribute('title')).toBe('上下文 50k / 200k tokens · 取于 刚刚');
+    const ctxSpan = el.querySelector('[data-testid="session-context"]')!;
+    expect(ctxSpan.tagName).toBe('SPAN');
+    expect(ctxSpan.getAttribute('title')).toBe('上下文 50k / 200k tokens · 取于 刚刚');
+    expect(classTokens(ctxSpan).has('max-[899px]:min-h-9')).toBe(false);
+    expect(classTokens(ctxSpan).has('max-[899px]:min-w-11')).toBe(false);
     expect(el.querySelector('.text-red')?.textContent).toBe('96%');
+    const usageEl = el.querySelector('[data-testid="session-usage"]')!;
+    const usageTokens = classTokens(usageEl);
+    expect(usageTokens.has('flex-wrap')).toBe(true);
+    expect(usageTokens.has('min-[900px]:shrink-0')).toBe(true);
+    assertNarrowUsageGroupClasses(usageEl);
   });
 
   test('只有限额没有 context 也显示；都没有不渲染', () => {
@@ -84,12 +127,16 @@ describe('SessionUsage · 手动刷新 ctx', () => {
     const button = el.querySelector('button[data-testid="session-context"]') as HTMLButtonElement;
     expect(button.textContent).toBe('ctx —');
     expect(button.title).toContain('点击刷新');
+    expect(button.getAttribute('aria-label')).toBe(button.title);
+    assertNarrowUsageButtonClasses(button);
     act(() => button.click());
     expect(calls).toBe(1);
     expect(button.disabled).toBe(true);
+    expect(button.getAttribute('aria-busy')).toBe('true');
     expect(button.textContent).toBe('ctx …');
     await act(async () => release());
     expect(button.disabled).toBe(false);
+    expect(button.getAttribute('aria-busy')).toBeNull();
   });
 
   test('不能刷新时 ctx 不是按钮', () => {
@@ -106,10 +153,15 @@ describe('限额窗口：悬停提示与点击切换', () => {
     const el = render(<SessionUsage context={undefined} rateLimits={rateLimits} now={now} />);
     const [five] = Array.from(el.querySelectorAll('button[data-testid="usage-window-value"]')) as HTMLButtonElement[];
     expect(five!.title).toBe('5h 已用 62% · 14:39 重置（还有 1 小时 39 分） · 数据更新于 刚刚 · 点击切换百分比 / 剩余时间');
+    expect(five!.getAttribute('aria-label')).toBe(five!.title);
+    expect(five!.getAttribute('aria-pressed')).toBe('false');
+    assertNarrowUsageButtonClasses(five!);
     expect(five!.textContent).toBe('5h62%');
     act(() => five!.click());
+    expect(five!.getAttribute('aria-pressed')).toBe('true');
     expect(five!.textContent).toBe('5h1h39m');
     act(() => five!.click());
+    expect(five!.getAttribute('aria-pressed')).toBe('false');
     expect(five!.textContent).toBe('5h62%');
   });
 
@@ -122,7 +174,10 @@ describe('限额窗口：悬停提示与点击切换', () => {
     act(() => root?.unmount());
     const card = render(<PlanUsageLine rateLimits={rateLimits} now={now} interactive={false} />);
     expect(card.querySelector('button')).toBeNull();
-    expect(card.querySelector('[data-testid="usage-window-value"]')?.getAttribute('title')).toContain('5h 已用 62%');
+    const cardWindow = card.querySelector('[data-testid="usage-window-value"]')!;
+    expect(cardWindow.getAttribute('title')).toContain('5h 已用 62%');
+    expect(classTokens(cardWindow).has('max-[899px]:min-h-9')).toBe(false);
+    expect(classTokens(cardWindow).has('max-[899px]:min-w-11')).toBe(false);
   });
 
   test('没有重置时间的窗口点了也只显示百分比', () => {
@@ -198,7 +253,133 @@ describe('MachineUsageRows', () => {
   test('Claude 还没有数据但支持刷新：给提示行；都没有不渲染', () => {
     const el = render(<MachineUsageRows info={{ agentVersion: '0.25.0', engines: [claude] }} now={now} />);
     expect(el.textContent).toBe('Claude暂无数据，会话活动后更新');
+    const hint = el.querySelector('span.text-text-3')!;
+    expect(classTokens(hint).has('max-[899px]:min-h-9')).toBe(true);
+    expect(classTokens(hint).has('max-[899px]:items-center')).toBe(true);
     act(() => root?.unmount());
     expect(render(<MachineUsageRows info={{ agentVersion: '0.11.0', engines: [claude] }} now={now} />).innerHTML).toBe('');
+  });
+
+  test('窄屏对齐与行距覆盖实际元素：PlanUsageLine / EngineUsageLines / MachineUsageRows / PlanUsageStrip', () => {
+    // 1) PlanUsageLine：interactive=true 对齐 36×44 窄屏按钮；interactive=false（机器卡）保持纯基线
+    const interactiveLine = render(<PlanUsageLine rateLimits={rateLimits} now={now} interactive />);
+    assertNarrowUsageGroupClasses(interactiveLine.querySelector('[data-testid="plan-usage"]')!);
+    for (const btn of interactiveLine.querySelectorAll('button[data-testid="usage-window-value"]')) {
+      assertNarrowUsageButtonClasses(btn);
+    }
+    act(() => root?.unmount());
+    host?.remove();
+
+    const staticLine = render(<PlanUsageLine rateLimits={rateLimits} now={now} interactive={false} />);
+    assertNoNarrowUsageGroupClasses(staticLine.querySelector('[data-testid="plan-usage"]')!);
+    act(() => root?.unmount());
+    host?.remove();
+
+    // 2) EngineUsageLines：外层与单引擎内层容器在 interactive=true 时同步对齐，interactive=false 保持不变
+    const engineInteractive = render(<EngineUsageLines info={{ engines: [codex] }} now={now} interactive />);
+    assertNarrowUsageGroupClasses(engineInteractive.querySelector('[data-testid="engine-usage"]')!);
+    assertNarrowUsageGroupClasses(engineInteractive.querySelector('[data-engine="codex"]')!);
+    assertNarrowUsageButtonClasses(engineInteractive.querySelector('button[data-testid="usage-window-value"]')!);
+    act(() => root?.unmount());
+    host?.remove();
+
+    const engineStatic = render(<EngineUsageLines info={{ engines: [codex] }} now={now} interactive={false} />);
+    assertNoNarrowUsageGroupClasses(engineStatic.querySelector('[data-testid="engine-usage"]')!);
+    assertNoNarrowUsageGroupClasses(engineStatic.querySelector('[data-engine="codex"]')!);
+    act(() => root?.unmount());
+    host?.remove();
+
+    // 3) MachineUsageRows：网格容器、左侧全名标签与右侧按钮容器在 <900px 对齐，≥900px 维持原 items-baseline
+    const rowsEl = render(<MachineUsageRows info={{ agentVersion: '0.32.0', rateLimits, engines: [claude, codex] }} now={now} />);
+    const gridTokens = classTokens(rowsEl.querySelector('[data-testid="machine-usage-rows"]')!);
+    expect(gridTokens.has('items-baseline')).toBe(true);
+    expect(gridTokens.has('max-[899px]:items-start')).toBe(true);
+    for (const label of rowsEl.querySelectorAll('[data-testid="usage-engine-label"]')) {
+      const lt = classTokens(label);
+      expect(lt.has('self-start')).toBe(true);
+      expect(lt.has('max-[899px]:min-h-9')).toBe(true);
+      expect(lt.has('max-[899px]:items-center')).toBe(true);
+    }
+    assertNarrowUsageGroupClasses(rowsEl.querySelector('[data-testid="plan-usage"]')!);
+    assertNarrowUsageGroupClasses(rowsEl.querySelector('[data-testid="engine-usage"]')!);
+    for (const btn of rowsEl.querySelectorAll('button[data-testid="usage-window-value"]')) {
+      assertNarrowUsageButtonClasses(btn);
+    }
+    act(() => root?.unmount());
+    host?.remove();
+
+    // 4) PlanUsageStrip：行内多引擎换行容器带 max-[899px]:gap-y-1，不影响 ≥900px 侧栏
+    const savedState = store.getState();
+    const savedRuntime = runtimeState.getState();
+    try {
+      store.setState({
+        machines: {
+          m1: {
+            machineId: 'm1',
+            name: 'alpha-box',
+            online: true,
+            lastSeenAt: now,
+            lastError: null,
+            parkedCount: 0,
+            stats: null,
+            statsHistory: [],
+            cwd: null,
+            info: {
+              name: 'alpha-box',
+              agentVersion: '0.36.0',
+              claudeVersion: '2.1.0',
+              platform: 'linux',
+              osVersion: '6.12',
+              activeSessionCount: 1,
+              rateLimits,
+              engines: [claude, codex],
+            },
+          },
+          m2: {
+            machineId: 'm2',
+            name: 'beta-box',
+            online: true,
+            lastSeenAt: now,
+            lastError: null,
+            parkedCount: 0,
+            stats: null,
+            statsHistory: [],
+            cwd: null,
+            info: {
+              name: 'beta-box',
+              agentVersion: '0.36.0',
+              claudeVersion: '2.1.0',
+              platform: 'linux',
+              osVersion: '6.12',
+              activeSessionCount: 1,
+              rateLimits: { fiveHour: { percent: 18 }, updatedAt: now },
+              engines: [claude],
+            },
+          },
+        },
+      });
+      runtimeState.setState({ client: null });
+      const strip = render(<PlanUsageStrip filter={null} now={now} />);
+      const stripRoot = strip.querySelector('[data-testid="plan-usage-strip"]')!;
+      const stripTokens = classTokens(stripRoot);
+      expect(stripTokens.has('gap-0.5')).toBe(true);
+      expect(stripTokens.has('max-[899px]:gap-1')).toBe(true);
+      const rows = strip.querySelectorAll('[data-machine-id]');
+      expect(rows).toHaveLength(2);
+      expect(rows[0]!.textContent).toContain('alpha-box');
+      expect(rows[1]!.textContent).toContain('beta-box');
+      const rowWrap = strip.querySelector('[data-machine-id="m1"] > div')!;
+      expect(classTokens(rowWrap).has('max-[899px]:gap-y-1')).toBe(true);
+      assertNarrowUsageGroupClasses(strip.querySelector('[data-machine-id="m1"] [data-testid="plan-usage"]')!);
+      assertNarrowUsageGroupClasses(strip.querySelector('[data-machine-id="m1"] [data-testid="engine-usage"]')!);
+      expect(strip.querySelectorAll('button[data-testid="usage-window-value"]').length).toBe(4);
+    } finally {
+      act(() => root?.unmount());
+      host?.remove();
+      root = null;
+      host = null;
+      store.setState(savedState, true);
+      runtimeState.setState(savedRuntime, true);
+    }
   });
 });

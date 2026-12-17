@@ -7,12 +7,27 @@
 import { LongTaskSummarySchema } from '@trine/core/protocol';
 import { latestBySession } from '../lib/long-tasks.ts';
 import { createStore, type StoreApi } from 'zustand/vanilla';
+import type { KvAdapter } from '../lib/adapters.ts';
 import type { TrineClient } from '../lib/client.ts';
 import type { LeaderElector } from '../lib/leader.ts';
-import { defaultPrefs, timelineKey } from '../lib/storage.ts';
+import { defaultPrefs, loadPeer, loadPrefs, timelineKey } from '../lib/storage.ts';
 import type { Notice, TrineState } from './types.ts';
 
 export type TrineStore = StoreApi<TrineState>;
+
+/**
+ * 启动期先从同步 Kv（localStorage）预水合配对状态与界面偏好，避免在异步拉取
+ * client / libsodium 之前把已配对桌面端误判为未配对而短暂渲染移动单栏外壳。
+ */
+export function hydrateStoreFromKv(store: TrineStore, kv: KvAdapter): void {
+  const peer = loadPeer(kv);
+  const prefs = loadPrefs(kv);
+  store.setState({
+    paired: peer !== null && Object.keys(peer.machines).length > 0,
+    serverUrl: peer?.serverUrl ?? null,
+    prefs,
+  });
+}
 
 export function createTrineStore(): TrineStore {
   return createStore<TrineState>()((set) => ({

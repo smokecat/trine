@@ -121,19 +121,15 @@ export function Chip({
 export function ChipLabel({
   children,
   className,
-  title,
-}: {
-  children: React.ReactNode;
-  className?: string;
-  title?: string;
-}): React.JSX.Element {
+  ...props
+}: React.ComponentProps<'span'>): React.JSX.Element {
   return (
     <span
-      {...(title === undefined ? {} : { title })}
       className={cn(
         'border-border bg-surface-2 text-text-2 inline-flex shrink-0 items-center gap-[5px] whitespace-nowrap rounded-full border px-[9px] py-[3px] text-[11.5px]',
         className,
       )}
+      {...props}
     >
       {children}
     </span>
