@@ -647,7 +647,7 @@ export const SubagentHistoryRequestSchema = z.object({
  * agent → client：子 agent 的过程条目（旧 → 新），**只发给请求方设备**。
  * `items` 以工具项为主（子工具卡；其中的 Agent/Task 项可再按它的 id 展开，嵌套同理），
  * 可含子 agent 的最终回复文字（assistant 项）。体积封顶同 session.history.response
- * （超了从最旧那头少给，并置 `truncated`）。找不到子转录 → 空 items，不报错。
+ * （超了优先保留失败和在途记录，并置 `truncated`）。找不到子转录 → 空 items，不报错。
  */
 export const SubagentHistoryResponseSchema = z.object({
   type: z.literal('subagent.history.response'),
@@ -655,8 +655,13 @@ export const SubagentHistoryResponseSchema = z.object({
   reqId: ReqIdSchema,
   toolUseId: z.string().min(1),
   items: z.array(HistoryItemSchema),
-  /** 体积封顶截掉了更早的条目 */
+  /** 体积或条数封顶。旧 agent 只给 truncated，缺失数量未知。 */
   truncated: z.boolean().optional(),
+  totalTools: z.number().int().nonnegative().optional(),
+  omittedFailures: z.number().int().nonnegative().optional(),
+  omittedRunning: z.number().int().nonnegative().optional(),
+  /** 被截掉的后台启动中，结果仍未知的数量，不计入运行或失败。 */
+  omittedUnknown: z.number().int().nonnegative().optional(),
 });
 
 // ---------------------------------------------------------------------------
@@ -1278,6 +1283,39 @@ export const SessionHistoryRequestSchema = z.object({
   reqId: ReqIdSchema,
   before: z.string().min(1).optional(),
   limit: z.number().int().min(1).max(500).optional(),
+  /**
+   * 紧凑模式：历史工具项省略 argDetail / outputPreview（保留失败工具，原条目有详情时置
+   * `detailsOmitted: true`），展开时经 `session.history.detail.request` 按需拉取。
+   * 省略 / false = 原样内联全部详情（旧 client 行为不变）。
+   */
+  omitToolDetails: z.boolean().optional(),
+});
+
+/**
+ * client → agent：按需拉取某条历史工具调用的详情（`argDetail` / `outputPreview`）。
+ * 会话级帧，但与 `session.history.request` 一样**不拉起会话进程**；应答只定向发给请求方设备。
+ * client 仅在 `machine.info.historyDetails === true` 时使用。
+ */
+export const SessionHistoryDetailRequestSchema = z.object({
+  type: z.literal('session.history.detail.request'),
+  ...c2aBase,
+  reqId: ReqIdSchema,
+  toolUseId: z.string().min(1),
+});
+
+/**
+ * agent → client：单条历史工具调用的按需详情，**只发给请求方设备**。
+ * 找不到该工具调用时 `found: false`；读取出错时 `found: false` 并带 `error`（不发会话级 error.fatal）。
+ */
+export const SessionHistoryDetailResponseSchema = z.object({
+  type: z.literal('session.history.detail.response'),
+  ...a2cBase,
+  reqId: ReqIdSchema,
+  toolUseId: z.string().min(1),
+  found: z.boolean(),
+  argDetail: ToolArgDetailSchema.optional(),
+  outputPreview: z.string().optional(),
+  error: z.object({ message: z.string().max(300) }).optional(),
 });
 
 /**
@@ -2177,6 +2215,7 @@ export const AgentToClientEventSchema = z.discriminatedUnion('type', [
   SessionContextResponseSchema,
   McpStatusResponseSchema,
   SessionHistoryResponseSchema,
+  SessionHistoryDetailResponseSchema,
   SubagentHistoryResponseSchema,
   SessionCommandsResponseSchema,
   SessionRewindPreviewResponseSchema,
@@ -2241,6 +2280,7 @@ export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
   SessionContextRequestSchema,
   McpStatusRequestSchema,
   SessionHistoryRequestSchema,
+  SessionHistoryDetailRequestSchema,
   SubagentHistoryRequestSchema,
   SessionCommandsRequestSchema,
   SessionRewindPreviewSchema,

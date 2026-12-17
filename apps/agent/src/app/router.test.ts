@@ -2181,6 +2181,109 @@ describe('Router · session.history.request', () => {
     expect(res.error?.message).toContain('读转录炸了');
     expect(h.created).toHaveLength(0);
   });
+
+  test('omitToolDetails + session.history.detail.request：紧凑页剥离详情、按需命中缓存/回源、不拉起会话、失败与不存在温和返回', async () => {
+    const base = { session_id: 'dense', parent_tool_use_id: null, parent_agent_id: null };
+    const at = (s: number) => `2026-09-20T00:00:${String(s).padStart(2, '0')}.000Z`;
+    const denseTranscript = [
+      { ...base, type: 'user', uuid: 'u1', message: { role: 'user', content: 'check' }, timestamp: at(1) },
+      {
+        ...base,
+        type: 'assistant',
+        uuid: 'a1',
+        message: {
+          id: 'msg_1',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_ok', name: 'Bash', input: { command: 'echo line1\necho line2' } }],
+        },
+        timestamp: at(2),
+      },
+      {
+        ...base,
+        type: 'user',
+        uuid: 'r1',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_ok', content: 'line1\nline2', is_error: false }] },
+        timestamp: at(3),
+      },
+      {
+        ...base,
+        type: 'assistant',
+        uuid: 'a2',
+        message: {
+          id: 'msg_2',
+          role: 'assistant',
+          content: [{ type: 'tool_use', id: 'toolu_err', name: 'Bash', input: { command: 'exit 1\n# fail' } }],
+        },
+        timestamp: at(4),
+      },
+      {
+        ...base,
+        type: 'user',
+        uuid: 'r2',
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'toolu_err', content: 'failed output', is_error: true }] },
+        timestamp: at(5),
+      },
+    ] as unknown as SessionMessage[];
+
+    const h = await makeHarness({ transcripts: { dense: denseTranscript } });
+    await h.router.handle(
+      { type: 'session.history.request', ...c2a('dense'), reqId: 'h1', omitToolDetails: true },
+      tablet,
+    );
+    const [page] = h.byType('session.history.response') as Extract<OutboundEvent['event'], { type: 'session.history.response' }>[];
+    type HistTool = Extract<NonNullable<typeof page>['items'][number], { kind: 'tool' }>;
+    const okTool = page!.items.find((i) => i.id === 'toolu_ok') as HistTool;
+    const errTool = page!.items.find((i) => i.id === 'toolu_err') as HistTool;
+    expect(okTool.detailsOmitted).toBe(true);
+    expect(okTool.argDetail).toBeUndefined();
+    expect(okTool.outputPreview).toBeUndefined();
+    // 错误工具保留内联详情
+    expect(errTool.detailsOmitted).toBeUndefined();
+    expect(errTool.outputPreview).toBe('failed output');
+    expect(h.historyCalls).toHaveLength(1);
+
+    // 按需拉取 toolu_ok：命中短时缓存，不再重复读盘，且定向回给请求方
+    await h.router.handle(
+      { type: 'session.history.detail.request', ...c2a('dense'), seq: 2, reqId: 'd1', toolUseId: 'toolu_ok' },
+      tablet,
+    );
+    expect(h.historyCalls).toHaveLength(1);
+    const detailOut = h.events.filter((e) => e.event.type === 'session.history.detail.response');
+    expect(detailOut).toHaveLength(1);
+    expect(detailOut[0]!.to).toBe('tablet');
+    expect(detailOut[0]!.event).toMatchObject({
+      reqId: 'd1',
+      toolUseId: 'toolu_ok',
+      found: true,
+      argDetail: 'echo line1\necho line2',
+      outputPreview: 'line1\nline2',
+    });
+
+    // 找不到工具 → found: false，不拉起会话
+    await h.router.handle(
+      { type: 'session.history.detail.request', ...c2a('dense'), seq: 3, reqId: 'd2', toolUseId: 'toolu_missing' },
+      phone,
+    );
+    expect(h.byType('session.history.detail.response')[1]).toMatchObject({
+      reqId: 'd2',
+      toolUseId: 'toolu_missing',
+      found: false,
+    });
+    expect(h.created).toHaveLength(0);
+
+    // 读取抛错：回 error，不发 error.fatal
+    const broken = await makeHarness({ historyThrows: true });
+    await broken.router.handle(
+      { type: 'session.history.detail.request', ...c2a('old'), reqId: 'd3', toolUseId: 'toolu_x' },
+      phone,
+    );
+    expect(broken.byType('error.fatal')).toHaveLength(0);
+    expect(broken.byType('session.history.detail.response')[0]).toMatchObject({
+      reqId: 'd3',
+      toolUseId: 'toolu_x',
+      found: false,
+    });
+  });
 });
 
 // ---------------------------------------------------------------------------

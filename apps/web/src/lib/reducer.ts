@@ -71,6 +71,7 @@ import {
   findTool,
   historyToolEntry,
   pendingFor,
+  reconcileToolHistory,
   stashChild,
   updateTool,
   type PendingChildren,
@@ -178,7 +179,13 @@ export interface ToolEntry {
   children?: ToolEntry[];
   childCount?: number;
   childrenLoaded?: boolean;
+  childrenTruncated?: boolean;
+  hiddenFailure?: boolean;
   subagent?: z.infer<typeof SubagentInfoSchema>;
+  /** 紧凑历史模式下省略了 argDetail / outputPreview，展开该工具卡时按需拉取 */
+  detailsOmitted?: boolean;
+  /** 实时收尾已经替换历史输出，详情只允许补参数（包括收尾没有输出的情况）。 */
+  liveResult?: true;
   seq: number;
   ts: number;
 }
@@ -208,11 +215,16 @@ export const ToolEntrySchema = z.object({
   childCount: z.number().int().nonnegative().optional(),
   /** 已向 agent 拉过子转录（subagent.history.response 到了，哪怕是空的） */
   childrenLoaded: z.boolean().optional(),
+  childrenTruncated: z.boolean().optional(),
+  hiddenFailure: z.boolean().optional(),
   /**
    * 子 agent 卡的附加信息（类型、前台/后台、目标状态、Codex 昵称/模型；加法字段）。
    * tool.start / tool.end / 历史多次下发时按字段合并，后到的覆盖（见 mergeSubagent）
    */
   subagent: SubagentInfoSchema.optional(),
+  /** 紧凑历史模式下省略了 argDetail / outputPreview（加法字段，旧数据省略） */
+  detailsOmitted: z.boolean().optional(),
+  liveResult: z.literal(true).optional(),
   ...entryBase,
 });
 
@@ -225,40 +237,7 @@ export function mergeSubagent(
   return cur === undefined ? next : { ...cur, ...next };
 }
 
-/** 明确的结果（成败已知）：到了就不再被任何历史状态改掉 */
-const EXPLICIT_SUBAGENT_STATES: ReadonlySet<string> = new Set(['completed', 'failed', 'stopped', 'interrupted', 'shutdown', 'not_found']);
-
-/**
- * 历史对账已有卡片的子 agent 信息（评审 中7 / 复审 新中2）：历史是 agent 读权威存储得出的，能
- * 修正本地缓存里因重启 / 掉线而永远「运行中」的卡。只允许升级、不允许降级：
- * - 已是明确结果（完成 / 失败 / 停止…）→ 状态不动；
- * - 已是「已结束 · 结果未知」→ 只能升级成明确结果；
- * - 其余（运行中 / 等待 / 状态未知 / 没有）→ 以历史为准。
- * 缺的字段补上。没有变化返回 undefined；`adoptResult` = 状态升级成了明确结果，卡上的结果摘要
- * 也该跟着换成历史的（复审 新中3）。
- */
-export function reconcileSubagent(
-  cur: ToolEntry['subagent'],
-  history: NonNullable<ToolEntry['subagent']>,
-): { subagent: NonNullable<ToolEntry['subagent']>; adoptResult: boolean } | undefined {
-  const merged = { ...history, ...cur };
-  const curState = cur?.state;
-  const histState = history.state;
-  let adoptResult = false;
-  if (histState !== undefined && curState !== histState) {
-    const curExplicit = curState !== undefined && EXPLICIT_SUBAGENT_STATES.has(curState);
-    const histExplicit = EXPLICIT_SUBAGENT_STATES.has(histState);
-    const allowed = !curExplicit && (curState !== 'ended' || histExplicit);
-    if (allowed) {
-      merged.state = histState;
-      adoptResult = histExplicit;
-    }
-  }
-  const before = cur ?? {};
-  const keys = new Set([...Object.keys(before), ...Object.keys(merged)]) as Set<keyof typeof merged>;
-  for (const k of keys) if (before[k] !== merged[k]) return { subagent: merged, adoptResult };
-  return undefined;
-}
+export { reconcileSubagent } from './tool-tree.ts';
 
 export const PermissionEntrySchema = z.object({
   kind: z.literal('permission'),
@@ -378,6 +357,8 @@ export interface Timeline {
   state: SessionState | null;
   /** 历史回看翻页状态（见 HistoryStateSchema）；省略 = 尚未拉过 */
   history?: HistoryState;
+  /** 从当前分页边界至最新页，按转录顺序核对过的 ID，不含未验证的缓存前缀。 */
+  historyWindow?: string[];
   /**
    * 后台任务（`bgtask.snapshot` 整份替换，不做增量合并；agent ≥ 0.7.0）。
    * 省略 = 从没收到过快照。随时间线落盘：agent 在拆子进程时会把在跑的标成
@@ -554,6 +535,9 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
       );
     }
     case 'user.message': {
+      // 回显迟于历史页到达时，转录已经给出这条消息的位置。保留附件及本地发送状态。
+      const historical = event.uuid === undefined ? -1 : tl.entries.findIndex(e =>
+        e.kind === 'user' && isHistoryEntry(e) && e.id === event.uuid);
       // 带 clientMsgId **且命中本地条目**才升级；否则追加（agent 对所有设备的
       // 回显都带 clientMsgId，不能用「带不带」判断是不是自己发的——评审 C4）
       if (event.clientMsgId !== undefined) {
@@ -565,10 +549,13 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
           // 也要挪——上一轮快结束时发出的，到 agent 时可能已空闲、直接执行，而上一轮最后
           // 的回复已经追加在这条本地条目后面了
           const moved = cur.status === undefined || !isTerminalStatus(cur.status);
-          const entries = moved ? [...tl.entries.slice(0, idx), ...tl.entries.slice(idx + 1), tl.entries[idx]!] : tl.entries;
+          const entries = historical >= 0 ? tl.entries.filter((_, i) => i !== idx)
+            : moved ? [...tl.entries.slice(0, idx), ...tl.entries.slice(idx + 1), tl.entries[idx]!] : tl.entries;
+          const target = historical >= 0 ? historical - Number(idx < historical) : moved ? entries.length - 1 : idx;
           return withEntries(
             tl,
-            replaceEntry(entries, moved ? entries.length - 1 : idx, {
+            replaceEntry(entries, target, {
+              ...(historical >= 0 && (tl.entries[historical] as UserEntry)),
               ...cur,
               status,
               messageId: event.messageId,
@@ -584,6 +571,15 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
             seq,
           );
         }
+      }
+      if (historical >= 0) {
+        const row = tl.entries[historical] as UserEntry;
+        return withEntries(tl, replaceEntry(tl.entries, historical, {
+          ...row, id: event.messageId, messageId: event.messageId, uuid: event.uuid,
+          text: event.text, seq, ts: event.ts,
+          ...(event.origin && { origin: event.origin }),
+          ...(event.attachments !== undefined && { attachments: event.attachments }),
+        }), seq);
       }
       const dupIdx = tl.entries.findIndex((e) => e.kind === 'user' && !e.local && e.id === event.messageId);
       if (dupIdx >= 0) return withEntries(tl, tl.entries, seq);
@@ -647,7 +643,14 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
       };
       const updated = updateTool(tl.entries, event.toolUseId, (cur) => {
         const subagent = mergeSubagent(cur.subagent, event.subagent);
-        return { ...cur, ...result, ...(subagent === undefined ? {} : { subagent }) };
+        // A second tool.end can replace a launch receipt, even with no output.
+        const { outputPreview: _old, ...rest } = cur;
+        return {
+          ...rest,
+          ...result,
+          ...(cur.detailsOmitted && { liveResult: true as const }),
+          ...(subagent === undefined ? {} : { subagent }),
+        };
       });
       if (updated !== undefined) return withEntries(tl, updated, seq);
       // start 没收到（补发窗口外）：仍落一条，工具名未知
@@ -835,6 +838,8 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     case 'mcp.status.response':
     // 历史页由 client.loadHistory 按 reqId 关联后经 mergeHistory 合并；这里只推进游标
     case 'session.history.response':
+    // 单条工具详情由 client.loadToolDetail 按 reqId 关联后经 mergeToolDetail 合并；这里只推进游标
+    case 'session.history.detail.response':
     // 子 agent 过程由 client 按 reqId 关联后并进父工具条目；这里只推进游标
     case 'subagent.history.response':
     // 附件新引用由 client.openAttachment 按 reqId 关联后写回条目；这里只推进游标
@@ -953,13 +958,57 @@ export function mergeSubagentHistory(
   tl: Timeline,
   parentId: string,
   items: readonly HistoryItem[],
+  page: { truncated?: boolean; totalTools?: number; omittedFailures?: number; omittedRunning?: number; omittedUnknown?: number } = {},
 ): Timeline {
   const tools = items.filter((i): i is Extract<HistoryItem, { kind: 'tool' }> => i.kind === 'tool').map(historyToolEntry);
-  const updated = updateTool(tl.entries, parentId, (p) => ({ ...appendChildren(p, tools, { fromHistory: true }), childrenLoaded: true }));
+  const updated = updateTool(tl.entries, parentId, (p) => {
+    const merged = appendChildren(p, tools, { fromHistory: true });
+    return {
+      ...merged, childrenLoaded: true,
+      // 仅当确认未遗漏失败和在途项时，才允许按正常完成组折叠。
+      ...(page.truncated && (page.omittedFailures !== 0 || page.omittedRunning !== 0 || page.omittedUnknown || !page.totalTools)
+        && { childrenTruncated: true }),
+      ...(page.totalTools && { childCount: Math.max(merged.childCount ?? 0, page.totalTools) }),
+      ...(page.omittedFailures && { hiddenFailure: true }),
+    };
+  });
   if (updated === undefined) return tl;
   // 回看带进来的子条目可能正是暂存区里某组的父（嵌套）
   const adopted = adoptPending(updated, tl.pendingChildren);
   return withPending({ ...tl, entries: adopted.entries }, adopted.pending);
+}
+
+type ToolDetail = Pick<ToolEntry, 'argDetail' | 'outputPreview'>;
+
+function fillToolDetail(cur: ToolEntry, detail: ToolDetail): ToolEntry {
+  if (!cur.detailsOmitted) return cur;
+  const { detailsOmitted: _omitted, liveResult, ...rest } = cur;
+  const argDetail = cur.argDetail ?? detail.argDetail;
+  const outputPreview = liveResult ? cur.outputPreview : cur.outputPreview ?? detail.outputPreview;
+  return {
+    ...rest,
+    ...(argDetail === undefined ? {} : { argDetail }),
+    ...(outputPreview === undefined ? {} : { outputPreview }),
+  };
+}
+
+/**
+ * 单条历史工具调用的按需详情（`session.history.detail.response`）并进时间线（纯函数、幂等）。
+ * 清掉 `detailsOmitted` 并补齐 `argDetail` / `outputPreview`；找不到目标条目或无变化时返回原引用。
+ */
+export function mergeToolDetail(
+  tl: Timeline,
+  toolUseId: string,
+  detail: ToolDetail,
+): Timeline {
+  let changed = false;
+  const updated = updateTool(tl.entries, toolUseId, (cur) => {
+    const next = fillToolDetail(cur, detail);
+    changed = next !== cur;
+    return next;
+  });
+  if (updated === undefined || !changed) return tl;
+  return { ...tl, entries: updated };
 }
 
 // ---------------------------------------------------------------------------
@@ -1185,7 +1234,7 @@ function userEntryMatches(entry: TimelineEntry, ids: ReadonlySet<string>): boole
 function applyRewound(tl: Timeline, targetMessageIds: readonly string[], seq: number): Timeline {
   const ids = new Set(targetMessageIds);
   const at = tl.entries.findIndex((e) => userEntryMatches(e, ids));
-  const { history, pendingChildren: _pending, ...rest } = tl;
+  const { history, historyWindow: _window, pendingChildren: _pending, ...rest } = tl;
   const lastAppliedSeq = Math.max(tl.lastAppliedSeq, seq);
   if (at < 0) return { ...rest, entries: [], lastAppliedSeq };
   return { ...rest, ...(history === undefined ? {} : { history }), entries: tl.entries.slice(0, at), lastAppliedSeq };
@@ -1210,6 +1259,21 @@ export function rewindTargetId(entry: UserEntry): string | undefined {
  */
 export function isHistoryEntry(entry: TimelineEntry): boolean {
   return entry.seq === 0 && !(entry.kind === 'user' && entry.local);
+}
+
+/** 只有转录身份可用于对账；旧版缺失 uuid 时不按同文或时间猜测。 */
+export function transcriptIds(entry: TimelineEntry): string[] {
+  if (entry.kind === 'assistant' || entry.kind === 'tool') return [entry.id];
+  if (entry.kind !== 'user' || (entry.local && entry.seq === 0)) return [];
+  return [entry.id, entry.messageId, entry.uuid].filter((id): id is string => id !== undefined);
+}
+
+/** 具有确定转录身份的条目：已有历史行、工具、非本地命令回复，或带转录 uuid 的用户消息。 */
+function hasTranscriptAnchor(entry: TimelineEntry): boolean {
+  if (isHistoryEntry(entry)) return true;
+  if (entry.kind === 'tool') return true;
+  if (entry.kind === 'assistant') return entry.command === undefined;
+  return entry.kind === 'user' && entry.uuid !== undefined;
 }
 
 function historyToEntry(item: HistoryItem): TimelineEntry {
@@ -1242,6 +1306,7 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
         ...(item.resultSummary === undefined ? {} : { resultSummary: item.resultSummary }),
         ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
         ...(item.subagent === undefined ? {} : { subagent: item.subagent }),
+        ...(item.detailsOmitted === true ? { detailsOmitted: true } : {}),
         seq: 0,
         ts: item.ts,
       };
@@ -1251,13 +1316,11 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
 /**
  * 把一页历史并进时间线（纯函数、幂等）。
  *
- * - **cutoff**：时间线里 agent 产生的条目（seq > 0）的最早 ts。只收早于它的历史项
- *   ——晚于它的那段服务端中转帧已经覆盖了（经 trine 跑的 run 同时写进了转录），
- *   再收就是重复。没有 agent 条目（本机终端建的 / 超 TTL 的会话）则全收。
+ * - 转录和实时帧没有可靠的时钟边界；页长也会受字节预算影响。
  * - **去重**：按 kind + id（assistant 的 id 与实时 messageId 同源、tool 按 toolUseId；
  *   user 同时比 messageId），同一页应用两次只落一份。
- * - **前插**：新条目以 seq 0 与时间线开头已有的历史块按 ts 稳定归并，其余条目原样
- *   跟在后面——不打乱实时流的到达顺序。
+ * - **顺序**：以转录页内顺序和请求游标为准。时间戳可能整页相同，也可能倒退。
+ *   刷新时已缓存的历史行随本页归位，保留实时更新过的对象和实时尾部顺序。
  * - 翻页状态以本页为准覆盖（hasMore / nextBefore）。
  *
  * 没有新条目且翻页状态不变时原样返回（引用相等，client 据此不落盘不通知）。
@@ -1265,75 +1328,148 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
 export function mergeHistory(
   tl: Timeline,
   page: { items: readonly HistoryItem[]; hasMore: boolean; nextBefore?: string | undefined },
+  request: { before?: string | undefined } = { before: tl.history?.cursor },
 ): Timeline {
-  let cutoff = Number.POSITIVE_INFINITY;
-  const seen = new Set<string>();
-  for (const e of tl.entries) {
-    if (e.seq > 0 && e.ts < cutoff) cutoff = e.ts;
-    seen.add(`${e.kind}:${e.id}`);
-    if (e.kind === 'user' && e.messageId !== undefined) seen.add(`user:${e.messageId}`);
-    // 实时条目带了转录 uuid（agent ≥ 0.9.0）：与历史页的同一条消息直接对上
-    if (e.kind === 'user' && e.uuid !== undefined) seen.add(`user:${e.uuid}`);
-  }
-  const fresh: TimelineEntry[] = [];
-  // 已有卡片的子 agent 状态以历史为准对账（agent 重启后实时帧补不回来，评审 中7）
-  let reconciled: TimelineEntry[] | undefined;
-  for (const item of page.items) {
-    const key = `${item.kind}:${item.id}`;
-    if (item.kind === 'tool' && item.subagent !== undefined && seen.has(key)) {
-      const base = reconciled ?? tl.entries;
-      const cur = findTool(base, item.id);
-      const change = cur === undefined ? undefined : reconcileSubagent(cur.subagent, item.subagent);
-      if (change !== undefined) {
-        reconciled =
-          updateTool(base, item.id, (t) => ({
-            ...t,
-            subagent: change.subagent,
-            // 升级成明确结果：卡头摘要、报告、耗时与状态一起换成历史的，别留着「已启动」
-            ...(change.adoptResult
-              ? {
-                  ...(item.status === undefined ? {} : { status: item.status }),
-                  ...(item.resultSummary === undefined ? {} : { resultSummary: item.resultSummary }),
-                  ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
-                  ...(item.durationMs === undefined ? {} : { durationMs: item.durationMs }),
-                }
-              : {}),
-          })) ?? reconciled;
-      }
+  const { before } = request;
+  const positions = new Map<string, number[]>();
+  let anchor = -1;
+  let prefix = 0;
+  const previous = tl.historyWindow ?? [];
+  const lastChecked = previous.at(-1);
+  let checkedEnd = 0;
+  for (const [i, entry] of tl.entries.entries()) {
+    if (i === prefix && isHistoryEntry(entry)) prefix++;
+    for (const id of new Set(transcriptIds(entry))) {
+      const key = `${entry.kind}:${id}`;
+      const matches = positions.get(key);
+      if (matches) matches.push(i);
+      else positions.set(key, [i]);
+      if (id === before) anchor = i;
+      if (id === lastChecked) checkedEnd = i + 1;
     }
-    if (item.ts >= cutoff) continue;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    fresh.push(historyToEntry(item));
   }
+  // 游标在本地已丢失时，无法把这一页与缓存可靠拼接。保留可见内容，
+  // 下次从最新页重新核对，不能采信此页的“已读完”。
+  if (before !== undefined && anchor < 0)
+    return { ...tl, history: { hasMore: true }, historyWindow: [] };
 
   const history: HistoryState = {
     hasMore: page.hasMore,
     ...(page.hasMore && page.nextBefore !== undefined ? { cursor: page.nextBefore } : {}),
   };
   const sameHistory = tl.history?.hasMore === history.hasMore && tl.history.cursor === history.cursor;
-  if (fresh.length === 0 && sameHistory && reconciled === undefined) return tl;
-
-  const base = reconciled ?? tl.entries;
-  let entries = base;
-  if (fresh.length > 0) {
-    let head = 0;
-    while (head < base.length && isHistoryEntry(base[head]!)) head++;
-    const existing = base.slice(0, head);
-    fresh.sort((a, b) => a.ts - b.ts);
-    // 稳定归并：同 ts 时已有的在前（它来自更新的一页之前就已在场，顺序已定）
-    const merged: TimelineEntry[] = [];
-    let i = 0;
-    let j = 0;
-    while (i < existing.length || j < fresh.length) {
-      if (j >= fresh.length || (i < existing.length && existing[i]!.ts <= fresh[j]!.ts)) merged.push(existing[i++]!);
-      else merged.push(fresh[j++]!);
+  const rows: { id: string; entry: TimelineEntry; index?: number }[] = [];
+  const used = new Set<number>();
+  const seen = new Set<string>();
+  let added = false;
+  for (const item of page.items) {
+    const key = `${item.kind}:${item.id}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const matches = positions.get(key);
+    if (!matches) {
+      rows.push({ id: item.id, entry: historyToEntry(item) });
+      added = true;
+      continue;
     }
-    entries = [...merged, ...base.slice(head)];
+    // 历史先到、实时回显后到时两份记录可能共存。只按同一转录身份合并，保留实时对象。
+    const index = matches.find(i => !isHistoryEntry(tl.entries[i]!)) ?? matches[0]!;
+    if (used.has(index)) continue;
+    for (const i of matches) used.add(i);
+    let entry = tl.entries[index]!;
+    if (entry.kind === 'tool' && item.kind === 'tool') {
+      entry = reconcileToolHistory(entry, historyToolEntry(item));
+      if (!item.detailsOmitted && (item.argDetail !== undefined || item.outputPreview !== undefined))
+        entry = fillToolDetail(entry, item);
+    }
+    rows.push({ id: item.id, entry, index });
   }
-  // 历史页带进来的 Agent 条目可能正是暂存子条目在等的父
-  const adopted = fresh.length > 0 ? adoptPending(entries, tl.pendingChildren) : { entries, pending: tl.pendingChildren };
-  return withPending({ ...tl, entries: adopted.entries, history }, adopted.pending);
+
+  // 只延续本次游标之后已经逐页核对的部分。显式刷新重新建立窗口。
+  const repeated = sameHistory && !added && used.size === rows.length &&
+    rows.every((row, i) => previous[i] === row.id && (i === 0 || rows[i - 1]!.index! < row.index!));
+  const offset = before === undefined ? -1 : previous.indexOf(before);
+  const historyWindow = repeated ? previous : [...new Set([
+    ...rows.map(row => row.id), ...(offset < 0 ? [] : previous.slice(offset)),
+  ])];
+  let entries = tl.entries;
+  if (repeated) {
+    // 重放不移动条目，仍接受工具状态和详情更新。
+    for (const { entry, index } of rows) {
+      if (index === undefined || entry === entries[index]) continue;
+      if (entries === tl.entries) entries = entries.slice();
+      entries[index] = entry;
+    }
+  } else if (rows.length) {
+    // 本页的所有行（包括命中的实时对象）按转录顺序归位。实时行原有的位置
+    // 用于保留页外的实时帧，旧缓存中的历史位置则不作为已证明的顺序。
+    const retained: TimelineEntry[] = [];
+    const slots: number[] = [];
+    for (const [i, entry] of tl.entries.entries()) {
+      slots.push(retained.length);
+      if (!used.has(i)) retained.push(entry);
+    }
+    slots.push(retained.length);
+    const live = rows.filter(r => r.index !== undefined && !isHistoryEntry(r.entry));
+    const end = anchor >= 0 ? anchor : live.at(-1)?.index ?? Math.max(prefix, checkedEnd);
+    let slot = slots[end]!;
+    const checked = new Set(previous);
+    const isUnanchoredHead = (entry: TimelineEntry) =>
+      !hasTranscriptAnchor(entry) && !transcriptIds(entry).some(id => checked.has(id));
+    // 首个实时锚点之前的历史应排在未匹配的实时头之前。锚点也可能恰好在
+    // 下一页（before）。遇到更早轮次的确定转录项或已核对记录即止，避免跨轮左退。
+    const firstLive = live[0]?.index ?? (anchor >= 0 && !isHistoryEntry(tl.entries[anchor]!) ? anchor : undefined);
+    const leading = live.length ? rows.indexOf(live[0]!) : rows.length;
+    let headSlot = slot;
+    if (firstLive !== undefined && leading > 0) {
+      headSlot = slots[firstLive]!;
+      while (headSlot > 0 && isUnanchoredHead(retained[headSlot - 1]!)) headSlot--;
+    }
+    // 从右往左约束插入位置。即使旧缓存顺序相反，也不能跨过本页下一条或请求游标。
+    const inserts = new Map<number, TimelineEntry[]>();
+    const carried = new Set<number>();
+    const carriedSlots = new Set<number>();
+    for (let i = rows.length - 1; i >= 0; i--) {
+      const { index, entry } = rows[i]!;
+      const carry: TimelineEntry[] = [];
+      if (index !== undefined && !isHistoryEntry(entry)) {
+        if (anchor >= 0 && !isHistoryEntry(tl.entries[anchor]!) && index > anchor && slot === slots[anchor]!) {
+          while (slot > 0 && isUnanchoredHead(retained[slot - 1]!)) slot--;
+        }
+        const pos = slots[index]!;
+        if (slot < pos) {
+          // 该实时锚点被向左拉过更晚页的历史游标时，一并带回紧贴其前的未锚定实时头
+          // （如本轮 run.state 或无 uuid 的旧版 user），避免它们滞留在更晚页之后。
+          for (let k = index - 1; k >= 0; k--) {
+            if (used.has(k) || carried.has(k)) break;
+            const prev = tl.entries[k]!;
+            if (prev.seq === 0 || !isUnanchoredHead(prev) || slots[k]! < slot) break;
+            carried.add(k);
+            carriedSlots.add(slots[k]!);
+            carry.push(prev);
+          }
+        }
+        slot = Math.min(slot, pos);
+      }
+      if (i < leading) slot = Math.min(slot, headSlot);
+      if (isHistoryEntry(entry)) {
+        while (slot > 0 && isPendingEntry(retained[slot - 1]!, false)) slot--;
+      }
+      const group = inserts.get(slot) ?? [];
+      group.push(entry, ...carry);
+      inserts.set(slot, group);
+    }
+    const merged: TimelineEntry[] = [];
+    for (let i = 0; i <= retained.length; i++) {
+      const group = inserts.get(i);
+      if (group) merged.push(...group.reverse());
+      if (i < retained.length && !carriedSlots.has(i)) merged.push(retained[i]!);
+    }
+    if (merged.length !== entries.length || merged.some((e, i) => e !== entries[i])) entries = merged;
+  }
+  if (entries === tl.entries && sameHistory && historyWindow === previous) return tl;
+  const adopted = added ? adoptPending(entries, tl.pendingChildren) : { entries, pending: tl.pendingChildren };
+  return withPending({ ...tl, entries: adopted.entries, history, historyWindow }, adopted.pending);
 }
 
 /** 支持 session.history.request 的最低 agent 版本 */
@@ -1362,6 +1498,11 @@ function agentAtLeast(agentVersion: string | undefined, min: string): boolean {
 /** agent 版本 ≥ HISTORY_MIN_AGENT_VERSION；解析不了（未知版本）按不支持处理 */
 export function agentSupportsHistory(agentVersion: string | undefined): boolean {
   return agentAtLeast(agentVersion, HISTORY_MIN_AGENT_VERSION);
+}
+
+/** agent 是否支持紧凑历史 + 工具详情按需加载（按 MachineInfo 能力位判断，不按版本号） */
+export function agentSupportsHistoryDetails(info: Pick<MachineInfo, 'historyDetails'> | null | undefined): boolean {
+  return info?.historyDetails === true;
 }
 
 /** agent 版本 ≥ COMMANDS_MIN_AGENT_VERSION；解析不了（未知版本）按不支持处理 */
@@ -1478,7 +1619,7 @@ export function mergeCommandDescriptions(next: SlashCommand[], known: readonly S
 
 /**
  * 打开会话后是否该自动拉一次历史：机器在线、agent 支持、该会话同步已结束
- * （sync.done——否则 cutoff 算的是半截时间线）、且这条时间线还没拉过。
+ * （sync.done 后才有完整的实时尾部用于去重）、且这条时间线还没拉过。
  */
 export function shouldAutoLoadHistory(args: {
   timeline: Timeline;

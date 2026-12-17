@@ -27,6 +27,8 @@ import { cn } from '@/lib/utils.ts';
 import { AssistantMessage, SyncingRow, SystemNote, TimeDivider, UserMessage } from './Messages.tsx';
 import { PermissionCard, type PermissionDecision } from './PermissionCard.tsx';
 import { ToolCard } from './ToolCard.tsx';
+import { ToolGroup } from './ToolGroup.tsx';
+import { groupTimelineEntries } from './tool-groups.ts';
 import { AskQuestionCard } from './AskQuestionCard.tsx';
 import { isAskQuestionRequest } from './ask-question-model.ts';
 import { PlanCard } from './PlanCard.tsx';
@@ -67,6 +69,8 @@ export interface TimelineHandlers {
   onStop: () => void;
   /** 拉子 agent 过程并挂到父工具卡（subagent.history.request）；不给 = 不支持回看 */
   onLoadSubagentHistory?: (toolUseId: string) => Promise<void>;
+  /** 按需拉取紧凑历史工具详情（session.history.detail.request）；不给 = 不支持按需详情 */
+  onLoadToolDetail?: (toolUseId: string) => Promise<{ found: boolean }>;
   /** 加载用户消息的第 index 个附件，返回明文 URL；不给 = 附件点不开 */
   onOpenAttachment?: (entry: UserEntry, index: number) => Promise<string>;
   /** 已在本机的附件明文 URL */
@@ -117,6 +121,8 @@ export function Timeline({
   onEntryRender,
   planOptions = true,
   subagentHistory = false,
+  historyDetails = false,
+  sessionKey,
   onRewind,
   records,
   recordsHideOlder = false,
@@ -125,6 +131,8 @@ export function Timeline({
   engineName,
 }: {
   entries: TimelineEntry[];
+  /** 会话标识：切换会话时重置工具组展开态 */
+  sessionKey?: string | undefined;
   /** 会话引擎短名（给提问卡头部用，如 Claude / Gemini）；primitive，不打穿 memo */
   engineName?: string | undefined;
   /** 后台任务快照：子 agent 卡据此显示「后台运行中 · 计时」（toolUseId 关联） */
@@ -158,6 +166,8 @@ export function Timeline({
   planOptions?: boolean;
   /** agent 是否支持子 agent 过程回看（≥ 0.8.0）；null = 还不知道（machine.info 未到）；缺省不支持 */
   subagentHistory?: boolean | null;
+  /** agent 是否支持紧凑历史工具详情按需加载；null = machine.info 未到；缺省不支持 */
+  historyDetails?: boolean | null;
   /**
    * 回退到某条用户消息之前（agent ≥ 0.9.0）。不给 = 现在不能回退（会话忙 / 离线 /
    * 版本过旧），用户消息上不出入口。引用要稳定，否则会打穿 Entry 的 memo。
@@ -187,6 +197,37 @@ export function Timeline({
   const tasksByTool = useMemo(() => bgTasksByToolUseId(bgTasks), [bgTasks]);
   const loadChildren = subagentHistory === true ? handlers.onLoadSubagentHistory : undefined;
   const historyUnknown = subagentHistory === null;
+  // A downgraded agent can still return inline details via ordinary history.
+  const loadDetails = historyDetails === null ? undefined : handlers.onLoadToolDetail;
+  const detailsUnknown = historyDetails === null;
+  const blocks = useMemo(
+    () =>
+      groupTimelineEntries(entries, {
+        markers,
+        beforeRecords: placed?.before,
+        tasksByTool,
+        bgStale,
+      }),
+    [entries, markers, placed, tasksByTool, bgStale],
+  );
+  // 记录用户手动展开的工具组锚点（存组内工具 id）：
+  // 实时追加新工具或前插更早历史合并进同一组时，只要锚点仍在组内就保持展开。
+  const [expandedAnchors, setExpandedAnchors] = useState<ReadonlySet<string>>(() => new Set());
+  useEffect(() => {
+    setExpandedAnchors(new Set());
+  }, [sessionKey]);
+  const toggleToolGroup = useCallback((groupEntries: readonly ToolEntry[]) => {
+    setExpandedAnchors((prev) => {
+      const next = new Set(prev);
+      const isOpen = groupEntries.some((e) => prev.has(e.id));
+      if (isOpen) {
+        for (const e of groupEntries) next.delete(e.id);
+      } else if (groupEntries[0] !== undefined) {
+        next.add(groupEntries[0].id);
+      }
+      return next;
+    });
+  }, []);
 
   const isAtBottom = useCallback((el: HTMLElement): boolean => {
     return el.scrollHeight - el.scrollTop - el.clientHeight <= FOLLOW_THRESHOLD_PX;
@@ -255,7 +296,36 @@ export function Timeline({
       >
         {head}
         {syncing !== undefined && <SyncingRow mode={syncing} />}
-        {entries.map((entry, i) => {
+        {blocks.map((block) => {
+          if (block.kind === 'tool_group') {
+            const marker = markers[block.startIndex];
+            const open = block.entries.some((e) => expandedAnchors.has(e.id));
+            return (
+              <Fragment key={`tool-group:${block.entries[0]!.id}`}>
+                {placed?.before.get(block.startIndex)?.map((r) => <ExtRecordNote key={`rec:${r.id}`} record={r} />)}
+                {marker !== undefined && (
+                  <TimeDivider
+                    at={marker.at}
+                    day={marker.kind === 'day' ? formatDayLabel(marker.at, now) : undefined}
+                  />
+                )}
+                <ToolGroup
+                  entries={block.entries}
+                  open={open}
+                  onToggleGroup={toggleToolGroup}
+                  onLoadChildren={loadChildren}
+                  onLoadDetails={loadDetails}
+                  historyUnknown={historyUnknown}
+                  detailsUnknown={detailsUnknown}
+                  tasksByTool={tasksByTool}
+                  bgStale={bgStale}
+                  onEntryRender={onEntryRender}
+                />
+              </Fragment>
+            );
+          }
+          const i = block.index;
+          const entry = entries[i]!;
           const marker = markers[i];
           // 子 agent 卡：对应的后台任务（对象引用随快照整份替换，memo 只在快照变了时打穿）
           const bgTask = entry.kind === 'tool' && isSubagentTool(entry.toolName) ? tasksByTool.get(entry.id) : undefined;
@@ -294,7 +364,9 @@ export function Timeline({
                 onEntryRender={onEntryRender}
                 subagentSource={subagentSourceOf(entry, labels)}
                 onLoadChildren={loadChildren}
+                onLoadDetails={loadDetails}
                 historyUnknown={historyUnknown}
+                detailsUnknown={detailsUnknown}
                 onRewind={entry.kind === 'user' && rewindTargetId(entry) !== undefined ? onRewind : undefined}
               />
             </Fragment>
@@ -350,7 +422,9 @@ const Entry = memo(function Entry({
   engineName,
   subagentSource,
   onLoadChildren,
+  onLoadDetails,
   historyUnknown,
+  detailsUnknown,
   onRewind,
   bgTask,
   bgStale,
@@ -366,7 +440,10 @@ const Entry = memo(function Entry({
   subagentSource: string | undefined;
   /** 子 agent 过程回看；引用来自 memo 过的 handlers，稳定 */
   onLoadChildren: ((toolUseId: string) => Promise<void>) | undefined;
+  /** 紧凑历史工具详情按需拉取；引用来自 memo 过的 handlers，稳定 */
+  onLoadDetails: ((toolUseId: string) => Promise<{ found: boolean }>) | undefined;
   historyUnknown: boolean;
+  detailsUnknown: boolean;
   /** 只有能回退的用户条目才拿到它（其余 undefined，不打穿 memo） */
   onRewind: ((entry: UserEntry) => void) | undefined;
   now: number;
@@ -398,7 +475,9 @@ const Entry = memo(function Entry({
           entry={entry}
           runningElapsedMs={runningElapsedMs < 0 ? null : runningElapsedMs}
           onLoadChildren={onLoadChildren}
+          onLoadDetails={onLoadDetails}
           historyUnknown={historyUnknown}
+          detailsUnknown={detailsUnknown}
           bgTask={bgTask}
           bgStale={bgStale}
           now={now}

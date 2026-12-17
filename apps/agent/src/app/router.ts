@@ -52,7 +52,7 @@
  *
  * 子 agent 过程回看：同 session.history.request，只读本机子转录
  * （subagent-history.ts 定位 + history.ts 转换），不拉起会话进程、定向回请求方。
- * 找不到 → 空 items。体积封顶复用 paginateHistory（取最新的一段，截了置 truncated）。
+ * 找不到 → 空 items。子转录截断时优先保留失败工具，截了置 truncated。
  *
  * ## 带附件的 input.send
  *
@@ -127,6 +127,7 @@ import type { EventEmitter } from '../bridge/emitter.ts';
 import {
   cutAtRewind,
   paginateHistory,
+  subagentHistoryPage,
   toHistoryItems,
   toSubagentHistoryItems,
   transcriptImages,
@@ -419,6 +420,14 @@ interface ListedSession {
   seed: SessionSeed;
 }
 
+/** 紧凑历史页剥离出的工具详情短时缓存（减少展开多张工具卡时的重复读盘/回放） */
+interface ToolDetailEntry {
+  argDetail?: string;
+  outputPreview?: string;
+}
+const HISTORY_DETAIL_CACHE_MAX_SESSIONS = 4;
+const HISTORY_DETAIL_CACHE_TTL_MS = 5 * 60_000;
+
 export class Router {
   readonly #deps: RouterDeps;
   readonly #now: () => number;
@@ -450,6 +459,8 @@ export class Router {
   readonly #prepared = new Map<string, PreparedInput>();
   /** 扩展服务：app 在构造后接上（它要用 extHost()） */
   #extensions: ExtensionService | undefined = undefined;
+  /** 紧凑历史页已剥离的工具详情缓存（sessionId → { at, details }，有界且受 TTL 与回退/删除失效约束） */
+  readonly #historyDetailCache = new Map<string, { at: number; details: Map<string, ToolDetailEntry> }>();
 
   /** Claude 之外的引擎：id → 引擎（Codex 来自 codexEngine，其余来自 engines） */
   readonly #engines = new Map<string, RouterEngineEntry>();
@@ -843,6 +854,11 @@ export class Router {
       await this.#history(sessionId, event, sender);
       return;
     }
+    if (event.type === 'session.history.detail.request') {
+      // 同上：只读按需工具详情，不拉起会话
+      await this.#historyDetail(sessionId, event, sender);
+      return;
+    }
     if (event.type === 'subagent.history.request') {
       // 同上：只读子转录，不拉起会话
       await this.#subagentHistory(sessionId, event, sender);
@@ -1045,6 +1061,7 @@ export class Router {
         case 'session.delete':
           outcome = await this.#mutations.delete(sessionId);
           if (outcome.ok) {
+            this.#historyDetailCache.delete(sessionId);
             this.#deps.links?.forget(sessionId);
             this.#deps.records?.forget(sessionId);
             await this.#deps.attachments?.removeSession(sessionId).catch((err: unknown) => {
@@ -1150,7 +1167,12 @@ export class Router {
       );
       return;
     }
-    const page = paginateHistory(items, { before: event.before, limit: event.limit });
+    const page = paginateHistory(items, {
+      before: event.before,
+      limit: event.limit,
+      omitToolDetails: event.omitToolDetails,
+    });
+    if (event.omitToolDetails === true) this.#cacheToolDetails(sessionId, items);
     if (this.#deps.cliOrigins) {
       try {
         const engine = this.#deps.state.sessionParams(sessionId)?.engine ?? this.#deps.manager.metaOf(sessionId)?.engine ?? CLAUDE_ENGINE_ID;
@@ -1165,6 +1187,93 @@ export class Router {
         items: page.items,
         hasMore: page.hasMore,
         ...(page.nextBefore === undefined ? {} : { nextBefore: page.nextBefore }),
+      },
+      sessionId,
+      { to: sender.deviceId },
+    );
+  }
+
+  /** 缓存已结束工具项的详情，供用户随即展开时命中（无界增长防护：只保留最近 N 个会话） */
+  #cacheToolDetails(sessionId: string, items: readonly HistoryItem[]): void {
+    const details = new Map<string, ToolDetailEntry>();
+    for (const item of items) {
+      if (item.kind !== 'tool' || item.status === undefined) continue;
+      if (item.argDetail === undefined && item.outputPreview === undefined) continue;
+      details.set(item.id, {
+        ...(item.argDetail === undefined ? {} : { argDetail: item.argDetail }),
+        ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
+      });
+    }
+    this.#historyDetailCache.delete(sessionId);
+    if (details.size === 0) return;
+    this.#historyDetailCache.set(sessionId, { at: this.#now(), details });
+    while (this.#historyDetailCache.size > HISTORY_DETAIL_CACHE_MAX_SESSIONS) {
+      const oldest = this.#historyDetailCache.keys().next().value;
+      if (oldest !== undefined) this.#historyDetailCache.delete(oldest);
+    }
+  }
+
+  /**
+   * 单条历史工具详情的按需拉取（不拉起会话、定向回给请求方）。
+   * 先查短时缓存，未命中则读历史定位；读取失败走 response.error，不发会话级 error.fatal。
+   */
+  async #historyDetail(
+    sessionId: string,
+    event: Extract<ClientToAgentEvent, { type: 'session.history.detail.request' }>,
+    sender: Recipient,
+  ): Promise<void> {
+    const now = this.#now();
+    const cached = this.#historyDetailCache.get(sessionId);
+    if (cached !== undefined && now - cached.at < HISTORY_DETAIL_CACHE_TTL_MS) {
+      const hit = cached.details.get(event.toolUseId);
+      if (hit !== undefined) {
+        this.#deps.emitter.emit(
+          {
+            type: 'session.history.detail.response',
+            reqId: event.reqId,
+            toolUseId: event.toolUseId,
+            found: true,
+            ...(hit.argDetail === undefined ? {} : { argDetail: hit.argDetail }),
+            ...(hit.outputPreview === undefined ? {} : { outputPreview: hit.outputPreview }),
+          },
+          sessionId,
+          { to: sender.deviceId },
+        );
+        return;
+      }
+    } else if (cached !== undefined) {
+      this.#historyDetailCache.delete(sessionId);
+    }
+
+    let items: HistoryItem[];
+    try {
+      items = await this.#historyItems(sessionId);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.#log(`[router] 读取工具详情失败 session=${sessionId} tool=${event.toolUseId}: ${message}`);
+      this.#deps.emitter.emit(
+        {
+          type: 'session.history.detail.response',
+          reqId: event.reqId,
+          toolUseId: event.toolUseId,
+          found: false,
+          error: { message: `读取工具详情失败：${message}`.slice(0, 300) },
+        },
+        sessionId,
+        { to: sender.deviceId },
+      );
+      return;
+    }
+    this.#cacheToolDetails(sessionId, items);
+    const match = items.find((i): i is Extract<HistoryItem, { kind: 'tool' }> => i.kind === 'tool' && i.id === event.toolUseId);
+    this.#deps.emitter.emit(
+      {
+        type: 'session.history.detail.response',
+        reqId: event.reqId,
+        toolUseId: event.toolUseId,
+        found: match !== undefined,
+        ...(match?.argDetail === undefined ? {} : { argDetail: match.argDetail }),
+        ...(match?.outputPreview === undefined ? {} : { outputPreview: match.outputPreview }),
       },
       sessionId,
       { to: sender.deviceId },
@@ -1447,6 +1556,7 @@ export class Router {
       reply({ type: 'session.rewind.response', reqId: event.reqId, ok: false, error: result.error });
       return;
     }
+    this.#historyDetailCache.delete(sessionId);
     this.#log(`[router] 会话 ${sessionId} 已回退（${event.mode}）`);
     this.#emitSession(sessionId, { type: 'session.rewound', ...result.rewound });
     reply({
@@ -1467,14 +1577,13 @@ export class Router {
     const read = this.#deps.readSubagentTranscriptFn ?? readSubagentTranscript;
     const cwd = this.#deps.state.sessionParams(sessionId)?.cwd ?? this.#deps.manager.metaOf(sessionId)?.cwd;
     const lines = await read(sessionId, event.toolUseId, { cwd });
-    const page = paginateHistory(toSubagentHistoryItems(lines), { limit: 500 });
+    const page = subagentHistoryPage(toSubagentHistoryItems(lines));
     this.#deps.emitter.emit(
       {
         type: 'subagent.history.response',
         reqId: event.reqId,
         toolUseId: event.toolUseId,
-        items: page.items,
-        ...(page.hasMore ? { truncated: true } : {}),
+        ...page,
       },
       sessionId,
       { to: sender.deviceId },

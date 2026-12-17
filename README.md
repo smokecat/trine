@@ -18,6 +18,10 @@ your own machines, and each relay serves a single owner.
   background subagent shows "后台运行中" with its own timer until it finishes, and after a reload the
   card shows the final result, or "状态未知" / "已结束 · 结果未知" when the history can't tell.
   Expanding a card shows the prompt. Requires agent 0.26.0 or later.
+  When subagent history reaches its size limit, Trine prioritizes failures and active calls.
+  Cards warn about missing failures, active calls and unresolved background launches, including in nested tools.
+  The client uses transcript order and message IDs to resume history after a reload. It rechecks
+  older caches on upgrade. With older agents that omit user IDs, a prompt can appear twice.
 - Shows message times like a chat app: day separators, a time marker after gaps of 10+ minutes,
   the time under each of your messages, and start times for replies and tools on hover or expand.
 - Rewinds a session to before one of your messages, restoring code, the conversation or both.

@@ -1,12 +1,14 @@
 import { describe, expect, test } from 'bun:test';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { HistoryItem } from '@trine/core';
+import { replayToHistory } from '../engine/gemini/history.ts';
 import {
   cutAtRewind,
   HISTORY_TEXT_MAX,
   humanUserText,
   normalizeUserText,
   paginateHistory,
+  stripToolDetails,
   toHistoryItems,
 } from './history.ts';
 import { taskNotificationLines } from './task-notification.ts';
@@ -256,6 +258,97 @@ describe('paginateHistory', () => {
     const page = paginateHistory(all, { maxBytes: 1 });
     expect(page.items.map((i) => i.id)).toEqual(['u9']);
     expect(page.nextBefore).toBe('u9');
+  });
+
+  test('Gemini 回放的同一调用仅在成功完成后精简参数，等待、运行和失败均保留', () => {
+    // Gemini only supplies a separate Shell argDetail beyond the short summary.
+    const args = 'echo ' + 'x'.repeat(160);
+    const start = {sessionUpdate:'tool_call',toolCallId:'job',name:'run_command',
+      rawInput:{CommandLine:args},status:'in_progress'};
+    for (const status of ['in_progress','pending','completed','failed']) {
+      const history = replayToHistory('synthetic',[start,{sessionUpdate:'tool_call_update',toolCallId:'job',status}],1);
+      expect(history).toHaveLength(1);
+      expect(history[0]).toMatchObject({id:'job',argDetail:args});
+      const item = paginateHistory(history,{omitToolDetails:true}).items[0]!;
+      if (status === 'completed') {
+        expect(item).toMatchObject({status:'ok',detailsOmitted:true});
+        expect(item).not.toHaveProperty('argDetail');
+      } else {
+        expect(item).toMatchObject({argDetail:args});
+        expect(item).not.toHaveProperty('detailsOmitted');
+        if (status === 'failed') expect(item).toMatchObject({status:'error'});
+      }
+    }
+  });
+
+  test('紧凑页仍内联运行中工具和未完成的后台任务', () => {
+    const items:HistoryItem[] = [
+      {kind:'tool',id:'active',toolName:'Read',argSummary:'read',argDetail:'args',ts:1},
+      {kind:'tool',id:'bg',toolName:'Agent',argSummary:'task',status:'ok',subagent:{background:true,state:'running'},outputPreview:'launch',ts:2},
+    ];
+    expect(paginateHistory(items,{omitToolDetails:true}).items).toEqual(items);
+  });
+
+  test('omitToolDetails：剥离非错误工具的 argDetail/outputPreview 并标 detailsOmitted，保留错误工具且显著减小字节', () => {
+    const items: HistoryItem[] = [
+      { kind: 'user', id: 'u0', text: 'run', ts: 1 },
+      {
+        kind: 'tool',
+        id: 't_ok',
+        toolName: 'Bash',
+        argSummary: 'bun test',
+        argDetail: `bun test\n${'a'.repeat(1200)}`,
+        status: 'ok',
+        durationMs: 50,
+        resultSummary: '✓ 完成 · 50ms',
+        outputPreview: 'x'.repeat(1800),
+        ts: 2,
+      },
+      {
+        kind: 'tool',
+        id: 't_nodetail',
+        toolName: 'TodoWrite',
+        argSummary: '更新待办清单',
+        status: 'ok',
+        resultSummary: '✓ 完成',
+        ts: 3,
+      },
+      {
+        kind: 'tool',
+        id: 't_err',
+        toolName: 'Bash',
+        argSummary: 'failing cmd',
+        argDetail: 'failing cmd --strict',
+        status: 'error',
+        durationMs: 80,
+        resultSummary: '✗ exit 1',
+        outputPreview: 'stack trace here',
+        ts: 4,
+      },
+    ];
+    expect(stripToolDetails(items[0]!)).toBe(items[0]!);
+    expect(stripToolDetails(items[2]!)).toBe(items[2]!);
+    expect(stripToolDetails(items[3]!)).toBe(items[3]!);
+
+    const full = paginateHistory(items);
+    const compact = paginateHistory(items, { omitToolDetails: true });
+    expect(compact.items.map((i) => i.id)).toEqual(['u0', 't_ok', 't_nodetail', 't_err']);
+    const tOk = compact.items[1] as Extract<HistoryItem, { kind: 'tool' }>;
+    expect(tOk.detailsOmitted).toBe(true);
+    expect(tOk.argDetail).toBeUndefined();
+    expect(tOk.outputPreview).toBeUndefined();
+    expect(tOk.resultSummary).toBe('✓ 完成 · 50ms');
+    // 无详情工具不标 detailsOmitted
+    expect((compact.items[2] as Extract<HistoryItem, { kind: 'tool' }>).detailsOmitted).toBeUndefined();
+    // 失败工具保留内联详情
+    const tErr = compact.items[3] as Extract<HistoryItem, { kind: 'tool' }>;
+    expect(tErr.detailsOmitted).toBeUndefined();
+    expect(tErr.argDetail).toBe('failing cmd --strict');
+    expect(tErr.outputPreview).toBe('stack trace here');
+    // 紧凑页字节远小于完整页
+    const fullBytes = Buffer.byteLength(JSON.stringify(full.items), 'utf8');
+    const compactBytes = Buffer.byteLength(JSON.stringify(compact.items), 'utf8');
+    expect(compactBytes).toBeLessThan(fullBytes * 0.4);
   });
 });
 

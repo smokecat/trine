@@ -42,7 +42,7 @@ import {
   subagentTitle,
   type ClaudeSubagentView,
 } from '@/lib/subagent-view.ts';
-import { childTotal, currentChild, isSubagentTool } from '@/lib/tool-tree.ts';
+import { childTotal, currentChild, hasHiddenToolFailure, hasTruncatedChildren, hasVisibleToolFailure, isSubagentTool } from '@/lib/tool-tree.ts';
 import { cn } from '@/lib/utils.ts';
 
 /** 工具名 → 行首图标，与原型一致（未知工具回落扳手） */
@@ -227,8 +227,10 @@ export function ToolCard({
   entry,
   runningElapsedMs,
   onLoadChildren,
+  onLoadDetails,
   depth = 0,
   historyUnknown = false,
+  detailsUnknown = false,
   bgTask,
   bgStale = false,
   now = 0,
@@ -244,17 +246,24 @@ export function ToolCard({
   now?: number;
   /** 拉子 agent 过程（subagent.history.request）；agent 不支持时不给 */
   onLoadChildren?: ((toolUseId: string) => Promise<void>) | undefined;
+  /** 按需拉取紧凑历史工具详情（session.history.detail.request）；agent 不支持时不给 */
+  onLoadDetails?: ((toolUseId: string) => Promise<{ found: boolean }>) | undefined;
   /** 嵌套深度（子工具卡为 1，孙为 2…），只影响样式 */
   depth?: number;
   /** 没给 onLoadChildren 是因为 agent 版本还不知道（machine.info 未到），不是版本过旧 */
   historyUnknown?: boolean;
+  /** 没给 onLoadDetails 是因为 machine.info 还没到 */
+  detailsUnknown?: boolean;
 }): React.JSX.Element {
   const [open, setOpen] = useState(false);
   const [load, setLoad] = useState<LoadState>('idle');
+  const [detailLoad, setDetailLoad] = useState<'idle' | 'loading' | 'error' | 'not_found'>('idle');
+  const [detailError, setDetailError] = useState<string | null>(null);
   const fileLinks = useFileLinks();
   const filePath = fileLinks === null ? undefined : entry.filePath;
   const status = entry.status;
   const hasPreview = entry.outputPreview !== undefined && entry.outputPreview !== '';
+  const needsDetails = entry.detailsOmitted === true;
   const sub = isSubagentTool(entry.toolName);
   const children = entry.children ?? [];
   // 只对**已结束**、还没拉过、没有子工具在跑的卡拉子转录（子工具正实时到达时不拉）。
@@ -265,12 +274,15 @@ export function ToolCard({
   // 后台子 agent 还在跑：子工具正实时到达，这时拉回看只会拿到一半、之后也不再补拉
   const canLoad =
     sub && onLoadChildren !== undefined && entry.childrenLoaded !== true && status !== undefined && !live && bgStatus?.running !== true;
+  const canLoadDetails = needsDetails && onLoadDetails !== undefined;
   const args = fullArgText(entry);
   const fullResult = fullResultText(entry);
   const expandable =
     hasPreview ||
     args !== undefined ||
     fullResult !== undefined ||
+    needsDetails ||
+    detailLoad === 'not_found' ||
     (sub && (children.length > 0 || canLoad || entry.childrenLoaded === true || status === undefined || bgStatus?.running === true));
   const progress = subagentProgressText(entry) ?? (bgStatus?.running === true && view?.progress !== undefined ? view.progress : null);
   const codexLine = codexSubagentLine(entry);
@@ -286,11 +298,27 @@ export function ToolCard({
     );
   };
 
+  const fetchDetails = (): void => {
+    if (!canLoadDetails || onLoadDetails === undefined || detailLoad === 'loading') return;
+    setDetailLoad('loading');
+    setDetailError(null);
+    onLoadDetails(entry.id).then(
+      ({ found }) => setDetailLoad(found ? 'idle' : 'not_found'),
+      (err: unknown) => {
+        setDetailError(err instanceof Error ? err.message : String(err));
+        setDetailLoad('error');
+      },
+    );
+  };
+
   const toggle = (): void => {
     if (!expandable) return;
     const next = !open;
     setOpen(next);
-    if (next) fetchChildren();
+    if (next) {
+      fetchChildren();
+      fetchDetails();
+    }
   };
 
   return (
@@ -403,8 +431,37 @@ export function ToolCard({
           {progress}
         </div>
       )}
+      {entry.children?.some(hasVisibleToolFailure) && <p className="text-red px-3 pb-2 text-xs">子工具执行失败，展开查看</p>}
+      {hasTruncatedChildren(entry) && (
+        <p className="text-amber px-3 pb-2 text-xs">
+          子工具记录不完整{hasHiddenToolFailure(entry) && '，有未显示的失败'}
+        </p>
+      )}
       {expandable && open && (
         <div className="border-border border-t">
+          {detailLoad === 'loading' && (
+            <div data-testid="tool-details-loading" className="text-text-3 px-3 py-2 text-[12px]">
+              正在加载工具详情…
+            </div>
+          )}
+          {detailLoad === 'error' && (
+            <div data-testid="tool-details-error" className="text-amber px-3 py-2 text-[12px]">
+              加载工具详情失败{detailError ? `：${detailError}` : ''}{' '}
+              <button type="button" className="text-brand underline" onClick={fetchDetails}>
+                重试
+              </button>
+            </div>
+          )}
+          {needsDetails && onLoadDetails === undefined && detailLoad === 'idle' && (
+            <div data-testid="tool-details-unavailable" className="text-text-3 px-3 py-2 text-[12px]">
+              {detailsUnknown ? '正在获取 agent 信息，稍后再展开查看工具详情' : '当前无法按需加载工具详情'}
+            </div>
+          )}
+          {detailLoad === 'not_found' && !hasPreview && args === undefined && (
+            <div data-testid="tool-details-empty" className="text-text-3 px-3 py-2 text-[12px]">
+              没有找到该工具的详情记录
+            </div>
+          )}
           {args !== undefined && <FullArgs toolName={entry.toolName} text={args} />}
           {fullResult !== undefined && (
             <div data-testid="tool-result-full" className="border-border border-b px-3 py-1.5">
@@ -488,7 +545,8 @@ function SubagentChildren({
       );
     }
     if (running) return note('tool-children-empty', '子 agent 还没有调用工具');
-    if (entry.childrenLoaded === true) return note('tool-children-empty', '没有找到子 agent 的过程记录');
+    if (entry.childrenLoaded === true)
+      return note('tool-children-empty', childTotal(entry) || entry.childrenTruncated ? '子工具记录已截断' : '没有找到子 agent 的过程记录');
     if (onLoadChildren === undefined && historyUnknown) {
       return note('tool-children-empty', '正在获取 agent 信息，稍后再展开查看子 agent 的过程');
     }
@@ -512,7 +570,7 @@ function SubagentChildren({
       )}
       {hidden > 0 && (
         <li data-testid="tool-children-hidden" className="text-text-3 text-[11.5px]">
-          …更早的 {hidden} 次工具调用未保留
+          …有 {hidden} 次工具调用未保留
         </li>
       )}
       {childEntries.map((child) => (

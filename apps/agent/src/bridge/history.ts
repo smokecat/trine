@@ -396,39 +396,98 @@ function itemBytes(item: HistoryItem): number {
   return Buffer.byteLength(JSON.stringify(item), 'utf8') + 1;
 }
 
+/** 子转录没有翻页游标。先给失败、在途记录留位置，再保留最新过程，按原顺序发送。 */
+export function subagentHistoryPage(items: readonly HistoryItem[], maxBytes = HISTORY_PAGE_MAX_BYTES) {
+  const priority = (item: HistoryItem) => {
+    if (item.kind !== 'tool') return 'done';
+    if (item.status === 'error' || item.subagent?.state === 'failed') return 'failed';
+    if (item.status === undefined || item.subagent?.state === 'running' || item.subagent?.state === 'pending')
+      return 'running';
+    if (item.subagent?.background && (item.subagent.state === 'unknown' || item.subagent.state === undefined))
+      return 'unresolved';
+    return 'done';
+  };
+  const kept = new Set<number>();
+  let omittedFailures = 0;
+  let omittedRunning = 0;
+  let omittedUnknown = 0;
+  for (const group of ['failed', 'running', 'unresolved', 'done']) {
+    for (let i = items.length - 1; i >= 0; i--) {
+      const item = items[i]!;
+      if (priority(item) !== group) continue;
+      const size = kept.size < 500 ? itemBytes(item) : Infinity;
+      if (size > maxBytes) {
+        if (group === 'failed') omittedFailures++;
+        if (group === 'running') omittedRunning++;
+        if (group === 'unresolved') omittedUnknown++;
+        continue;
+      }
+      kept.add(i);
+      maxBytes -= size;
+    }
+  }
+  return {
+    items: items.filter((_, i) => kept.has(i)),
+    ...(kept.size < items.length && { truncated: true, totalTools: items.length, omittedFailures, omittedRunning }),
+    ...(omittedUnknown > 0 && { omittedUnknown }),
+  };
+}
+
+/**
+ * 紧凑历史模式：去掉已完成非失败工具项的 `argDetail` / `outputPreview`，仅置 `detailsOmitted: true`，
+ * 展开该工具卡时再经 `session.history.detail.request` 按需拉取。
+ * - `user` / `assistant` 原样保留；
+ * - 失败和仍可能运行中的工具保留内联详情；
+ * - 本身既无 `argDetail` 又无 `outputPreview` 的工具不置 `detailsOmitted`（避免虚标可展开）。
+ */
+export function stripToolDetails(item: HistoryItem): HistoryItem {
+  if (item.kind !== 'tool') return item;
+  if (item.status === undefined || item.status === 'error' ||
+      item.subagent?.state === 'running' || item.subagent?.state === 'pending' || item.subagent?.state === 'failed' ||
+      (item.subagent?.background && (item.subagent.state === undefined || item.subagent.state === 'unknown'))) return item;
+  if (item.argDetail === undefined && item.outputPreview === undefined) return item;
+  const { argDetail: _arg, outputPreview: _out, ...rest } = item;
+  return { ...rest, detailsOmitted: true };
+}
+
 /**
  * 取 `before` 之前最近的 `limit` 条，并按体积封顶。
  *
  * - `before` 省略 = 从最新一条往前取；给了但找不到（转录被改写 / 游标来自别的会话）
  *   → 空页、hasMore false：宁可停，也不从头重放一遍造成重复
+ * - `omitToolDetails: true` 时先剥离可按需拉取的工具详情再算体积，字节预算按实际发送大小计
  * - 体积超了从最旧那头丢，保证返回的总是紧贴 `before` 的连续一段
  * - `nextBefore` = 本页最旧一条的 id（有更多时才给）
  */
 export function paginateHistory(
   all: readonly HistoryItem[],
-  options: { before?: string | undefined; limit?: number | undefined; maxBytes?: number } = {},
+  options: { before?: string | undefined; limit?: number | undefined; maxBytes?: number; omitToolDetails?: boolean | undefined } = {},
 ): HistoryPage {
   const limit = Math.max(1, Math.min(options.limit ?? HISTORY_DEFAULT_LIMIT, 500));
   const maxBytes = options.maxBytes ?? HISTORY_PAGE_MAX_BYTES;
+  const compact = options.omitToolDetails === true;
   let end = all.length;
   if (options.before !== undefined) {
     const idx = all.findIndex((item) => item.id === options.before);
     if (idx < 0) return { items: [], hasMore: false };
     end = idx;
   }
-  let start = Math.max(0, end - limit);
+  const start = Math.max(0, end - limit);
   // 从新往旧累加，超预算就停（至少给一条，单条已截断过，不会大到离谱）
   let bytes = 0;
   let cut = end;
+  const reversed: HistoryItem[] = [];
   while (cut > start) {
-    const size = itemBytes(all[cut - 1]!);
+    const raw = all[cut - 1]!;
+    const item = compact ? stripToolDetails(raw) : raw;
+    const size = itemBytes(item);
     if (bytes + size > maxBytes && cut < end) break;
     bytes += size;
     cut -= 1;
+    reversed.push(item);
   }
-  start = cut;
-  const items = all.slice(start, end);
-  const hasMore = start > 0;
-  const first = items[0];
-  return hasMore && first !== undefined ? { items, hasMore, nextBefore: first.id } : { items, hasMore: false };
+  reversed.reverse();
+  const hasMore = cut > 0;
+  const first = reversed[0];
+  return hasMore && first !== undefined ? { items: reversed, hasMore, nextBefore: first.id } : { items: reversed, hasMore: false };
 }

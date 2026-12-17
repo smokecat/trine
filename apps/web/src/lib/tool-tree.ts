@@ -14,7 +14,7 @@
 import type { HistoryItem } from '@trine/core';
 import type { TimelineEntry, ToolEntry } from './reducer.ts';
 
-/** 每个父条目下最多保留的子工具条数（超了丢最旧的已完成项；总数另记 childCount） */
+/** 每个父条目下最多保留的子工具条数（优先保留失败和在途项；总数另记 childCount） */
 export const MAX_TOOL_CHILDREN = 200;
 /** 暂存区最多保留的父 id 组数（超了丢最早的组） */
 export const MAX_PENDING_PARENTS = 50;
@@ -134,7 +134,13 @@ export function appendChildren(parent: ToolEntry, added: readonly ToolEntry[], o
     fresh += 1;
   }
   const count = options.fromHistory === true ? Math.max(childTotal(parent), children.length) : childTotal(parent) + fresh;
-  return { ...parent, children: capChildren(sortByTs(children)), ...(count > 0 ? { childCount: count } : {}) };
+  const kept = capChildren(sortByTs(children));
+  const omitted = kept.length < children.length ? children.filter(c => !kept.includes(c)) : [];
+  return {
+    ...parent, children: kept, ...(count > 0 && { childCount: count }),
+    ...(omitted.some(hasToolFailure) && { hiddenFailure: true }),
+    ...(omitted.some(c => !canEvict(c) || hasUnresolvedLaunch(c)) && { childrenTruncated: true }),
+  };
 }
 
 /** 按 ts 稳定排序；已有序时原样返回 */
@@ -147,16 +153,120 @@ function sortByTs(children: ToolEntry[]): ToolEntry[] {
   return children;
 }
 
-/** 超过 MAX_TOOL_CHILDREN：先丢最旧的已完成项，全在跑就丢最旧的 */
+export function hasVisibleToolFailure(tool: ToolEntry): boolean {
+  return tool.status === 'error' || tool.subagent?.state === 'failed' ||
+    !!tool.children?.some(hasVisibleToolFailure);
+}
+
+export function hasHiddenToolFailure(tool: ToolEntry): boolean {
+  return !!tool.hiddenFailure || !!tool.children?.some(hasHiddenToolFailure);
+}
+
+export function hasToolFailure(tool: ToolEntry): boolean {
+  return hasVisibleToolFailure(tool) || hasHiddenToolFailure(tool);
+}
+
+export function hasTruncatedChildren(tool: ToolEntry): boolean {
+  return !!tool.childrenTruncated || !!tool.hiddenFailure || !!tool.children?.some(hasTruncatedChildren);
+}
+
+function canEvict(tool: ToolEntry): boolean {
+  return tool.status !== undefined && tool.status !== 'error' && tool.subagent?.state !== 'failed' &&
+    tool.subagent?.state !== 'running' && tool.subagent?.state !== 'pending' && !tool.hiddenFailure && !tool.childrenTruncated &&
+    (tool.children?.every(canEvict) ?? true);
+}
+
+function hasUnresolvedLaunch(tool: ToolEntry): boolean {
+  return (tool.subagent?.background === true && (tool.subagent.state === 'unknown' || tool.subagent.state === undefined)) ||
+    !!tool.children?.some(hasUnresolvedLaunch);
+}
+
+/** 先丢已完成项，再丢结果未知的后台启动；不将未知计作运行或失败。 */
 function capChildren(children: ToolEntry[]): ToolEntry[] {
   if (children.length <= MAX_TOOL_CHILDREN) return children;
   let out = children;
   while (out.length > MAX_TOOL_CHILDREN) {
-    const doneIdx = out.findIndex((c) => c.status !== undefined);
-    const drop = doneIdx >= 0 ? doneIdx : 0;
+    let drop = out.findIndex(c => canEvict(c) && !hasUnresolvedLaunch(c));
+    if (drop < 0) drop = out.findIndex(canEvict);
+    if (drop < 0) drop = Math.max(0, out.findIndex(c => !hasToolFailure(c)));
     out = [...out.slice(0, drop), ...out.slice(drop + 1)];
   }
   return out;
+}
+
+/** 明确的结果（成败已知）：到了就不再被任何历史状态改掉 */
+const EXPLICIT_SUBAGENT_STATES: ReadonlySet<string> = new Set(['completed', 'failed', 'stopped', 'interrupted', 'shutdown', 'not_found']);
+
+/**
+ * 历史对账已有卡片的子 agent 信息（评审 中7 / 复审 新中2）：历史是 agent 读权威存储得出的，能
+ * 修正本地缓存里因重启 / 掉线而永远「运行中」的卡。只允许升级、不允许降级：
+ * - 已是明确结果（完成 / 失败 / 停止…）→ 状态不动；
+ * - 已是「已结束 · 结果未知」→ 只能升级成明确结果；
+ * - 其余（运行中 / 等待 / 状态未知 / 没有）→ 以历史为准。
+ * 缺的字段补上。没有变化返回 undefined；`adoptResult` = 状态升级成了明确结果，卡上的结果摘要
+ * 也该跟着换成历史的（复审 新中3）。
+ */
+export function reconcileSubagent(
+  cur: ToolEntry['subagent'],
+  history: NonNullable<ToolEntry['subagent']>,
+): { subagent: NonNullable<ToolEntry['subagent']>; adoptResult: boolean } | undefined {
+  const merged = { ...history, ...cur };
+  const curState = cur?.state;
+  const histState = history.state;
+  let adoptResult = false;
+  if (histState !== undefined && curState !== histState) {
+    const curExplicit = curState !== undefined && EXPLICIT_SUBAGENT_STATES.has(curState);
+    const histExplicit = EXPLICIT_SUBAGENT_STATES.has(histState);
+    const staleLaunch = cur?.background && (curState === 'running' || curState === 'pending') && histState === 'unknown';
+    const allowed = !staleLaunch && !curExplicit && (curState !== 'ended' || histExplicit);
+    if (allowed) {
+      merged.state = histState;
+      adoptResult = histExplicit;
+    }
+  }
+  const before = cur ?? {};
+  const keys = new Set([...Object.keys(before), ...Object.keys(merged)]) as Set<keyof typeof merged>;
+  for (const k of keys) if (before[k] !== merged[k]) return { subagent: merged, adoptResult };
+  return undefined;
+}
+
+/** 一起替换整套结果字段。失败没有输出时也要清掉旧启动回执。 */
+function replaceToolResult(base: ToolEntry, result: ToolEntry, subagent: ToolEntry['subagent']): ToolEntry {
+  const { detailsOmitted, outputPreview, resultSummary, durationMs, liveResult, ...rest } = base;
+  return {
+    ...rest,
+    ...(subagent && { subagent }),
+    ...(base.argDetail === undefined && result.argDetail !== undefined && { argDetail: result.argDetail }),
+    ...(result.status !== undefined && { status: result.status }),
+    ...(result.resultSummary !== undefined && { resultSummary: result.resultSummary }),
+    ...(result.outputPreview !== undefined && { outputPreview: result.outputPreview }),
+    ...(result.detailsOmitted && { detailsOmitted: true }),
+    ...(result.durationMs !== undefined && { durationMs: result.durationMs }),
+  };
+}
+
+/** 根卡和嵌套卡共用。后台启动成功只说明调用返回，不等于子任务完成。 */
+export function reconcileToolHistory(base: ToolEntry, result: ToolEntry): ToolEntry {
+  if (base.status === 'error' || base.subagent?.state === 'failed') return base;
+  const state = base.subagent?.state;
+  const launching = (base.subagent?.background || result.subagent?.background) &&
+    !EXPLICIT_SUBAGENT_STATES.has(state ?? '');
+  if ((result.status === 'error' || result.subagent?.state === 'failed') &&
+      (base.seq === 0 || base.status === undefined || launching)) {
+    const subagent = base.subagent || result.subagent
+      ? { ...base.subagent, ...result.subagent, state: 'failed' as const } : undefined;
+    return replaceToolResult(base, result, subagent);
+  }
+  const foregroundDone = isSubagentTool(base.toolName) && base.subagent?.background === false &&
+    (state === 'running' || state === 'pending') && result.status === 'ok' &&
+    !result.subagent?.background && result.subagent?.state === undefined;
+  const incoming = foregroundDone ? { ...result.subagent, state: 'completed' as const } : result.subagent;
+  const change = incoming && reconcileSubagent(base.subagent, incoming);
+  const info = change?.subagent ?? base.subagent;
+  if (foregroundDone && base.status === 'ok' && info) return { ...base, subagent: info };
+  if (change?.adoptResult || (base.status === undefined && result.status !== undefined))
+    return replaceToolResult(base, result, info);
+  return change ? { ...base, subagent: change.subagent } : base;
 }
 
 /**
@@ -164,21 +274,24 @@ function capChildren(children: ToolEntry[]): ToolEntry[] {
  * 补；children 递归合并。没有可补的原样返回 base（引用相等）。
  */
 function mergeToolEntry(base: ToolEntry, extra: ToolEntry): ToolEntry {
-  let out = base;
+  let out = extra.seq === 0 ? reconcileToolHistory(base, extra) : base;
   const fill = <K extends 'status' | 'durationMs' | 'resultSummary' | 'outputPreview' | 'filePath' | 'argDetail'>(key: K): void => {
     if (out[key] === undefined && extra[key] !== undefined) out = { ...out, [key]: extra[key] };
   };
-  fill('status');
-  fill('durationMs');
-  fill('resultSummary');
-  fill('outputPreview');
+  const failed = base.status === 'error' || base.subagent?.state === 'failed';
+  if (!failed && (extra.seq !== 0 || base.status === undefined)) {
+    fill('status');
+    fill('durationMs');
+    fill('resultSummary');
+    fill('outputPreview');
+  }
   fill('filePath');
   fill('argDetail');
   if ((out.toolName === '?' || out.toolName === '') && extra.toolName !== '?' && extra.toolName !== '') {
     out = { ...out, toolName: extra.toolName, argSummary: extra.argSummary };
   }
   // 子 agent 信息逐字段补缺（base 已有的字段为准）
-  if (extra.subagent !== undefined) {
+  if (!failed && extra.subagent !== undefined) {
     const merged = { ...extra.subagent, ...out.subagent };
     if (out.subagent === undefined || Object.keys(merged).length !== Object.keys(out.subagent).length) out = { ...out, subagent: merged };
   }
@@ -257,6 +370,7 @@ export function historyToolEntry(item: Extract<HistoryItem, { kind: 'tool' }>): 
     ...(item.resultSummary === undefined ? {} : { resultSummary: item.resultSummary }),
     ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
     ...(item.subagent === undefined ? {} : { subagent: item.subagent }),
+    ...(item.detailsOmitted === true ? { detailsOmitted: true } : {}),
     seq: 0,
     ts: item.ts,
   };

@@ -336,6 +336,11 @@ export const HistoryItemSchema = z.discriminatedUnion('kind', [
     outputPreview: z.string().optional(),
     /** 子 agent 卡的附加信息（见 SubagentInfoSchema；agent 回填最终状态 / 状态未知） */
     subagent: SubagentInfoSchema.optional(),
+    /**
+     * 紧凑历史模式下省略了 argDetail / outputPreview（仅在原条目确实有详情时为 true）。
+     * client 展开该工具卡时按需发 `session.history.detail.request` 拉取；旧 client 忽略。
+     */
+    detailsOmitted: z.boolean().optional(),
     ts: TimestampSchema,
   }),
 ]);
@@ -666,6 +671,8 @@ export const MachineInfoSchema = z.object({
   superAgent: z.object({
     nativeController: z.literal(true).optional(),
     nativeChat: z.literal(true).optional(),
+    // Answered summaries reserve the rework notice prefix and quote literal replies.
+    nativeReworkNotice: z.literal(true).optional(),
     nativeAuto: z.literal(true).optional(),
     // The open epoch doubles as the execution scope for project-free text.
     unboundChat: z.literal(true).optional(),
@@ -704,6 +711,11 @@ export const MachineInfoSchema = z.object({
    * `pinOrder`；缺失 = 旧 agent，client 只按置顶时间排、不显示重排入口。`create: true`（cwd-create，
    * agent ≥ 0.27.0）= 认识 `cwd.prepare.request`；缺失 = client 不预检 cwd，新建会话照旧
    */
+  /**
+   * 历史回看支持按需加载工具详情（`session.history.request.omitToolDetails` 与
+   * `session.history.detail.request`）。缺失 = 旧 agent，历史页照旧内联全部详情。
+   */
+  historyDetails: z.literal(true).optional(),
   cwd: z.object({ pinOrder: z.boolean().optional(), create: z.boolean().optional() }).optional(),
 });
 export type MachineInfo = z.infer<typeof MachineInfoSchema>;

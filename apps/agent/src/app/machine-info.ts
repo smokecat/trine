@@ -138,5 +138,7 @@ export function buildMachineInfo(input: {
     // 置顶工作区的手动顺序（cwd.pin.move、cwd 快照带 pinOrder）；web 按这一位判断，不按版本号
     // create：认识 cwd.prepare.request（新建会话前检查 / 创建工作目录）
     cwd: { pinOrder: true, create: true },
+    // 历史回看支持按需加载工具详情（omitToolDetails + session.history.detail.request）
+    historyDetails: true,
   };
 }

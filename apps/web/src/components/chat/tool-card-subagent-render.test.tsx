@@ -65,6 +65,43 @@ describe('subagentProgressText', () => {
 });
 
 describe('ToolCard · 子 agent', () => {
+  for (const visible of [false, true]) {
+    test('孙级遗漏失败不承诺可以展开查看，已保留失败仍单独提示 ' + visible, () => {
+      const hidden = { ...child('g', 'Agent', 'deep'), hiddenFailure: true };
+      const kept = { ...child('f', 'Bash', 'work'), status: 'error' as const };
+      const inner = { ...child('i', 'Agent', 'inner'), children: visible ? [hidden, kept] : [hidden] };
+      const el = mount(<ToolCard entry={agent({ status: 'ok', children: [inner] })} runningElapsedMs={null} />);
+      expect(el.textContent).toContain('子工具记录不完整，有未显示的失败');
+      expect(el.textContent?.includes('子工具执行失败，展开查看')).toBe(visible);
+    });
+  }
+
+  test('孙级截断在最外层收起态仍有提示，不宣称运行或失败', () => {
+    const grandchild = { ...child('g', 'Agent', 'deep'), childrenLoaded: true, childrenTruncated: true };
+    const inner = { ...child('i', 'Agent', 'inner'), children: [grandchild] };
+    const el = mount(<ToolCard entry={agent({ status: 'ok', children: [inner] })} runningElapsedMs={null} />);
+    expect(el.textContent).toContain('子工具记录不完整');
+    expect(el.textContent).not.toContain('失败');
+    expect(el.textContent).not.toContain('运行中');
+  });
+
+  test('旧 Agent 仅报告截断时，收起的父卡提示缺失，不虚报失败', () => {
+    const el = mount(<ToolCard entry={agent({
+      status: 'ok', childrenLoaded: true, childrenTruncated: true, children: [child('ok', 'Read', 'file')],
+    })} runningElapsedMs={null} />);
+    expect(el.textContent).toContain('子工具记录不完整');
+    expect(el.textContent).not.toContain('失败');
+  });
+
+  test('截断和未保留的失败在父卡收起时仍可见', () => {
+    const el = mount(<ToolCard entry={agent({
+      status: 'ok', childrenLoaded: true, childrenTruncated: true, hiddenFailure: true,
+      children: [child('ok', 'Read', 'file')],
+    })} runningElapsedMs={null} />);
+    expect(el.textContent).toContain('子工具记录不完整');
+    expect(el.textContent).toContain('未显示的失败');
+  });
+
   test('折叠态有进度行；展开后列出子工具卡（缩进一级），嵌套的子 Agent 再展开是孙工具', () => {
     const inner = { ...child('I', 'Agent', 'inner'), children: [child('g', 'Read', '/a')] };
     const el = mount(<ToolCard entry={agent({ children: [child('c1', 'Bash', 'echo SUB1'), inner, child('c3', 'Write', 'x', false)] })} runningElapsedMs={null} />);

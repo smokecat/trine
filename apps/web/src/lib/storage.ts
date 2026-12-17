@@ -51,7 +51,7 @@ import type { HistoryState, MachineCwd, Timeline, TimelineEntry, ToolEntry } fro
 import { dropPending, isSubagentTool, type PendingChildren } from './tool-tree.ts';
 import { BOOKMARKS_MAX, FileBookmarkSchema } from './file-bookmarks.ts';
 import { ContentWidthSchema, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, WORKSPACE_MAX_STORED_WIDTH, WORKSPACE_MIN_WIDTH } from './layout-prefs.ts';
-import { BgTasksSchema, HistoryStateSchema, isHistoryEntry, isPendingEntry, PendingChildrenSchema, TimelineEntrySchema } from './reducer.ts';
+import { BgTasksSchema, HistoryStateSchema, isHistoryEntry, isPendingEntry, PendingChildrenSchema, TimelineEntrySchema, transcriptIds } from './reducer.ts';
 
 export const KV_IDENTITY = 'trine.identity';
 export const KV_PEER = 'trine.peer';
@@ -271,6 +271,9 @@ const TimelineDocSchema = z.object({
   entries: z.array(TimelineEntrySchema),
   /** 历史回看翻页状态——**加法字段**，旧文档没有它即「尚未拉过历史」 */
   history: HistoryStateSchema.optional(),
+  historyOrder: z.literal('transcript').optional(),
+  historyById: z.literal(true).optional(),
+  historyWindow: z.array(z.string().min(1)).optional(),
   /** 后台任务快照——**加法字段**（background-tasks） */
   bgTasks: BgTasksSchema.optional(),
   /** 等父条目的子 agent 工具条目——**加法字段**（subagent-view）；工具条目的 children 随 entries 走 */
@@ -387,13 +390,28 @@ export async function loadTimeline(docs: DocStore, key: string): Promise<Timelin
   if (raw === undefined) return null;
   const parsed = TimelineDocSchema.safeParse(raw);
   if (!parsed.success) return null;
-  const { lastAppliedSeq, entries, history, bgTasks, pendingChildren, trimmedToolIds } = parsed.data;
+  const { lastAppliedSeq, entries, bgTasks, pendingChildren, trimmedToolIds } = parsed.data;
+  // 旧缓存可能有错序或被时间边界跳过的整页。保留内容，从最新页重新核对。
+  const historyWindow = parsed.data.historyById ? parsed.data.historyWindow : undefined;
+  const history = historyWindow === undefined && entries.length ? undefined : parsed.data.history;
+  // 旧版裁剪把抢救的托盘消息放在历史前面。只移动前缀，保留其余实时顺序。
+  let pending = 0;
+  while (pending < entries.length && isPendingEntry(entries[pending]!, false)) pending++;
+  if (pending) {
+    let end = pending;
+    while (end < entries.length && isHistoryEntry(entries[end]!)) end++;
+    if (end > pending) {
+      const rescued = entries.splice(0, pending);
+      entries.splice(end - pending, 0, ...rescued);
+    }
+  }
   return {
     lastAppliedSeq,
     entries,
     heartbeat: null,
     state: null,
     ...(history === undefined ? {} : { history }),
+    ...(historyWindow !== undefined && { historyWindow }),
     ...(bgTasks === undefined ? {} : { bgTasks }),
     ...(pendingChildren === undefined ? {} : { pendingChildren }),
     ...(trimmedToolIds === undefined ? {} : { trimmedToolIds }),
@@ -405,25 +423,30 @@ export async function loadTimeline(docs: DocStore, key: string): Promise<Timelin
  *
  * 裁掉的若含历史条目，翻页游标得跟着回退：游标原本指向「已拉到的最旧处」，
  * 那一截被裁后若不回退，下次「加载更早」会越过被裁的部分留下空洞。回退到
- * 剩下的最旧一条历史条目（它的 id 就是 agent 认的游标）；一条都不剩就清掉游标、
- * 从最新一页重拉（mergeHistory 的去重 + cutoff 会滤掉已有的）。
+ * 已核对连续后缀的起点（包括实时消息对应的转录 ID）；无法确认时清掉游标、
+ * 从最新一页重拉（mergeHistory 按标识去重）。
  */
 export function trimTimelineForSave(timeline: Timeline): {
   entries: TimelineEntry[];
   history?: HistoryState;
+  historyWindow?: string[];
   pendingChildren?: PendingChildren;
   trimmedToolIds?: string[];
 } {
   const over = timeline.entries.length - TIMELINE_MAX_ENTRIES;
   const keepPending = timeline.pendingChildren === undefined ? {} : { pendingChildren: timeline.pendingChildren };
   const keepTrimmed = timeline.trimmedToolIds === undefined ? {} : { trimmedToolIds: timeline.trimmedToolIds };
-  if (over <= 0) {
-    return { entries: timeline.entries, ...(timeline.history === undefined ? {} : { history: timeline.history }), ...keepPending, ...keepTrimmed };
-  }
+  const page = timeline.history ? { history: timeline.history, historyWindow: timeline.historyWindow ?? [] } : {};
+  if (over <= 0) return { entries: timeline.entries, ...page, ...keepPending, ...keepTrimmed };
   // 没送进对话的本设备消息（如停止任务时丢下、用户还没处理的）不裁：它们从没执行过，
   // 转录里没有，裁掉就再也找不回来了
   const rescued = timeline.entries.slice(0, over).filter((e) => isPendingEntry(e, false));
-  const entries = [...rescued, ...timeline.entries.slice(over)];
+  const entries = timeline.entries.slice(over);
+  // 托盘消息仍排在其他实时消息之前，不参与转录定位。
+  if (rescued.length) {
+    const firstLive = entries.findIndex(e => !isHistoryEntry(e));
+    entries.splice(firstLive < 0 ? entries.length : firstLive, 0, ...rescued);
+  }
   // 裁掉的 Agent/Task 条目（含子树里的）记下来：之后再来的子帧不该进暂存区永远等它
   // （评审 m2）；已在暂存区等它们的组一并丢掉
   const cut = trimmedParentIds(timeline.entries.slice(0, over));
@@ -435,10 +458,21 @@ export function trimTimelineForSave(timeline: Timeline): {
     ...(trimmedToolIds.length === 0 ? {} : { trimmedToolIds }),
   };
   if (timeline.history === undefined) return { entries, ...extra };
-  const trimmedHistory = timeline.entries.slice(0, over).some(isHistoryEntry);
-  if (!trimmedHistory) return { entries, history: timeline.history, ...extra };
-  const oldest = entries.find(isHistoryEntry);
-  return { entries, history: { hasMore: true, ...(oldest === undefined ? {} : { cursor: oldest.id }) }, ...extra };
+  const trimmedHistory = timeline.entries.slice(0, over).some(e => isHistoryEntry(e) ||
+    (e.seq > 0 && (e.kind === 'user' || e.kind === 'assistant' || e.kind === 'tool') && !isPendingEntry(e, false)));
+  if (!trimmedHistory) return { entries, ...page, ...extra };
+  // 只能从已核对且仍然连续的后缀恢复。旧缓存的第一条历史可能与最新页隔着空洞。
+  const retained = new Set(entries.flatMap(transcriptIds));
+  const verified = timeline.historyWindow ?? [];
+  let start = verified.length;
+  while (start > 0 && retained.has(verified[start - 1]!)) start--;
+  const historyWindow = verified.slice(start);
+  // 即使没有 seq=0 行，只要被裁的是已核对窗口的开头，且剩余记录与
+  // 连续后缀逐项一致，就能用它恢复。纯实时但没有转录证据时仍从头核对。
+  const verifiedTail = start > 0 && historyWindow.length === entries.length &&
+    entries.every((entry, i) => transcriptIds(entry).includes(historyWindow[i]!));
+  const cursor = timeline.history.hasMore || entries.some(isHistoryEntry) || verifiedTail ? historyWindow[0] : undefined;
+  return { entries, history: { hasMore: true, ...(cursor !== undefined && { cursor }) }, historyWindow, ...extra };
 }
 
 /** 被裁掉的时间线条目里所有 Agent/Task 工具的 id（含子树） */
@@ -456,12 +490,12 @@ function trimmedParentIds(cut: readonly TimelineEntry[]): string[] {
 
 /** 只存终态：裁到上限、丢 heartbeat 快照 */
 export async function saveTimeline(docs: DocStore, key: string, timeline: Timeline): Promise<void> {
-  const { entries, history, pendingChildren, trimmedToolIds } = trimTimelineForSave(timeline);
+  const { entries, history, historyWindow, pendingChildren, trimmedToolIds } = trimTimelineForSave(timeline);
   await docs.set(`${TIMELINE_PREFIX}${key}`, {
     v: 1,
     lastAppliedSeq: timeline.lastAppliedSeq,
     entries,
-    ...(history === undefined ? {} : { history }),
+    ...(history === undefined ? {} : { history, historyOrder: 'transcript', historyById: true, historyWindow }),
     ...(timeline.bgTasks === undefined ? {} : { bgTasks: timeline.bgTasks }),
     ...(pendingChildren === undefined ? {} : { pendingChildren }),
     ...(trimmedToolIds === undefined ? {} : { trimmedToolIds }),

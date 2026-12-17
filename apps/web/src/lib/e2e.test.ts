@@ -916,11 +916,12 @@ describe('web lib · 本机转录历史', () => {
     expect(client.timeline('mbp', sid).history).toEqual({ hasMore: false });
   }, 20_000);
 
-  test('⑰ 经 trine 跑过的会话：只收早于首个中转帧的历史项，重叠部分不重复', async () => {
+  test('⑰ 经 trine 跑过的会话：同 ID 回答去重，缺乏身份依据的同文提问保留', async () => {
     await pair();
     const sid = await createSession();
     await chat(sid, 'hello');
     const firstRelayTs = Math.min(...entries(sid).filter((e) => e.seq > 0).map((e) => e.ts));
+    const answer = entries(sid).find(e => e.kind === 'assistant' && e.text === 'echo: hello')!;
     const base = { session_id: sid, parent_tool_use_id: null, parent_agent_id: null };
     transcripts[sid] = [
       // 配对前在终端里聊的
@@ -932,23 +933,24 @@ describe('web lib · 本机转录历史', () => {
         message: { id: 'msg_old', role: 'assistant', content: [{ type: 'text', text: '更早的回答' }] },
         timestamp: new Date(firstRelayTs - 59_000).toISOString(),
       },
-      // 经 trine 跑的那一轮，转录里也有（时间晚于首个中转帧）→ 必须被 cutoff 滤掉
+      // 回答 ID 只能证明回答身份，不能证明它前面的两条提问相同。
       { ...base, type: 'user', uuid: 'dup-u', message: { role: 'user', content: 'hello' }, timestamp: new Date(firstRelayTs + 5).toISOString() },
       {
         ...base,
         type: 'assistant',
         uuid: 'dup-a',
-        message: { id: 'a-dup', role: 'assistant', content: [{ type: 'text', text: 'echo: hello' }] },
+        message: { id: answer.id, role: 'assistant', content: [{ type: 'text', text: 'echo: hello' }] },
         timestamp: new Date(firstRelayTs + 10).toISOString(),
       },
     ] as unknown as SessionMessage[];
     const before = entries(sid).map((e) => `${e.kind}:${e.id}`);
     await client.loadHistory('mbp', sid);
-    expect(entries(sid).map((e) => `${e.kind}:${e.id}`)).toEqual(['user:old-u', 'assistant:msg_old', ...before]);
-    expect(entries(sid).filter((e) => e.kind === 'user' && e.text === 'hello')).toHaveLength(1);
+    const ids = entries(sid).map((e) => `${e.kind}:${e.id}`);
+    expect(ids).toEqual(['user:old-u', 'assistant:msg_old', 'user:dup-u', ...before]);
+    expect(entries(sid).filter((e) => e.kind === 'user' && e.text === 'hello')).toHaveLength(2);
     // 再拉一次：幂等
     await client.loadHistory('mbp', sid);
-    expect(entries(sid)).toHaveLength(before.length + 2);
+    expect(entries(sid).map(e => `${e.kind}:${e.id}`)).toEqual(ids);
   }, 20_000);
 
   test('⑯ 翻页：「加载更早」按游标往前取直到 hasMore=false', async () => {
@@ -977,6 +979,137 @@ describe('web lib · 本机转录历史', () => {
     // ts 严格按时间正序
     const ts = entries(sid).map((e) => e.ts);
     expect(ts.every((t, i) => i === 0 || t >= ts[i - 1]!)).toBe(true);
+  }, 20_000);
+
+  test('⑱ 紧凑历史 + 按需工具详情：真实密文流量大幅减少、分页保序、重连后已加载详情保留且未展开工具仍可按需拉取', async () => {
+    await pair();
+    await waitFor(() => client.machine('mbp')?.info?.historyDetails === true, 'machine.info.historyDetails');
+
+    // 构造密集工具会话：120 条（10 轮 × [1 user + 10 tool + 1 assistant]），每条工具含长命令与 ~1.5KB 输出，含 2 条失败工具
+    const makeDense = (sid: string): SessionMessage[] => {
+      const out: SessionMessage[] = [];
+      const base = { session_id: sid, parent_tool_use_id: null, parent_agent_id: null };
+      let step = 0;
+      const at = () => new Date(Date.UTC(2026, 8, 1) + ++step * 1000).toISOString();
+      for (let turn = 0; turn < 10; turn++) {
+        out.push({ ...base, type: 'user', uuid: `u-${turn}`, message: { role: 'user', content: `排查第 ${turn} 轮` }, timestamp: at() } as unknown as SessionMessage);
+        for (let k = 0; k < 10; k++) {
+          const tid = `tool-${turn}-${k}`;
+          const isErr = k === 7 && (turn === 2 || turn === 9);
+          const cmd = `cd /repo && bun test --filter case_${turn}_${k}\n# detailed line ${'x'.repeat(180)}`;
+          const resText = `output for ${tid}\n${'y'.repeat(1500)}`;
+          out.push({
+            ...base,
+            type: 'assistant',
+            uuid: `ta-${turn}-${k}`,
+            message: { id: `msg-${turn}-${k}`, role: 'assistant', content: [{ type: 'tool_use', id: tid, name: 'Bash', input: { command: cmd } }] },
+            timestamp: at(),
+          } as unknown as SessionMessage);
+          out.push({
+            ...base,
+            type: 'user',
+            uuid: `tr-${turn}-${k}`,
+            message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: tid, content: resText, is_error: isErr }] },
+            timestamp: at(),
+          } as unknown as SessionMessage);
+        }
+        out.push({
+          ...base,
+          type: 'assistant',
+          uuid: `ans-${turn}`,
+          message: { id: `ans-msg-${turn}`, role: 'assistant', content: [{ type: 'text', text: `第 ${turn} 轮结论` }] },
+          timestamp: at(),
+        } as unknown as SessionMessage);
+      }
+      return out;
+    };
+
+    const sidFull = 'dense-full';
+    const sidCompact = 'dense-compact';
+    transcripts[sidFull] = makeDense(sidFull);
+    transcripts[sidCompact] = makeDense(sidCompact);
+
+    // 统计收到的原始 WS 帧字节（密文信封实测）
+    let wireBytes = 0;
+    const ws = sockets.connections.at(-1)!;
+    const onMsg = (ev: MessageEvent) => {
+      if (typeof ev.data === 'string') wireBytes += Buffer.byteLength(ev.data, 'utf8');
+    };
+    ws.addEventListener('message', onMsg);
+    try {
+      // 基线：旧默认（不限 200 条 + 全量工具详情）
+      client.openSession('mbp', sidFull);
+      await waitFor(() => client.syncing[`mbp/${sidFull}`] === undefined, 'sync full');
+      wireBytes = 0;
+      await client.loadHistory('mbp', sidFull);
+      const fullWireBytes = wireBytes;
+      expect(entries(sidFull)).toHaveLength(120);
+
+      // 优化后：首屏 60 条 + 紧凑模式（omitToolDetails: true）
+      client.openSession('mbp', sidCompact);
+      await waitFor(() => client.syncing[`mbp/${sidCompact}`] === undefined, 'sync compact');
+      wireBytes = 0;
+      await client.loadHistory('mbp', sidCompact, { limit: 60, omitToolDetails: true });
+      const compactInitWireBytes = wireBytes;
+      expect(entries(sidCompact)).toHaveLength(60);
+      expect(client.timeline('mbp', sidCompact).history?.hasMore).toBe(true);
+      // 真实网络节省：首屏紧凑分页远小于全量传输
+      expect(compactInitWireBytes).toBeLessThan(fullWireBytes * 0.25);
+
+      // 普通成功工具省略了 argDetail/outputPreview；失败工具保留内联详情
+      const okEntry = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-9-0') as Extract<TimelineEntry, { kind: 'tool' }>;
+      const errEntry = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-9-7') as Extract<TimelineEntry, { kind: 'tool' }>;
+      expect(okEntry.detailsOmitted).toBe(true);
+      expect(okEntry.argDetail).toBeUndefined();
+      expect(okEntry.outputPreview).toBeUndefined();
+      expect(errEntry.detailsOmitted).toBeUndefined();
+      expect(errEntry.outputPreview).toContain('output for tool-9-7');
+
+      // 按需展开单个工具：只传该条详情，不拉起会话进程
+      wireBytes = 0;
+      const detailRes = await client.loadToolDetail('mbp', sidCompact, 'tool-9-0');
+      const singleDetailWireBytes = wireBytes;
+      expect(detailRes).toEqual({ found: true });
+      expect(singleDetailWireBytes).toBeLessThan(8 * 1024);
+      expect(agent.app.manager.has(sidCompact)).toBe(false);
+      const loadedOk = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-9-0') as Extract<TimelineEntry, { kind: 'tool' }>;
+      expect(loadedOk.detailsOmitted).toBeUndefined();
+      expect(loadedOk.argDetail).toContain('case_9_0');
+      expect(loadedOk.outputPreview).toContain('output for tool-9-0');
+
+      // 翻更早一页（60 条）：完整 120 条顺序严格一致
+      await client.loadHistory('mbp', sidCompact, { older: true, limit: 100, omitToolDetails: true });
+      expect(entries(sidCompact)).toHaveLength(120);
+      expect(client.timeline('mbp', sidCompact).history).toEqual({ hasMore: false });
+      expect(entries(sidCompact).map((e) => `${e.kind}:${e.id}`)).toEqual(entries(sidFull).map((e) => `${e.kind}:${e.id}`));
+    } finally {
+      ws.removeEventListener('message', onMsg);
+    }
+
+    // 落盘后重连：已拉详情保留、未展开工具仍保留 detailsOmitted 且重连后可按需拉取
+    await waitFor(async () => {
+      const doc = (await docs.get(`timeline:mbp/${sidCompact}`)) as { entries?: TimelineEntry[] } | undefined;
+      return doc?.entries?.length === 120;
+    }, '紧凑时间线落盘');
+    client.stop();
+    client = await newClient();
+    client.start();
+    await waitFor(() => client.connection.status === 'open', 'client 重连');
+    await waitFor(() => client.machine('mbp')?.online === true, 'machine online');
+
+    const persistedOk = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-9-0') as Extract<TimelineEntry, { kind: 'tool' }>;
+    const persistedOmitted = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-0-0') as Extract<TimelineEntry, { kind: 'tool' }>;
+    expect(persistedOk.detailsOmitted).toBeUndefined();
+    expect(persistedOk.outputPreview).toContain('output for tool-9-0');
+    expect(persistedOmitted.detailsOmitted).toBe(true);
+    expect(persistedOmitted.outputPreview).toBeUndefined();
+
+    // 重连后按需拉取更早分页里的工具详情
+    expect(await client.loadToolDetail('mbp', sidCompact, 'tool-0-0')).toEqual({ found: true });
+    const afterReconnect = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-0-0') as Extract<TimelineEntry, { kind: 'tool' }>;
+    expect(afterReconnect.detailsOmitted).toBeUndefined();
+    expect(afterReconnect.argDetail).toContain('case_0_0');
+    expect(afterReconnect.outputPreview).toContain('output for tool-0-0');
   }, 20_000);
 });
 

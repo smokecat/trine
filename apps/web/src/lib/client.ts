@@ -75,12 +75,17 @@ import {
   removeLocalEntry,
   markSendingAsFailed,
   agentSupportsCommands,
+  agentSupportsHistory,
+  agentSupportsHistoryDetails,
+  isHistoryEntry,
   mergeCommandDescriptions,
   mergeHistory,
   mergeSubagentHistory,
+  mergeToolDetail,
   nextParkedExpiry,
   setLocalStatus,
   setUserAttachment,
+  transcriptIds,
   type Capabilities,
   type MachineState,
   type Timeline,
@@ -272,6 +277,7 @@ export interface PairingResult {
 
 interface PendingRequest {
   connectionBound: boolean;
+  historyRead?: { sessionId: string; key: string; kind: 'page' | 'detail' | 'fallback' | 'subagent' };
   machineId: string;
   resolve: (event: AgentToClientEvent) => void;
   reject: (err: Error) => void;
@@ -318,6 +324,8 @@ export class TrineClient {
   readonly #commandsInflight = new Map<string, Promise<void>>();
   /** 子 agent 回看的在途请求：key = timelineKey + toolUseId */
   readonly #subagentInflight = new Map<string, Promise<void>>();
+  /** 单条历史工具详情的在途请求：key = timelineKey + toolUseId */
+  readonly #toolDetailInflight = new Map<string, Promise<{ found: boolean }>>();
   /** 附件明文的 objectURL（blobId → url），页面生命周期内复用 */
   readonly #attachmentUrls = new Map<string, string>();
   /** 附件加载的在途请求：key = timelineKey + 条目 id + 下标 */
@@ -667,6 +675,7 @@ export class TrineClient {
   }
 
   #endLiveRequests(): void {
+    this.#cancelHistoryReads();
     let changed = false;
     for (const [id, pending] of this.#pending) {
       if (!pending.connectionBound) continue;
@@ -676,6 +685,23 @@ export class TrineClient {
       pending.reject(new Error('连接已断开，请刷新并核对操作结果'));
     }
     if (changed) this.#emitQueue();
+  }
+
+  // 断链释放分页和详情；仅详情能力降级时，普通翻页及旧版回退仍有效。
+  #cancelHistoryReads(machineId?: string, nativeOnly = false): void {
+    for (const [id, pending] of this.#pending) {
+      const read = pending.historyRead;
+      if (!read || (machineId !== undefined && pending.machineId !== machineId) ||
+          (nativeOnly && read.kind !== 'detail')) continue;
+      this.#pending.delete(id);
+      this.deps.clock.clearTimeout(pending.timer);
+      this.#outbox.forgetHistoryRead(pending.machineId, read.sessionId, id);
+      if (read.kind === 'page') this.#historyInflight.delete(read.key);
+      else if (read.kind === 'subagent') this.#subagentInflight.delete(read.key);
+      else this.#toolDetailInflight.delete(read.key);
+      pending.reject(new Error(nativeOnly ? '历史详情能力已变化，请重试' : '连接已断开，请重试'));
+    }
+    this.#emitQueue();
   }
 
   #resetSyncing(): void {
@@ -830,6 +856,7 @@ export class TrineClient {
         }
         if (!this.#machines.has(frame.machineId)) return; // 未配对的机器（服务端对全部 agent 推）
         this.#updateMachine(frame.machineId, (m) => applyMachineStatus(m, frame));
+        if (!frame.online) this.#cancelHistoryReads(frame.machineId);
         return;
       }
       case 'parked.count':
@@ -976,6 +1003,7 @@ export class TrineClient {
         case 'cwd.updated':
           this.#updateMachine(machineId, (m) => applyMachineEvent(m, event));
           if (event.type === 'machine.info') {
+            if (!agentSupportsHistoryDetails(event.info)) this.#cancelHistoryReads(machineId, true);
             const mp = this.#machinePeer(machineId);
             if (mp && mp.name !== event.info.name) {
               mp.name = event.info.name;
@@ -1474,13 +1502,14 @@ export class TrineClient {
   request<T extends Extract<OutboundBody, { reqId: string }>>(
     machineId: string,
     body: Omit<T, 'reqId'> & { reqId?: string },
-    options: { timeoutMs?: number } = {},
+    options: { timeoutMs?: number; historyRead?: PendingRequest['historyRead'] } = {},
   ): Promise<AgentToClientEvent> {
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return Promise.reject(new Error(`机器 ${machineId} 未配对`));
     if (machine.online === false) return Promise.reject(new Error(`机器 ${machine.name} 离线，请求未发送`));
     const connectionBound = body.type.startsWith('super.') || body.type === 'longTask.request';
-    if (connectionBound && !this.#connection?.isOpen) return Promise.reject(new Error('连接已断开'));
+    const { historyRead } = options;
+    if ((connectionBound || historyRead) && !this.#connection?.isOpen) return Promise.reject(new Error('连接已断开'));
     const reqId = body.reqId ?? this.#uuid();
     if (this.#pending.has(reqId)) return Promise.reject(new Error('请求 ID 正在使用'));
     const timeoutMs = options.timeoutMs ?? this.#requestTimeoutMs;
@@ -1494,7 +1523,7 @@ export class TrineClient {
         else if (connection === this.#connection) this.#probe();
         reject(new RequestTimeoutError((body as { type: string }).type, timeoutMs));
       }, timeoutMs);
-      this.#pending.set(reqId, { machineId, connectionBound, resolve, reject, timer });
+      this.#pending.set(reqId, { machineId, connectionBound, resolve, reject, timer, ...(historyRead && { historyRead }) });
       try {
         this.#outbox.send(machineId, { ...body, reqId } as OutboundBody);
         this.#emitQueue();
@@ -1816,7 +1845,7 @@ export class TrineClient {
   }
 
   /**
-   * 向 agent 拉一页本机转录历史并并进时间线（mergeHistory：cutoff + 去重 + 前插）。
+   * 向 agent 拉一页本机转录历史并并进时间线（按标识去重、按游标前插）。
    *
    * - 默认拉最新一页（打开会话、sync 结束后由视图调一次，见 shouldAutoLoadHistory）；
    * - `older: true` 按时间线里记的游标翻更早一页，没有更多时直接返回；
@@ -1825,29 +1854,116 @@ export class TrineClient {
    * 响应是定向帧，只有本设备收得到；超时给得比普通 request 长——agent 要读文件，
    * 而且若这时会话恰好在补发，响应会在暂存区里等到 sync.done。
    */
-  loadHistory(machineId: string, sessionId: string, options: { older?: boolean } = {}): Promise<void> {
+  loadHistory(
+    machineId: string,
+    sessionId: string,
+    options: { older?: boolean; limit?: number; omitToolDetails?: boolean } = {},
+  ): Promise<void> {
     const key = timelineKey(machineId, sessionId);
     const inflight = this.#historyInflight.get(key);
     if (inflight !== undefined) return inflight;
-    const history = this.timeline(machineId, sessionId).history;
+    const { entries, history } = this.timeline(machineId, sessionId);
     if (options.older === true && history?.hasMore !== true) return Promise.resolve();
-    const before = options.older === true ? history?.cursor : undefined;
+    const cursor = options.older === true ? history?.cursor : undefined;
+    const before = cursor && entries.some(e => transcriptIds(e).includes(cursor)) ? cursor : undefined;
     const task = this.request(
       machineId,
-      { type: 'session.history.request', sessionId, ...(before === undefined ? {} : { before }) },
-      { timeoutMs: Math.max(this.#requestTimeoutMs, 30_000) },
+      {
+        type: 'session.history.request',
+        sessionId,
+        ...(before === undefined ? {} : { before }),
+        ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(options.omitToolDetails === true ? { omitToolDetails: true } : {}),
+      },
+      { timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: { sessionId, key, kind: 'page' } },
     )
       .then((res) => {
         if (res.type !== 'session.history.response') throw new Error(`意外的应答 ${res.type}`);
         // agent ≥ 0.29.1 读取出错时回空页带 error：不合并（否则会当成「已读完、没有更早的」），按失败处理可重试
         if (res.error !== undefined) throw new Error(res.error.message);
-        this.#updateTimeline(machineId, sessionId, (tl) => mergeHistory(tl, res));
+        if (this.#isRemoved(machineId, sessionId)) return;
+        // An unknown cursor also returns an empty "final" page on older agents.
+        if (res.sessionId !== sessionId ||
+            (before !== undefined && (!res.items.length || res.items.some(item => item.id === before))) ||
+            (res.hasMore && (!res.nextBefore || res.nextBefore !== res.items[0]?.id)))
+          throw new Error('历史分页游标无效，请刷新历史后重试');
+        this.#updateTimeline(machineId, sessionId, (tl) => mergeHistory(tl, res, { before }));
       })
       .finally(() => {
-        this.#historyInflight.delete(key);
+        if (this.#historyInflight.get(key) === task) this.#historyInflight.delete(key);
       });
     this.#historyInflight.set(key, task);
     return task;
+  }
+
+  /**
+   * 按需拉取某条紧凑历史工具调用的完整详情（`argDetail` / `outputPreview`）。
+   * 仅在能力明确时发详情请求，降级后用普通历史补齐；同一工具并发复用同一 promise。
+   * 读取出错（`res.error`）抛错且不清除 `detailsOmitted`，卡片可重试；`found: false` 则清掉省略标记。
+   */
+  loadToolDetail(machineId: string, sessionId: string, toolUseId: string): Promise<{ found: boolean }> {
+    const key = `${timelineKey(machineId, sessionId)}#${toolUseId}`;
+    const inflight = this.#toolDetailInflight.get(key);
+    if (inflight !== undefined) return inflight;
+    const task = this.#fetchToolDetail(machineId, sessionId, toolUseId, key)
+      .then((res) => {
+        if (this.#isRemoved(machineId, sessionId)) return { found: false };
+        this.#updateTimeline(machineId, sessionId, (tl) =>
+          mergeToolDetail(tl, toolUseId, { argDetail: res.argDetail, outputPreview: res.outputPreview }),
+        );
+        return { found: res.found };
+      })
+      .finally(() => {
+        if (this.#toolDetailInflight.get(key) === task) this.#toolDetailInflight.delete(key);
+      });
+    this.#toolDetailInflight.set(key, task);
+    return task;
+  }
+
+  async #fetchToolDetail(machineId: string, sessionId: string, toolUseId: string, key: string) {
+    const info = this.machine(machineId)?.info;
+    const timeoutMs = Math.max(this.#requestTimeoutMs, 30_000);
+    if (agentSupportsHistoryDetails(info)) {
+      const body = {
+        type: 'session.history.detail.request', sessionId, toolUseId,
+      } as const;
+      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind: 'detail' } });
+      if (res.type !== 'session.history.detail.response' || res.sessionId !== sessionId || res.toolUseId !== toolUseId)
+        throw new Error('工具详情应答不匹配');
+      if (res.error !== undefined) throw new Error(res.error.message);
+      return res;
+    }
+    if (!agentSupportsHistory(info?.agentVersion)) throw new Error('当前 Agent 不支持历史读取');
+    // Ask for the row immediately preceding its known successor. A cached tail
+    // may have moved onto an older page. Never advance the main history cursor.
+    const entries = this.timeline(machineId, sessionId).entries;
+    const index = entries.findIndex(e => e.kind === 'tool' && e.id === toolUseId);
+    const next = index < 0 ? undefined : entries[index + 1];
+    let before = next && isHistoryEntry(next) ? next.id : undefined;
+    const seen = new Set<string | undefined>();
+    while (!seen.has(before) && !this.#isRemoved(machineId, sessionId)) {
+      seen.add(before);
+      const body = {
+        type: 'session.history.request', sessionId,
+        ...(before === undefined ? {} : { before }),
+        limit: before && seen.size === 1 ? 1 : 100,
+      } as const;
+      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind: 'fallback' } });
+      if (res.type !== 'session.history.response' || res.sessionId !== sessionId)
+        throw new Error('历史应答不匹配');
+      if (res.error !== undefined) throw new Error(res.error.message);
+      const item = res.items.find(e => e.kind === 'tool' && e.id === toolUseId);
+      if (item?.kind === 'tool' && !item.detailsOmitted)
+        return { found: true, argDetail: item.argDetail, outputPreview: item.outputPreview };
+      if (!res.hasMore || !res.nextBefore) {
+        if (seen.has(undefined)) break;
+        // The cached successor may be stale or from a misordered legacy page.
+        before = undefined;
+        continue;
+      }
+      before = res.nextBefore;
+    }
+    throw new Error('未能从旧版 Agent 恢复工具详情，请刷新历史后重试');
   }
 
   /**
@@ -1867,14 +1983,17 @@ export class TrineClient {
       sessionId,
       toolUseId,
     };
-    const task = this.request(machineId, body, { timeoutMs: Math.max(this.#requestTimeoutMs, 30_000) })
+    const task = this.request(machineId, body, {
+      timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: { sessionId, key, kind: 'subagent' },
+    })
       .then((res) => {
-        if (res.type !== 'subagent.history.response') throw new Error(`意外的应答 ${res.type}`);
+        if (res.type !== 'subagent.history.response' || res.sessionId !== sessionId || res.toolUseId !== toolUseId)
+          throw new Error('子工具历史应答不匹配');
         if (this.#isRemoved(machineId, sessionId)) return;
-        this.#updateTimeline(machineId, sessionId, (tl) => mergeSubagentHistory(tl, toolUseId, res.items));
+        this.#updateTimeline(machineId, sessionId, (tl) => mergeSubagentHistory(tl, toolUseId, res.items, res));
       })
       .finally(() => {
-        this.#subagentInflight.delete(key);
+        if (this.#subagentInflight.get(key) === task) this.#subagentInflight.delete(key);
       });
     this.#subagentInflight.set(key, task);
     return task;

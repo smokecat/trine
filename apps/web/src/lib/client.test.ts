@@ -16,7 +16,7 @@ import {
   TrineClient,
 } from './client.ts';
 import { ensureIdentity } from './identity.ts';
-import { emptyTimeline, type UserEntry } from './reducer.ts';
+import { emptyTimeline, mergeHistory, type UserEntry } from './reducer.ts';
 import { KV_PEER, loadTimeline, saveTimeline, type PeerState } from './storage.ts';
 import { FakeClock, FakeSocketFactory, flushMicrotasks, sealA2c, type A2cBody } from './test-utils.ts';
 
@@ -75,6 +75,190 @@ async function connected(over: Partial<PeerState['machines'][string]> = {}, prep
     sealA2c(body, seq, { agentSecretKey: agent.secretKey, clientPublicKey: client.publicKeys.box }, 'mbp', client.deviceId, ts);
   return { kv, docs, clock, sockets, client, events, a2c };
 }
+
+describe('client · 历史页完整性', () => {
+  const tool = {kind:'tool',id:'job',toolName:'Agent',argSummary:'work',status:'ok',ts:5} as const;
+  const response = {type:'session.history.response',sessionId:'s',reqId:'history',seq:1,ts:5,dir:'a2c',hasMore:false} as const;
+  const setup = () => connected({}, async docs => {
+    await saveTimeline(docs,'mbp/s',mergeHistory(emptyTimeline(),{
+      items:[{...tool,detailsOmitted:true},{kind:'assistant',id:'end',text:'ok',ts:5}],hasMore:true,nextBefore:'job',
+    }));
+  });
+  test('空游标响应、缺游标、游标不前进和失败均不宣告完成，可重试', async () => {
+    const {client} = await setup();
+    try {
+      for (const page of [
+        {items:[]}, {items:[tool],hasMore:true}, {items:[tool],hasMore:true,nextBefore:'job'},
+        {items:[],error:{message:'offline'}},
+      ]) {
+        client.request = async () => ({...response,...page});
+        await expect(client.loadHistory('mbp','s',{older:true})).rejects.toThrow();
+        expect(client.timeline('mbp','s').history).toEqual({hasMore:true,cursor:'job'});
+      }
+      client.request = async () => ({...response,items:[{...tool,id:'earlier'}]});
+      await client.loadHistory('mbp','s',{older:true});
+      expect(client.timeline('mbp','s').entries.map(e => e.id)).toEqual(['earlier','job','end']);
+      expect(client.timeline('mbp','s').history).toEqual({hasMore:false});
+    } finally { client.stop(); }
+  });
+  test('本地游标失去锚点时直接重新请求最新页，不向旧 Agent 发送失效 before', async () => {
+    const h = await connected({}, async docs => {
+      const tl = mergeHistory(emptyTimeline(), { items: [tool], hasMore: true, nextBefore: 'job' });
+      await saveTimeline(docs, 'mbp/s', { ...tl, entries: [] });
+    });
+    try {
+      h.client.request = async (_, body) => {
+        expect(body).not.toHaveProperty('before');
+        return { ...response, items: [tool] };
+      };
+      await h.client.loadHistory('mbp', 's', { older: true });
+      expect(h.client.timeline('mbp', 's').entries.map(e => e.id)).toEqual(['job']);
+    } finally { h.client.stop(); }
+  });
+  test('普通历史断链释放，保留游标，重连时拒绝旧响应且重试仍去重', async () => {
+    const h = await setup();
+    const read = () => h.client.loadHistory('mbp', 's', { older: true });
+    const lastRequest = () => {
+      const frame = h.sockets.last.sentFrames.at(-1)!;
+      if (frame.type !== 'relay') throw new Error('missing request');
+      return openJson({ nonce: frame.nonce, ciphertext: frame.ciphertext }, h.client.publicKeys.box, agent.secretKey) as
+        { type: string; reqId: string; before?: string };
+    };
+    try {
+      const first = read();
+      const result = first.then(() => 'resolved', () => 'rejected');
+      const old = lastRequest();
+      expect(old.before).toBe('job');
+      h.sockets.last.emitClose(1011);
+      expect(h.client.isLoadingHistory('mbp', 's')).toBeFalse();
+      await h.clock.advance(1000);
+      const socket = h.sockets.last;
+      socket.emitOpen();
+      socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+      socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 0 });
+      expect(await Promise.race([result, Promise.resolve('pending')])).toBe('rejected');
+      const retry = read();
+      const next = lastRequest();
+      expect(next.before).toBe('job');
+      expect(next.reqId).not.toBe(old.reqId);
+      const respond = (reqId: string, id: string, seq: number) => socket.emitMessage(h.a2c({
+        type: 'session.history.response', sessionId: 's', reqId, items: [{ ...tool, id }], hasMore: false,
+      }, seq));
+      respond(old.reqId, 'stale', 1);
+      expect(read()).toBe(retry);
+      respond(next.reqId, 'earlier', 2);
+      await retry;
+      expect(h.client.timeline('mbp', 's').entries.map(e => e.id)).toEqual(['earlier', 'job', 'end']);
+      expect(h.client.timeline('mbp', 's').history).toEqual({ hasMore: false });
+    } finally { h.client.stop(); }
+  });
+  test('详情断链后立即允许旧 Agent 回退，迟到响应不覆盖重试', async () => {
+    const h = await setup();
+    const info = { name: 'test', platform: 'darwin', osVersion: '1', agentVersion: '0.35.0',
+      claudeVersion: '1', activeSessionCount: 0 } as const;
+    const lastRequest = () => {
+      const frame = h.sockets.last.sentFrames.at(-1)!;
+      if (frame.type !== 'relay') throw new Error('missing request');
+      return openJson({ nonce: frame.nonce, ciphertext: frame.ciphertext }, h.client.publicKeys.box, agent.secretKey) as
+        { type: string; reqId: string };
+    };
+    try {
+      h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info: { ...info, historyDetails: true } }, 1));
+      const first = h.client.loadToolDetail('mbp', 's', 'job');
+      const result = first.then(() => 'resolved', () => 'rejected');
+      const old = lastRequest();
+      expect(old.type).toBe('session.history.detail.request');
+      h.sockets.last.emitClose(1011);
+      await h.clock.advance(1000);
+      const socket = h.sockets.last;
+      socket.emitOpen();
+      socket.emitMessage(h.a2c({ type: 'machine.info', info }, 2));
+      socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 2 });
+      socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 0 });
+      expect(await Promise.race([result, Promise.resolve('pending')])).toBe('rejected');
+      const retry = h.client.loadToolDetail('mbp', 's', 'job');
+      expect(retry).not.toBe(first);
+      expect(h.client.loadToolDetail('mbp', 's', 'job')).toBe(retry);
+      const next = lastRequest();
+      expect(next.type).toBe('session.history.request');
+      socket.emitMessage(h.a2c({ type: 'session.history.detail.response', sessionId: 's', reqId: old.reqId,
+        found: true, toolUseId: 'job', outputPreview: 'stale' }, 1));
+      socket.emitMessage(h.a2c({ type: 'session.history.response', sessionId: 's', reqId: next.reqId,
+        items: [{ ...tool, outputPreview: 'report' }], hasMore: false }, 2));
+      expect(await retry).toEqual({ found: true });
+      expect(h.client.timeline('mbp', 's').entries[0]).toHaveProperty('outputPreview', 'report');
+      expect(h.client.timeline('mbp', 's').history).toEqual({ hasMore: true, cursor: 'job' });
+    } finally { h.client.stop(); }
+  });
+  test('同一连接降级后立即重试，旧 promise 收尾不删除新回退请求', async () => {
+    const h = await setup();
+    try {
+      const info = { name: 'test', platform: 'darwin', osVersion: '1', agentVersion: '0.35.0',
+        claudeVersion: '1', activeSessionCount: 0 } as const;
+      h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info: { ...info, historyDetails: true } }, 1));
+      const old = h.client.loadToolDetail('mbp', 's', 'job');
+      const rejected = old.catch(() => 'disconnected');
+      h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info }, 2));
+      const retry = h.client.loadToolDetail('mbp', 's', 'job');
+      const cancelled = retry.catch(() => 'disconnected');
+      expect(retry).not.toBe(old);
+      expect(await rejected).toBe('disconnected');
+      expect(h.client.loadToolDetail('mbp', 's', 'job')).toBe(retry);
+      h.sockets.last.emitClose(1011);
+      expect(await cancelled).toBe('disconnected');
+    } finally { h.client.stop(); }
+  });
+  test('旧 Agent 回退时尾部工具已翻到更早的一页', async () => {
+    const h = await connected({}, async docs => {
+      await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
+        items: [{ ...tool, detailsOmitted: true }], hasMore: false,
+      }));
+    });
+    try {
+      h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info: { name: 'test', platform: 'darwin',
+        osVersion: '1', agentVersion: '0.35.0', claudeVersion: '1', activeSessionCount: 0 } }, 1));
+      h.client.request = async (_, body) => 'before' in body && body.before === 'new'
+        ? { ...response, items: [{ ...tool, outputPreview: 'report' }] }
+        : { ...response, items: [{ ...tool, id: 'new' }], hasMore: true, nextBefore: 'new' };
+      await h.client.loadToolDetail('mbp', 's', 'job');
+      const tl = h.client.timeline('mbp', 's');
+      expect(tl.entries.map(e => e.id)).toEqual(['job']);
+      expect(tl.entries[0]).toMatchObject({ outputPreview: 'report' });
+      expect(tl.history).toEqual({ hasMore: false });
+    } finally { h.client.stop(); }
+  });
+  test('旧 Agent 重连后用普通历史恢复缓存详情，失败可重试，不改分页进度', async () => {
+    const h = await setup();
+    try {
+      const info = { name: 'test', platform: 'darwin', osVersion: '1', agentVersion: '0.35.0',
+        claudeVersion: '1', activeSessionCount: 0 } as const;
+      h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info: { ...info, historyDetails: true } }, 1));
+      h.client.request = async (_, body) => {
+        expect(body.type).toBe('session.history.detail.request');
+        return { ...response, type: 'session.history.detail.response', toolUseId: 'job',
+          found: false, error: { message: 'interrupted' } };
+      };
+      await expect(h.client.loadToolDetail('mbp', 's', 'job')).rejects.toThrow('interrupted');
+      expect(h.client.timeline('mbp', 's').entries[0]).toMatchObject({ detailsOmitted: true });
+      h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info }, 2));
+      const requests:unknown[] = [];
+      h.client.request = async (_,body) => {
+        requests.push(body);
+        if (requests.length === 1) return {...response,items:[],error:{message:'offline'}};
+        return {...response,items:[{...tool,argDetail:'args',outputPreview:'report'}]};
+      };
+      await expect(h.client.loadToolDetail('mbp','s','job')).rejects.toThrow('offline');
+      expect(h.client.timeline('mbp','s').entries[0]).toMatchObject({detailsOmitted:true});
+      expect(await h.client.loadToolDetail('mbp','s','job')).toEqual({found:true});
+      for (const req of requests) {
+        expect(req).toMatchObject({type:'session.history.request',sessionId:'s',before:'end'});
+        expect(req).not.toHaveProperty('omitToolDetails');
+      }
+      expect(h.client.timeline('mbp','s').entries[0]).toMatchObject({argDetail:'args',outputPreview:'report'});
+      expect(h.client.timeline('mbp','s').history).toEqual({hasMore:true,cursor:'job'});
+    } finally { h.client.stop(); }
+  });
+});
 
 describe('client · 前台长时任务通知', () => {
   const event = { type: 'longTask.notice', sessionId: 's1', taskId: crypto.randomUUID(), outcome: 'blocked' } as const;
@@ -1020,6 +1204,55 @@ describe('client · 远程更新 claude（claude-update）', () => {
 });
 
 describe('client · 子 agent 过程回看（subagent.history.request）', () => {
+  for (const mode of ['close', 'offline']) {
+    test('子历史释放并隔离旧响应，详情能力降级不影响子历史 ' + mode, async () => {
+      const h = await connected();
+      const status = (online: boolean) => h.sockets.last.emitMessage({
+        type: 'machine.status', machineId: 'mbp', online, lastSeenAt: 1,
+      });
+      const read = () => h.client.loadSubagentHistory('mbp', 's', 'P');
+      const requestId = () => {
+        const frame = h.sockets.last.sentFrames.at(-1)!;
+        if (frame.type !== 'relay') throw new Error('missing request');
+        return (openJson({ nonce: frame.nonce, ciphertext: frame.ciphertext }, h.client.publicKeys.box, agent.secretKey) as
+          { reqId: string }).reqId;
+      };
+      try {
+        status(true);
+        h.sockets.last.emitMessage(h.a2c({ type: 'tool.start', sessionId: 's', toolUseId: 'P', toolName: 'Agent', argSummary: 'work' }, 1));
+        const old = read();
+        const result = old.then(() => 'resolved', () => 'rejected');
+        const oldId = requestId();
+        h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info: { name: 'test', platform: 'darwin',
+          osVersion: '1', agentVersion: '0.35.0', claudeVersion: '1', activeSessionCount: 0 } }, 1));
+        expect(read()).toBe(old);
+        if (mode === 'close') {
+          h.sockets.last.emitClose(1011);
+          await h.clock.advance(1000);
+          h.sockets.last.emitOpen();
+          h.sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 1 });
+          h.sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 1 });
+        } else status(false);
+        status(true);
+        const retry = read();
+        void retry.catch(() => {});
+        expect(retry).not.toBe(old);
+        const newId = requestId();
+        expect(await Promise.race([result, h.clock.advance(1).then(() => 'pending')])).toBe('rejected');
+        expect(read()).toBe(retry);
+        const respond = (reqId: string, id: string, seq: number) => h.sockets.last.emitMessage(h.a2c({
+          type: 'subagent.history.response', sessionId: 's', reqId, toolUseId: 'P',
+          items: [{ kind: 'tool', id, ts: 1, toolName: 'Read', argSummary: 'file', status: 'ok' }],
+        }, seq));
+        respond(oldId, 'stale', 2);
+        respond(newId, 'current', 3);
+        await retry;
+        const parent = h.client.timeline('mbp', 's').entries[0];
+        expect(parent?.kind === 'tool' && parent.children?.map(c => c.id)).toEqual(['current']);
+      } finally { h.client.stop(); }
+    });
+  }
+
   test('发会话级请求（带 toolUseId），应答挂到父工具条目下；同一调用并发复用 promise', async () => {
     const h = await connected();
     h.sockets.last.emitMessage({ type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 1 });
@@ -1042,6 +1275,7 @@ describe('client · 子 agent 过程回看（subagent.history.request）', () =>
           sessionId: 's1',
           reqId: (req as { reqId: string }).reqId,
           toolUseId: 'P',
+          truncated: true,
           items: [{ kind: 'tool', id: 'c1', toolName: 'Bash', argSummary: 'echo SUB1', status: 'ok', ts: 1 }],
         },
         3,
@@ -1050,6 +1284,7 @@ describe('client · 子 agent 过程回看（subagent.history.request）', () =>
     await p;
     const parent = h.client.timeline('mbp', 's1').entries[0];
     expect(parent).toMatchObject({ kind: 'tool', id: 'P', childrenLoaded: true, children: [{ id: 'c1', toolName: 'Bash' }] });
+    expect(parent).toHaveProperty('childrenTruncated', true);
   });
 });
 

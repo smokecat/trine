@@ -203,6 +203,17 @@ export class Outbox {
     return true;
   }
 
+  /** 只移除指定的历史分页或详情读取，不影响其他请求。 */
+  forgetHistoryRead(machineId: string, sessionId: string, reqId: string): void {
+    const matches = (event: ClientToAgentEvent) => event.sessionId === sessionId &&
+      (event.type === 'session.history.detail.request' || event.type === 'session.history.request' ||
+        event.type === 'subagent.history.request') && event.reqId === reqId;
+    this.cancelQueued(machineId, matches);
+    const k = key(machineId, sessionId);
+    const buffer = this.#buffers.get(k);
+    if (buffer) this.#buffers.set(k, buffer.filter(entry => !matches(entry.event)));
+  }
+
   // A Super Agent request belongs to one connection. Remove all local
   // copies, including resequenced ones, without touching ordinary requests.
   forgetSuperRequest(machineId: string, reqId: string): boolean {

@@ -113,9 +113,10 @@ describe('E2E 事件帧', () => {
   test('session.history.request：limit 1..500、before 可选', () => {
     const req = { type: 'session.history.request', ...c2a, reqId: 'h1' };
     expect(ClientToAgentEventSchema.parse(req).type).toBe('session.history.request');
-    expect(ClientToAgentEventSchema.parse({ ...req, before: 'msg_1', limit: 500 })).toMatchObject({
+    expect(ClientToAgentEventSchema.parse({ ...req, before: 'msg_1', limit: 500, omitToolDetails: true })).toMatchObject({
       before: 'msg_1',
       limit: 500,
+      omitToolDetails: true,
     });
     expect(() => ClientToAgentEventSchema.parse({ ...req, limit: 0 })).toThrow();
     expect(() => ClientToAgentEventSchema.parse({ ...req, limit: 501 })).toThrow();
@@ -123,6 +124,34 @@ describe('E2E 事件帧', () => {
     expect(() => ClientToAgentEventSchema.parse({ ...req, before: '' })).toThrow();
     // 方向钉死
     expect(() => AgentToClientEventSchema.parse({ ...req, dir: 'a2c' })).toThrow();
+  });
+
+  test('session.history.detail.request / response：按需拉取历史工具详情', () => {
+    const req = { type: 'session.history.detail.request', ...c2a, reqId: 'd1', toolUseId: 'toolu_1' };
+    expect(ClientToAgentEventSchema.parse(req)).toEqual(req as never);
+    expect(() => ClientToAgentEventSchema.parse({ ...req, toolUseId: '' })).toThrow();
+    expect(() => AgentToClientEventSchema.parse({ ...req, dir: 'a2c' })).toThrow();
+
+    const res = {
+      type: 'session.history.detail.response',
+      ...a2c,
+      reqId: 'd1',
+      toolUseId: 'toolu_1',
+      found: true,
+      argDetail: 'echo hi\necho bye',
+      outputPreview: 'hi\nbye',
+    };
+    expect(AgentToClientEventSchema.parse(res)).toEqual(res as never);
+    expect(
+      AgentToClientEventSchema.parse({
+        type: 'session.history.detail.response',
+        ...a2c,
+        reqId: 'd2',
+        toolUseId: 'toolu_missing',
+        found: false,
+        error: { message: 'io error' },
+      }),
+    ).toMatchObject({ found: false, error: { message: 'io error' } });
   });
 
   test('session.history.response：三种 HistoryItem 判别联合', () => {
