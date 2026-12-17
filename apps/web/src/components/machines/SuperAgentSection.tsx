@@ -29,10 +29,10 @@ function Settings(props: Props) {
   return (
     <>
       {caps?.nativeController && <p className="text-text-2 text-sm">
-        原生主控已由机器单独授权。所有配对设备都能选择主控、查看回执、回答问题和审批操作。
+        默认使用原生主控。所有配对设备都能选择主控、查看回执、回答问题和审批操作。
         发送可使用模型额度，并按授权访问项目、SSH 或委派长时任务。
       </p>}
-      {automatic && <p className="text-text-2 text-sm">
+      {automatic && !caps.nativeController && <p className="text-text-2 text-sm">
         {caps.pairedChat === undefined ? '已授权的配对设备' : '本机所有配对设备'}共享话题、任务和开关。发送任务会使用订阅额度，超额可能收费。
         {caps.pairedChat === false && '所有配对设备均可访问已开放的本机资料、提交登记源码和管理自动化。撤销配对可停止访问。'}
         {caps.pairedChat && '此设备可使用对话。访问本机资料、提交登记源码和管理自动化需额外授权。'}</p>}

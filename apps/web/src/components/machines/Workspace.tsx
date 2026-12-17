@@ -76,7 +76,7 @@ export function Workspace({
   }>();
   const taskScope = JSON.stringify([machineId, page.generation, state?.selected]);
   useLayoutEffect(() => setDelegation(undefined), [taskScope]);
-  const [native, setNative] = useState(false);
+  const [native, setNative] = useState(true);
   const [tab, setTab] = useState('编排');
   const [pins, setPins] = useState<Record<string, PlannerOrder[number]>>({});
   const [checked, setChecked] = useState<{ key: string; engine?: PlannerOrder[number] }>();
@@ -115,8 +115,8 @@ export function Workspace({
       </div>
     );
   const caps = client.machine(machineId)?.info?.superAgent;
-  const useNative = !!caps?.nativeController && native;
   const subscription = caps?.subscriptionText;
+  const useNative = !!caps?.nativeController && (subscription || native);
   const automatic = caps?.automaticText;
   const paid = caps?.paidText || subscription;
   const approval = state?.mobileApproval;
@@ -362,11 +362,16 @@ export function Workspace({
         />
       }
     >
-      {caps?.nativeController && (
+      {caps?.nativeController && !subscription && (
         <div className="sa-mode" role="group" aria-label="话题模式">
           <button aria-pressed={!useNative} onClick={() => setNative(false)}>原工作台</button>
           <button aria-pressed={useNative} onClick={() => setNative(true)}>原生主控</button>
         </div>
+      )}
+      {useNative && error && <p role="alert" className="text-red px-4 text-sm">{error}</p>}
+      {useNative && canDelegate && delegation?.scope === taskScope && (
+        <TaskSheet machineId={machineId} initialPage={delegation.page} topicId={id || undefined}
+          close={() => setDelegation(undefined)} />
       )}
       {useNative ? (
         <Suspense fallback={<p role="status" className="p-4">正在读取主控记录…</p>}>

@@ -128,9 +128,14 @@ configuration during an authorized maintenance window.
 
 ## Using a topic on desktop or phone
 
-Select **原生主控**, open or create a topic and check the project, model,
-permission and any workers. The original workspace stays available via
-**原工作台**. Its history is never bulk-imported. **复制原工作台草稿**
+When the machine advertises the native controller, Super Agent opens
+**原生主控** by default. Open or create a topic and check the project, model,
+permission and any workers. Local message workspaces retain **原工作台**.
+The updated web client hides the subscription composer and mode switch on
+machines with both capabilities. Existing topics, task controls, automation
+and the underlying subscription registration remain in place. Older clients
+and subscription-only machines retain their existing behavior. The controller
+does not import previous messages automatically. **复制原工作台草稿**
 copies a draft into an empty native composer for review. It leaves the
 original intact and sends nothing. Drafts are local to the open client.
 

@@ -741,3 +741,39 @@ test('watch approval is explicit and binds the displayed topic, scope digest and
     host.remove();
   }
 });
+
+test('native first, with the subscription switch hidden and long task history reachable',async () => {
+  const host = document.createElement('div');
+  document.body.appendChild(host);
+  const root = createRoot(host);
+  const epoch = crypto.randomUUID();
+  const token = crypto.randomUUID();
+  const client = {
+    connection:{status:'open'},
+    machine:(id:string) => ({online:true,info:{longTasks:true,superAgent:{
+      version:1,enabled:true,nativeController:true,historyPage:true,
+      ...(id === 'both' && {automaticText:true,subscriptionText:true,pairedChat:false}),
+    }}}),
+    async request(_:string, body:{type:string}) {
+      if (body.type === 'super.open.request') return {type:'super.open.response',token,epoch,enabled:true,
+        revision:1,cursor:0,projects:[]};
+      if (body.type === 'super.read.request') return {type:'super.read.response',epoch,cursor:0,
+        view:{type:'history',id:epoch,cursor:0,tasks:[],activity:[],topics:[],messages:[]}};
+      throw Error('unexpected operation');
+    },
+  } as unknown as TrineClient;
+  async function render(machineId:string) {
+    await act(async () => root.render(<Workspace key={machineId} machineId={machineId} client={client} enabled online standalone />));
+  }
+  try {
+    await render('both');
+    await act(async () => { await import('./NativePanel.tsx'); });
+    expect(host.textContent).toContain('开启原生主控话题');
+    expect(host.querySelector('[aria-label="话题模式"]')).toBeNull();
+    expect(host.textContent).not.toContain('原工作台');
+    expect(host.textContent).toContain('长时任务');
+    await render('local');
+    expect(host.textContent).toContain('开启原生主控话题');
+    expect(host.textContent).toContain('原工作台');
+  } finally { await act(async () => root.unmount()); host.remove(); }
+});
