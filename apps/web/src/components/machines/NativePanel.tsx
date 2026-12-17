@@ -6,6 +6,7 @@ import type { SuperWorkspace } from '@/lib/super-agent.ts';
 import { TaskSheet } from '@/components/long-task/TaskSheet.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { NativeTimeline } from './NativeTimeline.tsx';
+import { NativeGroups } from './NativeGroups.tsx';
 import { NativeComposer, draftKey, type InputSettings } from './NativeComposer.tsx';
 import type { ReadingState } from './SuperNavigation.tsx';
 import { NativeLibrary } from './NativeLibrary.tsx';
@@ -50,6 +51,7 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
   const posting = useRef(false);
   const alive = useRef(true);
   const latest = useRef<NativeView | undefined>(undefined);
+  const running = view?.run?.status === 'running' || view?.groups?.some(g => g.draining || g.status === 'running');
 
   useEffect(() => {
     alive.current = true;
@@ -89,14 +91,14 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
     }
     void read();
     const poll = () => { if (document.visibilityState !== 'hidden') void read(); };
-    const timer = setInterval(poll,latest.current?.run?.status === 'running' ? 1500 : 4000);
+    const timer = setInterval(poll,running ? 1500 : 4000);
     document.addEventListener('visibilitychange',poll);
     return () => {
       disposed = true;
       clearInterval(timer);
       document.removeEventListener('visibilitychange',poll);
     };
-  },[session,topicId,chat,project,request,before,view?.run?.status,page]);
+  },[session,topicId,chat,project,request,before,running,page]);
 
   async function submit(operation: NativeOperation) {
     const api = session.current;
@@ -190,6 +192,8 @@ function Topic({session,topicId,machineId,page,sendKey,snippets}: Props) {
       {task && <TaskSheet machineId={machineId} topicId={topicId} initialPage={{id:task}} close={() => setTask(undefined)}/>}
       {before ? <Button onClick={() => {follow.current = true; setBefore(undefined);}}>回到最新记录后操作</Button> :
         <NativeComposer key={draftKey(topicId,!!chat,view.projectId)} page={page} view={view} target={target}
+          groups={view.groups && session.current && <NativeGroups page={page} view={view} api={session.current} busy={busy}
+            error={error} post={submit}/>}
           busy={busy} autonomous={!!session.current?.nativeAuto} sendKey={sendKey} snippets={snippets}
           post={op => { follow.current = true; return submit(op); }}/>}
     </>}

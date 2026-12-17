@@ -109,3 +109,43 @@ test('serialized limits include JSON escaping and excerpts keep relevant text be
   expect(nativeHistory(f.db,current,'去重口径',{searchOnly:true,limit:100000}).related?.[0]?.reply)
     .toBe(long + '去重口径为独立用户' + long);
 });
+
+test('prior user corrections survive compaction and never become the current instructions', () => {
+  using f = fixture();
+  const group = (additions:string[]) => ({
+    version:3,title:'sample',summary:'',updatedAt:1000,jobs:[],nativePending:0,additions,
+  });
+  const additions = ['按独立用户去重', '补充材料 ' + '📎'.repeat(3000), '返工要求：改用自然月'];
+  const past = f.turn('计算合成指标','已核算',{group:group(additions)});
+  f.ledger.event(past,'progress','改为按日统计');
+  for (let i = 0; i < 16; i++) f.turn('other','short');
+  const current = f.run({group:group(['new request'])});
+  const history = nativeHistory(f.db,current,'独立用户',{limit:1200});
+  expect(history.related?.[0]?.runId).toBe(past.id);
+  expect(history.related?.[0]?.priorUserCorrections).toContain('按独立用户去重');
+  expect(history.related?.[0]?.priorUserCorrections).toEndWith('返工要求：改用自然月');
+  expect(JSON.stringify(history).length).toBeLessThanOrEqual(1200);
+  expect(JSON.stringify(history)).not.toMatch(/new request|按日统计|\\ud[89a-f][0-9a-f]{2}/i);
+  expect(nativeHistory(f.db,current,'自然月',{searchOnly:true}).related?.[0]?.priorUserCorrections)
+    .toBe(additions.join('\n'));
+  expect(nativeHistory(f.db,f.run({historyScope:'changed'}),'自然月',{searchOnly:true})).toEqual({});
+});
+
+test('rework pins the exact completed attempt before recent or higher ranked matches', () => {
+  using f = fixture();
+  const original = f.turn('calculate baseline','The first result was 144');
+  const current = f.run();
+  const exact = {runId:original.id,at:1000,engine:'codex',request:'calculate baseline',reply:'The first result was 144'} as const;
+  expect(nativeHistory(f.db,current,'baseline',{resume:original.id})).toEqual({resume:exact});
+  for (let i = 0; i < 40; i++) f.turn('recompute values','More recent ' + 'x'.repeat(500));
+  const options = {resume:original.id,limit:850};
+  const packet = nativeHistory(f.db,current,'recompute values',options);
+  expect(packet.resume).toEqual(exact);
+  expect(packet.compacted).toBeTrue();
+  expect(JSON.stringify(packet).length).toBeLessThanOrEqual(options.limit);
+  for (const fields of [{grant:'other'},{historyScope:'other'},{projectId:randomUUID()},{topicId:randomUUID()}]) {
+    const other = nativeHistory(f.db,f.run(fields),'baseline',options);
+    expect(other.resume).toBeUndefined();
+    expect(JSON.stringify(other)).not.toContain('144');
+  }
+});

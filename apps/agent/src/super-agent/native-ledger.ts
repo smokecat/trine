@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import { createHash } from 'node:crypto';
-import type { NativeEvent, NativeView } from '@trine/core';
+import type { NativeEvent, NativeGroup, NativeView } from '@trine/core';
 import { NativeToolError } from './native-tool.ts';
 
 export type Run = NonNullable<NativeView['run']> & {
@@ -9,6 +9,11 @@ export type Run = NonNullable<NativeView['run']> & {
   owner: string;
   grant: string;
   historyScope?: string;
+  group?: Pick<NativeGroup,'version'|'title'|'summary'|'jobs'|'updatedAt'|'verified'|'review'> & {
+    paused?:true;
+    nativePending:number;
+    additions:string[];
+  };
   sessionId?: string;
   deadline: number;
   /** Preserve the operation namespace on explicit recovery. */
@@ -37,7 +42,10 @@ export class NativeLedger {
         seq INTEGER PRIMARY KEY, id TEXT UNIQUE NOT NULL, topic TEXT NOT NULL,
         project TEXT NOT NULL, live INTEGER NOT NULL, data TEXT NOT NULL
       );
-      CREATE UNIQUE INDEX IF NOT EXISTS native_busy ON native_runs(topic) WHERE live=1;
+      CREATE TABLE IF NOT EXISTS native_groups (
+        id TEXT PRIMARY KEY, topic TEXT NOT NULL, run TEXT UNIQUE NOT NULL REFERENCES native_runs(id)
+      );
+      CREATE INDEX IF NOT EXISTS native_groups_topic ON native_groups(topic);
       CREATE INDEX IF NOT EXISTS native_scope ON native_runs(topic,project,seq);
       CREATE TABLE IF NOT EXISTS native_events (
         seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES native_runs(id), data TEXT NOT NULL
@@ -45,6 +53,9 @@ export class NativeLedger {
       CREATE INDEX IF NOT EXISTS native_by_run ON native_events(run,seq);
       CREATE TABLE IF NOT EXISTS native_commands (
         id TEXT PRIMARY KEY, digest TEXT NOT NULL, run TEXT NOT NULL REFERENCES native_runs(id)
+      );
+      CREATE TABLE IF NOT EXISTS native_command_authors (
+        command TEXT PRIMARY KEY REFERENCES native_commands(id), owner TEXT NOT NULL
       );
       CREATE TABLE IF NOT EXISTS native_decisions (
         ticket TEXT PRIMARY KEY, run TEXT NOT NULL REFERENCES native_runs(id),
@@ -65,14 +76,75 @@ export class NativeLedger {
       );
     `);
     db.transaction(() => {
+      // Each chat group owns its own writer. Legacy sessions still require
+      // one writer per topic, including while any chat writer is draining.
+      db.exec(`DROP INDEX IF EXISTS native_busy;
+        CREATE UNIQUE INDEX IF NOT EXISTS native_manual_busy ON native_runs(topic)
+        WHERE live=1 AND json_extract(data,'$.group') IS NULL`);
       for (const row of db.query<Data, []>('SELECT data FROM native_runs WHERE live=1').all()) {
         const run: Run = JSON.parse(row.data);
         run.status = 'blocked';
         delete run.pending;
         delete run.sessionId;
+        this.interrupted(run);
         this.event(run, 'blocked', '主控进程中断。旧审批失效，请核对工具回执与长任务后继续。');
       }
     })();
+  }
+
+  interrupted(run:Run) {
+    const group = run.group;
+    if (!group) return;
+    group.version++;
+    if (group.nativePending || this.db.query(`SELECT 1 FROM native_calls WHERE origin=?
+        AND id LIKE ? AND effect IN ('write','delegate') AND result IS NULL LIMIT 1`).get(run.origin,run.id+':%'))
+      group.review = true;
+    for (const job of group.jobs) if (job.status === 'running') {
+      job.status = 'unknown';
+      job.summary = '已发出停止请求，结果未确认';
+    }
+  }
+
+  byId(id:string) {
+    const row = this.db.query<Data,[string]>('SELECT data FROM native_runs WHERE id=?').get(id);
+    return row && JSON.parse(row.data) as Run;
+  }
+
+  group(topic:string, id:string) {
+    const row = this.db.query<Data,[string,string]>(`SELECT r.data FROM native_groups g JOIN native_runs r
+      ON g.run=r.id WHERE g.topic=? AND g.id=?`).get(topic,id);
+    return row && JSON.parse(row.data) as Run;
+  }
+
+  groups(topic:string, draining:(id:string) => boolean, before = 0, id?:string) {
+    // A new attempt replaces g.run without moving the original cursor.
+    // Pin live work to page one, then walk the creation order.
+    const rows = this.db.query<Data & {cursor:number},(string|number|null)[]>(
+      `SELECT r.data,g.rowid AS cursor FROM native_groups g JOIN native_runs r ON g.run=r.id
+       WHERE g.topic=? AND (? IS NULL OR g.id=?) AND (?=0 OR g.rowid<?)
+       ORDER BY (?=0 AND r.live) DESC, g.rowid DESC LIMIT 25`
+    ).all(topic,id ?? null,id ?? null,before,before,before);
+    const groups = rows.slice(0,24).map((row):NativeGroup => {
+      const run:Run = JSON.parse(row.data);
+      const {projectId,controller,access,workers,pending,calls,tokens} = run;
+      const {title,version,summary,jobs,review,verified,paused,updatedAt} = run.group!;
+      return {id:run.origin,runId:run.id,projectId,controller,access,workers,pending,calls,tokens,
+        engineAccess:run.engineAccess ?? 'restricted',status:paused ? 'paused' : run.status,
+        title,version,summary,jobs,review,verified,updatedAt,...(draining(run.id) && {draining:true as const})};
+    });
+    return {groups,...(rows.length > 24 && {nextGroupsAt:rows[23]!.cursor})};
+  }
+
+  request(id:string) {
+    const row = this.db.query<Data,[string]>(`SELECT data FROM native_events WHERE run=?
+      AND json_extract(data,'$.kind')='request' ORDER BY seq LIMIT 1`).get(id);
+    if (!row) throw new NativeToolError('原始请求不可用');
+    return (JSON.parse(row.data) as NativeEvent).text;
+  }
+
+  requestSince(topic:string, revision:number) {
+    return !!this.db.query(`SELECT 1 FROM native_events e JOIN native_runs r ON r.id=e.run
+      WHERE e.seq>? AND r.topic=? AND json_extract(e.data,'$.kind')='request' LIMIT 1`).get(revision,topic);
   }
 
   save(run: Run) {
@@ -127,11 +199,12 @@ export class NativeLedger {
   }
 
   delivery(commandId: string, topic: string, owner: string) {
-    const row = this.db.query<Data,[string,string]>(
-      'SELECT r.data FROM native_commands c JOIN native_runs r ON r.id=c.run WHERE c.id=? AND r.topic=?')
+    const row = this.db.query<Data & {author:string|null},[string,string]>(
+      `SELECT r.data,a.owner AS author FROM native_commands c JOIN native_runs r ON r.id=c.run
+       LEFT JOIN native_command_authors a ON a.command=c.id WHERE c.id=? AND r.topic=?`)
       .get(commandId,topic);
     const run = row && JSON.parse(row.data) as Run;
-    return {commandId,checkedAt:this.now(),...(run && run.owner === owner && {runId:run.id,projectId:run.projectId})};
+    return {commandId,checkedAt:this.now(),...(run && (row?.author ?? run.owner) === owner && {runId:run.id,projectId:run.projectId})};
   }
 
   replay(id: string, hash: string) {
@@ -142,8 +215,9 @@ export class NativeLedger {
     return JSON.parse(row.data) as Run;
   }
 
-  command(id: string, hash: string, run: Run) {
+  command(id: string, hash: string, run: Run, author = run.owner) {
     this.db.run('INSERT INTO native_commands VALUES(?,?,?)', [id,hash,run.id]);
+    if (author !== run.owner) this.db.run('INSERT INTO native_command_authors VALUES(?,?)',[id,author]);
   }
 
   decision(run: Run, pending: NonNullable<Run['pending']>, approver: string, command: string) {
@@ -153,7 +227,16 @@ export class NativeLedger {
 
   event(run: Run, kind: NativeEvent['kind'], text: string, detail: Partial<Pick<NativeEvent,'engine'|'tokens'|'costUsd'>> = {}) {
     this.db.transaction(() => {
+      if (run.group) {
+        run.group.updatedAt = this.now();
+        if (kind !== 'usage' && !(run.status === 'answered' && kind === 'progress'))
+          run.group.summary = clip(text,1024);
+      }
       this.save(run);
+      if (kind === 'request' && run.group) {
+        this.db.run(`INSERT INTO native_groups VALUES(?,?,?)
+          ON CONFLICT(id) DO UPDATE SET run=excluded.run`,[run.origin,run.topicId,run.id]);
+      }
       this.db.run('INSERT INTO native_events(run,data) VALUES(?,?)',[run.id, JSON.stringify({
         at:this.now(),runId:run.id,engine:run.controller.engine,kind,text:clip(text,65536),...detail,
       })]);

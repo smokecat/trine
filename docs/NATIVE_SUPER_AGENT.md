@@ -131,6 +131,54 @@ withdrawn. Read-confirmation rules disable corresponding automatic context.
 Edits to the project binding end the current request. Review the new identity
 before continuing. File grants remain machine-wide.
 
+## Background work in version 2
+
+Each new chat request starts a separate group. Up to five can be active
+in one topic, including groups that are winding down. Send a new request
+to start independent work. To change work already underway, open **任务组**
+and select its title, project and short ID. Details show the current run,
+version, engine, permissions, calls, job results and pending decisions.
+Expand the execution records in the timeline for the original evidence.
+Older groups are available through **更早任务组**. The newest submission
+determines the current project display even if another group replies later.
+
+With `parallel:true`, the new composer initially selects available worker
+engines. Review the list before sending. Each attempt supports up to eight
+independent assignments in total. An assignment can specify a permitted
+engine, model and effort or use Auto. The controller supplies each
+assignment's text. A worker receives no other thread, Trine tools or
+authority to approve work. It inherits the effective native permission
+unless the controller narrows it to `restricted`. Analysis and review
+roles are instructions. Any full-access worker can still write. Avoid
+overlapping writes to shared resources.
+
+Worker reports are recorded separately. They wake the controller as they
+arrive, with up to 3,200 characters per report. The last available call
+waits for all pending reports. A provisional response cannot close a group
+while a worker is still running. Each wakeup costs another model call.
+The controller and workers share the attempt's time, token and call limits.
+Parallel groups, new attempts and independent Codex tasks have separate
+budgets. Stop before changing registration or signing out.
+
+| Action | Behavior |
+| --- | --- |
+| 追加指令 | Adds a versioned correction. A proposal made before the correction must be reconsidered before dispatch. Running workers can finish under earlier instructions. Their reports are marked for review against the correction. |
+| 暂停 / 取消任务 | Interrupts only the selected group, including its workers. A cancelled group cannot be resumed. Independent Codex tasks have their own controls. |
+| 核对在途操作 | After in-flight callbacks exit, check the actual files and external services. Acknowledge the uncertainty only after reconciling effects. This action starts no work and provides no automatic rollback. |
+| 继续 / 替换任务 | Starts a new attempt for a paused or blocked group using the same project, grant, model and permissions. Replacement supersedes the old request and corrections. |
+| 要求返工 | Starts another attempt using the original request, specific previous answer when recall is allowed, and the correction. Any prior manual mark applies only to the old attempt. |
+| 确认已核验 | Records the user's check of the selected completed reply. This does not run tests, independently prove a worker's claims, or accept a Codex long task. |
+
+Decisions bind to a live ticket. Controls target an exact group and attempt
+and carry a command ID. A restart blocks running groups, retires approval
+tickets and leaves outstanding workers with an unknown result. Loss of the
+authorizing connection or pairing also interrupts work. Late results cannot
+deliver after interruption. Check receipt status from the submitting device.
+Trine keeps the operation namespace across attempts. Identical writes and
+delegations with missing receipts remain blocked even after manual review.
+Different arguments, a new group or independent native shell commands can
+still cause duplicate effects. A process outside Trine may outlive a stop.
+
 ## Version 1 registration and manual requests
 
 The smallest example uses the
@@ -163,7 +211,9 @@ workspace and minimize prompts, use a grant like this one.
 ```
 
 This authorizes all pairings to use those accounts. For a local message
-workspace, [generate the grant from ordinary logins](NATIVE_ENGINES.md#reuse-a-local-cli-login).
+workspace, the [grant helper](NATIVE_ENGINES.md#reuse-a-local-cli-login)
+generates **version 2**. To retain manual operation set `version` to 1
+and remove `engineAccess` before installation.
 Neither option requires a second login when the CLI has a supported,
 current file. Omitting `cliAccounts` retains dedicated accounts.
 
@@ -329,7 +379,11 @@ for reconciliation. Never retry an unknown external write blindly.
 Protect `super-native` inside the agent home. The private SQLite ledger
 is scoped by machine and workspace epoch. It stores plaintext requests,
 questions, decisions, operation details, results, usage, session bindings,
-project records and task links. Engine profiles can contain credentials
+project records and task links. The current ledger additionally stores
+group attempts, worker reports, user corrections and command authors.
+Opening it replaces the old per-topic writer index. Before a downgrade
+drain all groups and disable the v2 registration. Older agents cannot
+manage these groups. Engine profiles can contain credentials
 and native history. Pairing encryption protects the relay path. Providers
 receive submitted prompts and selected tool results under their own
 retention rules. Revocation cannot recall data already sent.

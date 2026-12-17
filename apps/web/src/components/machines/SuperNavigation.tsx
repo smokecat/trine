@@ -19,6 +19,13 @@ export interface ReadingState {
     baseRun?: string;
     checking?: {commandId: string; expires: number};
   }>;
+  nativeControls?: Record<string, {
+    runId: string;
+    version: number;
+    text: string;
+    action?: 'append' | 'replace' | 'rework';
+    checking?: {commandId: string; expires: number};
+  }>;
   positions?: Record<string, import('@/lib/super-agent.ts').HistoryPosition>;
   newer?: Record<string, number[]>;
   anchors?: Record<string, { cursor: number; offset: number }>;

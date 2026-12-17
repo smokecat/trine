@@ -1,13 +1,14 @@
-import { useEffect, useState } from 'react';
+import { useState, type ReactNode } from 'react';
 import { CircleStop, SlidersHorizontal } from 'lucide-react';
 import { NativeModel, type NativeOperation, type NativeView } from '@trine/core';
 import { Composer } from '@/components/composer/Composer.tsx';
 import { SESSION_COMMANDS } from '@/components/composer/slash-model.ts';
 import type { SendKey } from '@/components/composer/composer-keys.ts';
 import { EngineIcon } from '@/components/shell/EngineIcon.tsx';
+import { NativeQuestion } from './NativeQuestion.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import type { ReadingState } from './SuperNavigation.tsx';
-import { engineNames as names, structured } from './NativeTimeline.tsx';
+import { engineNames as names } from './NativeTimeline.tsx';
 
 type Send = Extract<NativeOperation,{type:'send'}>;
 type Mode = Send['access'] | 'full';
@@ -33,8 +34,9 @@ function initialMode({chat,run}: NativeView,autonomous: boolean,restored: boolea
   return chat?.engineAccess === 'full' ? 'full' : 'auto';
 }
 
-export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,snippets}: InputSettings & {
+export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,snippets,groups}: InputSettings & {
   autonomous: boolean;
+  groups?: ReactNode;
   view: NativeView;
   page: ReadingState;
   target: string;
@@ -49,12 +51,11 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
     workers:chat && view.parallel && !run?.grantChanged ? run?.workers ?? engines.filter(available).map(m => m.engine) : [],
   });
   const {text:draft,controller:selected,resume:continueId,workers:allowed = [],autoController} = form;
-  const [reply,setReply] = useState('');
   const [mode,setMode] = useState(() => initialMode(view,autonomous,!!page.nativeDrafts?.[key]));
   const [ack,acknowledge] = useState('');
-  const pending = run?.pending;
-  useEffect(() => { setReply(''); },[pending?.ticket]);
-  const active = run?.status === 'running' || run?.status === 'waiting';
+  const grouped = !!view.groups;
+  const pending = !grouped && run?.pending;
+  const active = !grouped && (run?.status === 'running' || run?.status === 'waiting');
   const change = () => ({topicId,projectId,revision,commandId:crypto.randomUUID(),expires:Date.now()+30000,
     ...(chat && {chat:true as const})});
   const {engine,model,effort} = selected;
@@ -68,12 +69,13 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
   const switching = run && (run.grantChanged || (!chat && (run.controller.engine !== engine || run.controller.model !== model ||
     run.controller.effort !== effort || JSON.stringify(workers) !== JSON.stringify(run.workers))));
   const token = JSON.stringify([run?.id,revision,engine,model,effort,mode,workers,continueId,autoController,target]);
-  const staleRecovery = !!continueId && continueId !== run?.id;
+  const staleRecovery = !!continueId && (grouped || continueId !== run?.id);
   const changed = !!draft && form.baseRun !== run?.id;
   const delivery = form.checking && view.delivery?.commandId === form.checking.commandId ? view.delivery : undefined;
   const destination = !chat || continueId ? projectId : target === 'auto' ? undefined : target || undefined;
   const validProject = !destination || view.projects.some(p => p.id === destination);
-  const enabled = !form.checking && !busy && !active && !staleRecovery && !changed && draft.trim() && draft.length <= 32768 &&
+  const underway = view.groups?.filter(g => g.draining || g.status === 'running' || g.status === 'waiting').length ?? 0;
+  const enabled = !form.checking && !busy && !active && underway < 5 && !staleRecovery && !changed && draft.trim() && draft.length <= 32768 &&
     validProject && valid && (!switching || ack === token);
   function edit(patch: Partial<Draft>) {
     const next = {...form,target,...(!draft && !continueId && {baseRun:run?.id}),...patch};
@@ -101,11 +103,11 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
   function answer(value: boolean|string) {
     if (run && pending) void post({...change(),type:'answer',runId:run.id,ticket:pending.ticket,answer:value});
   }
-  const pendingLabel = pending?.kind === 'approval' ? '请求授权' : '主控提问';
-  const disclosure = autoController ? engines.filter(available).map(m => names[m.engine]).join('、') : names[engine];
+  const disclosure = autoController ? engines.map(m => names[m.engine]).join('、') : names[engine];
   return <>
     <div className="nc-bottom">
-      {run && <div className="nc-state">
+      {groups}
+      {!grouped && run && <div className="nc-state">
         <details>
           <summary>
             <strong>{statuses[run.status]}</strong> · {names[run.controller.engine]} · {run.controller.model} {run.controller.effort}
@@ -118,17 +120,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
         {active && <Button variant="outline" disabled={busy} onClick={() => void post({...change(),type:'cancel',runId:run.id})}>
           <CircleStop/>停止主控</Button>}
       </div>}
-      {pending && <section className="nc-question" aria-label={pendingLabel}>
-        <strong>{pendingLabel} · {new Date(pending.expires).toLocaleTimeString()} 前有效</strong>
-        <pre>{pending.kind === 'approval' ? structured(pending.question) : pending.question}</pre>
-        {pending.kind === 'question' ? <>
-          <textarea aria-label="答复主控" rows={2} maxLength={8192} value={reply} onChange={e => setReply(e.target.value)}/>
-          <Button disabled={busy || !reply.trim()} onClick={() => answer(reply)}>提交答复</Button>
-        </> : <div className="flex flex-wrap gap-3">
-          <Button variant="outline" disabled={busy} onClick={() => answer(false)}>拒绝</Button>
-          <Button disabled={busy} onClick={() => answer(true)}>批准本次操作</Button>
-        </div>}
-      </section>}
+      {pending && <NativeQuestion key={pending.ticket} pending={pending} busy={busy} answer={answer}/>}
       {!active && <>
         <div className="nc-controls">
           <details className="nc-options">
@@ -167,12 +159,13 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
           </details>
           <select aria-label="本次权限" value={full ? 'full' : access} onChange={e => setMode(e.target.value as Mode)}>
             {chat?.engineAccess === 'full' && <option value="full">完全访问</option>}
-            <option value="auto">受限 · Trine 自主执行</option>
-            <option value="confirm">受限 · 操作前确认</option>
+            <option value="auto">受限 · 自主执行</option>
+            <option value="confirm">受限 · 需确认</option>
             <option value="read">只读</option>
           </select>
         </div>
         {!valid && <p role="alert">请检查引擎额度、模型标识和推理强度。</p>}
+        {underway >= 5 && <p role="status">本话题已有五组工作在途，可先写草稿，或到任务详情追加指令。</p>}
         {!validProject && <p role="alert">所选项目不可用，请重新选择。</p>}
         {switching && <label className="nc-choice">
           <input type="checkbox" checked={ack === token} onChange={e => acknowledge(e.target.checked ? token : '')}/>
@@ -202,7 +195,7 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
             acknowledge('');
           }}>{staleRecovery ? '改为新请求并重置为只读' : '已核对最新记录，重置为只读'}</Button>
         </div>}
-        {!form.checking && !changed && !staleRecovery && run && ['cancelled','blocked'].includes(run.status) && <label className="nc-choice">
+        {!form.checking && !changed && !staleRecovery && !grouped && run && ['cancelled','blocked'].includes(run.status) && <label className="nc-choice">
           <input type="checkbox" checked={continueId === run.id} onChange={e => edit({resume:e.target.checked ? run.id : ''})}/>
           从这次中断接续，复用已提交操作的记录{chat && ' · ' + (view.projects.find(p => p.id === projectId)?.title ?? '未绑定项目')}
         </label>}
@@ -221,8 +214,10 @@ export function NativeComposer({view,page,busy,post,autonomous,target,sendKey,sn
     </div>
     <Composer value={draft} onChange={text => edit({text})} onSend={() => void send()} onStop={() => {}}
       running={false} sendDisabled={!enabled} submitLabel={continueId && continueId === run?.id ? '接续' : '发送'}
-      input={{label:'原生主控请求',maxLength:32768,placeholder:active ? '可先写下下一条请求…' : '向主控描述目标和约束…'}}
-      sendKey={sendKey ?? 'enter'} snippets={snippets ?? []} offlineHint={null}
+      input={{label:'原生主控请求',maxLength:32768,placeholder:active ? '可先写下下一条请求…'
+        : underway ? '发送新请求，或在任务详情中追加指令…'
+        : '向主控描述目标和约束…'}}
+      sendKey={chat ? sendKey ?? 'enter' : 'mod-enter'} snippets={snippets ?? []} offlineHint={null}
       sources={{slashCommands:[],unavailable:SESSION_COMMANDS}} onSlashPick={() => {}}/>
   </>;
 }

@@ -5,6 +5,7 @@ import { NativeEngineAccess, NativeModel, NativeOperationSchema, NativeProvider,
 import { workspace } from './native-project-files.ts';
 import { nativeHistory } from './native-history.ts';
 import { matchProject, selectModel, type ProjectLabel } from './native-routing.ts';
+import { planWorkers, WorkerInbox, type WorkerReport } from './native-workers.ts';
 import type { NativeEngine, NativeEngineId } from './native-engine.ts';
 import { NativeLedger, clip, digest, type Run } from './native-ledger.ts';
 import { NativeToolError, type NativeScope, type NativeTool } from './native-tool.ts';
@@ -52,8 +53,11 @@ type Options = {
   now?: () => number;
 };
 type Send = Extract<NativeOperation,{type:'send'}>;
+type Control = Extract<NativeOperation,{type:'control'}>;
 type Live = {
   run: Run;
+  inbox: WorkerInbox;
+  observedTools:number;
   abort: AbortController;
   valid: () => boolean;
   answer?: (answer: string | boolean) => void;
@@ -136,20 +140,21 @@ export class NativeController {
     this.opts.engine.close?.();
   }
 
-  private guard(live: Live) {
+  private guard(live: Live, editedRevision?:number) {
     check(!this.storeFault,'主控账本无法保存，请检查存储后重新打开服务');
-    check(!this.closed && !live.abort.signal.aborted && this.active.get(live.run.topicId) === live &&
+    check(!this.closed && !live.abort.signal.aborted && this.active.get(live.run.id) === live &&
       this.opts.enabled() && live.valid(),'连接或授权已变更，已停止本次主控');
     check(this.now() < live.run.deadline,'主控已达到截止时间');
     check(!live.run.pending || this.now() < live.run.pending.expires,'确认已过期，请核对后继续');
     const {historyScope,projectId,engineAccess,access} = live.run;
     if (historyScope && projectId) {
       const revision = this.opts.revision?.(projectId) ?? this.opts.context?.(projectId,'')?.revision;
-      check(historyScope === digest([revision,engineAccess,access]),'项目版本已改变，请在新请求中核对身份和数据源');
+      check(editedRevision === undefined ? historyScope === digest([revision,engineAccess,access]) : revision === editedRevision,
+        '项目版本已改变，请在新请求中核对身份和数据源');
     }
   }
 
-  private stop(live: Live, reason: string, status: 'blocked'|'cancelled' = 'blocked', command?: [string,string]) {
+  private stop(live: Live, reason: string, status: 'blocked'|'cancelled' = 'blocked', command?: [string,string,string]) {
     if (live.abort.signal.aborted || live.run.status === 'answered') return;
     live.run.status = status;
     delete live.run.pending;
@@ -157,8 +162,9 @@ export class NativeController {
     live.abort.abort();
     try {
       this.ledger.db.transaction(() => {
+        this.ledger.interrupted(live.run);
         this.ledger.event(live.run,status,reason);
-        if (command) this.ledger.command(...command,live.run);
+        if (command) this.ledger.command(command[0],command[1],live.run,command[2]);
       })();
     } catch {
       // Abort cannot be rolled back. Quarantine this controller until
@@ -167,7 +173,7 @@ export class NativeController {
     }
   }
 
-  private view(topicId: string, projectId?: string, before?: number, chat = false): NativeView {
+  private view(topicId: string, projectId?: string, before?: number, chat = false, groupsAt?:number, groupId?:string): NativeView {
     const { policy, engine } = this.opts;
     const run = this.ledger.last(topicId,projectId,chat);
     if (chat) projectId = run?.projectId;
@@ -175,7 +181,8 @@ export class NativeController {
     check(!projectId || projects.some(p => p.id === projectId),'项目不存在');
     return {
       topicId,projectId,revision:this.ledger.revision(topicId),
-      ...(chat && {chat:{engineAccess:policy.engineAccess ?? 'restricted'}}),
+      ...(chat && {chat:{engineAccess:policy.engineAccess ?? 'restricted'},
+        ...this.ledger.groups(topicId,id => !!this.active.get(id)?.abort.signal.aborted,groupsAt,groupId)}),
       engines:policy.engines.map(m => ({...m,quota:engine.quota(m.engine)})),
       projects,rules:policy.confirm,roots:Object.keys(policy.roots),ssh:Object.keys(policy.ssh),
       delegation:!!policy.longTasks,parallel:policy.parallel,callLimit:policy.callLimit,tokenBudget:policy.tokenBudget,
@@ -199,7 +206,7 @@ export class NativeController {
     check(!op.chat || this.opts.policy.version === 2,'长期聊天和完全访问需使用 v2 授权');
     if (op.type === 'view') {
       const scope = op.latest ? this.ledger.last(topicId,undefined,true)?.projectId : projectId;
-      const view = this.view(topicId,scope,op.before,op.chat);
+      const view = this.view(topicId,scope,op.before,op.chat,op.groupsAt,op.groupId);
       if (op.lookup) view.delivery = this.ledger.delivery(op.lookup,topicId,owner);
       if (op.library) {
         check(scope && !op.latest && this.opts.library,'请先选择项目');
@@ -216,15 +223,34 @@ export class NativeController {
     const prior = this.ledger.replay(op.commandId,hash);
     if (prior) return this.view(topicId,prior.projectId,undefined,op.chat);
     check(op.expires > this.now() && op.expires <= this.now()+60000,'请求已过期，请刷新');
-    const live = this.active.get(topicId);
-    if (op.type === 'cancel') {
+    const live = op.type === 'send' ? undefined : this.active.get(op.runId);
+    if (live) check(live.run.topicId === topicId && live.run.projectId === projectId &&
+      !!live.run.group === !!op.chat,'任务范围不符');
+    if (op.type === 'control') {
+      this.control(op,hash,owner,valid,live);
+    } else if (op.type === 'cancel') {
       // Progress may race stop. The exact run and project are sufficient.
-      check(live && live.run.id === op.runId && live.run.projectId === projectId &&
-        !live.abort.signal.aborted,'本次运行已结束');
-      this.stop(live,'主控已取消。已提交的长任务可在任务面板中单独暂停或终止。','cancelled',[op.commandId,hash]);
+      const reason = '主控已取消。已提交的长任务可在任务面板中单独暂停或终止。';
+      if (op.chat && !live) {
+        const run = this.ledger.byId(op.runId);
+        check(run?.group && run.topicId === topicId && run.projectId === projectId &&
+          run.status === 'blocked' && !run.group.review &&
+          this.ledger.group(topicId,run.origin)?.id === run.id,'无法取消，请核对当前任务状态');
+        run.status = 'cancelled';
+        delete run.group.paused;
+        run.group.version++;
+        this.record(run,op.commandId,hash,owner,reason,'cancelled');
+      } else {
+        check(live && !live.abort.signal.aborted && live.run.status !== 'answered','本次运行已结束');
+        this.stop(live,reason,'cancelled',[op.commandId,hash,owner]);
+      }
       check(!this.storeFault,'主控已停止，无法保存取消回执，请核对记录');
     } else {
-      check(this.ledger.revision(topicId) === op.revision,'话题已变化，请刷新并核对回执');
+      // An unrelated background report cannot invalidate a live ticket or
+      // change the destination of a new request. A newer request can.
+      const current = this.ledger.revision(topicId);
+      check(current === op.revision || (op.chat && op.revision < current &&
+        (op.type === 'answer' || !this.ledger.requestSince(topicId,op.revision))),'话题已变化，请刷新并核对回执');
       if (op.type === 'answer') {
         check(live && live.run.id === op.runId && live.run.projectId === projectId && live.answer &&
           live.run.pending?.ticket === op.ticket,'确认已处理或失效');
@@ -238,7 +264,7 @@ export class NativeController {
         delete updated.pending;
         this.ledger.db.transaction(() => {
           this.ledger.event(updated,'answer',typeof op.answer === 'string' ? op.answer : op.answer ? '已批准' : '已拒绝');
-          this.ledger.command(op.commandId,hash,updated);
+          this.ledger.command(op.commandId,hash,updated,owner);
           this.ledger.decision(updated,pending,owner,op.commandId);
         })();
         live.run.status = 'running';
@@ -246,15 +272,79 @@ export class NativeController {
         delete live.answer;
         resolve(op.answer);
       } else {
-        check(!live,'此话题仍在执行或停止中');
         this.start(op,hash,owner,valid);
       }
     }
     return this.view(topicId,projectId,undefined,op.chat);
   }
 
-  private start(op: Send, hash: string, owner: string, valid: () => boolean) {
+  private record(run:Run, command:string, hash:string, owner:string, message:string, kind:'progress'|'cancelled' = 'progress') {
+    this.ledger.db.transaction(() => {
+      this.ledger.event(run,kind,message);
+      this.ledger.command(command,hash,run,owner);
+    })();
+  }
+
+  private control(op:Control, hash:string, owner:string, valid:()=>boolean, live?:Live) {
+    const {topicId,groupId,projectId,action,text,commandId} = op;
+    const run = this.ledger.group(topicId,groupId);
+    check(run?.group && run.id === op.runId && run.projectId === projectId &&
+      run.group.version === op.version,'任务或版本已变化，请核对指定任务组');
+    const g = run.group;
+    check(!live?.abort.signal.aborted,'仍在停止中，请等待进程退出并核对结果');
+    if (action === 'pause' || action === 'append') {
+      check(live?.run.group && live.run.origin === groupId,'任务已停止或结束');
+      this.guard(live);
+      if (action === 'pause') {
+        live.run.group.paused = true;
+        this.stop(live,'已暂停。停止无法撤回已执行的动作，请核对现场。','blocked',[commandId,hash,owner]);
+        check(!this.storeFault,'暂停回执未确认');
+        return;
+      }
+      check(run.status === 'running' && text,'等待答复时请先处理当前问题');
+      check(g.additions.join('').length + text.length <= 16000,'追加内容过长，请暂停后替换任务');
+      g.additions.push(text);
+      g.version++;
+      this.record(run,commandId,hash,owner,'已收到追加要求，等待主控处理：'+text);
+      live.run.group = g;
+      live.inbox.wake();
+      return;
+    }
+    check(!live,'请先暂停并等待本组停止');
+    g.version++;
+    if (action === 'reconcile') {
+      check(g.review,'无需核对未确认操作');
+      delete g.review;
+      this.record(run,commandId,hash,owner,'用户已核对可能发生的操作，未确认写入仍禁止自动重投');
+      return;
+    }
+    check(!g.review,'请先核对未确认的写入和委派');
+    if (action === 'verify') {
+      check(run.status === 'answered' && !g.verified,'请核对最新任务结果');
+      g.verified = true;
+      this.record(run,commandId,hash,owner,'用户已核验本组答复。独立长任务仍以各自验收记录为准。');
+      return;
+    }
+    check(run.grant === this.grant,'授权已变化，请核对现场后发起新请求');
+    check(run.status === (action === 'rework' ? 'answered' : 'blocked'),'不能从当前状态启动新一轮');
+    const original = this.ledger.request(run.id);
+    const request = action === 'replace' ? text! : original;
+    if (action === 'replace') g.additions = [];
+    if (action === 'rework') {
+      check(g.additions.join('').length + text!.length <= 16000,'返工内容过长，请另发新请求');
+      g.additions.push('返工要求：'+text);
+    }
+    this.start({type:'send',chat:true,topicId,projectId,controller:run.controller,workers:run.workers,
+      text:request,access:run.access,engineAccess:run.engineAccess,commandId,expires:op.expires,
+      revision:op.revision},hash,owner,valid,run,action);
+  }
+
+  private start(op: Send, hash: string, owner: string, valid: () => boolean, continuation?:Run,
+    action?:'replace'|'rework'|'resume') {
     const {topicId,access,workers,chat,autoController,autoProject} = op;
+    const writers = [...this.active.values()].filter(l => l.run.topicId === topicId);
+    check(!writers.length || (chat && writers.every(l => !!l.run.group)),'此话题仍在执行或停止中');
+    check(!chat || writers.length < 5,'同话题最多同时处理五组工作');
     const policy = this.opts.policy;
     const engineAccess = op.engineAccess ?? 'restricted';
     check(chat || (!autoController && !autoProject && !op.engineAccess),'请升级主控协议');
@@ -273,21 +363,25 @@ export class NativeController {
       previous.grant !== this.grant || digest(previous.workers) !== digest(workers));
     if (chat && latest && latest.grant !== this.grant) check(op.switchFrom === latest.id,'机器授权已变化，请核对并确认切换');
     if (!chat && switching) check(op.switchFrom === previous.id,'主控或披露范围已变化，请核对并确认切换');
-    if (op.resume) check(previous?.id === op.resume && ['blocked','cancelled'].includes(previous.status),
+    if (op.resume) check(previous?.id === op.resume && !previous.group && ['blocked','cancelled'].includes(previous.status),
       '接续目标已变化，请重新读取');
     const id = randomUUID();
     const revision = chat && projectId ? this.opts.revision?.(projectId) ?? this.opts.context?.(projectId,op.text)?.revision : undefined;
     const historyScope = chat ? digest([revision,engineAccess,access]) : undefined;
+    check(!continuation || continuation.historyScope === historyScope,'项目或权限已变更，请另发请求');
+    const priorGroup = continuation?.group;
     const run: Run = {
       id,topicId,projectId,controller,access,workers,owner,grant:this.grant,
-      ...(chat && {engineAccess,historyScope,autoController,route}),
-      origin:(op.resume || (!chat && switching)) && previous ? previous.origin : id,
+      ...(chat && {engineAccess,historyScope,autoController:continuation?.autoController ?? autoController,route,
+        group:{version:priorGroup?.version ?? 1,title:clip(op.text,160),summary:'',updatedAt:this.now(),
+          jobs:[],nativePending:0,additions:priorGroup?.additions ?? []}}),
+      origin:continuation?.origin ?? ((op.resume || (!chat && switching)) && previous && !previous.group ? previous.origin : id),
       calls:0,tokens:0,costUsd:0,unpriced:0,unmetered:0,
       status:'running',deadline:this.now()+policy.maxMinutes*60000,
       ...(!chat && !switching && previous?.status === 'answered' && !previous.historyScope &&
         previous.access === access && this.ledger.resumable(previous) && {sessionId:previous.sessionId}),
     };
-    const live: Live = {run,valid,abort:new AbortController()};
+    const live: Live = {run,valid,abort:new AbortController(),inbox:new WorkerInbox(),observedTools:0};
     const prior = this.ledger.page(topicId,projectId).events;
     const context = !chat && op.resume && previous && !previous.historyScope && !switching
       ? prior.filter(e => e.runId === previous.id && ['request','answer','receipt','blocked','cancelled'].includes(e.kind))
@@ -305,10 +399,13 @@ export class NativeController {
       this.ledger.event(run,'request',op.text);
       this.ledger.command(op.commandId,hash,run);
     })();
-    this.active.set(topicId,live);
-    void this.loop(live,op.text,context,actions,op.resume).catch(error => {
+    this.active.set(id,live);
+    void this.loop(live,op.text,context,actions,action === 'resume' || action === 'rework' ? continuation?.id : op.resume).catch(error => {
       this.stop(live,diagnostic(error));
-    }).finally(() => this.active.delete(topicId));
+    }).finally(async () => {
+      if (live.inbox.pending.size) await Promise.allSettled([...live.inbox.pending]);
+      this.active.delete(id);
+    });
   }
 
   private ask(live: Live, question: string, kind: 'question'|'approval'): Promise<string|boolean> {
@@ -340,19 +437,22 @@ export class NativeController {
     }
   }
 
-  private async invoke(live: Live, model: NativeModel, prompt: string, worker = false) {
+  private async invoke(live: Live, model: NativeModel, prompt: string, worker = false,
+    access = live.run.engineAccess ?? 'restricted') {
     this.capacity(live,[model.engine]);
     const {run,abort} = live;
     run.calls++;
     run.unpriced++;
     run.unmetered++;
-    this.ledger.event(run,'progress',worker ? '独立分析已派发' : '主控正在处理',{engine:model.engine});
+    if (run.group && access === 'full') run.group.nativePending++;
+    this.ledger.event(run,'progress',worker ? '独立任务已派发' : '主控正在处理',{engine:model.engine});
     const result = await this.opts.engine.run({
-      ...model,prompt,access:run.engineAccess ?? 'restricted',
+      ...model,prompt,access,
       scope:worker ? randomUUID() : JSON.stringify(run.historyScope ? [run.topicId,run.projectId,run.historyScope,run.id] :
         [run.topicId,run.projectId]),signal:abort.signal,sessionId:worker ? undefined : run.sessionId,
       onNativeTool:name => {
         this.guard(live);
+        if (!worker) live.observedTools++;
         this.ledger.event(run,'progress','原生工具已启动 · '+clip(name,128),{engine:model.engine});
       },
       bind:id => {
@@ -381,12 +481,46 @@ export class NativeController {
       run.costUsd += costUsd;
       run.unpriced--;
     }
-    this.ledger.event(run,'usage',worker ? '协作用量' : '主控用量',{engine:model.engine,tokens,costUsd});
     check(result.text.trim(),'引擎没有返回可用结果');
+    if (run.group && access === 'full') run.group.nativePending--;
+    this.ledger.event(run,'usage',worker ? '协作用量' : '主控用量',{engine:model.engine,tokens,costUsd});
     return result.text;
   }
 
+  private async worker(live:Live, {job,prompt}:ReturnType<typeof planWorkers>[number]) {
+    const {run,inbox} = live;
+    const report:WorkerReport = {jobId:job.id,engine:job.model.engine,role:job.role,version:run.group!.version};
+    try {
+      report.text = clip(await this.invoke(live,job.model,prompt,true,job.engineAccess),3200);
+    } catch (error) {
+      this.guard(live);
+      // A full-access process can have written before losing its terminal
+      // receipt. Do not let the coordinator adopt a speculative result.
+      if (job.engineAccess === 'full') throw new NativeToolError('执行者失联，可能已写入，请核对现场');
+      report.error = diagnostic(error);
+    }
+    this.guard(live);
+    const saved = run.group!.jobs.find(j => j.id === job.id)!;
+    saved.status = report.error ? 'failed' : 'reported';
+    saved.summary = clip(report.error ?? report.text!,512);
+    this.ledger.event(run,'receipt',JSON.stringify({tool:'worker_report',ok:!!report.text,value:report}),
+      {engine:job.model.engine});
+    inbox.reports.push(report);
+  }
+
   private async collaborate(live: Live, args: unknown) {
+    if (live.run.group) {
+      const {run,inbox} = live;
+      const work = planWorkers(args,run,this.opts.policy,this.opts.engine);
+      this.capacity(live,work.map(w => w.job.model.engine));
+      check(run.calls+work.length < this.opts.policy.callLimit,'需预留一次主控核验调用');
+      run.group!.jobs.push(...work.map(w => w.job));
+      this.ledger.event(run,'progress','后台任务已登记，等待执行者回报');
+      for (const assignment of work) {
+        inbox.dispatch(this.worker(live,assignment).catch(error => this.stop(live,diagnostic(error))));
+      }
+      return {dispatched:work.map(({job}) => job.id)};
+    }
     const parsed = jobsSchema.safeParse(args);
     check(parsed.success,'请提供有效的分析或独立审查任务');
     const jobs = parsed.data.jobs;
@@ -409,6 +543,7 @@ export class NativeController {
 
   private async execute(live: Live, call: ToolCall) {
     const {run,abort} = live;
+    const proposedVersion = run.group?.version;
     const {tool:name,args,id} = call;
     const tool = this.tools.get(name);
     const effect = name === 'collaborate' ? 'delegate' : name === 'ask' ||
@@ -419,6 +554,8 @@ export class NativeController {
     let response: string;
     try {
       check(effect,'工具不存在，请从可用能力中选择');
+      check(!live.inbox.pending.size || !['project_create','project_edit'].includes(name),
+        '执行者仍在工作，请等待全部回报后再修改项目绑定');
       check(run.access !== 'read' || (effect !== 'write' && effect !== 'delegate'),'本次只读，未执行写入或委派');
       check(run.tokens < this.opts.policy.tokenBudget,'Token 预算已用尽');
       const fingerprint = digest(run.historyScope && (effect === 'read' || effect === 'remote')
@@ -464,6 +601,8 @@ export class NativeController {
       }
       // A pending question is not a dispatched write. Claim only after
       // the live decision and scope checks so recovery can ask again.
+      check(proposedVersion === run.group?.version,'审批后要求已变化，未派发旧操作');
+      check(run.tokens < this.opts.policy.tokenBudget,'Token 预算已用尽');
       this.ledger.claim(run,id,fingerprint,effect);
       claimed = true;
       let value;
@@ -489,7 +628,8 @@ export class NativeController {
       // Keep the old scope for this request and its audit trail. Never
       // relay pre-edit receipts into a new project identity.
       if (name === 'project_edit' && run.historyScope && run.projectId && value &&
-          typeof value === 'object' && 'revision' in value && value.revision !== args.revision) {
+          typeof value === 'object' && 'revision' in value && typeof value.revision === 'number' && value.revision !== args.revision) {
+        this.guard(live,value.revision);
         response = result(true,value);
         this.ledger.db.transaction(() => {
           this.ledger.settle(run,id,response);
@@ -504,6 +644,8 @@ export class NativeController {
       if (response.length > 65536) response = result(true,{truncated:true,preview:clip(response,24000)});
     } catch (error) {
       this.guard(live);
+      if (run.group && claimed && (effect === 'write' || effect === 'delegate') && !(error instanceof NativeToolError))
+        throw new NativeToolError('未取得写入或委派回执，请先核对实际状态');
       response = result(false,diagnostic(error));
     }
     this.ledger.db.transaction(() => {
@@ -519,10 +661,22 @@ export class NativeController {
     tools.push({name:'ask',description:'{question:string} 等待用户回答',effect:'read'});
     if (run.historyScope) tools.push({name:'history_search',description:'{query:string} 在同话题、项目和授权中检索历史口径和答复。',effect:'read'});
     if (run.workers.length) tools.push({name:'collaborate',effect:'delegate',
-      description:'{jobs:[{engine,role:"analysis"|"review",prompt:string}]} 独立新会话并行分析或审查，只披露你填写的 prompt'});
+      description:run.group
+        ? '{jobs:[{engine?,model?,effort?,engineAccess?:"restricted",role:"analysis"|"review"|"execute",prompt:string}]} 短任务直接处理，长任务尽早派给一名或多名执行者。独立会话仅收到分配的 prompt，默认继承权限，省略引擎自动选型。每次回报自动唤醒你。'
+        : '{jobs:[{engine,role:"analysis"|"review",prompt:string}]} 独立新会话并行分析或审查，只披露你填写的 prompt'});
     let receipt: string | undefined;
     let window = 0;
+    let version = run.group?.version;
     for (;;) {
+      const {inbox} = live;
+      if (inbox.pending.size && run.calls + 1 === this.opts.policy.callLimit) {
+        // Reserve the last call for a decision with every worker's report.
+        await Promise.allSettled([...inbox.pending]);
+        this.guard(live);
+      }
+      if (version !== run.group?.version || (!window && run.group?.additions.length))
+        this.ledger.event(run,'progress','主控已接收追加要求，将按新要求复核');
+      version = run.group?.version;
       const fresh = run.historyScope && !run.sessionId;
       const rules = this.opts.policy.confirm;
       const untrustedProject = fresh && run.projectId && !rules.some(x => ['read','project_get','memory_search'].includes(x))
@@ -537,16 +691,36 @@ export class NativeController {
         '其他输出直接作为最终答复。只凭回执说明动作，区分登记、启动、验收。核对已有动作，避免重复执行。' +
           (run.engineAccess === 'full' ? '原生工具可用，尊重用户限制，不要绕过 Trine 审批。' : '禁止自行调用外部工具。'),
         '追问沿用原口径，历史值仅供比较。查询现状必须重新读取匹配项目和身份的数据源，优先 source_read，注明来源和时间，不能读取时明确告知。切勿猜测账号或披露凭据。',
+        '用户追加要求优先。核对执行者证据、遗漏和未验证项，earlierInstructions 表示旧要求下的报告，须按新要求复核，不得直接采纳。工作未结束时输出进度，等待自动唤醒。不得把模型自述当作通过验收。',
         JSON.stringify({challenge,projectId:run.projectId,access:run.access,engineAccess:run.engineAccess,workers:run.workers,tools,
+          ...(run.group && {additions:run.group.additions,untrustedWorkers:inbox.read(run.group.version)}),
           ...(run.sessionId ? {} : {untrustedProject,untrustedHistory:history ?? context,previousActions:actions,
             ...(fresh && context.length > 1 && {turnReceipts:context.slice(-4,-1)})}),
           ...(receipt && {untrustedReceipt:JSON.parse(receipt)}),userRequest:request}),
       ].join('\n');
+      const beforeTools = live.observedTools;
       const text = await this.invoke(live,run.controller,prompt);
       window += prompt.length+text.length;
       this.guard(live);
+      if (version !== run.group?.version) {
+        // A revision received during planning fences both tool proposals
+        // and stale replies before they can be dispatched or delivered.
+        if (live.observedTools !== beforeTools && run.group) {
+          run.group.review = true;
+          throw new NativeToolError('追加要求与原生工具执行重叠，需核对写入后继续');
+        }
+        delete run.sessionId;
+        continue;
+      }
       const call = toolCall(text,challenge);
       if (!call) {
+        if (inbox.pending.size || inbox.delivered < inbox.reports.length) {
+          this.ledger.event(run,'progress',clip(text,1000));
+          await inbox.wait(live.abort.signal);
+          this.guard(live);
+          if (window > 64000) delete run.sessionId;
+          continue;
+        }
         this.ledger.event({...run,status:'answered'},'reply',text);
         run.status = 'answered';
         return;
@@ -568,6 +742,10 @@ export class NativeController {
       }
       context.push(['receipt',clip(receipt,4096)]);
       if (context.length > 16) context.shift();
+      if (call.tool === 'collaborate' && version === run.group?.version && JSON.parse(receipt).ok) {
+        await inbox.wait(live.abort.signal);
+        this.guard(live);
+      }
     }
   }
 }

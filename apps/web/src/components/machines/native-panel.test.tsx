@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import '@/lib/dom-test-env.ts';
-import type { NativeOperation, NativeView } from '@trine/core';
+import type { NativeGroup, NativeOperation, NativeView } from '@trine/core';
 import type { SuperWorkspace } from '@/lib/super-agent.ts';
 import type { ReadingState } from './SuperNavigation.tsx';
 
@@ -21,7 +21,8 @@ function started(): NonNullable<NativeView['run']> {
   return {id:crypto.randomUUID(),controller:codex,status:'running',access:'read',workers:[],
     calls:1,tokens:0,costUsd:0,unpriced:1,unmetered:1};
 }
-async function render(initial: NativeView, respond: (operation: Exclude<NativeOperation,{type:'view'}>) => Promise<NativeView>, nativeAuto = false) {
+async function render(initial: NativeView, respond: (operation: Exclude<NativeOperation,{type:'view'}>) => Promise<NativeView>,
+  nativeAuto = false, read?: (op:Extract<NativeOperation,{type:'view'}>) => NativeView) {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -29,7 +30,10 @@ async function render(initial: NativeView, respond: (operation: Exclude<NativeOp
   let view = initial;
   const queries: NativeOperation[] = [];
   const api = {nativeAuto,nativeChat:!!initial.chat,async native(op: NativeOperation) {
-    if (op.type === 'view') queries.push(op);
+    if (op.type === 'view') {
+      queries.push(op);
+      if (read) return read(op);
+    }
     if (op.type !== 'view') view = await respond(op);
     return view;
   }} as SuperWorkspace;
@@ -312,5 +316,197 @@ test('a restricted registration cannot select full access and a draft retains it
     expect(sends).toHaveLength(0);
     await act(async () => { input.dispatchEvent(new KeyboardEvent('keydown',{key:'Enter',ctrlKey:true,bubbles:true})); });
     expect(sends[0]).toMatchObject({projectId,text:'原文保留  ',engineAccess:'restricted',access:'read',workers:[]});
+  } finally { await ui.close(); }
+});
+
+function parallel() {
+  const view = state();
+  view.chat = {engineAccess:'full'};
+  view.run = {...started(),autoController:true,access:'auto',engineAccess:'full'};
+  const group = (title:string):NativeGroup => ({
+    id:crypto.randomUUID(),runId:crypto.randomUUID(),version:4,title,summary:'Synthetic summary',status:'running',
+    controller:codex,engineAccess:'full',access:'auto',workers:['claude'],calls:3,tokens:100,updatedAt:3000,
+    jobs:[{id:crypto.randomUUID(),role:'execute',model:claude,engineAccess:'restricted',status:'running',summary:'synthetic result'}],
+  });
+  const a = group('工作甲'), b = group('工作乙');
+  view.groups = [a,b];
+  a.projectId = view.projects[0]!.id;
+  b.runId = view.run.id;
+  return {view,a,b};
+}
+
+async function openGroup(ui: Awaited<ReturnType<typeof render>>,group:NativeGroup) {
+  const button = Array.from(ui.host.querySelectorAll<HTMLButtonElement>('.nc-groups button'))
+    .find(el => el.textContent?.includes(group.title))!;
+  await act(async () => button.click());
+}
+
+function action(label:string) {
+  return Array.from(document.querySelectorAll<HTMLButtonElement>('[role=dialog] button'))
+    .filter(el => el.textContent === label).at(-1);
+}
+async function click(label:string) {
+  const button = action(label);
+  if (!button) throw Error('Missing action ' + label);
+  await act(async () => button.click());
+}
+async function instruction(text:string) {
+  const field = document.querySelector<HTMLTextAreaElement>('[aria-label=本组指令]')!;
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,'value')!.set!.call(field,text);
+    field.dispatchEvent(new Event('input',{bubbles:true}));
+  });
+}
+
+test('parallel groups keep the ordinary send path and bind controls to one exact version and project',async () => {
+  const {view,a,b} = parallel();
+  const calls: NativeOperation[] = [];
+  const ui = await render(view,async op => {
+    calls.push(op);
+    if (op.type === 'control') {
+      a.version++;
+      if (op.action === 'pause') a.status = 'paused';
+      if (op.action === 'replace') { a.runId = crypto.randomUUID(); a.status = 'running'; }
+    }
+    return {...view};
+  },true);
+  try {
+    expect(ui.host.querySelector('.nc-groups summary')?.textContent).toContain('2 在途');
+    await ui.enter('原生主控请求','新请求');
+    await act(async () => ui.button('发送').click());
+    expect(calls[0]).toMatchObject({type:'send',chat:true,text:'新请求'});
+    await ui.enter('原生主控请求','独立草稿');
+    await openGroup(ui,a);
+    const original = a.runId;
+    expect(document.querySelector('.nc-detail')?.textContent).toContain('synthetic result');
+    await instruction('仅处理甲');
+    await click('追加指令');
+    expect(calls[1]).toMatchObject({type:'control',action:'append',groupId:a.id,runId:original,version:4,
+      text:'仅处理甲',projectId:a.projectId});
+    await click('暂停');
+    expect(calls[2]).toMatchObject({type:'control',action:'pause',groupId:a.id,runId:original,version:5});
+    expect(action('继续')).toBeDefined();
+    await instruction('改成只查昨天');
+    await click('替换任务');
+    expect(calls).toHaveLength(3);
+    await click('替换任务');
+    expect(calls[3]).toMatchObject({type:'control',action:'replace',groupId:a.id,runId:original,version:6,text:'改成只查昨天'});
+    await click('取消任务');
+    await click('取消任务');
+    expect(calls[4]).toMatchObject({type:'cancel',runId:a.runId,projectId:a.projectId});
+    expect(JSON.stringify(calls)).not.toContain(b.runId);
+    expect(ui.host.querySelector<HTMLTextAreaElement>('[data-testid=composer]')?.value).toBe('独立草稿');
+  } finally { await ui.close(); }
+});
+
+test('a waiting group accepts only its own approval, draining and uncertain effects fence restarts',async () => {
+  const {view,a} = parallel();
+  const ticket = crypto.randomUUID();
+  a.status = 'waiting';
+  a.pending = {ticket,kind:'approval',question:'<img src="invalid"> synthetic',expires:Date.now()+30000};
+  const calls: NativeOperation[] = [];
+  const ui = await render(view,async op => {
+    calls.push(op);
+    if (op.type === 'answer') {
+      delete a.pending;
+      a.status = 'blocked';
+      a.draining = true;
+      a.review = true;
+    }
+    if (op.type === 'control' && op.action === 'reconcile') delete a.review;
+    return {...view};
+  },true);
+  try {
+    await openGroup(ui,a);
+    expect(document.querySelector('.nc-detail img')).toBeNull();
+    expect(action('追加指令')).toBeUndefined();
+    await click('批准本次操作');
+    expect(calls[0]).toMatchObject({type:'answer',answer:true,runId:a.runId,projectId:a.projectId,ticket});
+    expect(action('继续')).toBeUndefined();
+    expect(action('核对在途操作')).toBeUndefined();
+    delete a.draining;
+    await ui.show();
+    expect(action('继续')).toBeUndefined();
+    await click('核对在途操作');
+    await click('核对在途操作');
+    expect(calls[1]).toMatchObject({action:'reconcile',groupId:a.id});
+    await click('继续');
+    expect(calls[2]).toMatchObject({action:'resume',groupId:a.id});
+  } finally { await ui.close(); }
+});
+
+test('reviewing one delivered group requires explicit confirmation and never retargets stale rework',async () => {
+  const {view,a} = parallel();
+  a.status = 'answered';
+  const calls: NativeOperation[] = [];
+  const ui = await render(view,async op => { calls.push(op); return {...view}; },true);
+  try {
+    await openGroup(ui,a);
+    await click('确认已核验');
+    expect(document.body.textContent).toContain('完整原始回执');
+    expect(calls).toHaveLength(0);
+    await click('确认已核验');
+    expect(calls[0]).toMatchObject({action:'verify',groupId:a.id});
+    await instruction('请复查');
+    a.runId = crypto.randomUUID();
+    a.version++;
+    await ui.show();
+    expect(action('要求返工')).toBeUndefined();
+    await click('将草稿用于要求返工');
+    await click('要求返工');
+    expect(calls[1]).toMatchObject({action:'rework',groupId:a.id,runId:a.runId,text:'请复查'});
+  } finally { await ui.close(); }
+});
+
+test('lost control receipts lock only the intended group and survive navigation without automatic replay',async () => {
+  const {view,a,b} = parallel();
+  const calls: NativeOperation[] = [];
+  const ui = await render(view,async op => {
+    calls.push(op);
+    view.delivery = {commandId:op.commandId,checkedAt:Date.now(),runId:a.runId};
+    throw Error('lost control receipt');
+  },true);
+  try {
+    await openGroup(ui,a);
+    await instruction('仅追加一次');
+    await click('追加指令');
+    expect(action('追加指令')?.disabled).toBeTrue();
+    expect(document.body.textContent).toContain('已查到回执');
+    await ui.remount();
+    await openGroup(ui,b);
+    expect(action('暂停')?.disabled).toBeFalse();
+    await ui.remount();
+    await openGroup(ui,a);
+    expect(action('追加指令')?.disabled).toBeTrue();
+    expect(ui.queries.at(-1)).toMatchObject({lookup:view.delivery!.commandId,chat:true});
+    await click('已核对，保留草稿');
+    expect(document.querySelector<HTMLTextAreaElement>('[aria-label=本组指令]')?.value).toBe('仅追加一次');
+    expect(calls).toHaveLength(1);
+  } finally { await ui.close(); }
+});
+
+test('older group pages keep live groups visible and load a fresh snapshot by identity before manual review',async () => {
+  const {view,a,b} = parallel();
+  view.nextGroupsAt = 51;
+  const older: NativeGroup = {...b,id:crypto.randomUUID(),runId:crypto.randomUUID(),title:'历史工作',status:'answered'};
+  const calls: NativeOperation[] = [];
+  const ui = await render(view,async op => {
+    calls.push(op);
+    older.verified = true;
+    return {...view,revision:view.revision+1};
+  },true,op => op.groupsAt === 51 ? {...view,groups:[a,older],nextGroupsAt:undefined} :
+    op.groupId === older.id ? {...view,groups:[{...older,version:6,summary:'最新结果'}]} : view);
+  try {
+    await act(async () => ui.button('更早任务组').click());
+    expect(ui.host.querySelectorAll('.nc-groups button').length).toBe(5);
+    expect(ui.host.textContent).toContain(a.title);
+    expect(ui.host.textContent).toContain(b.title);
+    await openGroup(ui,older);
+    expect(document.querySelector('.nc-detail')?.textContent).toContain('最新结果');
+    await click('确认已核验');
+    await click('确认已核验');
+    expect(calls[0]).toMatchObject({type:'control',action:'verify',groupId:older.id,runId:older.runId,version:6});
+    expect(document.body.textContent).toContain('已人工核验');
+    expect(action('确认已核验')).toBeUndefined();
   } finally { await ui.close(); }
 });

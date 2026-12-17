@@ -42,6 +42,7 @@ export function NativeLibrary({api,topicId,projectId,close}: {
         {error && <div role="alert">{error} <Button variant="outline" onClick={() => setQuery({...query})}>重试</Button></div>}
         {data && <>
           <p>{data.repository ?? '未关联仓库'} · 版本 {data.revision}</p>
+          <p>项目 ID · <code className="select-all">{projectId}</code></p>
           {!!data.aliases?.length && <p>项目别名 · {data.aliases.join('、')}</p>}
           {!!data.sources?.length && <>
             <h3 className="font-semibold">数据源与身份</h3>

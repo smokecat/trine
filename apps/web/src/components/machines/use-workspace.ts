@@ -98,6 +98,7 @@ export function useWorkspace({ client, machineId, online, enabled }: Props, sett
       if (!settings || !enabled) pages?.delete(machineId);
       page.offsets = {};
       page.nativeDrafts = {};
+      page.nativeControls = {};
       page.positions = {};
       page.anchors = {};
       page.newer = {};

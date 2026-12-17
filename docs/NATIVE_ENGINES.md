@@ -7,6 +7,20 @@ before dispatch. After a tool returns, the controller receives its receipt
 and can decide how to proceed. A reply cannot certify a write or a passing
 [long task](LONG_TASKS.md).
 
+**Version 2 grants default to full engine access.** With a full-access
+request, both the controller and its workers can run local commands,
+read or change files outside a project, contact network services and
+use credentials available to the agent's OS account. The rules for Trine
+tools and their confirmation prompts apply only to those tools. A native
+command can reach the same files or services directly. History filtering,
+profile separation and project selection provide no OS sandbox.
+
+Set `"engineAccess": "restricted"` in the machine grant to disable full
+access. Version 1 grants keep their existing restrictions. A client must
+request full engine access and automatic Trine execution together. Older
+requests without an engine access setting stay restricted. Changing a
+grant or stopping work cannot undo external effects or recall data.
+
 ## Prepare the machine
 
 Use a private, single-owner Unix account. Review every pairing, the
@@ -38,7 +52,8 @@ bun apps/agent/src/super-agent/native-grant.ts codex claude gemini
 The helper reads the selected files locally and prints a grant with
 `cliAccounts` keyed by engine, containing SHA-256 identity fingerprints.
 It starts no engines and enables nothing on its own. The generated grant
-selects autonomous execution and allows optional parallel workers. It has
+selects version 2, full engine access and autonomous execution, and allows
+optional parallel workers. It has
 no local roots, SSH hosts or long tasks. For a mixed setup, remove an
 engine's fingerprint to use its dedicated profile. Explicit fingerprints
 in an automatic workspace must match its registration.
@@ -46,7 +61,7 @@ in an automatic workspace must match its registration.
 | Engine | Ordinary file | What the isolated process receives |
 | --- | --- | --- |
 | Codex | `$CODEX_HOME/auth.json`, default `~/.codex/auth.json` | ChatGPT access JWT and workspace ID via private app-server stdio. Requires experimental `chatgptAuthTokens` and a matching account ID in the usage response. |
-| Claude | `$CLAUDE_CONFIG_DIR/.credentials.json`, default `~/.claude/.credentials.json` | Pro or Max access token in the restricted SDK child's [OAuth environment variable](https://code.claude.com/docs/en/env-vars). |
+| Claude | `$CLAUDE_CONFIG_DIR/.credentials.json`, default `~/.claude/.credentials.json` | Pro or Max access token in the SDK child's [OAuth environment variable](https://code.claude.com/docs/en/env-vars). |
 | Antigravity | `~/.gemini/antigravity-cli/antigravity-oauth-token` on Linux | Consumer email, access token and expiry in a private 0600 file for the call. The child runs with session D-Bus disabled. |
 
 Use canonical paths and single-link private files owned by the agent user
@@ -67,8 +82,9 @@ identity before sending and before accepting a result. A missing login or
 account mismatch blocks use without a fallback or automatic prompt replay.
 An in-flight request can still incur charges.
 
-Reused profiles live under `super-native/engines/<engine>-cli/` in the
-agent home, separated by account fingerprint and topic/project or worker.
+Reused profiles live under `super-native/engines/<engine>-cli/` for restricted
+access and `super-native/engines/<engine>-full-cli/` for full access. The
+agent separates them by account fingerprint and invocation scope.
 A forced shutdown may leave an agy access-token file there. A conflicting
 file blocks reuse. Stop the affected worker and inspect the profile before
 removing that temporary file. Keep the profiles out of shared trees and
@@ -84,11 +100,18 @@ Each engine uses its own HOME. The following paths are relative to the
 agent's effective state directory (`--home`, then `TRINE_HOME`, then
 `~/.trine`).
 
-| Grant engine | Private HOME | CLI profile |
-| --- | --- | --- |
-| `codex` | `super-native/engines/codex` | `CODEX_HOME=$HOME/.codex` |
-| `claude` | `super-native/engines/claude` | `CLAUDE_CONFIG_DIR=$HOME/.claude` |
-| `gemini` | `super-native/engines/gemini` | `$HOME/.gemini` |
+| Grant engine | Restricted HOME | Full HOME | CLI profile |
+| --- | --- | --- | --- |
+| `codex` | `super-native/engines/codex` | `super-native/engines/codex-full` | `CODEX_HOME=$HOME/.codex` |
+| `claude` | `super-native/engines/claude` | `super-native/engines/claude-full` | `CLAUDE_CONFIG_DIR=$HOME/.claude` |
+| `gemini` | `super-native/engines/gemini` | `super-native/engines/gemini-full` | `$HOME/.gemini` |
+
+Sign in separately for each access level you intend to use with a dedicated
+profile. Switching levels never copies a login or a native thread. Full
+access adds absolute directories from the service's PATH after the engine
+and system directories. Check which tools those paths expose. A data
+source CLI may require its own login or explicit account selection in the
+private environment.
 
 1. Prepare each selected profile in a private terminal under the service
    account. Use `umask 077`, create its directory tree with mode 0700 and
@@ -104,9 +127,10 @@ agent's effective state directory (`--home`, then `TRINE_HOME`, then
    in each profile. Use separate OS accounts where that boundary matters.
 3. Keep these profiles dedicated to Trine. Leave Codex `config.toml`,
    profile instruction files, workspace `.codex`, agy `config/mcp_config.json` and workspace `.agents`
-   absent. On first use Trine writes private tool-deny settings to
+   absent. For restricted access Trine writes private tool-deny settings to
    `.gemini/antigravity-cli/settings.json` and a PreToolUse deny hook to
-   `.gemini/config/hooks.json`. A conflict blocks invocation and preserves
+   `.gemini/config/hooks.json`. Leave both files absent in the full profile.
+   A conflict blocks invocation and preserves
    the conflicting file. Review any CLI-generated policy in a private
    terminal before enabling a profile. Never link a normal profile or
    reuse its history. Keep project roots away from the entire agent home.
@@ -118,19 +142,24 @@ agent's effective state directory (`--home`, then `TRINE_HOME`, then
 
 ## Capabilities and limits
 
-| Engine | Execution boundary | Effort and metering |
-| --- | --- | --- |
-| Codex | Dedicated app-server with shell, native delegation, Goals, apps, plugins, web search and other tools disabled. Read-only sandbox, network disabled for sandboxed commands and manual approval policy. Trine rejects native escalation. | Uses the dedicated model catalog. A requested effort must be advertised and acknowledged. Reports observed per-turn token usage and subscription windows when available. No dollar amount. |
-| Claude Code | Claude Agent SDK with an empty built-in tool set, strict MCP configuration, no user or project settings sources, no slash commands and no permission bypass. | Checks requested effort against the SDK model catalog. Choose an explicit model if the catalog has no default row. An observed downgrade blocks use of the answer. Missing effective effort is shown as unverified. Reports input, output and cache tokens from the result and SDK cost deltas when known. |
-| Antigravity | agy ACP in plan mode with a separate worker, local deny settings and hook. Recognized interactive choice forms can be answered on a paired device. Native permission requests are declined. | Uses ACP model and thought-level settings. Unsupported settings or incomplete turns block the request. Context size gives no reliable per-call token or cost figure. |
+| Engine | Full | Restricted | Effort and metering |
+| --- | --- | --- | --- |
+| Codex | `danger-full-access` sandbox and `never` approvals at thread and turn level. Native commands and file changes can run immediately. | Read-only sandbox, command networking disabled, manual approval policy. Trine disables shell, patches and web search and rejects native escalation. | Checks the selected effort against the catalog and response. Reports observed per-turn token usage and subscription windows when available. No dollar amount. |
+| Claude Code | `bypassPermissions` and the Claude Code tool preset including Bash. Trine excludes native delegation and scheduling tools. | Plan mode, empty tool set and permission bypass disabled. | Checks requested effort against the SDK catalog. An observed downgrade blocks the answer. Missing effective effort is shown as unverified. Reports input, output and cache tokens and SDK cost deltas when known. |
+| Antigravity | Separate agy process with `--dangerously-skip-permissions`. ACP reports `default` even with this flag. | ACP plan mode with local deny settings and hook. | Uses ACP model and thought-level settings. Unsupported settings or incomplete turns block the request. No reliable per-call token or cost figure. |
+
+Native tool start events record observed names only. They cannot prove
+completion or identify every side effect. A CLI can execute before its
+first event arrives. Unexpected permission requests are declined in both
+modes. Supported interactive questions are sent to a paired device.
 
 The Codex CLI must support `debug models --bundled`, the
 `model_catalog_json` override and the feature switches in
 `native-engine-profile.ts`. Each invocation builds a temporary catalog
-offline from the installed CLI. It disables model-supplied tools such as
-code mode and native subagents, which can otherwise persist even when
-their CLI switches are off. The original profiles remain unchanged.
-Use a model listed in the restricted catalog. If Trine cannot prepare
+offline from the installed CLI. It disables model-supplied code mode
+and native subagents, which can otherwise persist even when their CLI
+switches are off. Native Goals, apps, plugins and hooks stay disabled.
+Use a model listed in this catalog. If Trine cannot prepare
 the catalog or verify the selected model, the invocation stops.
 
 Codex and Antigravity check the acknowledged permissions, model and
@@ -141,17 +170,22 @@ Trine checks that selection for the duration of the turn. Codex also
 requires a matching turn receipt. Codex input forms in the
 active turn go through Trine's paired question flow. Secret fields,
 auto-resolving requests and external MCP forms are unsupported. An answer
-cannot grant permission to execute a tool. The Claude integration rejects conflicting
-startup or status events, including unexpected permissions, native tools,
-MCP servers or model changes. It requires an SDK result carrying the active prompt's `user_message_uuid` and session ID.
+cannot grant permission to execute a tool. Claude runs in safe mode with
+strict MCP configuration and no user or project settings sources. Trine
+rejects conflicting startup or status events, external plugins, MCP
+servers and model changes. Bundled Claude plugins can appear even in safe
+mode. Full-access results require a matching startup report with Bash
+available. Both modes require an SDK result carrying the active prompt's
+`user_message_uuid` and session ID.
 An older CLI without this correlation field cannot serve as a controller.
 Ordinary sessions keep their existing compatibility behavior.
 
 Trine starts a fresh engine process per invocation and resumes the
 private native thread within its bound topic and project when eligible.
 It does not publish these sessions to the ordinary session manager.
-Controller working directories use a digest of the topic and project
-scope. Independent workers get new working directories. The selected
+Controller working directories use a digest of the conversation scope.
+Version 2 chat includes the request identifier in that scope.
+Independent workers get new working directories. The selected
 engine can receive the user request, authorized tool
 descriptions, receipts, prior context and answers. A collaboration
 assignment starts a new thread and receives the assignment text.
@@ -192,6 +226,7 @@ synthetic app-server, ACP and SDK tests. To additionally exercise a local
 Codex binary, set `TRINE_TEST_CODEX_BIN` to its absolute path for that
 test file. These optional tests use temporary profiles and a loopback fake
 Responses server. They require local listening and subprocess I/O. The tests
-cover restricted tools, native questions, reply, token receipt and thread reuse.
+cover restricted tools, full-access writes to a temporary file outside
+the working directory, native questions, replies, token receipts and thread reuse.
 Live subscriptions, real quota, external SSH and device behavior require
 separate authorized verification.

@@ -8,6 +8,7 @@ type Turn = {
   at: number;
   engine: NativeEvent['engine'];
   request: string;
+  priorUserCorrections?: string;
   clarification?: { question: string; answer: string };
   reply?: string;
   interrupted?: 'blocked'|'cancelled';
@@ -22,8 +23,10 @@ const matchLimit = 4;
 // approval or worker report. Project bindings can change while a run is live.
 function* turns(db: Database, scope: Scope, resume?: string) {
   if (!scope.historyScope) return;
-  const rows = db.prepare<{ id: string; data: string }, string[]>(`
-    SELECT r.id,e.data FROM native_runs r CROSS JOIN native_events e ON e.run=r.id
+  const rows = db.prepare<{ id: string; data: string; additions: string|null }, string[]>(`
+    SELECT r.id,e.data,CASE WHEN json_extract(e.data,'$.kind')='request'
+      THEN json_extract(r.data,'$.group.additions') END additions
+    FROM native_runs r CROSS JOIN native_events e ON e.run=r.id
     WHERE r.topic=? AND r.project=? AND r.id<>? AND r.live=0
       AND json_extract(r.data,'$.grant')=? AND json_extract(r.data,'$.historyScope')=?
       AND (json_extract(r.data,'$.status')='answered'
@@ -38,6 +41,10 @@ function* turns(db: Database, scope: Scope, resume?: string) {
       if (event.runId !== row.id) continue;
       if (event.kind === 'request') {
         turn = {runId:row.id,at:event.at,engine:event.engine,request:event.text};
+        // Group changes are accepted user commands. Never reconstruct them
+        // from progress text, which can also contain model output.
+        const additions: string[] = row.additions ? JSON.parse(row.additions) : [];
+        if (additions.length) turn.priorUserCorrections = additions.join('\n');
         question = undefined;
       } else if (turn?.runId === row.id) {
         if (event.kind === 'question') question = event.text;
@@ -81,7 +88,7 @@ function keywords(query: string) {
 }
 
 function score(turn: Turn, terms: RegExp[]) {
-  const text = [turn.request,turn.clarification?.question,turn.clarification?.answer,turn.reply]
+  const text = [turn.request,turn.priorUserCorrections,turn.clarification?.question,turn.clarification?.answer,turn.reply]
     .join('\n').normalize('NFKC').toLowerCase();
   return terms.reduce((n, term) => n + Number(term.test(text)),0);
 }
@@ -100,8 +107,16 @@ function excerpt(text: string, terms: RegExp[], size: number) {
 function shorten(turn: Turn, terms: RegExp[], size: number): Turn {
   const cut = (text: string) => excerpt(text,terms,size);
   const {clarification,reply,reason} = turn;
+  let {priorUserCorrections} = turn;
+  if (priorUserCorrections && priorUserCorrections.length > size) {
+    // An earlier match can have been superseded. Also keep the latest correction.
+    const tail = priorUserCorrections.slice(-Math.floor(size/2)).replace(/^[\uDC00-\uDFFF]/,'');
+    const prefix = priorUserCorrections.slice(0,priorUserCorrections.length-tail.length);
+    priorUserCorrections = excerpt(prefix,terms,size-tail.length) + tail;
+  }
   return {
     ...turn,request:cut(turn.request),
+    ...(priorUserCorrections && {priorUserCorrections}),
     ...(reply && {reply:cut(reply)}),
     ...(reason && {reason:cut(reason)}),
     ...(clarification && {clarification:{question:cut(clarification.question),answer:cut(clarification.answer)}}),
@@ -120,7 +135,9 @@ export function nativeHistory(db: Database, scope: Scope, query: string, options
   const best: {turn: Turn; rank: number}[] = [];
   let compacted = false;
   for (const turn of turns(db,scope,searchOnly ? undefined : options.resume)) {
-    if (turn.interrupted) {
+    // Rework names one completed attempt. Its exact answer takes priority
+    // over newer turns and even perfect keyword matches from other groups.
+    if (!searchOnly && turn.runId === options.resume) {
       resume = turn;
       continue;
     }
