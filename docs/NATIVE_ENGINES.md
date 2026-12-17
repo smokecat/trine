@@ -16,6 +16,70 @@ executables with `TRINE_CODEX_BIN`, `TRINE_CLAUDE_BIN` or `TRINE_GEMINI_BIN`
 as needed. The default names are `codex`, `claude` and `agy`. The controller
 requires the selected executable on the machine.
 
+## Reuse a local CLI login
+
+An owner can bind the controller and its workers to existing subscription
+logins without signing in a second time. Keep using the ordinary CLI to
+sign in, renew or sign out. Trine only reads an engine's login for a grant
+that selects reuse. Omitted engines keep their dedicated profiles.
+
+- In an automatic subscription workspace, set `"cliAccounts": "subscriptions"`
+  in the [native grant](NATIVE_SUPER_AGENT.md#machine-registration) to use
+  the registered accounts for the listed engines. This is independent of
+  the workspace's normal text dispatch and billing policy.
+- For a local message workspace, run the following command as the service
+  user with the agent's environment. List only the engines you intend to use.
+  Review the JSON in a private terminal and save it as a new private grant.
+
+```bash
+bun apps/agent/src/super-agent/native-grant.ts codex claude gemini
+```
+
+The helper reads the selected files locally and prints a grant with
+`cliAccounts` keyed by engine, containing SHA-256 identity fingerprints.
+It starts no engines and enables nothing on its own. The generated grant
+selects autonomous execution and allows optional parallel workers. It has
+no local roots, SSH hosts or long tasks. For a mixed setup, remove an
+engine's fingerprint to use its dedicated profile. Explicit fingerprints
+in an automatic workspace must match its registration.
+
+| Engine | Ordinary file | What the isolated process receives |
+| --- | --- | --- |
+| Codex | `$CODEX_HOME/auth.json`, default `~/.codex/auth.json` | ChatGPT access JWT and workspace ID via private app-server stdio. Requires experimental `chatgptAuthTokens` and a matching account ID in the usage response. |
+| Claude | `$CLAUDE_CONFIG_DIR/.credentials.json`, default `~/.claude/.credentials.json` | Pro or Max access token in the restricted SDK child's [OAuth environment variable](https://code.claude.com/docs/en/env-vars). |
+| Antigravity | `~/.gemini/antigravity-cli/antigravity-oauth-token` on Linux | Consumer email, access token and expiry in a private 0600 file for the call. The child runs with session D-Bus disabled. |
+
+Use canonical paths and single-link private files owned by the agent user
+(maximum 128 KiB). API keys, keychain-only credentials and unsupported
+formats cannot be reused. Use a dedicated profile in those cases.
+The binding covers Codex workspace and login owner when present, Claude
+account and organization, or the normalized Antigravity email. Trine
+trusts the local CLI and file owner for this metadata. Only the access
+token and required fields reach the isolated engine. No ordinary refresh
+token, settings, MCP definitions, hooks or history are copied.
+
+Each call rereads the ordinary login. Near expiry the agent asks the
+ordinary Codex account service, Claude usage tracker or agy quota probe to
+refresh once. Concurrent callers share that probe. It may contact the
+provider and update the ordinary login through the usual CLI. If the file
+still shows an expired login, renew it in the ordinary CLI. Trine rechecks
+identity before sending and before accepting a result. A missing login or
+account mismatch blocks use without a fallback or automatic prompt replay.
+An in-flight request can still incur charges.
+
+Reused profiles live under `super-native/engines/<engine>-cli/` in the
+agent home, separated by account fingerprint and topic/project or worker.
+A forced shutdown may leave an agy access-token file there. A conflicting
+file blocks reuse. Stop the affected worker and inspect the profile before
+removing that temporary file. Keep the profiles out of shared trees and
+backups accessible to others. To change accounts or return to dedicated
+mode, drain work and replace the grant. The changed binding requires a
+controller switch and starts a fresh thread. Shared project records remain
+available under the machine grant.
+
+## Dedicated profiles
+
+With no `cliAccounts` field, existing setups keep their dedicated logins.
 Each engine uses its own HOME. The following paths are relative to the
 agent's effective state directory (`--home`, then `TRINE_HOME`, then
 `~/.trine`).
@@ -33,7 +97,7 @@ agent's effective state directory (`--home`, then `TRINE_HOME`, then
    Work outside repositories. Leave the profile's `work` directory empty.
 2. Use the CLI's interactive sign-in in this shell. Verify the subscription,
    organization, selected model, data retention and overage policy.
-   Trine never imports ordinary CLI credentials into these profiles. It
+   Trine leaves these dedicated profiles under operator control. It
    sets a minimal subprocess environment and does not forward API keys
    from the agent environment. A system keychain, managed policy or CLI
    can still share credentials across profiles. Verify the actual identity
@@ -105,7 +169,7 @@ The long-task service uses its own session, authorization, workspace,
 verification and budget. Its Codex identity may differ from the
 controller's. Check both.
 
-Known quota exhaustion blocks new calls. Codex reads its dedicated
+Known quota exhaustion blocks new calls. Codex reads the selected
 account windows. Claude can report limits during use. An engine can also
 reject a call for quota. Entries without reset times expire after a minute.
 Missing or stale data yields unknown quota. Unknown usage or cost remains

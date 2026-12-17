@@ -68,6 +68,7 @@ export interface GeminiSessionEvents {
 
 export interface GeminiSessionOptions {
   strictSettings?: boolean;
+  beforePrompt?: () => void;
   initialEffort?: string;
   sessionId: string;
   cwd: string;
@@ -276,12 +277,14 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
   #messageText = '';
 
   readonly #strictSettings: boolean;
+  readonly #beforePrompt?: () => void;
   #strictConflict = false;
   #strictModel?: string;
   #strictEffort?: string;
 
   constructor(options: GeminiSessionOptions) {
     this.#strictSettings = options.strictSettings === true;
+    this.#beforePrompt = options.beforePrompt;
     this.#reportedEffort = options.initialEffort;
     if (!options.effort) this.#strictEffort = options.initialEffort;
     this.sessionId = options.sessionId;
@@ -450,6 +453,7 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
           this.#strictModel = this.#model === GEMINI_DEFAULT_MODEL ? this.#reportedModel : this.#model;
           this.#strictEffort = this.#effort ?? this.#reportedEffort;
         }
+        this.#beforePrompt?.();
         this.#promptSent = true;
         const result = await this.#client.call(
           where,

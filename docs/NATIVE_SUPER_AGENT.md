@@ -18,7 +18,7 @@ different meanings.
   pilot, manual subscription workflow and offline development team are
   incompatible with this extra grant. Keep their existing registration
   rules. Upgrading alone grants no new execution authority.
-- Prepare [dedicated engine profiles](NATIVE_ENGINES.md) and verify their
+- Choose [CLI login reuse or dedicated profiles](NATIVE_ENGINES.md) and verify their
   identities, pricing, trusted CLI versions and effective permissions.
   Controllers use isolated working directories. They do not need the
   ordinary login or a project checkout as their working directory.
@@ -42,7 +42,30 @@ Codex profile, no workspace directories and no workers.
 }
 ```
 
-A second example shows the optional fields. Replace the synthetic roots,
+To reuse already registered CLI logins in an automatic subscription
+workspace and minimize prompts, use a grant like this one.
+
+```json
+{
+  "version": 1,
+  "pairedAccess": true,
+  "cliAccounts": "subscriptions",
+  "autonomous": true,
+  "parallel": true,
+  "engines": [
+    { "engine": "codex", "model": "default" },
+    { "engine": "claude", "model": "default" },
+    { "engine": "gemini", "model": "default" }
+  ]
+}
+```
+
+This authorizes all pairings to use those accounts. For a local message
+workspace, [generate the grant from ordinary logins](NATIVE_ENGINES.md#reuse-a-local-cli-login).
+Neither option requires a second login when the CLI has a supported,
+current file. Omitting `cliAccounts` retains dedicated accounts.
+
+The following example shows explicit confirmation rules. Replace the synthetic roots,
 SSH alias and model defaults with values verified on the target machine.
 Only include engines and transfers the owner has approved.
 
@@ -70,8 +93,12 @@ Only include engines and transfers the owner has approved.
    the initial selection. Paired users may change model and effort within
    that engine. Use provider policy for stricter model limits. Unsupported
    settings can block a turn. There is no automatic provider fallback.
-2. Machine `confirm` rules apply even to autonomous requests. Omission
-   requires approval for `write`, `remote` and `delegate`. An explicit
+2. Machine `confirm` rules apply even to autonomous requests. With
+   `autonomous: true`, new composers preselect autonomous execution and
+   the default confirmation list is empty. This allows unattended writes,
+   SSH reads and delegation within separately granted capabilities.
+   Without it, the defaults remain read-only in the composer and approval
+   for `write`, `remote` and `delegate` on the machine. An explicit
    list **replaces** these defaults. An empty list permits automatic
    operations under the other grants. Add `read` or specific tool names
    where necessary. `long_accept` always requires human confirmation.
@@ -109,10 +136,13 @@ original intact and sends nothing. Drafts are local to the open client.
 
 | Request permission | Effect |
 | --- | --- |
-| 只读 | Default. Allows local and SSH reads subject to machine rules. Blocks project writes, collaboration and long-task changes. Requests and receipts are still recorded. |
+| 只读 | Allows local and SSH reads subject to machine rules. Blocks project writes, collaboration and long-task changes. Requests and receipts are still recorded. |
 | 写入、SSH 与委派前确认 | Adds a confirmation before each write, remote read or delegation. |
 | 授权范围内自主执行 | Uses the machine rules without additional per-request prompts. |
 
+Older clients ignore the optional `nativeAuto` machine capability and
+keep the read-only default. Restored drafts and changed grants start
+read-only. Choose workers explicitly before sharing prompts with them.
 Use the controls for mandatory boundaries. The model receives prose
 instructions and can ask follow-up questions. Natural language alone is
 not an enforceable permission policy. A live approval covers one displayed

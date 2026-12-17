@@ -21,13 +21,13 @@ function started(): NonNullable<NativeView['run']> {
   return {id:crypto.randomUUID(),controller:codex,status:'running',access:'read',workers:[],
     calls:1,tokens:0,costUsd:0,unpriced:1,unmetered:1};
 }
-async function render(initial: NativeView, respond: (operation: Exclude<NativeOperation,{type:'view'}>) => Promise<NativeView>) {
+async function render(initial: NativeView, respond: (operation: Exclude<NativeOperation,{type:'view'}>) => Promise<NativeView>, nativeAuto = false) {
   const host = document.createElement('div');
   document.body.appendChild(host);
   const root = createRoot(host);
   const page: ReadingState = {drafts:{},offsets:{}};
   let view = initial;
-  const api = {async native(op: NativeOperation) {
+  const api = {nativeAuto,async native(op: NativeOperation) {
     if (op.type !== 'view') view = await respond(op);
     return view;
   }} as SuperWorkspace;
@@ -206,5 +206,25 @@ test('an ambiguous send remains guarded through polling, unmount and receipt loo
     await act(async () => ui.button('已核对受理记录，保留草稿').click());
     expect(ui.button('发送').disabled).toBeFalse();
     expect(calls).toHaveLength(1);
+  } finally { await ui.close(); }
+});
+
+test('machine opt-in preselects autonomous requests, restored drafts and changed grants stay read-only',async () => {
+  const view = state();
+  const calls: NativeOperation[] = [];
+  const ui = await render(view,async op => { calls.push(op); return view; },true);
+  const access = () => ui.host.querySelector<HTMLSelectElement>('select[aria-label="本次权限"]')!;
+  try {
+    expect(access().value).toBe('auto');
+    await ui.enter('原生主控请求','go');
+    await act(async () => ui.button('发送').click());
+    expect(calls[0]).toMatchObject({type:'send',access:'auto',workers:[]});
+    await ui.enter('原生主控请求','draft');
+    await ui.remount();
+    expect(access().value).toBe('read');
+    await ui.enter('原生主控请求','');
+    view.run = {...started(),status:'answered',grantChanged:true};
+    await ui.remount();
+    expect(access().value).toBe('read');
   } finally { await ui.close(); }
 });

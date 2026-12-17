@@ -635,6 +635,11 @@ export class AgentApp {
       try {
         superAgent.installNative({
           config, router, machine: node.machineId,
+          refreshLogin: async engine => {
+            if (engine === 'codex') await codex?.call('account/read', {refreshToken:true});
+            else if (engine === 'gemini') await gemini?.refreshQuota({force:true});
+            else await app.#planUsage.refresh();
+          },
           available: () => !!router.tasks && codex?.supportsGoals === true && codex.summary().available,
         });
       } catch {

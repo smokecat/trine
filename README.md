@@ -291,8 +291,9 @@ disables the optional module.
 
 **Native Super Agent** is a separate, optional controller for the local
 message or automatic subscription workspace. Setting `TRINE_SUPER_NATIVE`
-grants **every pairing** access to dedicated models, shared project memory
-and the registered tools. Review the [setup, costs and rollback guide](docs/NATIVE_SUPER_AGENT.md)
+grants **every pairing** access to selected models, shared project memory
+and the registered tools. Owners can [reuse CLI logins](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)
+and preselect autonomous execution within the grant. Review the [setup, costs and rollback guide](docs/NATIVE_SUPER_AGENT.md)
 before enabling workspace reads, collaboration or long tasks.
 
 **Agent startup and recovery.** A new identity creates a private `state.json`

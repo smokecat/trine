@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
+import type { CliLogin } from './native-login.ts';
 import type { NativeEngineId } from './native-engine.ts';
 import { NativeToolError } from './native-tool.ts';
 
@@ -37,10 +38,11 @@ function checkConfig(path: string, expected?: unknown) {
     JSON.stringify(JSON.parse(readFileSync(path, 'utf8'))) !== required) throw new NativeToolError(unsafe);
 }
 
-/** Only the operator provisions credentials. No fallback to a normal session's home or environment. */
-export function nativeProfile(root: string, engine: NativeEngineId, bin: string, scope?: string) {
+/** Never mix dedicated profiles, ordinary CLI state or different account bindings. */
+export function nativeProfile(root: string, engine: NativeEngineId, bin: string, scope?: string, pin?: string) {
   const base = privateDir(privateDir(realpathSync(root), 'super-native'), 'engines');
-  const home = privateDir(base, engine);
+  const home = pin ? privateDir(privateDir(base, engine + '-cli'),
+    createHash('sha256').update(JSON.stringify([pin,scope])).digest('hex')) : privateDir(base,engine);
   const work = privateDir(home, 'work');
   const cwd = privateDir(work, createHash('sha256').update(scope ?? '').digest('hex'));
   const env: Record<string, string> = {
@@ -50,6 +52,7 @@ export function nativeProfile(root: string, engine: NativeEngineId, bin: string,
   };
   if (engine === 'codex') {
     const config = privateDir(home, '.codex');
+    if (pin) checkConfig(join(config, 'auth.json'));
     checkConfig(join(config, 'config.toml'));
     checkConfig(join(config, 'AGENTS.md'));
     checkConfig(join(config, 'AGENTS.override.md'));
@@ -58,6 +61,7 @@ export function nativeProfile(root: string, engine: NativeEngineId, bin: string,
     env.CODEX_HOME = config;
   } else if (engine === 'claude') {
     env.CLAUDE_CONFIG_DIR = privateDir(home, '.claude');
+    if (pin) checkConfig(join(env.CLAUDE_CONFIG_DIR, '.credentials.json'));
     env.DISABLE_AUTOUPDATER = '1';
     env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1';
     env.CLAUDE_CODE_MAX_RETRIES = '0';
@@ -81,6 +85,24 @@ export function nativeProfile(root: string, engine: NativeEngineId, bin: string,
   return { cwd, env };
 }
 
+
+// agy reads a local token profile. Each scope has its own generated HOME.
+// Disable Secret Service lookup and never give the worker a refresh token.
+export function installAgyLogin(env: Record<string,string>, login: Extract<CliLogin,{engine:'gemini'}>) {
+  env.DBUS_SESSION_BUS_ADDRESS = 'disabled:';
+  const file = join(env.HOME!,'.gemini','antigravity-cli','antigravity-oauth-token');
+  const bytes = JSON.stringify({auth_method:'consumer',id_token_email:login.email,
+    token:{access_token:login.token,token_type:'Bearer',expiry:new Date(login.expires).toISOString()}});
+  try {
+    writeFileSync(file,bytes,{flag:'wx',mode:0o600});
+  } catch {
+    throw new NativeToolError('agy 临时登录文件冲突，请检查主控是否仍在运行或有上次中断的文件');
+  }
+  return () => {
+    try { rmSync(file,{force:true}); }
+    catch { throw new NativeToolError('未能清理 agy 临时登录文件，请检查主控目录权限'); }
+  };
+}
 
 // Recent Codex models can declare tools inside the model catalog even when
 // their corresponding CLI features are disabled. Derive this private catalog

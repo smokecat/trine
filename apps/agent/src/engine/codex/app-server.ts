@@ -41,6 +41,7 @@ export class AppServerError extends Error {
 export interface AppServerClientOptions {
   spawn: SpawnAppServer;
   clientVersion: string;
+  experimentalApi?: boolean;
   callTimeoutMs?: number;
   idleMs?: number;
   startRetryMs?: number;
@@ -253,6 +254,7 @@ export class AppServerClient {
     });
     this.#transport = transport;
     const result = await this.#request('initialize', {
+      ...(this.#options.experimentalApi && { capabilities: { experimentalApi: true } }),
       clientInfo: { name: 'trine', title: 'trine', version: this.#options.clientVersion },
     });
     if (this.#transport !== transport) throw new AppServerError('握手期间 Codex 进程已变化');

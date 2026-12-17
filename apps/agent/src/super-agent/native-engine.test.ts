@@ -1,13 +1,14 @@
 import { afterEach, expect, test } from 'bun:test';
 import { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { HookInput, Options, Query, SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { FakeAppServer } from '../engine/codex/fake-app-server.ts';
 import { createIsolatedCodex } from '../engine/codex/isolated-cli.fixture.ts';
 import { FakeAcp, fakeConfigOptions } from '../engine/gemini/fake-acp.ts';
+import { cliAccountPin, loginPaths, NativeLogins } from './native-login.ts';
 import { NativeController, NativePolicySchema } from './native-controller.ts';
 import { restrictedCodex, nativeProfile } from './native-engine-profile.ts';
 import { NativeEngineHost, type NativeEngineCall, type NativeEngineOptions } from './native-engine.ts';
@@ -614,4 +615,109 @@ test('Antigravity · each startup notification is checked against the matching c
     return { stopReason: 'end_turn' };
   };
   expect(await engine.run({ ...call, model: 'synthetic-flash' })).toEqual({ text: 'Selected' });
+});
+
+function ordinary(home: string, engine: NativeEngineCall['engine'], data: unknown) {
+  const path = join(realpathSync(home),'login');
+  const save = (raw: unknown) => writeFileSync(path,JSON.stringify(raw),{mode:0o600});
+  save(data);
+  const pin = cliAccountPin(engine,path);
+  const logins = new NativeLogins({[engine]:pin},{...loginPaths({},home),[engine]:path});
+  return {path,save,logins,pin};
+}
+
+test('Codex CLI login is process-local and bound to account before resume and prompt', async () => {
+  const {home,api,call,id,events,settings,send} = codexScenario();
+  const jwt = 'synthetic.' + Buffer.from(JSON.stringify({exp:4102444800})).toString('base64url') + '.test';
+  const data = {auth_mode:'chatgpt',tokens:{access_token:jwt,account_id:'example',refresh_token:'private'}};
+  const {logins,save,pin} = ordinary(home,'codex',data);
+  const engine = new NativeEngineHost({home,logins,codexBin:'synthetic',spawnCodex:api.spawn});
+  cleanups.unshift(() => engine.close());
+  api.routes['account/login/start'] = () => ({type:'chatgptAuthTokens'});
+  api.routes['account/rateLimits/read'] = () => ({accountId:'another'});
+  const resume = {...call,sessionId:id};
+  await expect(engine.run(resume)).rejects.toThrow('无法核对');
+  expect(api.calls.some(c => c.method === 'thread/resume')).toBeFalse();
+  expect(api.calls.find(c => c.method === 'initialize')?.params).toMatchObject({capabilities:{experimentalApi:true}});
+  expect(api.calls.find(c => c.method === 'account/login/start')?.params).toEqual({
+    type:'chatgptAuthTokens',accessToken:jwt,chatgptAccountId:'example',
+  });
+  api.routes['account/rateLimits/read'] = () => ({accountId:'example'});
+  api.routes['thread/resume'] = input => {
+    save({...data,tokens:{...data.tokens,login_owner_id:'other'}});
+    return settings(input);
+  };
+  await expect(engine.run(resume)).rejects.toThrow('账号与授权不符');
+  expect(api.calls.some(c => c.method === 'turn/start')).toBeFalse();
+  save(data);
+  api.routes['thread/resume'] = settings;
+  api.routes['turn/start'] = () => {
+    send('turn/started',{turn:{id:'turn'}});
+    send('item/completed',{item:{id:'a',type:'agentMessage',text:'done'}});
+    send('turn/completed',{turn:{id:'turn',status:'completed'}});
+    return {turn:{id:'turn'}};
+  };
+  expect((await engine.run(resume)).text).toBe('done');
+  api.routes['account/rateLimits/read'] = () => ({accountId:'example',ordinaryUsageAllowed:false});
+  await expect(engine.run(resume)).rejects.toThrow('额度已耗尽');
+  expect(api.calls.filter(c => c.method === 'turn/start')).toHaveLength(1);
+  expect(events.join(' ')).not.toContain(jwt);
+  const profile = nativeProfile(home,'codex','synthetic',undefined,pin);
+  expect(existsSync(join(profile.env.CODEX_HOME!,'auth.json'))).toBeFalse();
+  expect(profile.env.HOME).not.toBe(nativeProfile(home,'codex','synthetic').env.HOME);
+});
+
+test('Claude SDK receives the current access token alone and never falls back to a dedicated login',async () => {
+  const {home,call,events} = fixture({});
+  const data = {claudeAiOauth:{accountUuid:'acct',organizationUuid:'org',accessToken:'first-access',
+    refreshToken:'private',subscriptionType:'max',expiresAt:Date.now()+600000}};
+  const {logins,save,path} = ordinary(home,'claude',data);
+  const seen: Options[] = [];
+  const engine = new NativeEngineHost({home,logins,claudeBin:'synthetic',queryClaude:({prompt,options}) => {
+    seen.push(options!);
+    const gen = async function* () {
+      if (typeof prompt === 'string') return;
+      for await (const message of prompt) {
+        yield {type:'result',subtype:'success',is_error:false,stop_reason:'end_turn',total_cost_usd:0,
+          result:'ok',permission_denials:[],session_id:options!.sessionId,user_message_uuid:message.uuid} as unknown as SDKMessage;
+      }
+    };
+    return Object.assign(gen(),{close(){}}) as unknown as Query;
+  }});
+  cleanups.unshift(() => engine.close());
+  const request = {...call,engine:'claude' as const};
+  expect((await engine.run(request)).text).toBe('ok');
+  save({claudeAiOauth:{...data.claudeAiOauth,accessToken:'next-access'}});
+  await engine.run(request);
+  expect(seen.map(o => o.env?.CLAUDE_CODE_OAUTH_TOKEN)).toEqual(['first-access','next-access']);
+  expect(JSON.stringify(seen[0]?.env)).not.toContain('private');
+  expect(seen[0]?.env?.HOME).not.toBe(nativeProfile(home,'claude','synthetic').env.HOME);
+  expect(events.join(' ')).not.toContain('-access');
+  rmSync(path);
+  await expect(engine.run(request)).rejects.toThrow('无法读取');
+  expect(seen).toHaveLength(2);
+});
+
+test.skipIf(process.platform !== 'linux')('agy temporary access token is private, scoped and cleaned after failure',async () => {
+  const {home,call,api} = geminiScenario();
+  const data = {auth_method:'consumer',id_token_email:'example@example.invalid',
+    token:{access_token:'temporary',refresh_token:'private',expiry:'2099-01-01T00:00:00Z'}};
+  const {logins,pin,path} = ordinary(home,'gemini',data);
+  const engine = new NativeEngineHost({home,logins,geminiBin:'synthetic',spawnGemini:api.spawn});
+  cleanups.unshift(() => engine.close());
+  const profile = nativeProfile(home,'gemini','synthetic','one',pin);
+  expect(profile.env.HOME).not.toBe(nativeProfile(home,'gemini','synthetic','two',pin).env.HOME);
+  const file = loginPaths({},profile.env.HOME!).gemini;
+  let content = '', mode = 0;
+  api.routes['session/prompt'] = () => {
+    content = readFileSync(file,'utf8');
+    mode = statSync(file).mode & 0o777;
+    throw Error('private');
+  };
+  await expect(engine.run({...call,scope:'one'})).rejects.toThrow('未返回完整结果');
+  expect(mode).toBe(0o600);
+  expect(content).toContain('temporary');
+  expect(content).not.toContain('private');
+  expect(existsSync(file)).toBeFalse();
+  expect(JSON.parse(readFileSync(path,'utf8'))).toEqual(data);
 });

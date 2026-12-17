@@ -122,6 +122,7 @@ export interface CodexSessionOptions {
   initialSettings?: Rec | undefined;
   /** Require the acknowledged settings before sending a managed prompt. */
   strictSettings?: boolean;
+  beforePrompt?: () => void;
   onTokenUsage?: (usage: unknown) => void;
   emit: (body: EventBody) => void;
   onMeta?: ((meta: SessionRuntimeMeta) => void) | undefined;
@@ -346,6 +347,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
   #turnRevision = 0;
 
   readonly #strictSettings: boolean;
+  readonly #beforePrompt?: () => void;
   #strictConflict = false;
   // A complete turn can arrive in the same transport batch as turn/start.
   // Wait for the RPC reply before trusting the turn ID of the notifications.
@@ -356,6 +358,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
 
   constructor(options: CodexSessionOptions) {
     this.#strictSettings = options.strictSettings === true;
+    this.#beforePrompt = options.beforePrompt;
     this.#onTokenUsage = options.onTokenUsage;
     this.sessionId = options.sessionId;
     this.#client = options.client;
@@ -992,6 +995,7 @@ export class CodexSession implements EngineSession, CodexSessionEvents, CodexGoa
       }
       if (this.#strictSettings && !this.#matchesSettings(this.#settings))
         throw new AppServerError('主控会话设置未确认，已阻止执行');
+      this.#beforePrompt?.();
       // 回显才是发送确认。准备失败的输入发 cancelled，让网页能以新 ID 重试。
       this.#preparing = undefined;
       this.#hasTurn = true;

@@ -200,13 +200,14 @@ function Topic({session,topicId,machineId,page}: Props) {
       {library && session.current && <NativeLibrary api={session.current} topicId={topicId} projectId={library} close={() => showLibrary(undefined)}/>}
       {task && <TaskSheet machineId={machineId} topicId={topicId} initialPage={{id:task}} close={() => setTask(undefined)}/>}
       {before ? <Button onClick={() => {follow.current = true; setBefore(undefined);}}>回到最新记录后操作</Button> :
-        <Composer key={view.projectId ?? ''} page={page} view={view} busy={busy}
+        <Composer key={view.projectId ?? ''} page={page} view={view} busy={busy} autonomous={!!session.current?.nativeAuto}
           post={op => { follow.current = true; return submit(op); }}/>}
     </>}
   </section>;
 }
 
-function Composer({view,page,busy,post}: {
+function Composer({view,page,busy,post,autonomous}: {
+  autonomous: boolean;
   view: NativeView;
   page: ReadingState;
   busy: boolean;
@@ -223,7 +224,8 @@ function Composer({view,page,busy,post}: {
   const {text:draft,controller:selected,resume:continueId} = form;
   const [reply,setReply] = useState('');
   const [workers,setWorkers] = useState<Engine[]>([]);
-  const [access,setAccess] = useState<Send['access']>('read');
+  const [access,setAccess] = useState<Send['access']>(() =>
+    autonomous && !page.nativeDrafts?.[key] && !run?.grantChanged ? 'auto' : 'read');
   const [ack,acknowledge] = useState('');
   const pending = run?.pending;
   useEffect(() => { setReply(''); },[pending?.ticket]);

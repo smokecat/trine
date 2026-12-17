@@ -109,6 +109,10 @@ export class SuperWorkspace {
     return reply;
   }
 
+  get nativeAuto() {
+    return this.client.machine(this.machineId)?.info?.superAgent?.nativeAuto === true;
+  }
+
   async native(operation: NativeOperation): Promise<NativeView> {
     const opened = this.#opened;
     if (!opened?.enabled || this.client.liveGeneration !== this.#liveGeneration ||

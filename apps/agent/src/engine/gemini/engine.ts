@@ -489,13 +489,14 @@ export class GeminiEngine implements GeminiSessionClient {
     }
   }
 
-  createSession(args: CreateSessionArgs & { strictSettings?: boolean; initialEffort?: string }): GeminiSession {
+  createSession(args: CreateSessionArgs & { strictSettings?: boolean; beforePrompt?: () => void; initialEffort?: string }): GeminiSession {
     const startup = this.#startupSettings;
     this.#startupSettings = undefined;
     if (args.strictSettings && startup && startup.length > 32) throw new Error('主控启动时设置事件过多');
     const session = new GeminiSession({
       initialEffort: args.initialEffort,
       strictSettings: args.strictSettings,
+      beforePrompt: args.beforePrompt,
       sessionId: args.sessionId,
       cwd: args.cwd,
       model: args.model,

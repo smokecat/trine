@@ -6,6 +6,7 @@ import type { Router } from '../app/router.ts';
 import { NativeController, NativePolicySchema } from './native-controller.ts';
 import { NativeDelegation } from './native-delegation.ts';
 import { NativeEngineHost, type NativeEngine } from './native-engine.ts';
+import { NativeLogins, type CliAccounts, type RefreshLogin } from './native-login.ts';
 import { NativeProjects } from './native-project.ts';
 import { digest } from './native-ledger.ts';
 
@@ -15,6 +16,8 @@ export interface NativeSetup {
   router: Pick<Router,'tasks'|'nativeTask'|'nativeAuthorized'>;
   available: () => boolean;
   engine?: NativeEngine;
+  subscriptions?: Required<CliAccounts>;
+  refreshLogin?: RefreshLogin;
 }
 
 function readGrant(path: string) {
@@ -49,6 +52,7 @@ function storage(home: string, machine: string, epoch: string) {
  * and registration files are neither upgraded nor reused as authority. */
 export class NativeWorkspace {
   readonly controller: NativeController;
+  readonly autonomous: boolean;
   readonly valid: () => boolean;
   private readonly db: Database;
   private closed = false;
@@ -58,7 +62,22 @@ export class NativeWorkspace {
     const grant = config.nativeController;
     if (!grant) throw Error('Missing grant');
     const original = readGrant(grant.path);
-    const policy = NativePolicySchema.parse(JSON.parse(original));
+    const input = JSON.parse(original);
+    // Resolve before hashing the grant so an account change retires old
+    // continuation handles, including after an agent restart.
+    const reuse = input?.cliAccounts === 'subscriptions';
+    const policy = NativePolicySchema.parse(reuse ? {...input,cliAccounts:undefined} : input);
+    this.autonomous = policy.autonomous === true;
+    if (reuse) {
+      const accounts = setup.subscriptions;
+      if (!accounts) throw Error('Missing CLI subscription registration');
+      policy.cliAccounts = Object.fromEntries(policy.engines.map(({engine}) => [engine,accounts[engine]]));
+    } else if (policy.cliAccounts && setup.subscriptions) {
+      for (const {engine} of policy.engines) {
+        const pin = policy.cliAccounts[engine];
+        if (pin && pin !== setup.subscriptions[engine]) throw Error('Conflicting CLI account');
+      }
+    }
     const allowed = (engine: string) => grant.engines.includes(engine);
     if (!config.codexEnabled || !allowed('codex')) delete policy.longTasks;
     this.valid = () => {
@@ -71,6 +90,7 @@ export class NativeWorkspace {
       const projects = new NativeProjects(db,policy.roots,policy.ssh,{home:config.home});
       const engine = setup.engine ?? new NativeEngineHost({
         home:config.home,
+        logins:policy.cliAccounts && new NativeLogins(policy.cliAccounts,undefined,setup.refreshLogin),
         codexBin:allowed('codex') ? Bun.which(config.codexBin ?? 'codex') ?? undefined : undefined,
         claudeBin:allowed('claude') ? Bun.which(config.claudeBin ?? 'claude') ?? undefined : undefined,
         geminiBin:allowed('gemini') ? Bun.which(config.geminiBin ?? 'agy') ?? undefined : undefined,

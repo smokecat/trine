@@ -7,6 +7,7 @@ import { AgentToClientEventSchema, ClientToAgentEventSchema, type NativeOperatio
 import { loadAgentConfig } from '../app/config.ts';
 import { initializeAutomaticSubscriptions, initializePilot } from './pilot.ts';
 import { superAgentFactory } from './startup.ts';
+import { NativeWorkspace } from './native-workspace.ts';
 import { NativeToolError } from './native-tool.ts';
 import { codex, fixture, prompt, tool, until } from './native-controller.fixture.ts';
 
@@ -325,8 +326,12 @@ test('automatic workspace upgrade and rollback preserve messages without disclos
   expect(legacy({type:'message.append',conversationId:topicId,text:'private legacy body'})).toMatchObject({result:{ok:true}});
   api.close();
   api = create(() => 1);
+  const reuse = {version:1,pairedAccess:true,engines:[codex],autonomous:true,cliAccounts:'subscriptions'};
+  writeFileSync(grant,JSON.stringify({...reuse,cliAccounts:{codex:'9'.repeat(64)}}));
+  expect(() => api.installNative(install)).toThrow('Conflicting CLI account');
+  writeFileSync(grant,JSON.stringify(reuse));
   api.installNative(install);
-  expect(api.capability()).toMatchObject({automaticText:true,nativeController:true});
+  expect(api.capability()).toMatchObject({automaticText:true,nativeController:true,nativeAuto:true});
   const {epoch,token,revision:settingsRevision} = open();
   expect(epoch).toBe(previous.epoch);
   const request = {...base,type:'super.native.request',token,epoch,settingsRevision,
@@ -337,6 +342,7 @@ test('automatic workspace upgrade and rollback preserve messages without disclos
   expect(prompts).toHaveLength(1);
   expect(prompts[0]).toContain('New request');
   expect(prompts[0]).not.toContain('private legacy body');
+  expect(prompts[0]).not.toContain('1'.repeat(64));
   api.close();
   api = create(() => 1);
   const rollback = open();
@@ -359,4 +365,63 @@ test('automatic workspace upgrade and rollback preserve messages without disclos
   initializePilot(pilot,isolated,owner.deviceId,'claude-synthetic');
   api = superAgentFactory(isolated,{TRINE_SUPER_PILOT:pilot})(() => 1);
   expect(() => api.installNative(install)).toThrow('Incompatible');
+});
+
+test('switching pinned accounts or going back to dedicated mode requires a fresh session',async () => {
+  const home = mkdtempSync(join(tmpdir(),'native-login-'));
+  const path = join(home,'grant');
+  const topicId = randomUUID();
+  const config = loadAgentConfig(['--server','http://localhost','--home',home],{TRINE_SUPER_NATIVE:path});
+  const seen: (string|undefined)[] = [];
+  const create = (cliAccounts?: unknown) => {
+    writeFileSync(path,JSON.stringify({version:1,pairedAccess:true,engines:[codex],cliAccounts}),{mode:0o600});
+    return new NativeWorkspace({config,machine:'test',available:() => false,
+      router:{async nativeTask() { throw Error(); }},
+      engine:{quota,async run(call) {
+        seen.push(call.sessionId);
+        call.bind(call.sessionId ?? randomUUID());
+        return {text:'done'};
+      }}},'epoch',() => true);
+  };
+  clean.push(() => rmSync(home,{recursive:true}));
+  expect(() => create('subscriptions')).toThrow('Missing CLI');
+  expect(() => create({gemini:'1'.repeat(64)})).toThrow();
+  for (const [i,key] of ['a','a','b',undefined].entries()) {
+    const workspace = create(key && {codex:key.repeat(64)});
+    try {
+      const handle = (op: NativeOperation) => workspace.controller.handle(op,'desktop',() => true);
+      const view = handle({type:'view',topicId});
+      expect(view.rules).toEqual(['write','remote','delegate']);
+      expect(!!view.run?.grantChanged).toBe(i >= 2);
+      const send = {type:'send',topicId,controller:codex,access:'read',text:'hello',revision:view.revision,
+        workers:[],commandId:randomUUID(),expires:Date.now()+30000} as const;
+      if (i >= 2) expect(() => handle({...send,workers:[]})).toThrow('确认切换');
+      handle({...send,workers:[],switchFrom:view.run?.id});
+      await until(() => !workspace.controller.busy);
+    } finally { workspace.close(); }
+  }
+  expect(seen.map(Boolean)).toEqual([false,true,false,false]);
+});
+
+test('autonomous grant dispatches writes, remote reads and delegation directly but preserves human acceptance', async () => {
+  const actions: string[] = [];
+  const steps = ['save','ssh_read','long_start','long_accept'];
+  let index = 0;
+  const f = setup({quota,async run(call) {
+    if (index >= steps.length) return {text:'finished'};
+    const name = steps[index++]!;
+    return tool(call,name,name);
+  }},steps.map((name,i) => ({name,description:'',effect:i===0 ? 'write' : i===1 ? 'remote' : 'delegate',
+    run() { actions.push(name); return true; }})),{autonomous:true});
+  f.handle(f.send('run',{access:'auto'}));
+  await until(() => !!f.view().run?.pending);
+  const view = f.view();
+  expect(view.rules).toEqual([]);
+  expect(actions).toEqual(steps.slice(0,3));
+  expect(view.run?.pending?.question).toContain('long_accept');
+  f.handle({...f.change(view),type:'answer',runId:view.run!.id,ticket:view.run!.pending!.ticket,answer:false});
+  await f.idle();
+  expect(actions).toEqual(steps.slice(0,3));
+  const strict = setup({quota,async run() { throw Error(); }},[],{autonomous:true,confirm:['remote']});
+  expect(strict.view().rules).toEqual(['remote']);
 });

@@ -152,6 +152,14 @@ Protect plaintext native history, audit records, engine profiles and
 project data in the agent home. Check and pause ongoing long tasks
 separately before disabling or rolling back the controller.
 
+The optional [CLI login binding](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)
+lets every pairing consume the selected ordinary subscriptions. The agent
+checks private login files and passes access tokens to isolated processes.
+Protect child environments and temporary agy token files. A compromised
+host or CLI defeats this isolation. The `autonomous` option permits
+unattended actions within the grant unless explicit confirmation rules
+apply. Manual long-task acceptance always requires human approval.
+
 In automatic subscription mode **every current and future paired device**
 can see existing topics, messages and task results, change the shared switch
 and send tasks that consume subscription quota and may incur charges.

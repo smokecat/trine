@@ -185,7 +185,7 @@ export interface CodexEngineOptions {
   client?: CodexClient;
   spawn?: SpawnAppServer;
   clientVersion?: string;
-  clientOptions?: Pick<AppServerClientOptions, 'callTimeoutMs' | 'idleMs' | 'startRetryMs'>;
+  clientOptions?: Pick<AppServerClientOptions, 'callTimeoutMs' | 'idleMs' | 'startRetryMs' | 'experimentalApi'>;
   now?: () => number;
   log?: (line: string) => void;
   /** summary 变了（登录状态、版本、限额）：调用方广播 machine.info */
@@ -618,6 +618,7 @@ export class CodexEngine implements CodexSessionClient {
 
   createSession(args: CreateSessionArgs & {
     strictSettings?: boolean;
+    beforePrompt?: () => void;
     onTokenUsage?: (usage: unknown) => void;
   }): CodexSession {
     const initialSettings = this.#started.get(args.sessionId);
@@ -629,6 +630,7 @@ export class CodexEngine implements CodexSessionClient {
       sessionId: args.sessionId,
       initialSettings,
       strictSettings: args.strictSettings,
+      beforePrompt: args.beforePrompt,
       onTokenUsage: args.onTokenUsage,
       cwd: args.cwd,
       model: args.model,

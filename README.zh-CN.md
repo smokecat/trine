@@ -118,7 +118,7 @@ Claude 恢复会话时，若没有本地参数和待回退点，会尝试读取�
 
 ## 配置、开发与文档
 
-- [原生主控](docs/NATIVE_SUPER_AGENT.md)默认关闭。设置 `TRINE_SUPER_NATIVE` 可在本机消息或自动订阅工作台中单独启用。所有配对设备均可使用获准的模型、项目资料和工具，也能审批操作。请先核对配对、账号、数据披露和费用。
+- [原生主控](docs/NATIVE_SUPER_AGENT.md)默认关闭。设置 `TRINE_SUPER_NATIVE` 可在本机消息或自动订阅工作台中单独启用。可[复用本机 CLI 登录](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)，设置 `autonomous: true` 后默认在授权范围内自主执行。所有配对设备均可使用获准的模型、项目资料和工具，也能审批操作。请先核对配对、账号、数据披露和费用。
 
 - Super Agent 默认开启，可在机器设置停用。未登记执行器时，配对设备只能共享本机话题和消息，不触发模型调用。通过 `TRINE_SUPER_SUBSCRIPTIONS` 启用[订阅协作](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)后，自动模式下所有配对设备共享历史、任务和开关，均可发送任务并消耗订阅额度。升级保留原开关，升级前请检查现有配对。自动模式下，现有和新配对的设备均可访问已开放的本机资料、提交登记源码和管理自动化。撤销配对即可停止访问。Linux 可通过 `TRINE_SUPER_TEAM` 登记[离线研发团队](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)，三套原生 CLI 使用操作者提供的隔离本地模型服务，所有配对设备共享工作区。另有 `TRINE_SUPER_PILOT` [单设备文本试点](docs/SUPER_AGENT_PILOT.md)，付费请求需逐次本机批准。同时指定多种登记会停用该模块。
 - agent：`--server` / `TRINE_SERVER` 必填；`--home` / `TRINE_HOME` 指定状态目录，默认 `~/.trine`；`--claude-bin` 选择 CLI；`TRINE_DEFAULT_MODEL` 指定兜底模型（默认 `opus[1m]`）；`TRINE_SUPERVISED=1` 声明由 systemd 以外的服务管理器托管（允许从 trine 重启）。`TRINE_MAX_SESSIONS`（默认 10）与 `TRINE_IDLE_TIMEOUT_MS`（默认 15 分钟）控制活跃会话（有 Claude Code 子进程的会话）：名额满时先回收最久未活动的空闲会话的子进程（转录保留，下次发消息自动恢复），全都在忙才拒绝；归档会话也会顺带回收它的空闲子进程。Web 列表把这类会话标为「驻留」，并显示机器的「子进程 n/上限」。

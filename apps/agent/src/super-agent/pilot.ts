@@ -502,6 +502,9 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
     // a chat to the source project. Never advertise it as a second project.
     const chat = config.automaticText ? { ...project, projectId: store.watermark().epoch } : undefined;
     class Pilot extends SuperApi {
+      override installNative(setup: Parameters<SuperApi['installNative']>[0]) {
+        super.installNative({...setup, subscriptions:config.automaticText ? config.accounts : undefined});
+      }
       protected override resolveProject(id: string) {
         return chat?.projectId === id ? chat : super.resolveProject(id);
       }
@@ -536,7 +539,7 @@ export function pilotApi(home: string, path: string, connection: ConstructorPara
         const info = super.capability();
         const briefSource: 'github' | 'google' | 'snapshot' =
           config.githubOnly ? 'github' : config.googlePin ? 'google' : 'snapshot';
-        return info && ({ version: 1, enabled: info.enabled, ...(info.nativeController && {nativeController:true as const}), historyPage: true, taskPage: true, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, watches: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
+        return info && ({ version: 1, enabled: info.enabled, ...(info.nativeController && {nativeController:true as const, nativeAuto:info.nativeAuto}), historyPage: true, taskPage: true, ...(config.automaticText && { automaticText: true as const, unboundChat: true as const, workflow: true as const, adaptiveText: true as const, orchestrate: true as const, plannerOrder: true as const, branchRevision: true as const, matterHistory: true as const, resources: true as const, watches: true as const, ...(host?.withInputs && { inputFiles: true as const }) }), ...(mobile && { mobileApproval: true as const }), ...(info.briefing && { briefing: info.briefing, briefNotice: info.briefNotice, briefSource }), ...(subscriptions ? { subscriptionText: true as const } : { paidText: true as const }) } as const);
       }
       override handle(event: Parameters<SuperApi['handle']>[0], sender: Recipient) {
         const generation = connection(sender);

@@ -6,11 +6,12 @@ import type { EventBody } from '../bridge/types.ts';
 import type { EngineSession } from '../engine/types.ts';
 import { claudeEffort } from '../engine/claude.ts';
 import { CodexSession } from '../engine/codex/session.ts';
-import { CodexEngine } from '../engine/codex/engine.ts';
+import { CodexEngine, rateWindows } from '../engine/codex/engine.ts';
 import { spawnCodexAppServer, type SpawnAppServer } from '../engine/codex/app-server.ts';
 import { GeminiEngine } from '../engine/gemini/engine.ts';
 import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
-import { restrictedCodex, nativeProfile } from './native-engine-profile.ts';
+import type { NativeLogins } from './native-login.ts';
+import { installAgyLogin, restrictedCodex, nativeProfile } from './native-engine-profile.ts';
 import { NativeToolError } from './native-tool.ts';
 
 export type NativeEngineId = 'codex' | 'claude' | 'gemini';
@@ -44,6 +45,7 @@ export interface NativeEngine {
 
 export interface NativeEngineOptions {
   home: string;
+  logins?: NativeLogins;
   codexBin?: string;
   geminiBin?: string;
   claudeBin?: string;
@@ -130,6 +132,8 @@ export class NativeEngineHost implements NativeEngine {
     let session: EngineSession | undefined;
     let catalog: Awaited<ReturnType<typeof restrictedCodex>> | undefined;
     let lock: string | undefined;
+    let releaseLogin: (() => void) | undefined;
+    let verifyLogin: (() => void) | undefined;
     let done = false;
     let text = '';
     let tokens: number | undefined;
@@ -140,6 +144,13 @@ export class NativeEngineHost implements NativeEngine {
       if (done) return;
       done = true;
       completion.reject(new NativeToolError(message));
+    };
+    const beforePrompt = () => {
+      try { verifyLogin?.(); }
+      catch (error) {
+        fail(error instanceof NativeToolError ? error.message : interrupted);
+        throw error;
+      }
     };
     const stop = () => {
       fail(interrupted);
@@ -160,6 +171,7 @@ export class NativeEngineHost implements NativeEngine {
         }
         if (done || responding !== requestId || signal.aborted) return;
         responding = undefined;
+        beforePrompt();
         if (!session.respondUserInput(requestId, answers)) fail('原生提问已过期，请核对后继续');
         return;
       }
@@ -172,6 +184,7 @@ export class NativeEngineHost implements NativeEngine {
       }
       if (done || responding !== requestId || signal.aborted) return;
       responding = undefined;
+      beforePrompt();
       if (!session?.respondPermission({ requestId, verdict: 'allow', updatedInput: { answers } }))
         fail('原生提问已过期，请核对后继续');
     };
@@ -210,7 +223,7 @@ export class NativeEngineHost implements NativeEngine {
           case 'error.fatal':
             if (event.kind === 'quota') this.#note(engine, 'rejected', { percent: 100, resetsAt: event.retryAt });
             fail(event.kind === 'quota' ? '主控额度不足，请稍后重试' :
-              event.kind === 'auth' ? '主控专用账户未登录或已过期' : failed);
+              event.kind === 'auth' ? (verifyLogin ? '普通 CLI 订阅登录失效，请在本机续期' : '主控专用账户未登录或已过期') : failed);
             break;
           case 'error.transient':
           case 'input.cancelled':
@@ -234,8 +247,14 @@ export class NativeEngineHost implements NativeEngine {
     };
 
     try {
-      const profile = nativeProfile(this.options.home, engine, bin, call.scope);
-      const args = { cwd: profile.cwd, model, effort, emit, permissionMode: 'plan' as const,
+      const lease = this.options.logins && await this.options.logins.acquire(engine,signal);
+      const login = lease?.login;
+      verifyLogin = lease?.verify;
+      this.#check(engine,signal);
+      const profile = nativeProfile(this.options.home, engine, bin, call.scope, login?.pin);
+      if (login?.engine === 'claude') profile.env.CLAUDE_CODE_OAUTH_TOKEN = login.token;
+      if (login?.engine === 'gemini') releaseLogin = installAgyLogin(profile.env,login);
+      const args = { cwd: profile.cwd, beforePrompt, model, effort, emit, permissionMode: 'plan' as const,
         resume: call.sessionId !== undefined, log: () => {} };
       let id = call.sessionId;
       if (engine === 'codex') {
@@ -243,15 +262,32 @@ export class NativeEngineHost implements NativeEngine {
         this.#check(engine, signal);
         const codex = new CodexEngine({
           captureStartupSettings: true,
+          clientOptions: { experimentalApi: !!login },
           spawn: this.options.spawnCodex ?? spawnCodexAppServer(bin, { ...profile, args: catalog!.args }),
           onChange: () => {
             for (const w of codex.summary().rateLimits?.windows ?? []) this.#note(engine, w.id, w);
           },
         });
         native = codex;
-        await codex.refresh();
+        if (login?.engine === 'codex') {
+          verifyLogin?.();
+          try {
+            const result = await codex.call('account/login/start', {
+              type:'chatgptAuthTokens', accessToken:login.token, chatgptAccountId:login.account,
+            });
+            z.object({type:z.literal('chatgptAuthTokens')}).parse(result);
+            await codex.ensureModelCatalog();
+            const limits = await codex.call('account/rateLimits/read',null);
+            const usage = z.object({accountId:z.literal(login.account),
+              ordinaryUsageAllowed:z.boolean().nullish()}).parse(limits);
+            if (usage.ordinaryUsageAllowed === false) this.#note(engine,'rejected',{percent:100});
+            for (const w of rateWindows(limits)) this.#note(engine,w.id,w);
+          } catch {
+            throw new NativeToolError('无法核对 Codex 普通 CLI 登录，请检查账号、网络和 CLI 版本');
+          }
+        } else await codex.refresh();
         this.#check(engine, signal);
-        if (!codex.summary().available) throw new NativeToolError('Codex 主控未就绪，请核对专用登录和 CLI 配置');
+        if (!codex.summary().available) throw new NativeToolError('Codex 主控未就绪，请核对登录和 CLI 配置');
         const metadata = codex.effortsOf(model);
         if (!metadata) throw new NativeToolError('所选模型不在 Codex 受限目录中，未发送请求');
         if (effort && !metadata.efforts.includes(effort))
@@ -296,7 +332,8 @@ export class NativeEngineHost implements NativeEngine {
         session = new ClaudeSession({
           ...args,
           sessionId: id, pathToClaudeCodeExecutable: bin, effort: requested,
-          beforePrompt: requested || model !== 'default' ? async q => {
+          beforePrompt: async q => {
+            if (!requested && model === 'default') return beforePrompt();
             const catalog = await q.supportedModels().catch(() => []);
             const entry = catalog.find(m => m.value === model || m.resolvedModel === model);
             if (entry?.resolvedModel) models.add(entry.resolvedModel);
@@ -304,7 +341,8 @@ export class NativeEngineHost implements NativeEngine {
               fail('Claude 无法确认所选模型支持该强度，请指定模型或调整推理强度');
               throw new Error('Unsupported effort');
             }
-          } : undefined,
+            beforePrompt();
+          },
           queryFn: ({ prompt, options }) => start({ prompt, options: {
             ...options, model: model === 'default' ? undefined : model, env: profile.env, tools: [], plugins: [], strictMcpConfig: true,
             settingSources: [], allowDangerouslySkipPermissions: false, enableFileCheckpointing: false,
@@ -351,6 +389,7 @@ export class NativeEngineHost implements NativeEngine {
       if (this.#active.has(key)) throw new NativeToolError('主控会话正在执行其他请求');
       lock = key;
       this.#active.add(key);
+      verifyLogin?.();
       call.bind(id);
       this.#check(engine, signal);
       // The prompt can contain tool receipts or model-generated worker instructions.
@@ -359,6 +398,7 @@ export class NativeEngineHost implements NativeEngine {
       if (session.send(randomUUID(), prompt, message).duplicate) throw new NativeToolError('拒绝重复执行主控请求');
       const result = await completion.promise;
       if (signal.aborted) throw new NativeToolError(interrupted);
+      verifyLogin?.();
       return result;
     } catch (error) {
       if (signal.aborted) throw new NativeToolError(interrupted);
@@ -374,10 +414,14 @@ export class NativeEngineHost implements NativeEngine {
         await Promise.race([closing, new Promise<void>(resolve => { timer = setTimeout(resolve, 1_500); })]);
         clearTimeout(timer);
       }
-      native?.dispose();
-      await closing;
-      if (lock) this.#active.delete(lock);
-      catalog?.close();
+      try {
+        native?.dispose();
+        await closing;
+      } finally {
+        if (lock) this.#active.delete(lock);
+        releaseLogin?.();
+        catalog?.close();
+      }
     }
   }
 }
