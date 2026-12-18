@@ -366,7 +366,7 @@ export class LongTasks {
       if (this.holds(cmd.sessionId)) throw new TaskError('会话仍有关联目标，请先清除原目标');
       const s = await this.host.session(cmd.sessionId);
       if (!s || busy(s)) throw new TaskError('需要一个空闲的 Codex 会话');
-      const { spec, id, sessionId, topicId } = cmd;
+      const { spec, id, sessionId } = cmd;
       const cwd = s.meta().cwd;
       if (cmd.expectedCwd && cmd.expectedCwd !== cwd) throw new TaskError('工作目录已变化，请重新确认');
       const key = directory(cwd);
@@ -382,7 +382,7 @@ export class LongTasks {
         throw new TaskError('授权、任务 ID 或会话已变化');
       const now = this.host.now();
       const task: LongTask = {
-        id, sessionId, topicId, cwd, spec, title: spec.objective.trim().slice(0, 120),
+        id, sessionId, cwd, spec, title: spec.objective.trim().slice(0, 120),
         status: 'starting', revision: 0, createdAt: now, updatedAt: now, lastProgressAt: now,
         deadline: now + spec.maxMinutes * 60000, tokensUsed: 0, tokenBudget: spec.tokenBudget,
         timeUsedSeconds: 0, turns: 0, retries: 0, failures: 0, reason: '', progress: '',

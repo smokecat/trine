@@ -558,8 +558,6 @@ export class Router {
         if (this.#resumeTimers.has(sid) || this.#inputPrep.has(sid) || this.#deps.flags.isDeleted(sid) ||
             this.#deps.flags.archivedAt(sid) !== undefined || this.#deps.state.pendingRewind(sid))
           return { ok: false, error: '请先核对归档、待处理消息、回退或续跑计划' };
-        // Topic delegation belonged to the removed Super Agent. Older tabs can still send it.
-        if (cmd.topicId) return { ok: false, error: 'Super Agent 已移除，不再支持话题委派' };
       }
       return tasks.command(cmd, owner);
     });

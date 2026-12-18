@@ -18,7 +18,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import type { ClientToAgentEvent, PermissionMode, SessionState } from '@trine/core';
 import { sodiumReady } from '@trine/core/crypto';
-import { AgentToClientEventSchema, ClientToAgentEventSchema } from '@trine/core/protocol';
+import { AgentToClientEventSchema, ClientToAgentEventSchema, LongTaskCommandSchema } from '@trine/core/protocol';
 import { AttachmentStore, type PreparedInput } from '../bridge/attachments.ts';
 import { FileAccess } from '../files/access.ts';
 import { FileService } from '../files/service.ts';
@@ -3490,8 +3490,10 @@ describe('Router · removed Super Agent', () => {
       command: async (cmd: unknown) => { commands.push(cmd); return { ok: true }; },
       read: () => undefined, matchesInput: () => true, owns: () => false, holds: () => false,
     } as never;
-    const start = { action: 'start', id: crypto.randomUUID(), sessionId: 'old', expectedCwd: '/synthetic', topicId: 'topic', spec: {} };
-    expect(await h.router.taskCommand(start as never, 'pairing')).toMatchObject({ ok: false, error: expect.stringContaining('Super Agent') });
+    // Topic delegation belonged to the removed Super Agent: an old tab's start frame no longer parses.
+    const start = { action: 'start', id: crypto.randomUUID(), sessionId: 'old', expectedCwd: '/synthetic', topicId: 'topic',
+      spec: { objective: 'synthetic', maxMinutes: 10, tokenBudget: 1000 } };
+    expect(LongTaskCommandSchema.safeParse(start).success).toBe(false);
     expect(commands).toEqual([]);
     await h.router.handle({ type: 'session.list.request', ...c2a(), reqId: 'list' }, phone);
     expect(h.byType('session.list.response')).toHaveLength(1);

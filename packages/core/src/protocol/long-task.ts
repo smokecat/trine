@@ -80,7 +80,7 @@ export const NativeGoalSnapshotSchema = z.object({
 export type NativeGoalSnapshot = z.infer<typeof NativeGoalSnapshotSchema>;
 
 export const LongTaskSummarySchema = z.object({
-  id, sessionId: sid, topicId: sid.optional(), title: z.string().max(120),
+  id, sessionId: sid, title: z.string().max(120),
   status: LongTaskStatusSchema, revision: count,
   goalStatus: nativeStatus.optional(),
   createdAt: count, updatedAt: count, deadline: count, lastProgressAt: count,
@@ -98,12 +98,12 @@ export const LongTaskSchema = LongTaskSummarySchema.extend({
 export type LongTask = z.infer<typeof LongTaskSchema>;
 
 export const LongTaskCommandSchema = z.discriminatedUnion('action', [
-  z.strictObject({ action: z.literal('list'), sessionId: sid.optional(), topicId: sid.optional(),
+  z.strictObject({ action: z.literal('list'), sessionId: sid.optional(),
     before: count.optional(), heldOnly: z.literal(true).optional() }),
   z.strictObject({ action: z.literal('get'), id }),
   z.strictObject({ action: z.literal('inspect'), sessionId: sid }),
   z.strictObject({ action: z.literal('start'), id, sessionId: sid, expectedCwd: bounded(4096).optional(),
-    topicId: sid.optional(), spec: LongTaskSpecSchema, adopt: goalStamp.optional() }),
+    spec: LongTaskSpecSchema, adopt: goalStamp.optional() }),
   z.strictObject({ action: z.literal('edit'), id, revision: count, spec: LongTaskSpecSchema }),
   z.strictObject({ action: z.enum(['pause', 'resume', 'stop', 'cancel', 'clear', 'accept', 'archive']), id, revision: count }),
 ]);

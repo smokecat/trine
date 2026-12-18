@@ -125,7 +125,8 @@ export class TaskStore {
     const saved = this.#db.run(`INSERT INTO tasks (id, session, topic, held, pending, summary, data) VALUES (?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET held=excluded.held,pending=excluded.pending,summary=excluded.summary,data=excluded.data
       WHERE tasks.session=excluded.session AND json_extract(tasks.data,'$.initial')=json_extract(excluded.data,'$.initial')`,
-    [t.id, t.sessionId, t.topicId ?? null, Number(t.clearedAt === undefined || !!row.pendingStop),
+    // The topic column is kept for existing databases; Super Agent topics were removed.
+    [t.id, t.sessionId, null, Number(t.clearedAt === undefined || !!row.pendingStop),
       Number(!!row.notice), JSON.stringify(summary(t)), JSON.stringify(row)]);
     if (saved.changes !== 1) throw new Error('任务 ID 已被占用');
   }
@@ -149,10 +150,10 @@ export class TaskStore {
   }
 
   list(command: Extract<LongTaskCommand, { action: 'list' }>) {
-    const rows = this.#db.query<{ ordinal: number; summary: string }, [number, string | null, string | null, number]>(
+    const rows = this.#db.query<{ ordinal: number; summary: string }, [number, string | null, number]>(
       `SELECT ordinal, summary FROM tasks WHERE ordinal < ?1 AND (?2 IS NULL OR session=?2)
-        AND (?3 IS NULL OR topic=?3) AND (?4=0 OR held=1) ORDER BY ordinal DESC LIMIT 41`)
-      .all(command.before ?? Number.MAX_SAFE_INTEGER, command.sessionId ?? null, command.topicId ?? null,
+        AND (?3=0 OR held=1) ORDER BY ordinal DESC LIMIT 41`)
+      .all(command.before ?? Number.MAX_SAFE_INTEGER, command.sessionId ?? null,
         Number(command.heldOnly === true));
     return {
       tasks: rows.slice(0, 40).map(row => JSON.parse(row.summary) as LongTaskSummary),

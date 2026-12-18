@@ -457,6 +457,6 @@ Linux 测试环境可在打开 `SuperStore` 时传入可选的 `exportQuota`，�
 
 **决定。** 完整移除 Super Agent（含原生主控、话题与项目、任务组、委派、订阅、授权与回执），包括 agent 代码、`super.*` 协议帧、`machine.info.superAgent` 能力位、Web 工作区和相关文档。原因是范围过大：项目、任务组、委派、订阅、授权、回执层层叠加，维护成本高，实际体验也与预期不符。值得复用的设计（各引擎的宿主执行配置、长对话上下文交接、项目路由、授权与回执模型、经验教训）记录在[归档](archive/SUPER_AGENT.md)，以后的长对话功能将基于普通会话重做。
 
-**保留。** 普通会话和三个引擎不受影响。Codex 长时任务（D23）保留，只去掉来自 Super Agent 的委派入口：带 `topicId` 的启动请求被拒绝；此前由 Super Agent 委派、owner 为 `native:` 的任务不再自动执行，需配对设备检查后明确恢复。`InternalSessionsStore` 移到 `agent/bridge`，继续读取原位置的隐藏索引和旧账本，已隐藏的内部线程不会出现在普通会话列表里。实验性 v7 恢复工具与 Super Agent 无关，移到 `agent/recovery`。
+**保留。** 普通会话和三个引擎不受影响。Codex 长时任务（D23）保留，只去掉来自 Super Agent 的委派入口：协议里的 `topicId` 字段已删除（数据库保留原列，新任务写空值）；此前由 Super Agent 委派、owner 为 `native:` 的任务不再自动执行，需配对设备检查后明确恢复。`InternalSessionsStore` 移到 `agent/bridge`，继续读取原位置的隐藏索引和旧账本，已隐藏的内部线程不会出现在普通会话列表里。实验性 v7 恢复工具与 Super Agent 无关，移到 `agent/recovery`。
 
 **升级。** 协议按整帧校验（D20）。旧标签页再发 `super.*` 请求时，agent 以 `schema_invalid` 丢弃该帧，不影响普通会话；新 agent 不再声明能力位，旧 Web 也就不会发起请求。仍设置 `TRINE_SUPER_*` 的 agent 启动时只打印一条警告并忽略，不会启动失败。代码不删除任何旧数据（状态库、账本、授权文件、默认工作目录），手动清理方法见归档。Web 偏好中的 `plannerDefaults` 加载时丢弃，旧的 `/machines/:id/super` 链接跳回机器页。
