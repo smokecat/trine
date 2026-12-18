@@ -207,16 +207,12 @@ printf 'exit=%s\n' "$result_code"
   Pause before editing. Supply the complete `task.spec` with `--spec FILE` for an edit.
   Use UTF-8 JSON up to 32 KiB. Protect these files and any captured results.
 
-## Super Agent
-
-On a machine with automatic subscription text collaboration enabled, start from a topic's flag,
-an assistant reply or the workspace task entry. Confirm the goal, access and checks for the
-separate Codex session. Track it from the topic. Open the evidence and generate a review draft.
-Edit it before sending it through the existing read-only subscription workflow. Raw check
-output, files, attachments and full conversation history are omitted. Review the report for
-sensitive text. Confirm a new delegation before starting more work.
-
 ## Data and upgrades
+
+- The Super Agent no longer delegates long tasks. The agent refuses a start that names a
+  topic. Tasks that a Super Agent delegation started earlier keep their history, but automatic
+  execution stays stopped until a paired device reviews the task and explicitly resumes it,
+  which makes that device the authorizing owner.
 
 - Settings, objectives and evidence travel over the paired, end-to-end encrypted channel. The
   relay reuses existing push hints. Delivery depends on connectivity, device permissions and the

@@ -99,7 +99,7 @@ relay 或写回设置。备份无法恢复权限、目录、回退点、游标�
 **空闲停机后修复**。普通 agent 在空闲状态正常停机时尝试生成一次性修复文件
 `state.json.repair` 和 `state.json.repair.seal`（0600）。其中含明文工作目录、会话参数、
 费用、回退点和各流游标，请妥善保管。下次正常加载会在连接前清理。退出时仍有任务或审批、
-自重启、崩溃以及 Super Agent 试点都不会生成这份副本。
+自重启和崩溃都不会生成这份副本。
 
 仅当停机后原机原目录的主文件被原位损坏，且确认两端历史连续、无未决输入或执行结果时，
 先禁用自动拉起，在私密终端执行 `trine-agent repair-state --home <目录>`，核对提示后输入
@@ -120,10 +120,8 @@ Claude 恢复会话时，若没有本地参数和待回退点，会尝试读取�
 
 ## 配置、开发与文档
 
-- [原生主控](docs/NATIVE_SUPER_AGENT.md)默认关闭。设置 `TRINE_SUPER_NATIVE` 可在本机消息或自动订阅工作台中单独启用。可[复用本机 CLI 登录](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)。v1 沿用手动选型和受限原生工具。v2 支持同一话题内切换项目、自动选型、跨引擎找回历史口径，以及并行任务组的追加、暂停、替换、返工与核验。**v2 默认给主控和执行者完全访问权限**。要禁用原生工具，请设置 `engineAccess: "restricted"`。项目上下文隔离无法限制系统访问。所有配对设备都可使用获准的模型、项目资料和工具，也能审批操作。请先核对配对、账号、数据披露和费用。
-
-- Super Agent 默认开启，可在机器设置停用。未登记执行器时，配对设备只能共享本机话题和消息，不触发模型调用。通过 `TRINE_SUPER_SUBSCRIPTIONS` 启用[订阅协作](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access)后，自动模式下所有配对设备共享历史、任务和开关，均可发送任务并消耗订阅额度。升级保留原开关，升级前请检查现有配对。自动模式下，现有和新配对的设备均可访问已开放的本机资料、提交登记源码和管理自动化。撤销配对即可停止访问。Linux 可通过 `TRINE_SUPER_TEAM` 登记[离线研发团队](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)，三套原生 CLI 使用操作者提供的隔离本地模型服务，所有配对设备共享工作区。另有 `TRINE_SUPER_PILOT` [单设备文本试点](docs/SUPER_AGENT_PILOT.md)，付费请求需逐次本机批准。同时指定多种登记会停用该模块。
 - agent：`--server` / `TRINE_SERVER` 必填；`--home` / `TRINE_HOME` 指定状态目录，默认 `~/.trine`；`--claude-bin` 选择 CLI；`TRINE_DEFAULT_MODEL` 指定兜底模型（默认 `opus[1m]`）；`TRINE_SUPERVISED=1` 声明由 systemd 以外的服务管理器托管（允许从 trine 重启）。`TRINE_MAX_SESSIONS`（默认 10）与 `TRINE_IDLE_TIMEOUT_MS`（默认 15 分钟）控制活跃会话（有 Claude Code 子进程的会话）：名额满时先回收最久未活动的空闲会话的子进程（转录保留，下次发消息自动恢复），全都在忙才拒绝；归档会话也会顺带回收它的空闲子进程。Web 列表把这类会话标为「驻留」，并显示机器的「子进程 n/上限」。
+- Super Agent（含原生主控）已移除。仍设置 `TRINE_SUPER_*` 变量的 agent 启动时只打印一条警告并忽略这些变量；原有数据保留在磁盘上，需手动清理，见[归档说明](docs/archive/SUPER_AGENT.md#8-upgrading-and-manual-cleanup)。
 - 模型：可以填 Claude Code 的家族别名（`fable`、`opus`、`sonnet`、`haiku`，以及 `opus[1m]` 这类带后缀的写法），由 Claude Code 解析到该家族最新版本；也可以填具体模型 ID。Web 端的预置模型只有别名。
 - 新会话默认值：在「设置 → 新会话默认值」里按引擎设置模型、权限模式和 effort / 推理强度。Claude 初始模型和权限仍为 `opus[1m]`、`bypassPermissions`；强度默认跟随引擎自己的配置。偏好只保存在本浏览器，只用于新会话预选，不影响已有会话；Codex 模型不支持已保存的强度时回到默认。旧 agent 未声明 effort 能力时不发送该参数。不希望跳过工具审批的话，请修改默认权限。
 - Claude 会话也可在创建时、会话设置里选择 `low`、`medium`、`high`、`xhigh`、`max`，更改从下一轮生效，具体模型支持范围由 Claude Code 处理。设置页按会话、外观输入、附件扩展、设备连接、维护分区，桌面和手机均可快速跳转。
@@ -137,6 +135,6 @@ Claude 恢复会话时，若没有本地参数和待回退点，会尝试读取�
 - 文件查看：已配对的设备可以列出、读取会话工作目录和这台机器信任目录里的文件。信任目录有两个来源：agent 的 `TRINE_FILES_ALLOW`（`:` 分隔，绝对路径或 `~` 开头；浏览器里只读），以及存在 `<home>/files.json` 里的列表，任何已配对设备都能在文件面板或机器详情页增删（agent 0.24.0 及以上）。信任对这台机器的所有会话和已配对设备生效；`/` 不能信任，信任 home 或其上级前浏览器会醒目提示。`TRINE_FILES=off` 关闭这个功能。符号链接只有指向范围内才能打开；密钥类文件一律拒绝：`.env` 文件（`.env.example` 这类模板除外）、私钥和证书、`.netrc` / `.npmrc` / `.pypirc`、`.ssh` / `.gnupg` / `.aws` / `.git` / `.docker` / `.kube` 下的一切，agent 自己的 home，以及 `/proc`、`/sys`、`/dev`（agent 0.24.0 起）。20MiB 以内的文件由 agent 加密后像附件一样经 relay 传给浏览器（同样按 `TRINE_BLOB_TTL_MS` 保留）。需要 agent 0.20.0 及以上。
 - relay：[配置模板](apps/server/deploy/trine-server.env.example)，复制到仓库外再填写真实值。
 - 验证：`bun run typecheck`、`bun test`、`bun run build`，或 `bun run check`。
-- 架构：[STRUCTURE](docs/STRUCTURE.md)；决策：[DECISIONS](docs/DECISIONS.md)；协议：[PROTOCOL-REQUIREMENTS](docs/PROTOCOL-REQUIREMENTS.md)。
+- 架构：[STRUCTURE](docs/STRUCTURE.md)；决策：[DECISIONS](docs/DECISIONS.md)；协议：[PROTOCOL-REQUIREMENTS](docs/PROTOCOL-REQUIREMENTS.md)；已移除功能的设计归档：[Super Agent](docs/archive/SUPER_AGENT.md)。
 
 自有代码采用 [MIT](LICENSE)。Claude Code / Agent SDK 有独立条款；字体、UI 基件及依赖保留各自许可，见[第三方声明](THIRD_PARTY_NOTICES.md)。

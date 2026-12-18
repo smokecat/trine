@@ -23,19 +23,12 @@ and the local agent verifies the result. Closing a paired browser leaves the wor
 | Extensions and external tools | Workflows tied to a project, vendor or personal setup | An issue tracker panel, prompt templates for one team, desktop launchers |
 | Outside current scope | Products with a different trust model or primary purpose | Shared multi-tenant hosting, a remote shell or full IDE, model gateways and billing, general workflow orchestration |
 
-Each ordinary session keeps its engine. Super Agent shares local messages across paired clients by default and can be disabled per machine. Execution is an opt-in
-exception for one owner coordinating separate tasks across engines on one
-machine. It must preserve ordinary session history and defaults. The [single-device text pilot](SUPER_AGENT_PILOT.md) requires explicit local registration and approval for each paid request. The [offline development team](SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
-requires explicit machine registration. [Subscription text collaboration](SUPER_AGENT_SUBSCRIPTIONS.md) requires a trusted host adapter and supports either two manual approvals or automatic text dispatch for all paired clients. In automatic mode all paired devices can access configured resources, submit registered source and manage automation. The Linux native host can also prepare a reviewed, independently tested patch for a registered project. Switching engines mid-session,
-dispatching work across machines and executing third-party JavaScript in the
-paired browser remain outside scope. See [security](../SECURITY.md),
+Each ordinary session keeps its engine. Switching engines mid-session,
+coordinating work across engines or machines and executing third-party
+JavaScript in the paired browser remain outside scope. The earlier Super Agent
+experiment with cross-engine coordination was removed; its design notes are
+[archived](archive/SUPER_AGENT.md). See [security](../SECURITY.md),
 [extensions](EXTENSIONS.md) and [design decisions](DECISIONS.md).
-
-The opt-in [native Super Agent](NATIVE_SUPER_AGENT.md) can start a new
-controller session after a switch, route new requests across registered
-engines in a long conversation, use shared project memory,
-read authorized local and SSH trees and delegate work on this machine.
-It keeps ordinary sessions and existing workspace history separate.
 
 ## Principles
 

@@ -36,7 +36,7 @@ docs/          功能范围、架构决策与协议说明
 - `agent/engine`：引擎抽象（`EngineSession` 接口、引擎描述），router 和 manager 只依赖接口，见 DECISIONS D20；`engine/codex` 是 Codex 引擎（app-server 客户端、会话目录、历史映射、版本检查）。`engine/gemini` 是 Gemini 引擎（`agy acp` 客户端、三个进程的分派、历史重放映射），见 D21。
 - `agent/bridge`：Claude 引擎的实现——SDK 会话、工具权限、事件翻译、历史与子代理历史、附件落盘（`attachments.ts`）、用量解析（`usage.ts`）。
 - `agent/net`：设备身份、收件人列表、加密信封、配对与 WS 客户端。
-- `agent/long-task` 管理每条 Codex 会话的目标授权、状态、预算、独立检查和恢复。`long-tasks.sqlite` 单独保存在 Agent 私有目录。Web、Super Agent 和本机 `task` 命令共用会话命令队列。详见[长时任务](LONG_TASKS.zh-CN.md)。
+- `agent/long-task` 管理每条 Codex 会话的目标授权、状态、预算、独立检查和恢复。`long-tasks.sqlite` 单独保存在 Agent 私有目录。Web 和本机 `task` 命令共用会话命令队列。详见[长时任务](LONG_TASKS.zh-CN.md)。
 - `agent/ext`：扩展（注册表 `extensions.json`、进程执行、动作令牌与执行计划、会话关联 `session-links.json`），契约见 [EXTENSIONS.md](EXTENSIONS.md)。
 - `agent/control`：本机控制通道（`<home>/control.sock`）与 `pair`/`devices`/`status`/`ext` 子命令。
 - `server/auth`、`store`、`ws`：设备认证、存储、连接路由及离线补发；`blobs.ts` 是附件密文存储。

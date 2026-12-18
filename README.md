@@ -251,7 +251,8 @@ Browser ── HTTPS / WebSocket ── Relay ── outbound WebSocket ── A
 | `apps/web` | React/Vite browser interface, device keys and encrypted communication |
 
 See [architecture](docs/STRUCTURE.md), [design decisions](docs/DECISIONS.md) and
-[protocol requirements](docs/PROTOCOL-REQUIREMENTS.md). Design notes and source
+[protocol requirements](docs/PROTOCOL-REQUIREMENTS.md). Notes on removed features are in
+[docs/archive](docs/archive/SUPER_AGENT.md). Design notes and source
 comments are primarily in Chinese.
 
 ## Configuration and data
@@ -265,42 +266,11 @@ the agent first shuts down the child process of the least recently active idle s
 transcript stays and it resumes on the next message); archiving a session also releases its idle child
 process. The web list marks such sessions as 驻留 and shows `子进程 n/max` for the machine.
 
-**Super Agent.** With no registration, the agent starts a shared, local
-message workspace for paired devices. It has no model or file access.
-Disable it in machine settings. Each registered mode uses separate state
-from this workspace. Upgrades preserve the saved switch. Long topics open on the [latest page](docs/SUPER_AGENT_SUBSCRIPTIONS.md#reading-long-topics)
-when both ends support history paging. A Linux operator can register an
-[offline development team](docs/SUPER_AGENT_DEVELOPMENT.md#offline-cli-registration)
-with `TRINE_SUPER_TEAM`. It uses three isolated native CLI processes and a
-machine-supplied local provider. All paired devices share this workspace.
-The [single-device text pilot](docs/SUPER_AGENT_PILOT.md) uses
-`TRINE_SUPER_PILOT` and separate approval for paid requests. The
-[subscription workspace](docs/SUPER_AGENT_SUBSCRIPTIONS.md) uses
-`TRINE_SUPER_SUBSCRIPTIONS` and requires a trusted host for online work.
-Manual registrations keep two approvals. With a separate automatic
-registration, **all paired devices** share history and settings and can
-submit tasks that consume subscription quota. Review existing pairings
-before upgrading. Every current and future pairing also gets full access
-to configured resources, registered source actions and automation. Sending a task authorizes
-the indicated transfers. See [sharing access](docs/SUPER_AGENT_SUBSCRIPTIONS.md#sharing-access). The
-Linux native host reuses local CLI subscriptions. An optional
-[registered source project](docs/SUPER_AGENT_SUBSCRIPTIONS.md#subscription-development)
-adds a separate action for sharing selected files and producing a tested Git patch.
-Use [任务中心 and 待我处理](docs/SUPER_AGENT_SUBSCRIPTIONS.md#finding-work-across-topics)
-to find work across topics. Before changing versions, check the
-[upgrade and rollback steps](docs/SUPER_AGENT_SUBSCRIPTIONS.md#upgrade-and-rollback).
-The optional briefing can read one public GitHub repository and Google
-counts. All three variables default to unset. Setting more than one
-disables the optional module.
+**Super Agent (removed).** The optional Super Agent workspace and native
+controller were removed. An agent that still has `TRINE_SUPER_*` variables set
+logs one warning and ignores them. Its old data stays on disk until you delete
+it; see the [archive](docs/archive/SUPER_AGENT.md#8-upgrading-and-manual-cleanup).
 
-**Native Super Agent** is a separate, optional controller for the local
-message or automatic subscription workspace. Setting `TRINE_SUPER_NATIVE`
-grants **every pairing** access to selected models, shared project memory
-and the registered tools. Owners can [reuse CLI logins](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)
-and preselect autonomous execution within the grant. Version 2 adds automatic
-model and project selection, cross-engine recall and **full OS-user access
-by default** for new chat requests. Version 1 retains restricted tools. Review the [setup, costs and rollback guide](docs/NATIVE_SUPER_AGENT.md)
-before enabling workspace reads, collaboration or long tasks.
 
 **Agent startup and recovery.** A new identity creates a private `state.json`
 before connecting. Existing installations keep their valid v1 files, including
@@ -331,8 +301,8 @@ matching pair can still be stale. Keep both files private.
 one-use local checkpoint in `state.json.repair` and `state.json.repair.seal` (0600).
 Keep them private. The plaintext checkpoint includes working directories, session
 settings, costs, rewind points and per-stream sequence numbers. A successful
-state load retires it before connection. Busy exits, self-restarts, crashes and
-the Super Agent pilot do not produce this checkpoint.
+state load retires it before connection. Busy exits, self-restarts and crashes do not
+produce this checkpoint.
 
 If the current file was damaged **in place** after that stop, disable automatic
 restart. Check the original machine, installation, relay history, outstanding
