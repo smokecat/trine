@@ -12,7 +12,7 @@ import {
   TransportFrameSchema,
   type E2eEvent,
 } from './index.ts';
-import { EngineSummarySchema, MachineFilesInfoSchema, SessionMetaSchema } from '../types/index.ts';
+import { EngineSummarySchema, MachineFilesInfoSchema, MachineInfoSchema, SessionMetaSchema } from '../types/index.ts';
 
 const ts = Date.now();
 
@@ -1459,40 +1459,28 @@ describe('multi-engine 字段', () => {
   });
 });
 
-test('Super Agent requests bind to machine scope, direction and supported version', () => {
-  const open = { type: 'super.open.request', version: 1, ts, seq: 1, dir: 'c2a', reqId: 'open' };
-  expect(ClientToAgentEventSchema.safeParse(open).success).toBe(true);
-  expect(ClientToAgentEventSchema.safeParse({ ...open, subscriptionText: true }).success).toBe(true);
-  expect(ClientToAgentEventSchema.safeParse({ ...open, subscriptionText: false }).success).toBe(false);
-  for (const patch of [{ sessionId: 's' }, { dir: 'a2c' }, { version: 2 }, { reqId: 'x'.repeat(129) }]) {
-    expect(E2eEventSchema.safeParse({ ...open, ...patch }).success).toBe(false);
-  }
-  const sync = {
-    type: 'super.sync.request', ts, seq: 2, dir: 'c2a', reqId: 'sync', token: crypto.randomUUID(),
-    epoch: crypto.randomUUID(), after: 0, limit: 100,
-  };
-  expect(ClientToAgentEventSchema.safeParse(sync).success).toBe(true);
-  expect(ClientToAgentEventSchema.safeParse({ ...sync, limit: 101 }).success).toBe(false);
-});
-
-test('live approval has its own direction, ticket domain and paired challenge fields', () => {
-  const request = { type: 'super.action.request', token: crypto.randomUUID(),
-    ticket: 'action:' + crypto.randomUUID(), ts, seq: 1, dir: 'c2a', reqId: 'live' };
+test('long-task requests bind to machine scope and direction', () => {
+  const request = { type: 'longTask.request', ts, seq: 1, dir: 'c2a', reqId: 'task',
+    command: { action: 'get', id: crypto.randomUUID() } };
   expect(ClientToAgentEventSchema.safeParse(request).success).toBe(true);
-  const decision = { ...request, allow: true, challenge: crypto.randomUUID() };
-  expect(ClientToAgentEventSchema.safeParse(decision).success).toBe(true);
-  for (const patch of [{ allow: undefined }, { challenge: undefined }, { sessionId: 'session' },
-    { ticket: crypto.randomUUID() }, { dir: 'a2c' }, { commandId: crypto.randomUUID() }]) {
-    expect(E2eEventSchema.safeParse({ ...decision, ...patch }).success).toBe(false);
+  for (const patch of [{ sessionId: 's' }, { dir: 'a2c' }, { reqId: 'x'.repeat(129) }]) {
+    expect(E2eEventSchema.safeParse({ ...request, ...patch }).success).toBe(false);
   }
 });
 
-test('workspace materials use machine scope and separate local reads from writes', () => {
-  const operation = {kind:'handoff',root:'/synthetic',name:'demo'};
-  const request = {type:'super.resource.request',token:crypto.randomUUID(),epoch:crypto.randomUUID(),
-    ts, seq:1, dir:'c2a', reqId:'preview', expires:ts+30000, operation};
-  expect(ClientToAgentEventSchema.safeParse(request).success).toBe(true);
-  for (const patch of [{sessionId:'chat'},{dir:'a2c'},{operation:{...operation,write:true}},
-    {operation:{...operation,name:'../task'}},{operation:{kind:'save',space:'demo',name:'plan',text:'oops'}}])
-    expect(E2eEventSchema.safeParse({...request,...patch}).success).toBe(false);
+test('removed Super Agent frames are rejected whole and machine info strips the old capability', () => {
+  const base = { ts, seq: 1, dir: 'c2a', reqId: 'r', token: crypto.randomUUID(), epoch: crypto.randomUUID() };
+  for (const type of ['super.open.request', 'super.command.request', 'super.read.request', 'super.sync.request',
+    'super.native.request', 'super.resource.request', 'super.action.request']) {
+    expect(E2eEventSchema.safeParse({ ...base, type, version: 1 }).success).toBe(false);
+  }
+  for (const type of ['super.error', 'super.brief.notice']) {
+    expect(E2eEventSchema.safeParse({ ts, seq: 1, dir: 'a2c', reqId: 'r', type, reason: 'unavailable', status: 'ready' }).success)
+      .toBe(false);
+  }
+  const info = MachineInfoSchema.parse({
+    name: 'm', platform: 'linux', osVersion: '1', agentVersion: '0.37.0', claudeVersion: '1', activeSessionCount: 0,
+    superAgent: { version: 1, enabled: true },
+  });
+  expect('superAgent' in info).toBe(false);
 });

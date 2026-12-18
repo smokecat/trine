@@ -668,21 +668,8 @@ export const MachineInfoSchema = z.object({
   /** 启动能力单独探测，目录不可用时仍可查询、暂停或清除已登记任务。 */
   longTaskStart: z.boolean().optional(),
   promptLibrary: PromptLibrarySchema.optional(),
-  superAgent: z.object({
-    nativeController: z.literal(true).optional(),
-    nativeChat: z.literal(true).optional(),
-    // Answered summaries reserve the rework notice prefix and quote literal replies.
-    nativeReworkNotice: z.literal(true).optional(),
-    nativeAuto: z.literal(true).optional(),
-    // The open epoch doubles as the execution scope for project-free text.
-    unboundChat: z.literal(true).optional(),
-    historyPage: z.literal(true).optional(),
-    taskPage: z.literal(true).optional(),
-    // Automatic workspace: true for chat access, false for full access, absent on legacy agents.
-    pairedChat: z.boolean().optional(),
-    version: z.literal(1), enabled: z.boolean(), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), automaticText: z.literal(true).optional(), workflow: z.literal(true).optional(), adaptiveText: z.literal(true).optional(), orchestrate: z.literal(true).optional(), plannerOrder: z.literal(true).optional(), branchRevision: z.literal(true).optional(), matterHistory: z.literal(true).optional(), resources: z.literal(true).optional(), watches: z.literal(true).optional(), inputFiles: z.literal(true).optional(), mobileApproval: z.literal(true).optional(),
-    development: z.enum(['local', 'metered']).optional(), modelPolicy: z.literal(true).optional(), briefing: z.literal(true).optional(), briefNotice: z.literal(true).optional(), briefSource: z.enum(['github', 'snapshot', 'google']).optional(), ownership: z.literal(true).optional(), liveActions: z.literal(true).optional(), plannerUsage: z.literal(true).optional(), totalUsage: z.literal(true).optional(), fileReport: z.literal(true).optional(),
-  }).optional(),
+  // `superAgent` (removed Super Agent capabilities) is no longer declared. The
+  // schema is not strict, so an older agent's field is stripped, not rejected.
   name: z.string(),
   platform: z.string(),
   osVersion: z.string(),

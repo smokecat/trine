@@ -1,6 +1,12 @@
 import type { Database } from 'bun:sqlite';
 import { randomUUID } from 'node:crypto';
-import type { Witness } from './continuity.ts';
+
+// One independently durable slot per machine. Only an explicitly provisioned,
+// empty slot permits compareAndSwap(null, ...). Missing slots must fail.
+export interface Witness {
+  current(): string | null;
+  compareAndSwap(previous: string | null, next: string): boolean;
+}
 
 // A separately provisioned storage domain. Never attach this database to
 // a writer transaction or restore it alongside the machine/relay snapshot.

@@ -52,9 +52,7 @@ import { AGENT_EXT_FEATURES, ExtensionService } from '../ext/service.ts';
 import { writeIdentity } from '../net/identity.ts';
 import { AgentNode } from '../net/node.ts';
 import type { PairingSession, PeerIdentity } from '../net/pairing.ts';
-import type { SuperApi } from '../super-agent/api.ts';
-import { InternalSessionsStore } from '../super-agent/internal-sessions.ts';
-import type { HostEnvironment } from '../super-agent/native-engine-profile.ts';
+import { InternalSessionsStore } from '../bridge/internal-sessions.ts';
 import type { Recipient } from '../net/recipients.ts';
 import type { BackoffOptions, SocketLike } from '../net/ws-client.ts';
 import { agentPaths, type AgentConfig } from './config.ts';
@@ -115,10 +113,6 @@ function headlessProbeOption(deps: AgentAppDeps): { headlessProbe?: HeadlessProb
 
 export interface AgentAppDeps {
   titleQueue?: import('../bridge/auto-title.ts').TitleQueue;
-  /** 显式登记时注入，默认不打开独立库。 */
-  createSuperAgent?: (connection: (sender: Recipient) => number | undefined, usage: () => Pick<MachineInfo, 'engines' | 'rateLimits'> & { refreshClaude: () => Promise<unknown> }) => SuperApi;
-  /** 原生主控完全访问时用的宿主环境（测试注入临时目录）；不给 = 服务账号的真实 HOME 与环境 */
-  nativeHost?: HostEnvironment;
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
   spawnCodexAppServer?: SpawnAppServer;
   /**
@@ -200,8 +194,6 @@ export class AgentApp {
   #taskSync = 0;
   #taskSyncDeadline = 0;
   #stopped = false;
-  #superAgent: SuperApi | undefined;
-  #connectionGeneration = 0;
   #flagsSweepTimer: ReturnType<typeof setInterval> | undefined = undefined;
   /** 由 create 在构造后接上（它的 onVersion 回调要写回本实例） */
   #updater!: ClaudeUpdater;
@@ -283,37 +275,16 @@ export class AgentApp {
     const links = await SessionLinksStore.load(paths.sessionLinks, { log, now });
     const records = await SessionRecordsStore.load(paths.sessionRecords, { log, now });
 
-    let superAgent: SuperApi | undefined;
-    // Outbox retries bypass the sink. Apply the same pairing check immediately
-    // before sealing each original or retried machine announcement.
-    function forDevice(id: string, event: AgentToClientEvent): AgentToClientEvent {
-      if (event.type !== 'machine.info' || !event.info.superAgent) return event;
-      const recipient = node.recipients.get(id);
-      const { superAgent: capability, ...info } = event.info;
-      const visible = recipient && superAgent?.capabilityFor(recipient, capability);
-      return { ...event, info: visible ? { ...info, superAgent: visible } : info };
-    }
-
     const emitter = new EventEmitter({
       now,
       sink: (out: OutboundEvent) => {
         if ((out.event.type === 'run.done' || out.event.type === 'error.fatal') &&
             out.scope && router?.tasks?.owns(out.scope))
           out = { ...out, event: { ...out.event, autonomous: true } };
-        // A buffered reply belongs to the pairing and grant at first delivery.
-        if (out.to !== undefined && out.event.type.startsWith('super.')) {
-          const paired = node.recipients.get(out.to);
-          if (!paired || !superAgent) return;
-          const guard = superAgent.replayGuard(paired);
-          outbox.remember(out, () => guard() && (out.event.type !== 'super.native.response' ||
-            !!(superAgent?.nativeEnabled && superAgent.capability()?.enabled)));
-        } else outbox.remember(out);
+        outbox.remember(out);
         const hint = pushHintFor(out.event);
-        if (out.to !== undefined) out.written = node.publishTo(out.to, forDevice(out.to, out.event), hint);
-        else if (out.event.type === 'machine.info' && out.event.info.superAgent) {
-          for (const { deviceId } of node.recipients.list())
-            node.publishTo(deviceId, forDevice(deviceId, out.event), hint);
-        } else node.publish(out.event, hint);
+        if (out.to !== undefined) out.written = node.publishTo(out.to, out.event, hint);
+        else node.publish(out.event, hint);
         state.noteOutSeq(out.scope, out.event.seq);
         capabilities.observe(out.event);
         router?.tasks?.observe(out.event);
@@ -344,8 +315,8 @@ export class AgentApp {
             now,
           });
 
-    // 原生主控的内部会话索引：必须早于引擎和 manager（列表、模型目录探测一开始就要用），
-    // 且不依赖 Super Agent 是否启用——关掉以后以前的内部会话仍然不进普通列表
+    // 内部会话索引：必须早于引擎和 manager（列表、模型目录探测一开始就要用）。
+    // 已移除的 Super Agent 留下的内部会话仍按它屏蔽，不进普通列表
     const internalSessions = InternalSessionsStore.open(config.home, log);
     const isInternalSession = (sessionId: string): boolean => internalSessions.has(sessionId);
 
@@ -491,11 +462,7 @@ export class AgentApp {
       emitter,
       // 重发帧绕过了 sink，出站 seq 要在这里补记，否则 state.json 会落后于实际已用值
       publishTo: (recipient, event, hint) => {
-        if (event.type.startsWith('super.')) {
-          const paired = node.recipients.get(recipient);
-          if (!paired || !superAgent?.visibleTo(paired)) return false;
-        }
-        const ok = node.publishTo(recipient, forDevice(recipient, event), hint);
+        const ok = node.publishTo(recipient, event, hint);
         state.noteOutSeq(event.sessionId ?? null, event.seq);
         return ok;
       },
@@ -528,31 +495,10 @@ export class AgentApp {
       log,
     });
 
-    if (deps.createSuperAgent) {
-      try {
-        superAgent = deps.createSuperAgent(sender => {
-          if (!app || app.#stopped || !node.online) return;
-          const current = node.recipients.get(sender.deviceId);
-          if (current?.boxPubKey !== sender.boxPubKey || current.signPubKey !== sender.signPubKey ||
-              current.pairedAt !== sender.pairedAt) return;
-          return app.#connectionGeneration;
-        }, () => ({
-          rateLimits: app.#planUsage.current,
-          refreshClaude: () => app.#planUsage.refresh(),
-          engines: [app.#codex?.summary(), app.#gemini?.summary()].filter((e): e is EngineSummary => !!e),
-        }));
-        superAgent.onBriefNotice((to, status) => {
-          emitter.emit({ type: 'super.brief.notice', status }, null, { to });
-        });
-      } catch {
-        log('[super-agent] 初始化失败，已停用');
-      }
-    }
     router = new Router({
       cliOrigins: new CliOrigins(config.home),
       taskControl: config.taskControl,
       sessionControl: config.sessionControl === true,
-      ...(superAgent ? { superAgent } : {}),
       manager,
       isInternalSession,
       emitter,
@@ -645,23 +591,6 @@ export class AgentApp {
         log('[long-task] 长任务存储不可用，已停止加载任务');
       }
     }
-    if (config.nativeController && superAgent) {
-      try {
-        superAgent.installNative({
-          config, router, machine: node.machineId, internalSessions,
-          // 只有这里把服务账号的真实环境交给主控；测试和其他装配一律落在 trine home 内的模拟宿主
-          host: deps.nativeHost ?? { home: homedir(), env: process.env },
-          refreshLogin: async engine => {
-            if (engine === 'codex') await codex?.call('account/read', {refreshToken:true});
-            else if (engine === 'gemini') await gemini?.refreshQuota({force:true});
-            else await app.#planUsage.refresh();
-          },
-          available: () => !!router.tasks && codex?.supportsGoals === true && codex.summary().available,
-        });
-      } catch {
-        log('[super-agent] 原生主控未启用，请核对注册模式、授权文件和存储');
-      }
-    }
     void codex?.refresh();
     app.#files = files;
     app.#machineStats = machineStats;
@@ -675,7 +604,6 @@ export class AgentApp {
       app.#emitMachine({ type: 'ext.record', targetSessionId, record });
     });
     app.#extensions = extensions;
-    app.#superAgent = superAgent;
     // 目录变了：作废该扩展的 token / plan / 缓存，广播 machine.info（client 按 rev 重拉目录）
     extRegistry.onChange = (ext) => {
       extensions.invalidate(ext);
@@ -824,7 +752,7 @@ export class AgentApp {
           }).finally(() => {
             precheckProc = undefined;
           })),
-      busySessions: () => manager.busyCount + router.inFlight + (superAgent?.nativeBusy ?? 0),
+      busySessions: () => manager.busyCount + router.inFlight,
       exit: async (marker) => {
         if (app.onRestart === undefined) throw new Error('这个 agent 进程不支持自重启');
         await writeRestartMarker(paths.restartMarker, marker);
@@ -909,12 +837,7 @@ export class AgentApp {
   async stop(reason = 'agent 正在退出'): Promise<void> {
     if (this.#stopped) return;
     this.#stopped = true;
-    const quiet = (!this.#superAgent || (this.#superAgent.notesOnly && !this.#superAgent.nativeEnabled)) && !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
-    try {
-      this.#superAgent?.close();
-    } catch {
-      this.log('[super-agent] 关闭失败');
-    }
+    const quiet = !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
     clearInterval(this.#taskTimer);
     this.router.tasks?.close();
     await this.manager.closeAll(reason, SHUTDOWN_DRAIN_TIMEOUT_MS);
@@ -988,7 +911,6 @@ export class AgentApp {
     if (removed) {
       this.router.tasks?.tick();
       this.#extensions.forgetDevice(deviceId);
-      this.#superAgent?.forgetDevice(deviceId);
       this.log(`[app] 已移除配对设备 ${deviceId}`);
     }
     return removed;
@@ -996,7 +918,6 @@ export class AgentApp {
 
   machineInfo(): MachineInfo {
     const info = buildMachineInfo({
-      superAgent: this.#superAgent?.capability(),
       name: this.node.identity.name,
       claudeVersion: this.claudeVersion,
       activeSessionCount: this.manager.activeCount,
@@ -1201,7 +1122,6 @@ export class AgentApp {
    * 会挂着，这一条让它知道会话已不在等权限。
    */
   #onOpen(): void {
-    this.#connectionGeneration++;
     // Wait for all machine-level controls requested by AgentNode before reviving work.
     if (this.router.tasks) {
       this.#taskSync = this.node.pendingMachineSync;

@@ -197,7 +197,6 @@ export interface StartEchoAgentOptions {
   spawnGeminiAcp?: AgentAppDeps['spawnGeminiAcp'];
   /** 注入假的 Gemini 配额探测 */
   probeGeminiQuota?: AgentAppDeps['probeGeminiQuota'];
-  createSuperAgent?: AgentAppDeps['createSuperAgent'];
   getInvitation?: () => Promise<string>;
   /** 服务端根地址，如 `http://127.0.0.1:8787` */
   serverUrl: string;
@@ -303,7 +302,6 @@ export async function startEchoAgent(
     log: options.log ?? (() => {}),
     ...(options.spawnCodexAppServer === undefined ? {} : { spawnCodexAppServer: options.spawnCodexAppServer }),
     ...(options.spawnGeminiAcp === undefined ? {} : { spawnGeminiAcp: options.spawnGeminiAcp }),
-    ...(options.createSuperAgent ? { createSuperAgent: options.createSuperAgent } : {}),
     ...(options.probeGeminiQuota === undefined ? {} : { probeGeminiQuota: options.probeGeminiQuota }),
     listSessionsFn:
       recording === undefined ? ((async () => []) as typeof listSessions) : transcripts.listSessions,

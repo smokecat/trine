@@ -4,7 +4,15 @@ import { appendFileSync, chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { InternalSessionsStore } from './internal-sessions.ts';
-import { NativeLedger } from './native-ledger.ts';
+
+/** The table layout written by the removed Super Agent controller ledger. */
+function legacyLedger(path: string): Database {
+  const db = new Database(path);
+  db.exec(`CREATE TABLE native_sessions (
+    engine TEXT NOT NULL, id TEXT NOT NULL, topic TEXT NOT NULL, project TEXT NOT NULL,
+    PRIMARY KEY(engine,id))`);
+  return db;
+}
 
 const cleanups: (() => void)[] = [];
 afterEach(() => { for (const cleanup of cleanups.splice(0)) cleanup(); });
@@ -51,8 +59,7 @@ test('Index · every epoch ledger is merged, including one written before the in
   const dir = home();
   mkdirSync(join(dir, 'super-native'), { mode: 0o700 });
   for (const [name, id] of [['a'.repeat(64), 'thread-old'], ['b'.repeat(64), 'thread-new']] as const) {
-    const db = new Database(join(dir, 'super-native', name + '.sqlite'));
-    new NativeLedger(db, () => 1);
+    const db = legacyLedger(join(dir, 'super-native', name + '.sqlite'));
     db.run('INSERT INTO native_sessions VALUES(?,?,?,?)', ['codex', id, 'topic', '']);
     db.close();
   }
@@ -71,8 +78,7 @@ test('Index · every epoch ledger is merged, including one written before the in
 test('Index · an unusable index still hides ledger threads and refuses new ones', () => {
   const dir = home();
   InternalSessionsStore.open(dir).add('codex', 'thread-a');
-  const db = new Database(join(dir, 'super-native', 'd'.repeat(64) + '.sqlite'));
-  new NativeLedger(db, () => 1);
+  const db = legacyLedger(join(dir, 'super-native', 'd'.repeat(64) + '.sqlite'));
   db.run('INSERT INTO native_sessions VALUES(?,?,?,?)', ['gemini', 'thread-ledger', 'topic', '']);
   db.close();
   chmodSync(index(dir), 0o644);
@@ -94,8 +100,7 @@ test('Index · a read-only index hides every ledger thread, not only the ones be
   if (process.getuid?.() === 0) return;
   const dir = home();
   InternalSessionsStore.open(dir).add('codex', 'thread-a');
-  const db = new Database(join(dir, 'super-native', 'e'.repeat(64) + '.sqlite'));
-  new NativeLedger(db, () => 1);
+  const db = legacyLedger(join(dir, 'super-native', 'e'.repeat(64) + '.sqlite'));
   for (const id of ['thread-one', 'thread-two', 'thread-three'])
     db.run('INSERT INTO native_sessions VALUES(?,?,?,?)', ['claude', id, 'topic-' + id, '']);
   db.close();

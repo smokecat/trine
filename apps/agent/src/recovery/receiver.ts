@@ -7,7 +7,7 @@ import {
   RecoveryPage, RecoveryReceipt, RecoveryDecisions, type Cut,
 } from '@trine/core/protocol';
 import { stage } from './stage.ts';
-import type { Witness } from './continuity.ts';
+import type { Witness } from './witness-store.ts';
 
 function hold(ok: unknown): asserts ok {
   if (!ok) throw Error('Reception held');

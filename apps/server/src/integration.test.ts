@@ -852,7 +852,7 @@ describe('protected relay reception', () => {
       const { provision } = await import('./store/recovery.ts');
       const { Database } = await import('bun:sqlite');
       const { receive, recoveryTransport, initializeReceiver } =
-        await import('../../agent/src/super-agent/receiver.ts');
+        await import('../../agent/src/recovery/receiver.ts');
       const agent = await authenticate('mbp', 'agent', agentKeys);
       const phone = await authenticate('phone', 'client', clientKeys);
       provision(server.store.db, 'mbp', 'p1');
@@ -860,7 +860,7 @@ describe('protected relay reception', () => {
       expect((await v1.waitClose()).code).toBe(CLOSE.VERSION_MISMATCH);
       const client = await TestPeer.connect(server.port, 'client', 'phone', phone);
       const local = new Database(':memory:');
-      const { openWitness, provisionWitness } = await import('../../agent/src/super-agent/witness-store.ts');
+      const { openWitness, provisionWitness } = await import('../../agent/src/recovery/witness-store.ts');
       const slots = new Database(':memory:');
       const id = provisionWitness(slots);
       const witness = openWitness(slots, id);
@@ -877,7 +877,7 @@ describe('protected relay reception', () => {
         const messages = [1,2].map(seq => sealJson({ type: 'input.send', dir: 'c2a', sessionId: 's1',
           seq, ts: 1000, text: 'synthetic', clientMsgId: 'c' + seq }, machine.publicKey, sender.secretKey));
         let index = 0;
-        const coverage: import('../../agent/src/super-agent/coverage.ts').Coverage = {
+        const coverage: import('../../agent/src/recovery/coverage.ts').Coverage = {
           agent: machine, machine: 'mbp', pairing: 'p1',
           devices: [{ deviceId: 'phone', pairedAt: 1, boxPubKey: sender.publicKey, signPubKey: clientKeys.publicKey }],
           signatures: async cut => {
@@ -927,7 +927,7 @@ test('sender history releases a prefix only after witnessed registration and a m
   const { Database } = await import('bun:sqlite');
   const { provision } = await import('./store/recovery.ts');
   const { initializeReceiver, receive, recoveryTransport, registrationProof } =
-    await import('../../agent/src/super-agent/receiver.ts');
+    await import('../../agent/src/recovery/receiver.ts');
   const { SenderJournal } = await import('../../web/src/lib/sender-journal.ts');
   const { MemoryKv } = await import('../../web/src/lib/adapters.ts');
   const agent = await authenticate('mbp','agent',agentKeys);

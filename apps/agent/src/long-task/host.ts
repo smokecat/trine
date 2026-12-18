@@ -77,11 +77,10 @@ export function createTasks(deps: {
     schedule: (sid, fn) => router.scheduleTask(sid, fn),
     authorized(owner) {
       if (owner === 'local') return config.taskControl === true;
-      // Disabled or unavailable Super Agent must fail closed, including on cold recovery.
-      const native = owner.startsWith('native:');
-      const pairing = native ? owner.split(':')[1] : owner;
-      return node.recipients.list().some(r => pairingOwner(r) === pairing) &&
-        (!native || router.nativeAuthorized?.(owner) === true);
+      // Tasks delegated by the removed Super Agent carry a `native:` owner. They
+      // fail closed, including on cold recovery, until a paired device resumes them.
+      if (owner.startsWith('native:')) return false;
+      return node.recipients.list().some(r => pairingOwner(r) === owner);
     },
     async session(sid) {
       const s = await router.resolveSession(sid);

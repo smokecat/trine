@@ -13,7 +13,6 @@ import { parseSession } from '../control/session.ts';
 import type { Subcommand } from '../control/commands.ts';
 
 export interface AgentConfig {
-  nativeController?: { path: string; engines: string[] };
   sessionControl?: boolean;
   taskControl?: boolean;
   /** 服务端根地址（https:// 或 wss://；本地开发允许 http://） */
@@ -284,6 +283,16 @@ function nonEmptyEnv(value: string | undefined): string | undefined {
   return value === undefined || value.trim() === '' ? undefined : value.trim();
 }
 
+/**
+ * Settings of the removed Super Agent (`TRINE_SUPER_NATIVE`, `TRINE_SUPER_SUBSCRIPTIONS`,
+ * `TRINE_SUPER_PILOT`, `TRINE_SUPER_TEAM`, `TRINE_SUPER_RESOURCES`, ...). Startup only
+ * warns about them; their data stays on disk (docs/archive/SUPER_AGENT.md).
+ * `TRINE_SUPERVISED` is a restart setting and has no underscore after SUPER.
+ */
+export function removedSuperAgentSettings(env: Readonly<Record<string, string | undefined>>): string[] {
+  return Object.keys(env).filter((key) => key.startsWith('TRINE_SUPER_') && env[key] !== undefined).sort();
+}
+
 export class ConfigError extends Error {
   constructor(message: string) {
     super(message);
@@ -331,9 +340,6 @@ export function loadAgentConfig(
     name: name === '' ? undefined : name,
     pair: flags.has('pair'),
     enroll: flags.has('enroll'),
-    ...(env.TRINE_SUPER_NATIVE && {nativeController:{
-      path:env.TRINE_SUPER_NATIVE, engines:parseEngines(env.TRINE_ENGINES),
-    }}),
     ...(env['TRINE_LONG_TASK_CONTROL'] === 'on' ? { taskControl: true } : {}),
     ...(env['TRINE_SESSION_CONTROL'] === 'on' ? { sessionControl: true } : {}),
     defaultModel: nonEmpty(env['TRINE_DEFAULT_MODEL']) ?? DEFAULT_MODEL,

@@ -4,7 +4,7 @@ import { Database } from 'bun:sqlite';
 import { closeSync, fsyncSync, lstatSync, openSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { z } from 'zod';
-import { digest, reconcile } from './super-agent/reconcile.ts';
+import { digest, reconcile } from './recovery/reconcile.ts';
 
 const hash = z.hash('sha256');
 const action = z.enum(['reviewed','stop-followup']);

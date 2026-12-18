@@ -1,5 +1,4 @@
 import { createHash } from 'node:crypto';
-import { sep } from 'node:path';
 import { realpathSync, statSync } from 'node:fs';
 import {
   isLongTaskTerminal, type AgentToClientEvent, type LongTask, type LongTaskCommand, type LongTaskResult,
@@ -381,8 +380,6 @@ export class LongTasks {
       if (this.#closed || this.#adopting.has(id) || this.store.get(id) || this.holds(sessionId) ||
           busy(s) || !this.host.authorized(owner) || directory(cwd) !== key)
         throw new TaskError('授权、任务 ID 或会话已变化');
-      if (owner.startsWith('native:') && this.#workspaceConflict(cwd, id, spec))
-        throw new TaskError('项目目录已有长任务，请先核对原任务');
       const now = this.host.now();
       const task: LongTask = {
         id, sessionId, topicId, cwd, spec, title: spec.objective.trim().slice(0, 120),
@@ -462,8 +459,6 @@ export class LongTasks {
     } else if (cmd.action === 'accept') {
       if (t.status !== 'review' || t.spec.checks.length) throw new TaskError('仅待人工验收的任务可确认');
       await this.#restore(row);
-      if (owner.startsWith('native:') && (this.#closed || !this.host.authorized(owner)))
-        throw new TaskError('委派验收授权失效，请重新确认');
       this.#transition(row, 'accepted', '人工验收通过', 'passed');
     } else {
       if (active(t.status)) throw new TaskError('请先暂停任务');
@@ -494,30 +489,6 @@ export class LongTasks {
     return t;
   }
 
-  /** Avoid allocating a thread for denied or conflicting requests. The
-   * command repeats these checks after every asynchronous preflight. */
-  async nativePreflight(owner: string, cwd: string, id: string, spec: LongTaskSpec) {
-    if (this.#closed || !owner.startsWith('native:') || !this.host.authorized(owner) ||
-        !await this.host.workspaceAllowed(cwd)) return '委派授权或工作目录不可用';
-    if (this.#workspaceConflict(cwd, id, spec)) return '项目目录已有长任务，请先核对原任务';
-  }
-
-  // Ordinary tasks retain their explicit user choices. An autonomous
-  // delegation cannot take over another task's workspace or any subtree.
-  #workspaceConflict(cwd: string, id: string, spec: LongTaskSpec) {
-    const target = realpathSync(cwd) + sep;
-    for (const { task } of this.#held.values()) {
-      if (task.id === id || (task.spec.engineMode === 'read-only' && spec.engineMode === 'read-only')) continue;
-      const held = task.cwd + sep;
-      if (held.startsWith(target) || target.startsWith(held)) return true;
-      try {
-        const real = realpathSync(task.cwd) + sep;
-        if (real.startsWith(target) || target.startsWith(real)) return true;
-      } catch { /* Missing workspaces cannot overlap an accessible one. */ }
-    }
-    return false;
-  }
-
   #valid(row: TaskRow) {
     try { return !this.#closed && this.host.authorized(row.owner) && directory(row.task.cwd) === row.directory; }
     catch { return false; }
@@ -528,8 +499,6 @@ export class LongTasks {
     let attempted = false;
     try {
       if (!row.objective) throw new GoalConflictError();
-      if (row.owner.startsWith('native:') && this.#workspaceConflict(t.cwd, t.id, t.spec))
-        return this.#hold(row, 'blocked', '项目目录已有长任务，请先核对原任务');
       requireObjective(t.spec);
       if (!this.#valid(row) || !await this.host.workspaceAllowed(t.cwd)) throw new TaskError('设备授权失效或工作目录已变化');
       if (origin === 'automatic' && !this.host.settingsMatch(t, row.appliedEffort))

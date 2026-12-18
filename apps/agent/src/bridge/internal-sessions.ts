@@ -17,13 +17,15 @@ export interface InternalSessions {
 }
 
 /**
- * Controller and worker threads of the native Super Agent. With host access
- * they live in the user's ordinary CLI homes, so every ordinary session
- * surface asks this index before listing or opening a session.
+ * Engine threads that Trine itself drives for internal work. They live in the
+ * user's ordinary CLI homes, so every ordinary session surface asks this index
+ * before listing or opening a session.
  *
- * It is independent of the controller grant: the index keeps hiding earlier
- * threads after the Super Agent is switched off. Long-task sessions are
- * ordinary visible sessions and never enter it.
+ * The removed Super Agent wrote its controller and worker threads here and
+ * into per-epoch ledgers in the same directory. Both are still read so those
+ * threads stay hidden after the upgrade; the location and file name are kept
+ * for that reason. Long-task sessions are ordinary visible sessions and never
+ * enter it. See docs/archive/SUPER_AGENT.md.
  */
 export class InternalSessionsStore implements InternalSessions {
   readonly #ids = new Set<string>();
@@ -44,7 +46,7 @@ export class InternalSessionsStore implements InternalSessions {
       const stat = lstatSync(dir);
       if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw Error('Private directory required');
     } catch {
-      log('[super-agent] 内部会话索引目录不可用，原生主控将拒绝新建会话');
+      log('[internal-sessions] 内部会话索引目录不可用，无法登记新的内部会话');
       return new InternalSessionsStore(undefined);
     }
     const path = join(dir, 'internal-sessions.jsonl');
@@ -52,18 +54,19 @@ export class InternalSessionsStore implements InternalSessions {
     try {
       store.#load();
     } catch {
-      log('[super-agent] 内部会话索引不可读，原生主控将拒绝新建会话');
+      log('[internal-sessions] 内部会话索引不可读，无法登记新的内部会话');
       // The ledgers below still hide every thread they recorded.
       store = new InternalSessionsStore(undefined);
     }
-    // Every epoch database, including ones written by a release without the index.
+    // Every legacy controller ledger, including ones written by a release
+    // without the index. Read-only; nothing here deletes or migrates them.
     let names: string[] = [];
     try { names = readdirSync(dir).filter(name => /^[0-9a-f]{64}\.sqlite$/.test(name)); } catch { /* listed below */ }
     let unsaved = false;
     for (const name of names) {
       let rows: { engine: string; id: string }[];
       try { rows = ledgerSessions(join(dir, name)); } catch {
-        log('[super-agent] 无法从主控账本补齐内部会话索引，部分内部会话可能出现在列表中');
+        log('[internal-sessions] 无法从旧主控账本补齐内部会话索引，部分内部会话可能出现在列表中');
         continue;
       }
       for (const row of rows) {
@@ -75,7 +78,7 @@ export class InternalSessionsStore implements InternalSessions {
         store.#ids.add(row.id);
       }
     }
-    if (unsaved) log('[super-agent] 内部会话索引无法写入，本次仅在内存中屏蔽账本里的内部会话');
+    if (unsaved) log('[internal-sessions] 内部会话索引无法写入，本次仅在内存中屏蔽账本里的内部会话');
     return store;
   }
 

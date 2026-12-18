@@ -1,4 +1,3 @@
-import { NativeOperationSchema, NativeViewSchema } from './native.ts';
 /**
  * E2E 事件帧：client ↔ agent 之间加密信封内的明文 payload。
  * 服务端永远看不到这些帧——但路由字段必须**同时**出现在密文里，
@@ -34,7 +33,6 @@ import { NativeOperationSchema, NativeViewSchema } from './native.ts';
  * 前三步由 `assertEnvelopeBinding()` 封装，三端复用；seq 单调性需要接收方
  * 自己持有的游标，由调用方在 assert 通过后自行推进。
  */
-import { WatchSchema, ResourceNameSchema, ActionPreviewSchema, SuperChangeSchema, SuperCommandSchema, SuperQuerySchema, SuperProjectsSchema, SuperViewSchema, SuperResultSchema } from './super-agent.ts';
 import { z } from 'zod';
 import { LongTaskCommandSchema, LongTaskResultSchema, LongTaskSummarySchema } from './long-task.ts';
 import { SeqSchema } from './transport.ts';
@@ -107,102 +105,7 @@ const a2cBase = { ...commonBase, dir: z.literal('a2c') } as const;
 const c2aBase = { ...commonBase, dir: z.literal('c2a') } as const;
 
 // 只走机器级密文。显式拒绝会话字段，避免错误地进入普通会话的序列。
-const superBase = { reqId: z.string().min(1).max(128), sessionId: z.never().optional() };
-const superRequest = { ...c2aBase, ...superBase };
-const superResponse = { ...a2cBase, ...superBase };
-const superCursor = z.int().nonnegative();
-const resourceName = ResourceNameSchema;
-const location = z.string().min(1).max(1024).regex(/^[^\x00-\x1f]+$/);
-const note = { space: resourceName, name: resourceName };
-export const ResourceOperationSchema = z.discriminatedUnion('kind', [
-  z.strictObject({ kind: z.literal('catalog') }),
-  z.strictObject({ kind: z.literal('index'), root: location }),
-  z.strictObject({ kind: z.literal('handoff'), root: location, name: resourceName }),
-  z.strictObject({ kind: z.literal('document'), root: location, name: location }),
-  z.strictObject({ kind: z.literal('note'), ...note }),
-  z.strictObject({ kind: z.literal('save'), ...note, version: superCursor, text: z.string().min(1).max(16384) }),
-  z.strictObject({ kind: z.literal('stop'), task: z.uuid(), attempt: z.uuid(), branch: z.enum(['branchA','branchB']) }),
-]);
-export type ResourceOperation = z.infer<typeof ResourceOperationSchema>;
-export const ResourceResultSchema = z.strictObject({
-  items: z.array(location).max(256).optional(), notes: z.array(location).max(256).optional(),
-  text: z.string().max(16384).optional(), version: superCursor.optional(), identity: location.optional(),
-});
-export type ResourceResult = z.infer<typeof ResourceResultSchema>;
-const superRequests = [
-  z.strictObject({ ...superRequest, type: z.literal('super.native.request'), token: z.uuid(), epoch: z.uuid(),
-    settingsRevision: z.int().nonnegative(), operation: NativeOperationSchema,
-    known: z.string().regex(/^[a-f0-9]{64}$/).optional() }),
-  z.strictObject({ ...superRequest, type: z.literal('super.resource.request'), token: z.uuid(), epoch: z.uuid(),
-    expires: superCursor, operation: ResourceOperationSchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.action.request'), token: z.uuid(),
-    ticket: z.union([ActionPreviewSchema.shape.ticket, z.string().regex(/^subscription:[0-9a-f-]{36}$/)]), challenge: z.uuid().optional(), allow: z.boolean().optional() })
-    .refine(v => (v.allow === undefined) === (v.challenge === undefined)),
-  z.strictObject({ ...superRequest, type: z.literal('super.read.request'), token: z.uuid(), epoch: z.uuid(), query: SuperQuerySchema }),
-  z.strictObject({ ...superRequest, type: z.literal('super.open.request'), development: z.enum(['local','metered']).optional(), modelPolicy: z.literal(true).optional(), watches: z.literal(true).optional(), briefing: z.literal(true).optional(), briefNotice: z.literal(true).optional(), liveSession: z.uuid().optional(), version: z.literal(1), paidText: z.literal(true).optional(), subscriptionText: z.literal(true).optional(), automaticText: z.literal(true).optional(), mobileApproval: z.literal(true).optional() }),
-  z.strictObject({ ...superRequest, type: z.literal('super.command.request'), token: z.uuid(), command: SuperCommandSchema }),
-  z.strictObject({
-    ...superRequest, type: z.literal('super.sync.request'), token: z.uuid(),
-    epoch: z.uuid(), after: superCursor, limit: z.int().min(1).max(100),
-  }),
-] as const;
-const superResponses = [
-  z.strictObject({ ...superResponse, type: z.literal('super.native.response'), epoch: z.uuid(),
-    digest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
-    view: NativeViewSchema.optional(), error: z.string().max(500).optional() })
-    .refine(r => r.error ? !r.digest && !r.view : !!r.view || !!r.digest),
-  z.strictObject({ ...superResponse, type: z.literal('super.resource.response'), epoch: z.uuid(), result: ResourceResultSchema.nullable() }),
-  z.strictObject({ ...superResponse, type: z.literal('super.action.response'), challenge: z.uuid().optional(),
-    accepted: z.boolean().optional() }).refine(v => (v.accepted === undefined) !== (v.challenge === undefined)),
-  z.strictObject({ ...superResponse, type: z.literal('super.read.response'), epoch: z.uuid(), cursor: superCursor, view: SuperViewSchema }),
-  z.strictObject({
-    ...superResponse, type: z.literal('super.open.response'),
-    sourceProject: z.strictObject({ pin: z.string().regex(/^[a-f0-9]{64}$/),
-      files: z.array(z.string().min(1).max(160)).min(1).max(16),
-      candidates: z.array(z.strictObject({ candidate: z.string().regex(/^[a-f0-9]{64}$/),
-        phase: z.enum(['reviewed', 'delivered', 'accepted']) })).max(5) }).optional(),
-    projectNotes: z.array(z.strictObject({
-      conversationId: z.uuid(), cursor: z.int().positive(), sourceRevision: z.int().positive(),
-      text: z.string().min(1).max(8192),
-    })).max(5).optional(),
-    mobileApproval: z.strictObject({
-      ticket: z.string().regex(/^subscription:[0-9a-f-]{36}$/),
-      preview: z.string().min(1).max(131072), stage: z.enum(['prepare','share']),
-    }).optional(),
-    liveActions: z.array(ActionPreviewSchema).max(32).optional(), version: z.literal(1),
-    modelPolicy: z.strictObject({
-      revision: superCursor, preset: z.enum(['balanced','conservative','aggressive']),
-      trial: z.strictObject({ maxTasks: superCursor, maxPlannerMicros: superCursor }).optional(),
-      mode: z.enum(['manual','recommend','automatic']), scene: z.enum(['answer','planning','evidence']),
-      analytics: z.boolean(), frozen: z.boolean(), blocked: z.boolean(), recommended: z.boolean(),
-      adopted: z.boolean(), automaticAllowed: z.boolean(), baseline: z.string().max(48), candidate: z.string().max(48),
-      comparison: z.array(z.strictObject({ passed: superCursor, medianMicros: z.number().nonnegative(),
-        medianLatency: z.number().nonnegative() }).nullable()).length(2).optional(),
-      baselineSamples: superCursor, candidateSamples: superCursor, calls: superCursor, used: superCursor,
-      expanded: superCursor, lost: superCursor,
-      models: z.array(z.strictObject({ id: z.string().max(48), version: z.string().max(48),
-        tier: z.enum(['fast','standard','deep']), available: z.boolean(), ceiling: superCursor })).max(12),
-    }).optional(),
-    watches: z.array(WatchSchema).max(12).optional(),
-    briefing: z.strictObject({
-      enabled: z.boolean(), revision: superCursor, next: superCursor.nullable(),
-      history: z.array(z.strictObject({
-        id: z.uuid(), at: superCursor, retry: superCursor.nullable(),
-        status: z.enum(['pending','reading','partial','silent','ready','cancelled']),
-        calendar: z.string().max(1024).nullable(), todos: z.string().max(1024).nullable(),
-        summary: z.string().max(1024).nullable(),
-      })).max(8),
-    }).optional(),
-    projects: SuperProjectsSchema.optional(),
-    token: z.uuid(), enabled: z.boolean(), revision: superCursor, epoch: z.uuid(), cursor: superCursor,
-  }),
-  z.strictObject({ ...superResponse, type: z.literal('super.command.response'), result: SuperResultSchema }),
-  z.strictObject({
-    ...superResponse, type: z.literal('super.sync.response'), epoch: z.uuid(), cursor: superCursor,
-    reset: z.boolean(), changes: z.array(SuperChangeSchema).max(100),
-  }),
-  z.strictObject({ ...superResponse, type: z.literal('super.error'), reason: z.enum(['unavailable', 'reopen', 'disabled']) }),
-] as const;
+const machineReqBase = { reqId: z.string().min(1).max(128), sessionId: z.never().optional() };
 
 const ReqIdSchema = z.string().min(1);
 
@@ -2181,14 +2084,11 @@ export const ErrorFatalSchema = z.object({
 
 /** agent → client 事件帧 */
 export const AgentToClientEventSchema = z.discriminatedUnion('type', [
-  ...superResponses,
-  z.strictObject({ ...superResponse, type: z.literal('longTask.response'), result: LongTaskResultSchema }),
+  z.strictObject({ ...a2cBase, ...machineReqBase, type: z.literal('longTask.response'), result: LongTaskResultSchema }),
   z.strictObject({ ...a2cBase, type: z.literal('longTask.updated'), sessionId: z.never().optional(), task: LongTaskSummarySchema }),
   z.strictObject({ ...a2cBase, type: z.literal('longTask.notice'), sessionId: z.string().min(1),
     revision: z.number().int().nonnegative().optional(), reason: z.string().max(500).optional(),
     taskId: z.string().uuid(), outcome: z.enum(['passed', 'review', 'blocked']) }),
-  z.strictObject({ ...a2cBase, type: z.literal('super.brief.notice'), sessionId: z.never().optional(),
-    status: z.enum(['ready', 'partial']) }),
   AssistantDeltaSchema,
   AssistantDoneSchema,
   ThinkingStartSchema,
@@ -2257,8 +2157,7 @@ export type AgentToClientEvent = z.infer<typeof AgentToClientEventSchema>;
 
 /** client → agent 事件帧 */
 export const ClientToAgentEventSchema = z.discriminatedUnion('type', [
-  ...superRequests,
-  z.strictObject({ ...c2aBase, ...superBase, type: z.literal('longTask.request'), command: LongTaskCommandSchema }),
+  z.strictObject({ ...c2aBase, ...machineReqBase, type: z.literal('longTask.request'), command: LongTaskCommandSchema }),
   InputSendSchema,
   LongTaskInputSchema,
   InputRecallSchema,

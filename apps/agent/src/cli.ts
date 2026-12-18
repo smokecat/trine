@@ -23,9 +23,8 @@ import { AuthClientError } from '@trine/core/net';
 import { readInvitation } from './enrollment-input.ts';
 import { createInterface } from 'node:readline/promises';
 import { AgentApp } from './app/app.ts';
-import { superAgentFactory } from './super-agent/startup.ts';
 import { installProcessGuards } from './app/process-guards.ts';
-import { ConfigError, loadAgentConfig, parseSubcommand, USAGE } from './app/config.ts';
+import { ConfigError, loadAgentConfig, parseSubcommand, removedSuperAgentSettings, USAGE } from './app/config.ts';
 import { acquireInstanceLock, InstanceLockError } from './app/instance-lock.ts';
 import { controlSocketPath, runSubcommand, type CommandIO } from './control/commands.ts';
 import { attachControlServer } from './control/host.ts';
@@ -93,14 +92,16 @@ async function main(): Promise<void> {
   }
   process.on('exit', () => lock.release());
 
-  const createSuperAgent = superAgentFactory(config.home, process.env);
+  const removed = removedSuperAgentSettings(process.env);
+  if (removed.length > 0) {
+    log(color.yellow(`[config] Super Agent 已移除，忽略 ${removed.join('、')}；原有数据未删除，清理方法见 docs/archive/SUPER_AGENT.md`));
+  }
   const { titleProvider, TitleQueue } = await import('./bridge/auto-title.ts');
   const provider = titleProvider(process.env, fetch);
   // Child engines and tools inherit the environment.
   delete process.env.TRINE_AUTO_TITLE_API_KEY;
   const app = await AgentApp.create(config, { log,
     ...(provider ? { titleQueue: new TitleQueue(provider) } : {}),
-    createSuperAgent,
     ...(config.enroll ? { getInvitation: readInvitation } : {}) });
   log(
     `${color.bold('trine-agent')} machine=${app.node.machineId} name=${app.node.identity.name} ` +

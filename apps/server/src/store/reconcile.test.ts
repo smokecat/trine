@@ -5,9 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPair, generateSignKeyPair, sealJson, signDetached, sodiumReady } from '@trine/core/crypto';
 import { coverageMessage, type Cut, type SenderFrame } from '@trine/core/protocol';
-import { initializeReceiver, receive } from '../../../agent/src/super-agent/receiver.ts';
-import { openWitness, provisionWitness } from '../../../agent/src/super-agent/witness-store.ts';
-import { reconcile } from '../../../agent/src/super-agent/reconcile.ts';
+import { initializeReceiver, receive } from '../../../agent/src/recovery/receiver.ts';
+import { openWitness, provisionWitness } from '../../../agent/src/recovery/witness-store.ts';
+import { reconcile } from '../../../agent/src/recovery/reconcile.ts';
 import { review } from '../../../agent/src/review-recovery.ts';
 import { Store } from './index.ts';
 import { ParkedQueue } from './parked.ts';
@@ -170,7 +170,7 @@ for (const legacy of [false,true]) test('unproven scope or shared history holds 
 });
 
 test('a delayed response cannot answer a different protected request',async () => {
-  const { recoveryTransport } = await import('../../../agent/src/super-agent/receiver.ts');
+  const { recoveryTransport } = await import('../../../agent/src/recovery/receiver.ts');
   let previous: string | undefined;
   const server = Bun.serve({hostname:'127.0.0.1',port:0,async fetch(req) {
     const {requestId} = await req.json() as {requestId:string};

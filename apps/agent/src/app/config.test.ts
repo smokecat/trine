@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { ConfigError, DEFAULT_MODEL, agentPaths, loadAgentConfig, parseSubcommand } from './config.ts';
+import { ConfigError, DEFAULT_MODEL, agentPaths, loadAgentConfig, parseSubcommand, removedSuperAgentSettings } from './config.ts';
 
 const env = { TRINE_SERVER: 'https://relay.example' };
 
@@ -97,6 +97,17 @@ describe('enrollment CLI configuration', () => {
         expect(String(error)).not.toContain('user:secret');
       }
     }
+  });
+});
+
+describe('removed Super Agent settings', () => {
+  test('are listed for a warning and never fail startup or reach the config', () => {
+    const legacy = { ...env, TRINE_SUPER_NATIVE: '/synthetic/grant.json', TRINE_SUPER_TEAM: 'x', TRINE_SUPERVISED: '1' };
+    expect(removedSuperAgentSettings(legacy)).toEqual(['TRINE_SUPER_NATIVE', 'TRINE_SUPER_TEAM']);
+    expect(removedSuperAgentSettings(env)).toEqual([]);
+    const config = loadAgentConfig([], legacy) as unknown as Record<string, unknown>;
+    expect(config.nativeController).toBeUndefined();
+    expect(JSON.stringify(config)).not.toContain('grant.json');
   });
 });
 

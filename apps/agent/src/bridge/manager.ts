@@ -117,7 +117,7 @@ export interface SessionManagerOptions {
   emitter: EventEmitter;
   externalSessions?: ExternalSessions;
   /**
-   * 原生主控的内部会话（super-agent/internal-sessions.ts）。它们和普通会话落在同一个
+   * Trine 自己驱动的内部会话（bridge/internal-sessions.ts）。它们和普通会话落在同一个
    * CLI 目录里，这里一律当作不存在：不列出、不给 meta、不能改名或删除、不能拉起。
    */
   isInternalSession?: (sessionId: string) => boolean;

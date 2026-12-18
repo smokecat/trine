@@ -115,7 +115,6 @@ export function buildMachineInfo(input: {
   activeSessionCount: number;
   maxSessions: number;
   rateLimits?: RateLimits | undefined;
-  superAgent?: MachineInfo['superAgent'];
   extensions?: MachineExtensionsSummary | undefined;
   restart?: MachineRestartInfo | undefined;
   claudeLatest?: MachineClaudeLatest | undefined;
@@ -131,7 +130,6 @@ export function buildMachineInfo(input: {
     activeSessionCount: input.activeSessionCount,
     maxSessions: input.maxSessions,
     ...(input.rateLimits === undefined ? {} : { rateLimits: input.rateLimits }),
-    ...(input.superAgent ? { superAgent: input.superAgent } : {}),
     ...(input.extensions === undefined ? {} : { extensions: input.extensions }),
     ...(input.restart === undefined ? {} : { restart: input.restart }),
     ...(input.claudeLatest === undefined ? {} : { claudeLatest: input.claudeLatest }),
