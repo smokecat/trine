@@ -13,7 +13,8 @@ const codex = z.object({
   auth_mode: z.literal('chatgpt'), OPENAI_API_KEY: z.null().optional(),
   tokens: z.object({ access_token: field, account_id: field, login_owner_id: field.nullish() }),
 });
-const claude = z.strictObject({ claudeAiOauth: z.object({
+// The CLI keeps other top-level entries here, such as MCP server logins.
+const claude = z.object({ claudeAiOauth: z.object({
   subscriptionType: z.enum(['max','pro']), accountUuid: field, organizationUuid: field,
   expiresAt: z.int().positive(), accessToken: field,
 }) });
@@ -90,7 +91,12 @@ export class NativeLogins {
     return value;
   }
 
-  async acquire(engine: NativeEngineId, signal: AbortSignal) {
+  /**
+   * `host` is a full-access engine that runs on the real login and renews it
+   * itself. The token here is then only an account proof: an expired snapshot
+   * neither blocks the start nor invalidates a finished long turn.
+   */
+  async acquire(engine: NativeEngineId, signal: AbortSignal, host = false) {
     if (!this.accounts[engine]) return;
     signal.throwIfAborted();
     let login = this.checked(engine);
@@ -107,6 +113,12 @@ export class NativeLogins {
       signal.throwIfAborted();
       login = this.checked(engine);
     }
+    // The account can change while a turn runs. Its token may legitimately rotate.
+    const verifyIdentity = () => {
+      signal.throwIfAborted();
+      this.checked(engine);
+    };
+    if (host) return {login,verify:verifyIdentity,verifyIdentity};
     if (!(login.expires > Date.now() + 30000))
       throw new NativeToolError(engine + ' 普通 CLI 登录已过期，请在本机续期后重试');
     const verify = () => {
@@ -114,7 +126,7 @@ export class NativeLogins {
       if (this.checked(engine).expires <= Date.now() || login.expires <= Date.now())
         throw new NativeToolError(engine + ' 普通 CLI 登录已过期，请在本机续期后重试');
     };
-    return {login,verify};
+    return {login,verify,verifyIdentity};
   }
 }
 

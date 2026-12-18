@@ -362,6 +362,66 @@ describe('CodexEngine', () => {
     codex.dispose();
   });
 
+  test('原生主控的内部 thread：列表源头跳过、不占分页名额、不认作本引擎会话、不推标题', async () => {
+    // 前 12 页全是内部 thread（超过原来的 10 页上限），普通会话排在最后一页
+    const pages = 12;
+    const calls: (string | undefined)[] = [];
+    const server = new FakeAppServer({
+      'thread/list': (p) => {
+        const cursor = (p as { cursor?: string }).cursor;
+        calls.push(cursor);
+        const page = cursor === undefined ? 0 : Number(cursor);
+        if (page < pages) {
+          return {
+            data: Array.from({ length: 100 }, (_, i) => fakeThread(`internal-${page}-${i}`)),
+            nextCursor: String(page + 1),
+          };
+        }
+        return { data: [fakeThread('internal-tail'), fakeThread('ordinary')], nextCursor: null };
+      },
+      'thread/read': (p) => ({ thread: fakeThread((p as { threadId: string }).threadId) }),
+      'account/read': () => ({ account: { type: 'chatgpt' } }),
+      'account/rateLimits/read': () => ({}),
+    });
+    const titles: string[] = [];
+    const codex = new CodexEngine({
+      spawn: server.spawn,
+      clientOptions: { idleMs: 60_000 },
+      isInternalSession: (id) => id.startsWith('internal-'),
+    });
+    codex.onTitle((id) => titles.push(id));
+    expect((await codex.listSessions()).map((m) => m.sessionId)).toEqual(['ordinary']);
+    expect(calls).toHaveLength(pages + 1);
+    expect(codex.cachedSessions().map((m) => m.sessionId)).toEqual(['ordinary']);
+    expect(codex.metaOf('internal-tail')).toBeUndefined();
+    // 即使 app-server 查得到，也不当作普通会话（不发 thread/read）
+    expect(await codex.owns('internal-tail')).toBe(false);
+    expect(server.calls.some((c) => c.method === 'thread/read')).toBe(false);
+    expect(await codex.owns('ordinary')).toBe(true);
+    const notify = (threadId: string, threadName: string): void =>
+      server.handlers!.onLine(JSON.stringify({ method: 'thread/name/updated', params: { threadId, threadName } }));
+    notify('internal-tail', 'Controller');
+    notify('ordinary', 'Renamed');
+    await Bun.sleep(5);
+    expect(titles).toEqual(['ordinary']);
+    codex.dispose();
+  });
+
+  test('没有内部 thread 时列表仍按原来的页数上限停下', async () => {
+    let calls = 0;
+    const { codex } = engine({
+      'thread/list': () => {
+        calls += 1;
+        return { data: [fakeThread(`t-${calls}`)], nextCursor: String(calls) };
+      },
+      'account/read': () => ({ account: { type: 'chatgpt' } }),
+      'account/rateLimits/read': () => ({}),
+    });
+    expect(await codex.listSessions()).toHaveLength(10);
+    expect(calls).toBe(10);
+    codex.dispose();
+  });
+
   test('owns：列表里有的不问；thread/read 能查到的记住；查无此 thread 短期缓存', async () => {
     let clock = 0;
     let reads = 0;

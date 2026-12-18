@@ -53,6 +53,8 @@ import { writeIdentity } from '../net/identity.ts';
 import { AgentNode } from '../net/node.ts';
 import type { PairingSession, PeerIdentity } from '../net/pairing.ts';
 import type { SuperApi } from '../super-agent/api.ts';
+import { InternalSessionsStore } from '../super-agent/internal-sessions.ts';
+import type { HostEnvironment } from '../super-agent/native-engine-profile.ts';
 import type { Recipient } from '../net/recipients.ts';
 import type { BackoffOptions, SocketLike } from '../net/ws-client.ts';
 import { agentPaths, type AgentConfig } from './config.ts';
@@ -115,6 +117,8 @@ export interface AgentAppDeps {
   titleQueue?: import('../bridge/auto-title.ts').TitleQueue;
   /** 显式登记时注入，默认不打开独立库。 */
   createSuperAgent?: (connection: (sender: Recipient) => number | undefined, usage: () => Pick<MachineInfo, 'engines' | 'rateLimits'> & { refreshClaude: () => Promise<unknown> }) => SuperApi;
+  /** 原生主控完全访问时用的宿主环境（测试注入临时目录）；不给 = 服务账号的真实 HOME 与环境 */
+  nativeHost?: HostEnvironment;
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
   spawnCodexAppServer?: SpawnAppServer;
   /**
@@ -221,6 +225,7 @@ export class AgentApp {
   #extRegistry!: ExtensionRegistry;
   #extLinks!: SessionLinksStore;
   #extRecords!: SessionRecordsStore;
+  #isInternalSession: (sessionId: string) => boolean = () => false;
   #extensions!: ExtensionService;
   #restart!: RestartCoordinator;
   /** 读 git HEAD 的工作区；undefined = 不是 git 工作区 */
@@ -339,6 +344,11 @@ export class AgentApp {
             now,
           });
 
+    // 原生主控的内部会话索引：必须早于引擎和 manager（列表、模型目录探测一开始就要用），
+    // 且不依赖 Super Agent 是否启用——关掉以后以前的内部会话仍然不进普通列表
+    const internalSessions = InternalSessionsStore.open(config.home, log);
+    const isInternalSession = (sessionId: string): boolean => internalSessions.has(sessionId);
+
     const codexSpawn =
       deps.spawnCodexAppServer ??
       (config.codexEnabled === true && Bun.which(config.codexBin ?? 'codex') !== null
@@ -349,6 +359,7 @@ export class AgentApp {
         ? undefined
         : new CodexEngine({
             spawn: codexSpawn,
+            isInternalSession,
             clientVersion: AGENT_VERSION,
             now,
             log,
@@ -373,6 +384,7 @@ export class AgentApp {
         ? undefined
         : new GeminiEngine({
             spawn: geminiSpawn,
+            isInternalSession,
             clientVersion: AGENT_VERSION,
             ...(geminiBin === undefined || injected !== undefined
               ? {}
@@ -401,6 +413,7 @@ export class AgentApp {
       ...(deps.titleQueue ? { titleQueue: deps.titleQueue } : {}),
       emitter,
       now,
+      isInternalSession,
       ...(externalEngines.length === 0 ? {} : { externalSessions: combineExternalSessions(externalEngines, log) }),
       uploadsDir: (sessionId) => attachments.sessionDir(sessionId),
       // 会话里跑的 `trine-agent restart` 据此找到本 agent、认出发起的会话
@@ -541,6 +554,7 @@ export class AgentApp {
       sessionControl: config.sessionControl === true,
       ...(superAgent ? { superAgent } : {}),
       manager,
+      isInternalSession,
       emitter,
       state,
       prompts,
@@ -634,7 +648,9 @@ export class AgentApp {
     if (config.nativeController && superAgent) {
       try {
         superAgent.installNative({
-          config, router, machine: node.machineId,
+          config, router, machine: node.machineId, internalSessions,
+          // 只有这里把服务账号的真实环境交给主控；测试和其他装配一律落在 trine home 内的模拟宿主
+          host: deps.nativeHost ?? { home: homedir(), env: process.env },
           refreshLogin: async engine => {
             if (engine === 'codex') await codex?.call('account/read', {refreshToken:true});
             else if (engine === 'gemini') await gemini?.refreshQuota({force:true});
@@ -652,6 +668,7 @@ export class AgentApp {
     app.#extRegistry = extRegistry;
     app.#extLinks = links;
     app.#extRecords = records;
+    app.#isInternalSession = isInternalSession;
     // 时间线记录卡：关联的增删（不论来源）都留一条，新记录广播给全部设备
     recordLinkChanges(links, records, (ext) => extRegistry.get(ext)?.manifest?.name ?? ext);
     records.onAppend((targetSessionId, record) => {
@@ -1104,7 +1121,7 @@ export class AgentApp {
   /** 给这些会话各留一条时间线记录卡（已删除的会话跳过） */
   #noteRestart(notices: readonly RestartNotice[], kind: string, label: string, message: string): void {
     for (const notice of notices) {
-      if (this.flags.isDeleted(notice.sessionId)) continue;
+      if (this.flags.isDeleted(notice.sessionId) || this.#isInternalSession(notice.sessionId)) continue;
       const note = notice.note === undefined || notice.note === '' ? message : `${message}（${notice.note}）`;
       try {
         this.#extRecords.append(notice.sessionId, {
@@ -1132,7 +1149,7 @@ export class AgentApp {
     this.#noteRestart(marker.notices, 'agent.restart', 'agent 已重启', summary);
     for (const notice of marker.notices) {
       if (notice.continuePrompt === undefined || notice.continuePrompt.trim() === '') continue;
-      if (this.flags.isDeleted(notice.sessionId)) continue;
+      if (this.flags.isDeleted(notice.sessionId) || this.#isInternalSession(notice.sessionId)) continue;
       const text = `[trine] agent 已重启：${summary}。\n\n${notice.continuePrompt}`;
       try {
         await this.router.sendAsUser(notice.sessionId, text);

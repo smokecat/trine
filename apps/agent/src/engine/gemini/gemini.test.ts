@@ -559,6 +559,45 @@ describe('GeminiEngine / GeminiSession（agy acp）', () => {
     expect(titles).toEqual(['Run Tests']);
   });
 
+  test('原生主控的内部会话：列表源头跳过、不占分页名额，取模型目录时不续接它', async () => {
+    // 前 25 页全是内部会话（超过原来的 20 页上限），其中还有最久没动过的；普通会话在最后一页
+    const pages = 25;
+    let lists = 0;
+    const reader = new FakeAcp({
+      'session/list': (p) => {
+        lists += 1;
+        const cursor = (p as { cursor?: string }).cursor;
+        const page = cursor === undefined ? 0 : Number(cursor);
+        if (page < pages) {
+          return {
+            sessions: [{ sessionId: `internal-${page}`, cwd: '/p', updatedAt: '2020-01-01T00:00:00Z' }],
+            nextCursor: String(page + 1),
+          };
+        }
+        return {
+          sessions: [
+            { sessionId: 'internal-tail', cwd: '/p', updatedAt: '2019-01-01T00:00:00Z' },
+            { sessionId: 'ordinary', cwd: '/p', title: 'Fix bug', updatedAt: '2026-11-26T07:56:45Z' },
+          ],
+        };
+      },
+      'session/resume': () => fakeSessionResponse(),
+      'session/close': () => ({}),
+    });
+    const engine = new GeminiEngine({
+      spawn: { main: new FakeAcp().spawn, full: new FakeAcp().spawn, reader: reader.spawn },
+      isInternalSession: (id) => id.startsWith('internal-'),
+    });
+    expect((await engine.listSessions()).map((m) => m.sessionId)).toEqual(['ordinary']);
+    expect(lists).toBe(pages + 1);
+    expect(engine.metaOf('internal-tail')).toBeUndefined();
+    expect(await engine.owns('internal-tail')).toBe(false);
+    await engine.refresh();
+    const resumed = reader.calls.filter((c) => c.method === 'session/resume').map((c) => (c.params as { sessionId: string }).sessionId);
+    expect(resumed).toEqual(['ordinary']);
+    engine.dispose();
+  });
+
   test('配额刷新：进 summary.rateLimits，非 force 按间隔节流，force 立刻重探；更新后记新版本并回收空闲进程', async () => {
     let clock = 1_000_000;
     let probes = 0;

@@ -116,6 +116,11 @@ export interface SessionManagerOptions {
   titleQueue?: import('./auto-title.ts').TitleQueue;
   emitter: EventEmitter;
   externalSessions?: ExternalSessions;
+  /**
+   * 原生主控的内部会话（super-agent/internal-sessions.ts）。它们和普通会话落在同一个
+   * CLI 目录里，这里一律当作不存在：不列出、不给 meta、不能改名或删除、不能拉起。
+   */
+  isInternalSession?: (sessionId: string) => boolean;
   /** 并发活跃会话上限（超出即拒绝新建，不静默排队） */
   maxConcurrent?: number;
   /** 空闲多久回收子进程（毫秒） */
@@ -274,6 +279,7 @@ export class SessionManager {
   /** 会话元数据（含已关闭但仍在列表里的） */
   readonly #meta = new Map<string, SessionMeta>();
   readonly #external: ExternalSessions | undefined;
+  readonly #internal: (sessionId: string) => boolean;
   /** 空闲回收定时器（按需起，unref） */
   #reapTimer: unknown = undefined;
 
@@ -287,6 +293,7 @@ export class SessionManager {
     this.#taskBusy = options.taskBusy;
     this.#emitter = options.emitter;
     this.#external = options.externalSessions;
+    this.#internal = options.isInternalSession ?? (() => false);
     this.#maxConcurrent = options.maxConcurrent ?? DEFAULT_MAX_CONCURRENT;
     this.#idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
     this.#now = options.now ?? (() => Date.now());
@@ -380,6 +387,7 @@ export class SessionManager {
     engineMode?: string | undefined;
     effort?: string | undefined;
   }): AcquireResult {
+    if (this.#internal(args.sessionId)) throw new Error(`session not found: ${args.sessionId}`);
     const known = this.#meta.get(args.sessionId);
     if (known && (known.engine ?? CLAUDE_ENGINE_ID) !== (args.engine ?? CLAUDE_ENGINE_ID)) {
       throw new Error('会话已绑定其他引擎');
@@ -613,6 +621,7 @@ export class SessionManager {
 
     for (const info of infos) {
       seen.add(info.sessionId);
+      if (this.#internal(info.sessionId)) continue;
       // 墓碑兜底：删除后子进程 re-stamp 等意外可能留下残缺 jsonl，别让它复活
       if (this.#flags?.isDeleted(info.sessionId) === true) continue;
       // 派生字段回填缓存（验收 V1）：之后 snapshot / #onMeta 的广播与本次列表同口径
@@ -623,7 +632,7 @@ export class SessionManager {
     // 同时在运行的其他引擎会话：标题、分支等以目录为准（如 CLI 里改了名），运行时字段以缓存为准
     for (const meta of external) {
       const cached = this.#meta.get(meta.sessionId);
-      if (cached === undefined) continue;
+      if (cached === undefined || this.#internal(meta.sessionId)) continue;
       this.#meta.set(meta.sessionId, {
         ...cached,
         title: meta.title === '' ? cached.title : meta.title,
@@ -638,7 +647,7 @@ export class SessionManager {
 
     // 本进程新建但尚未落盘的会话（还没发过消息就不会有 jsonl）
     for (const [id, meta] of this.#meta) {
-      if (seen.has(id)) continue;
+      if (seen.has(id) || this.#internal(id)) continue;
       if (this.#flags?.isDeleted(id) === true) continue;
       const live = this.#sessions.get(id);
       out.push(
@@ -653,7 +662,7 @@ export class SessionManager {
     }
 
     for (const meta of external) {
-      if (seen.has(meta.sessionId) || this.#meta.has(meta.sessionId)) continue;
+      if (seen.has(meta.sessionId) || this.#meta.has(meta.sessionId) || this.#internal(meta.sessionId)) continue;
       if (this.#flags?.isDeleted(meta.sessionId) === true) continue;
       out.push(this.#decorateExternal(meta));
     }
@@ -674,6 +683,7 @@ export class SessionManager {
 
   /** 会话元数据快照（session.updated 广播用；已合并标记） */
   metaOf(sessionId: string): SessionMeta | undefined {
+    if (this.#internal(sessionId)) return undefined;
     const meta = this.#meta.get(sessionId);
     if (meta !== undefined) return this.decorate(meta);
     const external = this.#external?.metaOf(sessionId);
@@ -759,6 +769,7 @@ export class SessionManager {
 
   /** SDK getSessionInfo（不传 dir：全项目目录查找） */
   sessionInfo(sessionId: string): Promise<SDKSessionInfo | undefined> {
+    if (this.#internal(sessionId)) return Promise.resolve(undefined);
     return this.#getSessionInfo(sessionId);
   }
 
@@ -772,6 +783,7 @@ export class SessionManager {
    * 贫瘠的 meta 会把列表标题退成短码、摘要清空。查询失败按缓存原样出。
    */
   async snapshot(sessionId: string): Promise<SessionMeta | undefined> {
+    if (this.#internal(sessionId)) return undefined;
     const current = this.#meta.get(sessionId);
     if (current !== undefined) {
       if (current.title === '' || current.lastEvent === undefined) {
@@ -791,12 +803,14 @@ export class SessionManager {
 
   /** 写转录的 custom-title（与 CLI `/rename` 同格式）。文件不存在 / 0 字节时 SDK 抛错 */
   renameTranscript(sessionId: string, title: string): Promise<void> {
+    if (this.#internal(sessionId)) return Promise.reject(new Error(`session not found: ${sessionId}`));
     if (this.#isExternal(sessionId)) return this.#external!.rename(sessionId, title);
     return this.#renameSession(sessionId, title);
   }
 
   /** 删转录 jsonl 与子代理目录。找不到时 SDK 抛错 */
   deleteTranscript(sessionId: string): Promise<void> {
+    if (this.#internal(sessionId)) return Promise.reject(new Error(`session not found: ${sessionId}`));
     if (this.#isExternal(sessionId)) return this.#external!.delete(sessionId);
     return this.#deleteSession(sessionId);
   }
@@ -1051,7 +1065,7 @@ export class SessionManager {
    * 会话（本进程没开过）不插入，等列会话时随目录带出。
    */
   #applyEngineTitle(sessionId: string, title: string): void {
-    if (this.#flags?.isDeleted(sessionId) === true) return;
+    if (this.#internal(sessionId) || this.#flags?.isDeleted(sessionId) === true) return;
     const cached = this.#meta.get(sessionId);
     if (cached === undefined || cached.title === title) return;
     const next = { ...cached, title };

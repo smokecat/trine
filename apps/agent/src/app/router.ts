@@ -329,6 +329,8 @@ export interface RouterDeps {
   /** 其他引擎（Gemini 等） */
   engines?: readonly RouterEngineEntry[] | undefined;
   manager: SessionManager;
+  /** 原生主控的内部会话（与 manager 用同一个判断）：所有按 id 的入口都当它不存在 */
+  isInternalSession?: (sessionId: string) => boolean;
   emitter: EventEmitter;
   state: AgentState;
   prompts?: import('./prompt-store.ts').PromptStore | undefined;
@@ -541,6 +543,10 @@ export class Router {
    * follows both the pairing and the persisted project delegation. */
   nativeAuthorized?: (owner: string) => boolean;
 
+  #internal(sessionId: string): boolean {
+    return this.#deps.isInternalSession?.(sessionId) === true;
+  }
+
   async nativeTask(cmd: LongTaskCommand, owner: string, cwd: string | undefined,
     guard: (sessionId?: string) => void): Promise<LongTaskResult> {
     const tasks = this.tasks;
@@ -579,10 +585,13 @@ export class Router {
     if (cmd.action === 'list' || cmd.action === 'get') return tasks.command(cmd, owner);
     if (cmd.action === 'inspect') {
       if (this.#deps.flags.isDeleted(cmd.sessionId)) return { ok: false, error: '会话已删除' };
+      if (this.#internal(cmd.sessionId)) return { ok: false, error: '找不到会话' };
       return tasks.command(cmd, owner);
     }
     const sid = cmd.action === 'start' ? cmd.sessionId : tasks.read(cmd.id)?.sessionId;
     if (!sid) return { ok: false, error: '找不到任务' };
+    // A long task can never adopt a controller or worker thread.
+    if (this.#internal(sid)) return { ok: false, error: cmd.action === 'start' ? '找不到会话' : '找不到任务' };
     return this.#onChain(sid, async () => {
       guard?.();
       if (owner === 'local' && !allowBypass && (
@@ -671,7 +680,7 @@ export class Router {
     }
     const next = (pending ?? Promise.resolve())
       .then(async () => {
-        if (refs.length > 0 && !this.#deps.flags.isDeleted(sessionId)) {
+        if (refs.length > 0 && !this.#deps.flags.isDeleted(sessionId) && !this.#internal(sessionId)) {
           const prepared = await this.#prepareInput(sessionId, event);
           if (prepared === undefined) return;
           this.#prepared.set(`${sessionId}\n${event.clientMsgId}`, prepared);
@@ -784,6 +793,11 @@ export class Router {
     // 在链上判：排在 delete 后面的帧要看到它刚写的墓碑
     if (this.#deps.flags.isDeleted(sessionId)) {
       this.#onTombstoned(sessionId, event);
+      return;
+    }
+    // 原生主控的内部会话：对普通会话的每一种操作都当它不存在（统一在分流入口拦，不按事件名枚举）
+    if (this.#internal(sessionId)) {
+      this.#onTombstoned(sessionId, event, { ok: false, code: 'not_found', message: '找不到会话' });
       return;
     }
     // Attachments and parked frames may arrive after a cancel or replacement.
@@ -1107,16 +1121,16 @@ export class Router {
   }
 
   /** 墓碑命中（见文件头「墓碑」） */
-  #onTombstoned(sessionId: string, event: SessionEvent): void {
+  #onTombstoned(
+    sessionId: string,
+    event: SessionEvent,
+    reason: Extract<MutationOutcome, { ok: false }> = { ok: false, code: 'deleted', message: '该会话已被永久删除' },
+  ): void {
     if ('reqId' in event) {
-      this.#emitMutateResponse(event.reqId, sessionId, {
-        ok: false,
-        code: 'deleted',
-        message: '该会话已被永久删除',
-      });
+      this.#emitMutateResponse(event.reqId, sessionId, reason);
       return;
     }
-    this.#log(`[router] 忽略指向已删除会话 ${sessionId} 的 ${event.type}`);
+    this.#log(`[router] 忽略指向${reason.code === 'deleted' ? '已删除' : '不存在的'}会话 ${sessionId} 的 ${event.type}`);
     const now = this.#now();
     const last = this.#removedAnnouncedAt.get(sessionId);
     if (last === undefined || now - last >= REMOVED_ANNOUNCE_INTERVAL_MS) {
@@ -1763,6 +1777,8 @@ export class Router {
       this.#log(`[router] 拒绝 resume 已删除的会话 ${sessionId}`);
       return Promise.resolve(undefined);
     }
+    // 链外调用者（扩展、控制通道、续跑）同样不能把内部会话拉成普通会话
+    if (this.#internal(sessionId)) return Promise.resolve(undefined);
     const existing = this.#deps.manager.get(sessionId);
     if (existing !== undefined) return Promise.resolve(existing);
     const inflight = this.#resolving.get(sessionId);
@@ -2181,7 +2197,8 @@ export class Router {
     await this.#deps.manager.makeRoom();
     const started = await entry.engine.startThread({ cwd, model, engineMode, ...(effort && entry.id === CODEX_ENGINE_ID ? { effort } : {}) });
     const id = started.threadId;
-    if (!id.trim() || this.#deps.state.sessionParams(id) || this.#deps.manager.get(id) || this.#deps.flags.isDeleted(id)) {
+    if (!id.trim() || this.#deps.state.sessionParams(id) || this.#deps.manager.get(id) || this.#deps.flags.isDeleted(id) ||
+        this.#internal(id)) {
       throw new Error('引擎返回的会话 ID 无效或已使用');
     }
     const params: SessionParams = {
@@ -2274,6 +2291,7 @@ export class Router {
 
   /** 本机认得这个会话：活跃实例、缓存的 meta、记过参数，或磁盘上有转录 */
   async #sessionKnown(sid: string): Promise<boolean> {
+    if (this.#internal(sid)) return false;
     return (
       this.#deps.manager.has(sid) ||
       this.#deps.manager.metaOf(sid) !== undefined ||
@@ -2331,7 +2349,8 @@ export class Router {
       machine: () => ({ id: deps.machineId ?? '', name: deps.machineInfo().name }),
       sessionMeta: (sid) => deps.manager.snapshot(sid).catch(() => undefined),
       cachedMeta: (sid) => deps.manager.metaOf(sid),
-      isDeleted: (sid) => deps.flags.isDeleted(sid),
+      // 扩展眼里内部会话与已删除的会话一样：不能读、不能关联、不能代发
+      isDeleted: (sid) => deps.flags.isDeleted(sid) || this.#internal(sid),
       broadcastSession: (sid) => this.#broadcastSession(sid),
       emitTo: (deviceId, body) => {
         deps.emitter.emit(body, null, { to: deviceId });
@@ -2369,7 +2388,8 @@ export class Router {
       withSession: (sid, fn) =>
         this.#onChain(sid, () =>
           fn({
-            meta: async () => (deps.flags.isDeleted(sid) ? undefined : deps.manager.snapshot(sid).catch(() => undefined)),
+            meta: async () =>
+              deps.flags.isDeleted(sid) || this.#internal(sid) ? undefined : deps.manager.snapshot(sid).catch(() => undefined),
             send: (text) => this.#sendNow(sid, text),
           }),
         ),
@@ -2430,6 +2450,7 @@ export class Router {
   /** 代发一条消息（调用方已在该会话链上）：与 input.send 相同的路径 */
   async #sendNow(sessionId: string, text: string, cli?: SessionRequest): Promise<{ clientMsgId: string; queued: boolean }> {
     if (this.#deps.flags.isDeleted(sessionId)) throw new Error('会话已删除');
+    if (this.#internal(sessionId)) throw new Error('无法打开这个会话（会话不存在，或活跃会话已达上限）');
     if (this.tasks?.owns(sessionId)) throw new Error('长任务只接受配对设备主动追加的消息');
     if (cli) {
       const known = this.#deps.state.sessionParams(sessionId);

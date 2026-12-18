@@ -266,6 +266,8 @@ async function makeHarness(options: {
   codexEngine?: RouterCodexEngine;
   missingExternalFactory?: boolean;
   sessionControl?: boolean;
+  /** 原生主控的内部会话 id（manager 与 router 共用一个判断） */
+  internal?: readonly string[];
   /** 原始转录的来源信息；省略 = 不注入（注入了假转录时 router 不读真文件） */
   readTranscriptOriginsFn?: RouterDeps['readTranscriptOriginsFn'];
 } = {}) {
@@ -290,9 +292,11 @@ async function makeHarness(options: {
     created.push(fake);
     return fake as unknown as ClaudeSession;
   };
+  const isInternalSession = (sid: string): boolean => options.internal?.includes(sid) === true;
   const manager = new SessionManager({
     emitter,
     now,
+    isInternalSession,
     ...(options.maxConcurrent === undefined ? {} : { maxConcurrent: options.maxConcurrent }),
     listSessionsFn: (async () => {
       listCalls++;
@@ -330,6 +334,7 @@ async function makeHarness(options: {
     ...(options.superAgent ? { superAgent: options.superAgent } : {}),
     ...(options.codexEngine === undefined ? {} : { codexEngine: options.codexEngine }),
     manager,
+    isInternalSession,
     emitter,
     state,
     cwdStore,
@@ -3027,6 +3032,136 @@ describe('Router · 扩展', () => {
 // ---------------------------------------------------------------------------
 // Codex 引擎：按引擎路由，不被当成 Claude 会话
 // ---------------------------------------------------------------------------
+describe('Router · 原生主控的内部会话', () => {
+  const INTERNAL = 'internal-1';
+
+  async function internalHarness(extra: Parameters<typeof makeHarness>[0] = {}) {
+    const h = await makeHarness({
+      internal: [INTERNAL],
+      listed: [listed(INTERNAL, '/p'), listed('old', '/p')],
+      transcripts: { [INTERNAL]: transcript(4), old: transcript(4) },
+      ...extra,
+    });
+    // 就算 state 里有它的参数（不该有），也不能把它当普通会话拉起
+    h.state.rememberSession(INTERNAL, params);
+    return h;
+  }
+
+  test('不进会话列表；manager 的按 id 出口都当它不存在', async () => {
+    const h = await internalHarness();
+    await h.router.handle({ type: 'session.list.request', ...c2a(), reqId: 'q1' }, phone);
+    const resp = h.byType('session.list.response')[0] as { sessions: { sessionId: string }[] };
+    expect(resp.sessions.map((s) => s.sessionId)).toEqual(['old']);
+    expect(h.manager.metaOf(INTERNAL)).toBeUndefined();
+    expect(await h.manager.snapshot(INTERNAL)).toBeUndefined();
+    expect(await h.manager.sessionInfo(INTERNAL)).toBeUndefined();
+    expect(await h.manager.sessionInfo('old')).toBeDefined();
+    await expect(h.manager.renameTranscript(INTERNAL, 'x')).rejects.toThrow('session not found');
+    await expect(h.manager.deleteTranscript(INTERNAL)).rejects.toThrow('session not found');
+    expect(() => h.manager.acquire({ sessionId: INTERNAL, ...params })).toThrow('session not found');
+    expect(h.transcripts.has(INTERNAL)).toBe(true);
+  });
+
+  test('会话级命令统一在分流入口拦下：不拉起、不读转录、不改转录，带 reqId 的回 not_found', async () => {
+    const h = await internalHarness();
+    const requests: ClientToAgentEvent[] = [
+      { type: 'session.history.request', ...c2a(INTERNAL), reqId: 'r-history' },
+      { type: 'session.rewind.preview', ...c2a(INTERNAL), reqId: 'r-preview', targetMessageId: 'u1' },
+      { type: 'session.rewind', ...c2a(INTERNAL), reqId: 'r-rewind', targetMessageId: 'u1' } as ClientToAgentEvent,
+      { type: 'fs.list.request', ...c2a(INTERNAL), reqId: 'r-fs' },
+      { type: 'session.context.request', ...c2a(INTERNAL), reqId: 'r-context' } as ClientToAgentEvent,
+      rename(INTERNAL, 'r-rename', 'x'),
+      archive(INTERNAL, 'r-archive'),
+      pin(INTERNAL, 'r-pin'),
+      del(INTERNAL, 'r-delete'),
+    ];
+    for (const event of requests) await h.router.handle(event, phone);
+    await h.router.handle({ type: 'input.send', ...c2a(INTERNAL), clientMsgId: 'c1', text: 'hijack' }, phone);
+    await h.router.handle({ type: 'session.setModel', ...c2a(INTERNAL), model: 'opus' } as ClientToAgentEvent, phone);
+    await h.router.handle({ type: 'run.stop', ...c2a(INTERNAL) } as ClientToAgentEvent, phone);
+    await h.router.idle();
+    for (const event of requests) {
+      expect(responseOf(h, (event as { reqId: string }).reqId)).toMatchObject({
+        ok: false, targetSessionId: INTERNAL, error: { code: 'not_found' },
+      });
+    }
+    expect(h.created).toHaveLength(0);
+    expect(h.manager.activeCount).toBe(0);
+    expect(h.historyCalls).toEqual([]);
+    expect(h.byType('session.history.response')).toHaveLength(0);
+    expect(h.transcripts.has(INTERNAL)).toBe(true);
+    expect(h.flags.isDeleted(INTERNAL)).toBe(false);
+    expect(h.flags.archivedAt(INTERNAL)).toBeUndefined();
+    expect(h.byType('error.fatal')).toHaveLength(0);
+    // 没有 reqId 的帧：告诉客户端这条会话没了，不开会话级 seq 流
+    expect(h.byType('session.removed')).toEqual([expect.objectContaining({ targetSessionId: INTERNAL })]);
+    expect(h.events.filter((e) => e.event.sessionId === INTERNAL)).toEqual([]);
+    // 同一批入口对普通会话照常
+    await h.router.handle({ type: 'session.history.request', ...c2a('old'), reqId: 'ok-history' }, phone);
+    expect(h.byType('session.history.response')).toHaveLength(1);
+  });
+
+  test('带附件的输入不为内部会话准备附件', async () => {
+    const prepared: string[] = [];
+    const attachments = { sessionDir: (sid: string) => { prepared.push(sid); return join(dir, 'up', sid); } } as unknown as AttachmentStore;
+    const h = await internalHarness({ attachments });
+    await h.router.handle({
+      type: 'input.send', ...c2a(INTERNAL), clientMsgId: 'c1', text: 'x',
+      attachments: [{ name: 'a.txt', mime: 'text/plain', size: 1, kind: 'file', blobId: 'blob-1', key: 'synthetic-key' }],
+    }, phone);
+    await h.router.idle();
+    expect(prepared).toEqual([]);
+    expect(h.created).toHaveLength(0);
+  });
+
+  test('旁路入口：resolveSession、代发、长任务、扩展、关联和记录卡都不认它', async () => {
+    const links = await SessionLinksStore.load(join(dir, 'session-links.json'));
+    const records = await SessionRecordsStore.load(join(dir, 'session-ext-records.json'));
+    const h = await internalHarness({ links, records, sessionControl: true });
+    expect(await h.router.resolveSession(INTERNAL)).toBeUndefined();
+    await expect(h.router.sendAsUser(INTERNAL, 'continue')).rejects.toThrow('无法打开这个会话');
+    await expect(h.router.cliSession({ op: 'session.send', sessionId: INTERNAL, text: 'x' } as never)).rejects.toThrow('无法打开这个会话');
+
+    const commands: unknown[] = [];
+    h.router.tasks = {
+      command: async (cmd: unknown) => { commands.push(cmd); return { ok: true }; },
+      read: (id: string) => (id === 'task-1' ? { sessionId: INTERNAL, spec: {} } : undefined),
+      matchesInput: () => true, owns: () => false, holds: () => false,
+    } as never;
+    expect(await h.router.taskCommand({ action: 'inspect', sessionId: INTERNAL } as never, 'pairing')).toMatchObject({ ok: false });
+    expect(await h.router.taskCommand({ action: 'start', id: 'task-2', sessionId: INTERNAL, spec: {} } as never, 'pairing'))
+      .toMatchObject({ ok: false });
+    expect(await h.router.taskCommand({ action: 'resume', id: 'task-1' } as never, 'pairing')).toMatchObject({ ok: false });
+    expect(commands).toEqual([]);
+    expect(await h.router.taskCommand({ action: 'inspect', sessionId: 'old' } as never, 'pairing')).toEqual({ ok: true });
+
+    const host = h.router.extHost();
+    expect(host.isDeleted(INTERNAL)).toBe(true);
+    expect(host.isDeleted('old')).toBe(false);
+    expect(await host.sessionMeta(INTERNAL)).toBeUndefined();
+    expect(host.cachedMeta(INTERNAL)).toBeUndefined();
+    expect(await host.sessionMeta('old')).toBeDefined();
+    const sent = await host.withSession(INTERNAL, async (s) => ({
+      meta: await s.meta(),
+      error: await s.send('x').then(() => undefined, (err: Error) => err.message),
+    }));
+    expect(sent.meta).toBeUndefined();
+    expect(sent.error).toContain('无法打开这个会话');
+
+    await h.router.handle(
+      { type: 'session.links.update', ...c2a(), reqId: 'l1', targetSessionId: INTERNAL, ext: 'tasks', add: [{ ref: 'a', label: 'A' }] },
+      phone,
+    );
+    records.append(INTERNAL, { ext: 'tasks', extName: 'Tasks', kind: 'linked', label: 'A' });
+    await h.router.handle({ type: 'ext.records.request', ...c2a(), reqId: 'r1', targetSessionId: INTERNAL }, phone);
+    await h.router.idle();
+    expect(h.byType('session.links.update.response').at(-1)).toMatchObject({ reqId: 'l1', ok: false, error: { code: 'not_found' } });
+    expect(links.of(INTERNAL)).toBeUndefined();
+    expect(h.byType('ext.records.response').at(-1)).toMatchObject({ reqId: 'r1', records: [] });
+    expect(h.created).toHaveLength(0);
+  });
+});
+
 describe('Router · Codex 引擎', () => {
   const startThread = async () => ({ threadId: 'codex-new', model: 'gpt-x', engineMode: 'full', permissionMode: 'bypassPermissions' as const });
   const codexEngine = {

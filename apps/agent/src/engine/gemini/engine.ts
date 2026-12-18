@@ -40,6 +40,8 @@ function str(value: unknown): string | undefined {
 const NEW_SESSION_TIMEOUT_MS = 120_000;
 const HISTORY_TIMEOUT_MS = 120_000;
 const LIST_PAGE_MAX = 20;
+/** 列表里夹着内部会话时最多多读几倍的页 */
+const INTERNAL_PAGE_FACTOR = 10;
 /** 列表的等待上限：agy 卡住也不能拖住整个列表 */
 const LIST_WAIT_MS = 3_000;
 /** owns() 查不到时，这么久内不再为它重新列会话 */
@@ -134,6 +136,8 @@ export interface GeminiEngineOptions {
   /** Dedicated controller process only. Settings can arrive before the
    * await continuation that binds the new session to this engine. */
   captureStartupSettings?: boolean;
+  /** 原生主控的内部会话：不进列表、不占分页名额、不用来探测模型目录 */
+  isInternalSession?: (sessionId: string) => boolean;
   /** 每个进程的 spawn；不给的进程用不了（调用时报错） */
   spawn?: Partial<Record<GeminiProcessName, SpawnAcp>>;
   /** 直接给客户端（测试） */
@@ -187,8 +191,10 @@ export class GeminiEngine implements GeminiSessionClient {
   #refreshing: Promise<void> | undefined;
 
   #startupSettings?: Rec[];
+  readonly #internal: (sessionId: string) => boolean;
 
   constructor(options: GeminiEngineOptions) {
+    this.#internal = options.isInternalSession ?? (() => false);
     if (options.captureStartupSettings) this.#startupSettings = [];
     this.#now = options.now ?? Date.now;
     this.#log = options.log ?? (() => {});
@@ -438,8 +444,8 @@ export class GeminiEngine implements GeminiSessionClient {
     const modes = isRecord(result) ? result['modes'] : undefined;
     const close = () => this.#clients[where].call('session/close', { sessionId }).catch(() => {});
     const initialMode = isRecord(modes) ? str(modes['currentModeId']) : undefined;
-    if (args.strictSettings && (!initialMode || (where === 'full' && initialMode !== 'default') ||
-        !confirmsConfig(result, GEMINI_DEFAULT_MODEL, initialMode))) {
+    // 完全访问进程读用户自己的 agy 配置，默认模式不一定是 default：先按它报的核对，下面再切回 default
+    if (args.strictSettings && (!initialMode || !confirmsConfig(result, GEMINI_DEFAULT_MODEL, initialMode))) {
       await close();
       throw new Error('agy 未确认初始配置');
     }
@@ -584,13 +590,19 @@ export class GeminiEngine implements GeminiSessionClient {
   async listSessions(): Promise<SessionMeta[]> {
     const metas: SessionMeta[] = [];
     let cursor: string | undefined;
-    for (let page = 0; page < LIST_PAGE_MAX; page++) {
+    // 原生主控的内部会话不占名额：跳过多少页的量就多读多少页，另设页数硬顶
+    let skipped = 0;
+    for (let page = 0; page < LIST_PAGE_MAX * INTERNAL_PAGE_FACTOR && page - Math.floor(skipped) < LIST_PAGE_MAX; page++) {
       const result = await this.#clients.reader.call('session/list', cursor === undefined ? {} : { cursor });
       const sessions = isRecord(result) && Array.isArray(result['sessions']) ? result['sessions'] : [];
+      let hidden = 0;
       for (const raw of sessions) {
         const meta = sessionToMeta(raw);
-        if (meta !== undefined) metas.push(meta);
+        if (meta === undefined) continue;
+        if (this.#internal(meta.sessionId)) hidden += 1;
+        else metas.push(meta);
       }
+      if (hidden > 0) skipped += hidden / sessions.length;
       cursor = isRecord(result) ? str(result['nextCursor']) : undefined;
       if (cursor === undefined) break;
     }
@@ -630,6 +642,7 @@ export class GeminiEngine implements GeminiSessionClient {
 
   /** 这个 id 是不是 agy 的会话（不在上次列表里就重新列一次；agy 不可用时抛错） */
   async owns(sessionId: string): Promise<boolean> {
+    if (this.#internal(sessionId)) return false;
     if (this.#owned.has(sessionId) || this.#sessions.has(sessionId)) return true;
     const missAt = this.#notOwned.get(sessionId);
     if (missAt !== undefined && this.#now() - missAt < NOT_OWNED_TTL_MS) return false;

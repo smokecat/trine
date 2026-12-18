@@ -325,7 +325,7 @@ test('Antigravity · no fallback from a rejected setting, native tools cannot be
   await expect(engine.run(call)).rejects.toThrow('原生工具调用');
 });
 
-test('Antigravity · full process accepts default ACP reports and rejects a mode change on resume or during execution', async () => {
+test('Antigravity · full process restores the default ACP mode on resume and rejects a mode change during execution', async () => {
   const { id, api, engine, call } = geminiScenario();
   const tools: string[] = [];
   const full = { ...call, access: 'full' as const, onNativeTool: (name: string) => tools.push(name) };
@@ -341,9 +341,14 @@ test('Antigravity · full process accepts default ACP reports and rejects a mode
   expect(tools).toEqual(['Shell']);
   api.routes['session/resume'] = () => ({ sessionId: id, modes: { currentModeId: 'auto' },
     configOptions: fakeConfigOptions('synthetic-pro', 'high', 'auto') });
-  await expect(engine.run({ ...full, sessionId: id })).rejects.toThrow('未返回完整结果');
-  expect(api.calls.filter(c => c.method === 'session/prompt')).toHaveLength(1);
+  // The user's own agy configuration can start a session in another mode.
+  // Full access switches it back before the prompt instead of failing.
   expect(api.calls.some(c => c.method === 'session/set_mode')).toBeFalse();
+  expect(await engine.run({ ...full, sessionId: id })).toEqual({ text: 'Done' });
+  expect(api.calls.filter(c => c.method === 'session/prompt')).toHaveLength(2);
+  const order = api.calls.map(c => c.method);
+  expect(api.calls).toContainEqual({ method: 'session/set_mode', params: { sessionId: id, modeId: 'default' } });
+  expect(order.lastIndexOf('session/set_mode')).toBeLessThan(order.lastIndexOf('session/prompt'));
   api.routes['session/prompt'] = (_, ctx) => {
     ctx.update(id, { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'Before the tool' } });
     ctx.update(id, { sessionUpdate: 'tool_call', toolCallId: 'b', name: 'run_command', status: 'in_progress' });
@@ -360,7 +365,7 @@ test('Antigravity · full process accepts default ACP reports and rejects a mode
 test('Claude · full access requires bypass permission and command tools, and reports tool names without arguments', async () => {
   const seen: Options[] = [];
   const tools: string[] = [];
-  const { engine, call } = fixture({
+  const { engine, call, home } = fixture({
     claudeBin: 'synthetic',
     queryClaude: ({ prompt, options }) => {
       seen.push(options!);
@@ -393,9 +398,28 @@ test('Claude · full access requires bypass permission and command tools, and re
   expect(tools).toEqual(['Bash']);
   expect(seen[0]).toMatchObject({
     permissionMode: 'bypassPermissions', allowDangerouslySkipPermissions: true,
-    tools: { type: 'preset', preset: 'claude_code' }, settingSources: [], strictMcpConfig: true,
+    tools: { type: 'preset', preset: 'claude_code' }, settingSources: ['user', 'project', 'local'],
+    enableFileCheckpointing: false,
   });
-  expect(seen[0]?.extraArgs).toEqual({ 'disable-slash-commands': null, 'safe-mode': null });
+  // The owner's rules, skills, slash commands and MCP servers load. Background
+  // delegation stays off and controller prompts never enter global memory.
+  expect(seen[0]?.extraArgs).toBeUndefined();
+  expect(seen[0]?.strictMcpConfig).toBeUndefined();
+  expect(seen[0]?.plugins).toBeUndefined();
+  expect(seen[0]?.disallowedTools).toEqual(expect.arrayContaining(['Agent', 'Task', 'Workflow', 'ScheduleWakeup']));
+  // No injected host: every path stays inside the temporary Trine home.
+  const host = join(realpathSync(home), 'host');
+  const env = seen[0]!.env!;
+  expect(env.HOME).toBe(host);
+  expect(seen[0]!.cwd!.startsWith(host + '/')).toBeTrue();
+  expect(env.CLAUDE_CODE_DISABLE_AUTO_MEMORY).toBe('1');
+  expect(env.DISABLE_AUTOUPDATER).toBe('1');
+  expect(env.CLAUDE_CODE_OAUTH_TOKEN).toBeUndefined();
+  expect(Object.keys(env).filter(key => key.startsWith('TRINE_'))).toEqual(['TRINE_HOME']);
+  expect(env.TRINE_HOME).toBe(realpathSync(home));
+  for (const key of ['CODEX_HOME', 'CLAUDE_CONFIG_DIR', 'ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'GEMINI_API_KEY'])
+    expect(env[key]).toBeUndefined();
+  expect(Object.keys(env).some(key => key.startsWith('XDG_'))).toBeFalse();
   for (let i = 0; i < 3; i++) await expect(engine.run(full)).rejects.toThrow('未返回完整结果');
 });
 

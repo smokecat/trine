@@ -6,7 +6,9 @@ import type { Router } from '../app/router.ts';
 import { NativeController, NativePolicySchema } from './native-controller.ts';
 import { NativeDelegation } from './native-delegation.ts';
 import { NativeEngineHost, type NativeEngine } from './native-engine.ts';
-import { NativeLogins, type CliAccounts, type RefreshLogin } from './native-login.ts';
+import { NativeLogins, loginPaths, type CliAccounts, type RefreshLogin } from './native-login.ts';
+import type { HostEnvironment } from './native-engine-profile.ts';
+import type { InternalSessions } from './internal-sessions.ts';
 import { NativeProjects } from './native-project.ts';
 import { digest } from './native-ledger.ts';
 
@@ -16,6 +18,10 @@ export interface NativeSetup {
   router: Pick<Router,'tasks'|'nativeTask'|'nativeAuthorized'>;
   available: () => boolean;
   engine?: NativeEngine;
+  /** The service account's real environment. Only the production assembly sets it. */
+  host?: HostEnvironment;
+  /** Shared with the ordinary session surfaces, which hide every recorded thread. */
+  internalSessions?: InternalSessions;
   subscriptions?: Required<CliAccounts>;
   refreshLogin?: RefreshLogin;
 }
@@ -90,9 +96,11 @@ export class NativeWorkspace {
     const db = this.db = storage(config.home,machine,epoch);
     try {
       const projects = new NativeProjects(db,policy.roots,policy.ssh,{home:config.home,feeds:policy.feeds});
+      const {host} = setup;
       const engine = setup.engine ?? new NativeEngineHost({
-        home:config.home,
-        logins:policy.cliAccounts && new NativeLogins(policy.cliAccounts,undefined,setup.refreshLogin),
+        home:config.home,host,internalSessions:setup.internalSessions,
+        logins:policy.cliAccounts && new NativeLogins(policy.cliAccounts,
+          host && loginPaths(host.env,host.home),setup.refreshLogin),
         codexBin:allowed('codex') ? Bun.which(config.codexBin ?? 'codex') ?? undefined : undefined,
         claudeBin:allowed('claude') ? Bun.which(config.claudeBin ?? 'claude') ?? undefined : undefined,
         geminiBin:allowed('gemini') ? Bun.which(config.geminiBin ?? 'agy') ?? undefined : undefined,

@@ -12,7 +12,8 @@ import { spawnCodexAppServer, type SpawnAppServer } from '../engine/codex/app-se
 import { GeminiEngine } from '../engine/gemini/engine.ts';
 import { spawnGeminiAcp, type SpawnAcp } from '../engine/gemini/acp.ts';
 import type { NativeLogins } from './native-login.ts';
-import { installAgyLogin, nativeCodexCatalog, nativeProfile } from './native-engine-profile.ts';
+import { hostNativeProfile, installAgyLogin, nativeCodexCatalog, nativeProfile, type HostEnvironment } from './native-engine-profile.ts';
+import type { InternalSessions } from './internal-sessions.ts';
 import { NativeToolError } from './native-tool.ts';
 
 export type NativeEngineId = 'codex' | 'claude' | 'gemini';
@@ -30,6 +31,10 @@ export interface NativeEngineCall {
   sessionId?: string;
   /** Stable for a controller topic/project, unique for each independent worker. */
   scope?: string;
+  /** Full access only. The bound project directory, authorized by the dispatcher. */
+  cwd?: string;
+  /** Full access only. Stable relative directory for work without a project directory. */
+  workDir?: string;
   prompt: string;
   signal: AbortSignal;
   bind: (id: string) => void;
@@ -51,6 +56,10 @@ export interface NativeEngine {
 
 export interface NativeEngineOptions {
   home: string;
+  /** The real account environment for full access. Omitted: a simulated host below `home`. */
+  host?: HostEnvironment;
+  /** Every thread is recorded here before its first prompt can reach disk. */
+  internalSessions?: Pick<InternalSessions,'add'>;
   logins?: NativeLogins;
   codexBin?: string;
   geminiBin?: string;
@@ -93,7 +102,10 @@ const failed = '原生主控未返回完整结果，请核对登录、模型、�
 
 /**
  * One native process per call. The private thread is the continuation handle.
- * It never enters SessionManager, a session broadcast, or an ordinary CLI home.
+ * It never enters SessionManager or a session broadcast. A restricted call
+ * uses a generated CLI home. A full-access call runs on the host as the owner,
+ * with the real CLI home, login, rules, skills and MCP servers, and its thread
+ * is hidden from ordinary session surfaces through the internal session index.
  * Trine tools require a successful terminal receipt. A full-access CLI can
  * already have made local and external changes before returning or failing.
  */
@@ -156,6 +168,7 @@ export class NativeEngineHost implements NativeEngine {
     let total = -1;
     let responding: string | undefined;
     let announced = false;
+    let transient = 0;
     const observed = new Set<string>();
     const fail = (message: string) => {
       if (done) return;
@@ -240,7 +253,8 @@ export class NativeEngineHost implements NativeEngine {
               void answer(event.requestId, event.input).catch(() => fail('原生提问未完成'));
             } else {
               session?.respondPermission({ requestId: event.requestId, verdict: 'deny' });
-              fail('已拒绝主控以外的工具权限申请');
+              // On the host a user hook or MCP server can ask. The model takes another route.
+              if (!full) fail('已拒绝主控以外的工具权限申请');
             }
             break;
           case 'permission.invalidated':
@@ -249,9 +263,19 @@ export class NativeEngineHost implements NativeEngine {
           case 'error.fatal':
             if (event.kind === 'quota') this.#note(engine, 'rejected', { percent: 100, resetsAt: event.retryAt });
             fail(event.kind === 'quota' ? '主控额度不足，请稍后重试' :
-              event.kind === 'auth' ? (verifyLogin ? '普通 CLI 订阅登录失效，请在本机续期' : '主控专用账户未登录或已过期') : failed);
+              event.kind === 'auth' ? (verifyLogin ? '普通 CLI 订阅登录失效，请在本机续期' :
+                full ? '本机 CLI 未登录或登录已过期，请在本机重新登录' : '主控专用账户未登录或已过期') : failed);
             break;
           case 'error.transient':
+            // With the user's own configuration a retry or a failing MCP
+            // server is routine. The terminal result still decides the turn.
+            if (full) {
+              transient++;
+              if (transient <= 5) call.progress('引擎报告临时错误，继续等待结果');
+              break;
+            }
+            fail(failed);
+            break;
           case 'input.cancelled':
             fail(failed);
             break;
@@ -273,13 +297,17 @@ export class NativeEngineHost implements NativeEngine {
     };
 
     try {
-      const lease = this.options.logins && await this.options.logins.acquire(engine,signal);
+      const lease = this.options.logins && await this.options.logins.acquire(engine,signal,full);
       const login = lease?.login;
       verifyLogin = lease?.verify;
       this.#check(engine,signal);
-      const profile = nativeProfile(this.options.home, engine, bin, call.scope, login?.pin, call.access);
-      if (login?.engine === 'claude') profile.env.CLAUDE_CODE_OAUTH_TOKEN = login.token;
-      if (login?.engine === 'gemini') releaseLogin = installAgyLogin(profile.env,login);
+      // Full access uses the host login as it is and never copies a token.
+      const profile = full
+        ? hostNativeProfile(this.options.home, engine, bin, { host: this.options.host, cwd: call.cwd,
+          workDir: call.workDir, scope: call.scope, pinned: !!this.options.logins })
+        : nativeProfile(this.options.home, engine, bin, call.scope, login?.pin, 'restricted');
+      if (!full && login?.engine === 'claude') profile.env.CLAUDE_CODE_OAUTH_TOKEN = login.token;
+      if (!full && login?.engine === 'gemini') releaseLogin = installAgyLogin(profile.env,login);
       const args = { cwd: profile.cwd, beforePrompt, model, effort, emit, permissionMode,
         resume: call.sessionId !== undefined, log: () => {} };
       let id = call.sessionId;
@@ -298,10 +326,12 @@ export class NativeEngineHost implements NativeEngine {
         if (login?.engine === 'codex') {
           verifyLogin?.();
           try {
-            const result = await codex.call('account/login/start', {
-              type:'chatgptAuthTokens', accessToken:login.token, chatgptAccountId:login.account,
-            });
-            z.object({type:z.literal('chatgptAuthTokens')}).parse(result);
+            if (!full) {
+              const result = await codex.call('account/login/start', {
+                type:'chatgptAuthTokens', accessToken:login.token, chatgptAccountId:login.account,
+              });
+              z.object({type:z.literal('chatgptAuthTokens')}).parse(result);
+            }
             await codex.ensureModelCatalog();
             const limits = await codex.call('account/rateLimits/read',null);
             const usage = z.object({accountId:z.literal(login.account),
@@ -370,17 +400,22 @@ export class NativeEngineHost implements NativeEngine {
             }
             beforePrompt();
           },
+          // The complete environment is replaced at this boundary. The session
+          // options would otherwise merge the agent's own process environment.
           queryFn: ({ prompt, options }) => start({ prompt, options: {
-            ...options, model: model === 'default' ? undefined : model, env: profile.env, plugins: [], strictMcpConfig: true,
-            tools: full ? { type: 'preset', preset: 'claude_code' } : [],
-            ...(full && { disallowedTools: delegationTools }),
-            settingSources: [], allowDangerouslySkipPermissions: full, enableFileCheckpointing: false,
+            ...options, model: model === 'default' ? undefined : model, env: profile.env,
+            // Background delegation would end the turn before its result exists.
+            // Parallel work is dispatched through collaborate.
+            ...(full ? { tools: { type: 'preset', preset: 'claude_code' }, disallowedTools: delegationTools,
+              settingSources: ['user', 'project', 'local'] }
+              : { tools: [], plugins: [], strictMcpConfig: true, settingSources: [],
+                extraArgs: { 'disable-slash-commands': null, 'safe-mode': null, restricted: null } }),
+            allowDangerouslySkipPermissions: full, enableFileCheckpointing: false,
             hooks: { Stop: [{ hooks: [async input => {
               if (input.permission_mode && input.permission_mode !== permissionMode) fail(failed);
               observeEffort(input.effort?.level);
               return {};
             }] }] },
-            extraArgs: { 'disable-slash-commands': null, 'safe-mode': null, ...(!full && { restricted: null }) },
           } }),
           onSettings: message => {
             if (message.session_id !== id || (message.permissionMode !== undefined && message.permissionMode !== permissionMode))
@@ -388,8 +423,8 @@ export class NativeEngineHost implements NativeEngine {
             if (message.subtype !== 'init') return;
             if (message.cwd !== profile.cwd || message.permissionMode !== permissionMode ||
                 (full ? !message.tools?.includes('Bash') || message.tools.some(name => delegationTools.includes(name))
-                  : message.tools?.length !== 0) ||
-                message.mcp_servers?.length !== 0 || message.plugins?.some(p => !bundledPlugin.safeParse(p).success) ||
+                  : message.tools?.length !== 0 || message.mcp_servers?.length !== 0 ||
+                    message.plugins?.some(p => !bundledPlugin.safeParse(p).success)) ||
                 !message.model ||
                 (selected && selected !== message.model) || (model !== 'default' && !models.has(message.model)))
               return fail(failed);
@@ -398,7 +433,9 @@ export class NativeEngineHost implements NativeEngine {
           },
           onResult: result => {
             if ((full && !selected) || result.subtype !== 'success' || result.is_error !== false || result.stop_reason !== 'end_turn' ||
-                result.session_id !== id || result.permission_denials?.length !== 0 || typeof result.result !== 'string')
+                result.session_id !== id || typeof result.result !== 'string' ||
+                // A user's own deny rule can fire on the host without voiding the reply.
+                (!full && result.permission_denials?.length !== 0))
               return fail(failed);
             if (requested && !applied) {
               try { call.progress('Claude 未回报实际推理强度，无法核实是否降档'); }
@@ -422,6 +459,10 @@ export class NativeEngineHost implements NativeEngine {
       lock = key;
       this.#active.add(key);
       verifyLogin?.();
+      // Index first, ledger second, prompt last: a crash in between can only
+      // hide a thread that never received a message.
+      try { this.options.internalSessions?.add(engine, id); }
+      catch { throw new NativeToolError('无法登记内部会话，未发送请求，请检查主控存储目录'); }
       call.bind(id);
       this.#check(engine, signal);
       // The prompt can contain tool receipts or model-generated worker instructions.

@@ -15,6 +15,8 @@ export { CODEX_ENGINE_ID };
 
 const THREAD_PAGE = 100;
 const THREAD_MAX_PAGES = 10;
+/** 列表里夹着内部 thread 时最多多读几倍的页 */
+const INTERNAL_PAGE_FACTOR = 10;
 const ITEM_PAGE = 200;
 const ITEM_MAX_PAGES = 50;
 /** 查无此 thread 的结果缓存：Claude 会话也会走到 owns()，别每次都问一遍 */
@@ -181,6 +183,8 @@ export interface CodexEngineOptions {
   /** Dedicated controller process only. Settings can arrive before the
    * await continuation that binds the new session to this engine. */
   captureStartupSettings?: boolean;
+  /** 原生主控的内部 thread：不进列表、不占分页名额、不认作本引擎的普通会话 */
+  isInternalSession?: (sessionId: string) => boolean;
   /** 给了 client 就用它（只测目录时）；否则按 spawn 建一个，并接上通知与审批 */
   client?: CodexClient;
   spawn?: SpawnAppServer;
@@ -237,8 +241,10 @@ export class CodexEngine implements CodexSessionClient {
   #installedVersion: string | undefined;
 
   #startupSettings?: Rec[];
+  readonly #internal: (sessionId: string) => boolean;
 
   constructor(options: CodexEngineOptions) {
+    this.#internal = options.isInternalSession ?? (() => false);
     if (options.captureStartupSettings) this.#startupSettings = [];
     this.#now = options.now ?? Date.now;
     this.#client =
@@ -685,7 +691,7 @@ export class CodexEngine implements CodexSessionClient {
       return;
     }
     const threadId = typeof params['threadId'] === 'string' ? params['threadId'] : undefined;
-    if (method === 'thread/name/updated' && threadId !== undefined) {
+    if (method === 'thread/name/updated' && threadId !== undefined && !this.#internal(threadId)) {
       const meta = this.#owned.get(threadId);
       const name = str(params['threadName']) ?? str(params['name']);
       if (name !== undefined) {
@@ -747,7 +753,10 @@ export class CodexEngine implements CodexSessionClient {
   async listSessions(): Promise<SessionMeta[]> {
     const metas: SessionMeta[] = [];
     let cursor: string | undefined;
-    for (let page = 0; page < THREAD_MAX_PAGES; page++) {
+    // 内部 thread 不占名额：每跳过一页的量就多读一页，另设页数硬顶
+    let hidden = 0;
+    for (let page = 0; page < THREAD_MAX_PAGES * INTERNAL_PAGE_FACTOR &&
+        page - Math.floor(hidden / THREAD_PAGE) < THREAD_MAX_PAGES; page++) {
       const result = await this.#client.call('thread/list', {
         limit: THREAD_PAGE,
         sortKey: 'updated_at',
@@ -758,7 +767,9 @@ export class CodexEngine implements CodexSessionClient {
       if (!isRecord(result) || !Array.isArray(result['data'])) break;
       for (const thread of result['data']) {
         const meta = threadToMeta(thread);
-        if (meta !== undefined) metas.push(meta);
+        if (meta === undefined) continue;
+        if (this.#internal(meta.sessionId)) hidden += 1;
+        else metas.push(meta);
       }
       cursor = str(result['nextCursor']);
       if (cursor === undefined) break;
@@ -804,6 +815,7 @@ export class CodexEngine implements CodexSessionClient {
 
   /** 这个 id 是不是 Codex 的会话。app-server 不可用时抛错 */
   async owns(sessionId: string): Promise<boolean> {
+    if (this.#internal(sessionId)) return false;
     if (this.#owned.has(sessionId)) return true;
     const missAt = this.#notOwned.get(sessionId);
     if (missAt !== undefined && this.#now() - missAt < NOT_OWNED_TTL_MS) return false;

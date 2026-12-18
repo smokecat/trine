@@ -16,6 +16,9 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const KNOWN = /^trine\/0\.(?:177\.4|178\.0)(?:\s|$)/;
 const LOCK_EX_NB = 2 | 4;
 const LOCK_UN = 8;
+/** 协调锁最多等 200ms */
+const COORDINATION_RETRIES = 20;
+const COORDINATION_RETRY_MS = 10;
 const READ = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
 const unsupported = '不能确认 Codex 的会话写锁，已阻止离线修改目标';
 
@@ -73,7 +76,13 @@ export async function lockOfflineGoal(identity: WriterIdentity, threadId: string
     const directory = lstatSync(dir);
     if (!directory.isDirectory() || !safe(directory)) throw new Error();
     global = openSync(coordinator, READ);
-    if (!same(global, coordinator) || flock(global, LOCK_EX_NB) !== 0) throw new Error();
+    if (!same(global, coordinator)) throw new Error();
+    // 协调锁只在别的 app-server 打开 thread 的瞬间被占（原生主控与普通会话共用同一个 CODEX_HOME
+    // 时更常见）：短暂退避重试。单条 thread 的写锁争用不重试，下面照旧立即报忙
+    for (let attempt = 0; flock(global, LOCK_EX_NB) !== 0; attempt++) {
+      if (attempt >= COORDINATION_RETRIES) throw new Error();
+      await Bun.sleep(COORDINATION_RETRY_MS);
+    }
 
     // 未验证的 CLI 版本必须有当前 app-server 已加载的另一条 thread 实际持有同样的锁。
     if (!KNOWN.test(identity.userAgent) && !witnesses.some((id) => {

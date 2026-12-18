@@ -544,7 +544,8 @@ export class GeminiSession implements EngineSession, GeminiSessionEvents {
     this.#client.noteSessionResponse?.(response);
     const modes = isRecord(response) ? response['modes'] : undefined;
     const current = isRecord(modes) ? str(modes['currentModeId']) : undefined;
-    if (this.#strictSettings && (!current || (target === 'full' && current !== 'default') ||
+    // 完全访问进程的默认模式来自用户配置，不是 default 时由下面的 #modeDirty 在发消息前切回去
+    if (this.#strictSettings && (!current ||
         !confirmsConfig(response, GEMINI_DEFAULT_MODEL, current) ||
         (isRecord(response) && response['sessionId'] !== undefined && response['sessionId'] !== this.sessionId)))
       throw new Error('agy 未确认续接配置');

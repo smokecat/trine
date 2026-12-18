@@ -1,0 +1,140 @@
+import { Database } from 'bun:sqlite';
+import {
+  closeSync, constants, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync,
+  realpathSync, writeSync,
+} from 'node:fs';
+import { join } from 'node:path';
+
+const ENGINES = new Set(['codex', 'claude', 'gemini']);
+// Engines mint the id. JSON escapes whatever they return.
+const ID = /^[^\u0000-\u001f\u007f]{1,256}$/;
+const MAX_BYTES = 64 * 1024 * 1024;
+
+export interface InternalSessions {
+  has(id: string): boolean;
+  /** Durable before return. Throws when the index cannot be written. */
+  add(engine: string, id: string): void;
+}
+
+/**
+ * Controller and worker threads of the native Super Agent. With host access
+ * they live in the user's ordinary CLI homes, so every ordinary session
+ * surface asks this index before listing or opening a session.
+ *
+ * It is independent of the controller grant: the index keeps hiding earlier
+ * threads after the Super Agent is switched off. Long-task sessions are
+ * ordinary visible sessions and never enter it.
+ */
+export class InternalSessionsStore implements InternalSessions {
+  readonly #ids = new Set<string>();
+  readonly #path: string | undefined;
+  /** The file ends inside a record, so the next append starts a new line. */
+  #torn = false;
+
+  private constructor(path: string | undefined) {
+    this.#path = path;
+  }
+
+  /** Never throws. An unusable index still hides what could be read and refuses new writes. */
+  static open(home: string, log: (line: string) => void = () => {}): InternalSessionsStore {
+    let dir: string;
+    try {
+      dir = join(realpathSync(home), 'super-native');
+      mkdirSync(dir, { recursive: true, mode: 0o700 });
+      const stat = lstatSync(dir);
+      if (!stat.isDirectory() || stat.uid !== process.getuid?.() || stat.mode & 0o077) throw Error('Private directory required');
+    } catch {
+      log('[super-agent] 内部会话索引目录不可用，原生主控将拒绝新建会话');
+      return new InternalSessionsStore(undefined);
+    }
+    const path = join(dir, 'internal-sessions.jsonl');
+    let store = new InternalSessionsStore(path);
+    try {
+      store.#load();
+    } catch {
+      log('[super-agent] 内部会话索引不可读，原生主控将拒绝新建会话');
+      // The ledgers below still hide every thread they recorded.
+      store = new InternalSessionsStore(undefined);
+    }
+    // Every epoch database, including ones written by a release without the index.
+    let names: string[] = [];
+    try { names = readdirSync(dir).filter(name => /^[0-9a-f]{64}\.sqlite$/.test(name)); } catch { /* listed below */ }
+    for (const name of names) {
+      try {
+        for (const row of ledgerSessions(join(dir, name))) {
+          if (store.#ids.has(row.id)) continue;
+          if (store.#path) store.add(row.engine, row.id);
+          else store.#ids.add(row.id);
+        }
+      } catch {
+        log('[super-agent] 无法从主控账本补齐内部会话索引，部分内部会话可能出现在列表中');
+      }
+    }
+    return store;
+  }
+
+  #load() {
+    const path = this.#path!;
+    let fd: number;
+    try {
+      fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
+      throw error;
+    }
+    let text: string;
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() || file.mode & 0o077 || file.size > MAX_BYTES)
+        throw Error('Private index required');
+      text = readFileSync(fd, 'utf8');
+    } finally { closeSync(fd); }
+    const lines = text.split('\n');
+    // A crash can leave a partial final record. Its thread never received a prompt.
+    this.#torn = lines.pop() !== '';
+    for (const line of lines) {
+      try {
+        const { engine, id } = JSON.parse(line);
+        if (ENGINES.has(engine) && typeof id === 'string' && ID.test(id)) this.#ids.add(id);
+      } catch { /* A damaged line cannot hide or reveal any other session. */ }
+    }
+  }
+
+  has(id: string): boolean {
+    return this.#ids.has(id);
+  }
+
+  get size(): number {
+    return this.#ids.size;
+  }
+
+  add(engine: string, id: string): void {
+    if (!ENGINES.has(engine) || !ID.test(id)) throw Error('Invalid internal session');
+    if (this.#ids.has(id)) return;
+    if (!this.#path) throw Error('Internal session index unavailable');
+    const fd = openSync(this.#path, constants.O_WRONLY | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600);
+    try {
+      const file = fstatSync(fd);
+      if (!file.isFile() || file.nlink !== 1 || file.uid !== process.getuid?.() || file.mode & 0o077)
+        throw Error('Private index required');
+      const record = Buffer.from((this.#torn ? '\n' : '') + JSON.stringify({ engine, id }) + '\n');
+      // A short append leaves a torn tail, repaired by the next record.
+      this.#torn = true;
+      if (writeSync(fd, record) !== record.length) throw Error('Short index write');
+      fsyncSync(fd);
+      this.#torn = false;
+    } finally { closeSync(fd); }
+    this.#ids.add(id);
+  }
+}
+
+function ledgerSessions(path: string): { engine: string; id: string }[] {
+  const stat = lstatSync(path);
+  if (!stat.isFile() || stat.uid !== process.getuid?.()) return [];
+  const db = new Database(path, { readonly: true });
+  try {
+    if (!db.query("SELECT 1 FROM sqlite_master WHERE type='table' AND name='native_sessions'").get()) return [];
+    return db.query<{ engine: string; id: string }, []>('SELECT engine,id FROM native_sessions').all()
+      .filter(row => ENGINES.has(row.engine) && typeof row.id === 'string' && ID.test(row.id));
+  } finally { db.close(); }
+}
