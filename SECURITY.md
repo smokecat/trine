@@ -161,9 +161,41 @@ with that account. Automatic routing can send matching project notes and
 prior turns to different providers. Identity labels select registered feeds
 and cannot authenticate the upstream data. Version 1 keeps restricted tools.
 
+Full access is not contained in any way. The engine is an ordinary CLI
+process of the service account with its real home directory, login, SSH
+keys and agent, rule files, skills, MCP servers, plugins and hooks. It is
+as trusted as an ordinary session in its most permissive mode, and every
+paired device can start one. Consequences to weigh before enabling it:
+
+- Hooks, MCP servers and plugins configured for the account run inside
+  these turns and receive their prompts, including project notes and
+  earlier turns that Trine supplies.
+- Provider credentials in the agent's environment are removed only for an
+  engine whose account is pinned with `cliAccounts`. Otherwise they pass
+  to the engine and can select another account or billing route.
+- Trine stops asking the owner to acknowledge uncertain effects of a
+  full-access group. The next attempt is told what may have been left
+  behind. That is an instruction to a model, not a guarantee.
+- A project can be bound to a directory of the machine without a `roots`
+  entry. The checks on that path decide where Trine starts an engine or a
+  long task. They do not restrict what a full-access engine can read or
+  write.
+- Editing the directory lists, routes or limits of a full-access grant no
+  longer cuts history recall or stopped groups, because none of them
+  limited such an engine. Changing the access level, `autonomous`,
+  `confirm` or an account fingerprint still does.
+- Controller and worker threads are hidden from this agent's session list
+  and per-session operations. They remain in the account's CLI history,
+  readable by the ordinary CLIs and by anything else with access to it.
+  The index of hidden threads, `super-native/internal-sessions.jsonl`,
+  reveals which sessions were internal and belongs with the other private
+  state in the agent home.
+
 The optional [CLI login binding](docs/NATIVE_ENGINES.md#reuse-a-local-cli-login)
 lets every pairing consume the selected ordinary subscriptions. The agent
-checks private login files and passes access tokens to isolated processes.
+checks private login files and passes access tokens to isolated restricted
+processes. A full-access process uses the ordinary login in place and the
+agent only compares its account identity.
 Protect child environments and temporary agy token files. A compromised
 host or CLI defeats this isolation. The `autonomous` option permits
 unattended actions within the grant unless explicit confirmation rules

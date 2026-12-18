@@ -20,12 +20,16 @@ different meanings.
   rules. Upgrading alone grants no new execution authority.
 - Choose [CLI login reuse or dedicated profiles](NATIVE_ENGINES.md) and verify their
   identities, pricing, trusted CLI versions and effective permissions.
-  Controllers use isolated working directories. They do not need the
-  ordinary login or a project checkout as their working directory.
+  A restricted controller uses an isolated profile and working directory.
+  A full-access controller runs as the service account itself, with its
+  ordinary login, rules, skills and MCP servers. See
+  [Full access runs as the service account](NATIVE_ENGINES.md#full-access-runs-as-the-service-account).
 - Choose the narrowest useful roots. Keep credentials, private state,
   unrelated source, agent homes, the grant file and operator configuration
   outside them. A user who can write an authorized tree may influence
   every model reading it. File filters cannot identify all secrets.
+  Roots and SSH aliases limit Trine's own reader tools. They do not limit
+  a full-access engine, which reads the machine directly.
 
 ## Machine registration
 
@@ -71,10 +75,24 @@ confirmation rules apply to Trine operations in every mode. They cannot
 intercept the equivalent operation in a full-access shell. Use a dedicated OS
 account. A separate profile can require a separate login.
 
+A full-access turn works in the bound project's local directory. A turn
+without one gets its own directory per task group under
+`~/.local/share/trine-super/workspace`. Set the optional `"workdir"` key to
+an absolute path to put these directories elsewhere. Keep it outside the
+agent home and outside any repository whose rule files should not apply.
+With full access and no `roots` or `ssh` entries, the empty reader tools
+(`workspace_list`, `workspace_read`, `ssh_read`) are not offered and
+`source_read` appears only for a project with a registered feed. The
+controller is told to use its native tools for files, commands and SSH,
+and Trine tools for projects, memory, workers, long tasks and questions.
+Confirmation rules can still name a hidden reader.
+
 The new chat opens with automatic routing. A manual choice wins. In Auto a
 leading instruction such as `用 Codex` or `use Claude` pins that engine.
 Otherwise a local length and keyword heuristic classifies the request as
-`fast`, `standard` or `deep`. Optional matching `routes` entries override
+`fast`, `standard` or `deep`. Requests about another machine or environment
+(SSH, a remote host, a workspace, a server, a deployment, logs or a
+database) count as `standard`. Optional matching `routes` entries override
 the defaults. Fast work prefers Gemini, standard work Claude and deep work
 Codex. Known unavailable or exhausted choices are skipped before dispatch.
 Explicit choices fail closed. The configured model and effort win, with
@@ -94,7 +112,11 @@ reference or a report query such as `EU 合成商机`. The alias `mi-pro` matche
 `mi-pro项目的进度` and stays unbound in `我买了 mi-pro 手机`. With aliases `小米` and `mi`,
 `小米粥怎么煮`, `我买了mi手机`, `mi 手机怎么清除用户数据？` and
 `解释 mi-band 的用法` stay unbound. A leading engine instruction is excluded
-from project matching.
+from project matching. A complete request to locate a registered project's
+workspace also selects it, such as `找到xiami的工作空间` or
+`你能连接到mbp-00上，找到xiami的工作空间么`. The name must sit between a
+look-up verb and a workspace noun that ends the request.
+`找到xiami的工作空间里最大的文件` stays unbound.
 If a project also has the alias `Codex`, use `请用 Codex，查看 Codex 项目的进度`
 to select both. Shared aliases and requests naming several projects, such as
 `小米和青松的进度` or `小米项目和青松项目进度分别如何`, require a choice
@@ -138,6 +160,35 @@ workspace reader confirmations. Check the export's own timestamp and
 provenance. A read cannot prove that the upstream dataset was updated.
 The model can also use approved tools directly under full access.
 
+### Binding a project to a directory of this machine
+
+Under a full-access grant a project can point at an existing directory
+without a `roots` entry. In a full-access request, ask the controller to
+bind the project to the path. It records
+`{"kind":"local","alias":"host.local","path":"<absolute path without the leading slash>"}`.
+`host.local` is reserved and cannot be a `roots` key. The shape is the
+existing workspace reference, so an older client still reads the project
+and shows the alias and path as text. The updated client shows **本机路径**.
+
+Trine accepts a real, existing directory and records its device and inode.
+It refuses the account's home directory itself and anything above it, the
+agent home in either direction, a directory containing the grant file,
+`/proc`, `/sys`, `/dev`, symlinks, and any path through a protected name
+such as `.ssh`, `.gnupg`, `.aws`, `.git`, `.docker`, `.kube`, `.trine`,
+`.margin`, `.codex`, `.gemini`, `.claude` or an `.env` file. A managed
+worktree below `.claude/worktrees/` or `.codex/worktrees/` is allowed.
+These checks decide what Trine will record and start in. They are not a
+sandbox for a full-access engine.
+
+A request whose **本次权限** is narrower than full access cannot create or
+move such a binding, and cannot start a long task on it. It can still edit
+the project's other fields. If the machine grant is later set to
+`restricted`, projects bound this way have no usable directory until the
+grant allows full access again or the project is rebound to a `roots`
+alias. If the directory is replaced or removed, full-access turns and long
+tasks for that project stop with an error and never run somewhere else.
+Trine's reader tools do not serve `host.local`.
+
 The owner sees a topic-wide timeline across projects. Each chat request
 uses a fresh private native thread and reuses it within the tool loop.
 When the running prompt and response estimate exceeds 64,000 characters,
@@ -149,7 +200,8 @@ compression costs no additional model call. A selected provider can
 receive prior user messages, clarification answers, model replies and
 current project notes from other engines. Raw tool receipts and approvals
 are excluded from that handoff. Automatic recall requires matching topic,
-project revision, permission mode and machine grant. Previous manual
+project revision, permission mode and a machine grant with the same
+authority (see [Changing a grant](#changing-a-grant)). Previous manual
 threads are excluded. The same scope and history confirmation checks
 apply to prior tool names and outcomes in chat. Switching from full access
 to read-only can keep the project and its current authorized notes while
@@ -208,8 +260,8 @@ budgets. Stop before changing registration or signing out.
 | --- | --- |
 | 追加指令 | Adds a versioned correction. A proposal made before the correction must be reconsidered before dispatch. Running workers can finish under earlier instructions. Their reports are marked for review against the correction. |
 | 暂停 / 取消任务 | Interrupts only the selected group, including its workers. A cancelled group cannot be resumed. Independent Codex tasks have their own controls. |
-| 核对在途操作 | After in-flight callbacks exit, check the actual files and external services. Acknowledge the uncertainty only after reconciling effects. This action starts no work and provides no automatic rollback. |
-| 继续 / 替换任务 | Starts a new attempt for a paused or blocked group using the same project, grant, model and permissions. Replacement supersedes the old request and corrections. |
+| 核对在途操作 | Restricted groups only. After in-flight callbacks exit, check the actual files and external services. Acknowledge the uncertainty only after reconciling effects. This action starts no work and provides no automatic rollback. A full-access group is never held for it. |
+| 继续 / 替换任务 | Starts a new attempt for a paused or blocked group using the same project, grant authority, model and permissions. Replacement supersedes the old request and corrections. |
 | 要求返工 | Starts another attempt using the original request, specific previous answer when recall is allowed, and the correction. Any prior manual mark applies only to the old attempt. |
 | 确认已核验 | Records the user's check of the selected completed reply. This does not run tests, independently prove a worker's claims, or accept a Codex long task. |
 
@@ -220,8 +272,27 @@ authorizing connection or pairing also interrupts work. Late results cannot
 deliver after interruption. Check receipt status from the submitting device.
 Trine keeps the operation namespace across attempts. Identical writes and
 delegations with missing receipts remain blocked even after manual review.
-Recovery requires the original grant and a verifiable matching project
-revision for bound groups. Checks continue after a model session binds.
+
+A full-access group runs as the owner on the owner's machine, so Trine does
+not ask for an acknowledgement before it continues. After a pause, an
+engine error or a restart, **继续**, **替换任务** and **取消任务** are available
+as soon as the group has stopped. This also releases a full-access group
+that an earlier version left at **需核对**. The next attempt's prompt states
+what the stopped one may have left behind: native tools that had started,
+workers whose result is unknown and Trine calls without a receipt. The
+controller is told to inspect the actual state first. Nothing is rolled
+back and nothing proves the inspection happened, so check the result.
+
+- A correction that arrives while a full-access controller is using native
+  tools no longer stops the group. The stale reply or proposal is dropped
+  and a fresh thread continues with the correction and the same warning.
+- A full-access worker that fails or is lost is reported to the controller
+  with status unknown and a note that it may have written. Other workers
+  and the group keep running. A restricted worker failure is reported as
+  failed, as before.
+
+Recovery requires a grant with the same authority and a verifiable matching
+project revision for bound groups. Checks continue after a model session binds.
 An outdated project edit is rejected before approval or dispatch. A
 completed edit can still be verified, but rework cannot reuse its previous
 project revision. Review the updated project and send a new request.
@@ -236,6 +307,31 @@ also offer unavailable actions. The agent checks each request independently
 of the displayed summary.
 Different arguments, a new group or independent native shell commands can
 still cause duplicate effects. A process outside Trine may outlive a stop.
+
+## Changing a grant
+
+The agent compares grants by authority, not by file content. Under a
+version 2 grant with full engine access the authority is the access level,
+`autonomous`, the `confirm` list and `cliAccounts`. Changing `roots`,
+`ssh`, `feeds`, `routes`, `workdir`, `engines`, `parallel`, `longTasks`
+or the call, token and time limits keeps it. History recall, stopped
+groups, the composer's permission choice and automatic project
+inheritance then carry over without a switch confirmation. The new values
+still apply to what a request may do from then on. Changing the access
+level, `autonomous`, `confirm` or an account fingerprint is a different
+authority and requires the review described above. A version 1 or
+restricted grant is compared in full, as before.
+
+A grant is stored as a hash. The agent can match an earlier grant only
+if this or a later version loaded that exact file at least once. When
+upgrading from 0.37 or earlier, change the grant in two steps.
+
+1. Install the new version and restart with the **unchanged** grant file.
+   Open the native panel once and confirm the topics look as before.
+2. Drain work, edit the grant and restart again.
+
+Skipping the first step is safe. The old groups then show the grant as
+changed and need the usual review and switch confirmation.
 
 ## Version 1 registration and manual requests
 
@@ -461,9 +557,27 @@ is scoped by machine and workspace epoch. It stores plaintext requests,
 questions, decisions, operation details, results, usage, session bindings,
 project records and task links. The current ledger additionally stores
 group attempts, worker reports, user corrections and command authors.
-Opening it replaces the old per-topic writer index. Before a downgrade
+Opening it replaces the old per-topic writer index. It also adds a table
+that maps each loaded grant to its authority. Before a downgrade
 drain all groups and disable the v2 registration. Older agents cannot
-manage these groups. Engine profiles can contain credentials
+manage these groups.
+
+`super-native/internal-sessions.jsonl` (mode 0600) lists the native thread
+of every controller and worker. On start the agent also adds the threads
+recorded in every ledger in that directory. The ordinary session list,
+session lookups, history, file access, renaming, deletion and task
+commands of this agent treat a listed thread as nonexistent, whether or
+not the native controller is still enabled. Long tasks started with
+`long_start` stay visible because the owner follows them there. The file
+only grows. Removing a line makes that thread an ordinary session again.
+The index hides threads in this Trine instance only. A full-access thread
+is stored in the account's ordinary CLI history, where `codex resume`,
+`claude --resume`, `agy` and other tools reading those directories still
+show it. An agent from before this version does not read the index, so
+after a downgrade those threads appear in its session list. Move the
+listed transcripts away first if that matters.
+
+Engine profiles can contain credentials
 and native history. Pairing encryption protects the relay path. Providers
 receive submitted prompts and selected tool results under their own
 retention rules. Revocation cannot recall data already sent.

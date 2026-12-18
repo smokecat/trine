@@ -17,7 +17,13 @@ delegation. No local CLI control switch is required.
 
 Use an enabled Codex engine with native Goal support, a trusted project
 directory and a working long-task ledger. The project must bind a local
-workspace under an authorized `roots` alias. An SSH workspace grants
+workspace, either under an authorized `roots` alias or, with a
+full-access grant, as a
+[directory of this machine](NATIVE_SUPER_AGENT.md#binding-a-project-to-a-directory-of-this-machine).
+A long task on such a directory can only be started from a request that
+itself runs with full access. Once started it keeps running while the
+machine grant allows full access, the directory is still the recorded
+one and the other conditions below hold. An SSH workspace grants
 no execution on the remote machine. An unavailable worker leaves the
 project task registered. A controller using another engine can request
 Codex delegation when this grant is present. The grant is separate from
