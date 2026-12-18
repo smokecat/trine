@@ -107,7 +107,8 @@ import type {
 // - 0.36.0 起原生主控 v2 支持跨项目长对话、自动选型和后台任务组，v1 授权保持原样。
 // - 0.37.0 起历史回看支持按需加载工具详情（MachineInfo.historyDetails、omitToolDetails、
 //   session.history.detail.request/response）与子工具截断统计；原生主控增强项目路由、恢复范围与返工提示（nativeReworkNotice）。
-export const AGENT_VERSION = '0.37.0';
+// - 0.38.0 移除 Super Agent（super.* 帧、MachineInfo.superAgent、长任务 topicId）；旧的 TRINE_SUPER_* 设置只告警。
+export const AGENT_VERSION = '0.38.0';
 
 export function buildMachineInfo(input: {
   name: string;
