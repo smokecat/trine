@@ -236,30 +236,45 @@ test('topic, project, group, attempt, version and approval ticket cannot be subs
   expect(() => h.apply(stale)).toThrow();
 });
 
-test('a correction that overlaps a native write requires review before the controller continues', async () => {
-  const gate = Promise.withResolvers<void>();
-  let writes = 0;
-  const f = fixture({quota:() => 'available',async run(call) {
-    call.onNativeTool?.('Write');
-    writes++;
-    await gate.promise;
-    return {text:'superseded answer'};
-  }},[],{version:2});
-  try {
-    const sent = f.handle(f.send('write an example',{chat:true,engineAccess:'full',access:'auto'}));
-    await until(() => writes === 1);
-    const group = sent.groups![0]!;
-    f.handle({...f.change(sent),type:'control',chat:true,groupId:group.id,runId:group.runId,
-      version:group.version,action:'append',text:'only inspect'});
-    gate.resolve();
-    await f.idle();
-    const view = f.handle({type:'view',topicId:f.topicId,chat:true});
-    expect(view.groups?.[0]).toMatchObject({id:group.id,status:'blocked',review:true});
-    expect(view.events.some(e => e.kind === 'reply')).toBeFalse();
-    expect(writes).toBe(1);
-  } finally {
-    gate.resolve();
-    f.close();
+test('a correction that overlaps a native tool restarts a full-access turn and still holds a restricted one', async () => {
+  for (const engineAccess of ['full','restricted'] as const) {
+    const gate = Promise.withResolvers<void>();
+    const prompts: ReturnType<typeof prompt>[] = [];
+    const f = fixture({quota:() => 'available',async run(call) {
+      prompts.push(prompt(call));
+      if (prompts.length > 1) return {text:'inspected first'};
+      call.onNativeTool?.('Write');
+      await gate.promise;
+      return {text:'superseded answer'};
+    }},[],{version:2});
+    try {
+      const sent = f.handle(f.send('write an example',{chat:true,engineAccess,access:'auto'}));
+      await until(() => prompts.length === 1);
+      const group = sent.groups![0]!;
+      f.handle({...f.change(sent),type:'control',chat:true,groupId:group.id,runId:group.runId,
+        version:group.version,action:'append',text:'only inspect'});
+      gate.resolve();
+      await f.idle();
+      const view = f.handle({type:'view',topicId:f.topicId,chat:true});
+      // The stale reply is never delivered in either mode.
+      expect(view.events.some(e => e.kind === 'reply' && e.text === 'superseded answer')).toBeFalse();
+      if (engineAccess === 'full') {
+        // The owner is not asked to acknowledge anything. The next thread
+        // is told that the place may already have changed.
+        expect(view.groups?.[0]).toMatchObject({id:group.id,status:'answered',summary:'inspected first'});
+        expect(view.groups?.[0]?.review).toBeUndefined();
+        expect(prompts).toHaveLength(2);
+        expect(prompts[0].priorNativeToolsObserved).toBeUndefined();
+        expect(prompts[1]).toMatchObject({priorNativeToolsObserved:true,additions:['only inspect']});
+      } else {
+        expect(view.groups?.[0]).toMatchObject({id:group.id,status:'blocked',review:true});
+        expect(view.events.some(e => e.kind === 'reply')).toBeFalse();
+        expect(prompts).toHaveLength(1);
+      }
+    } finally {
+      gate.resolve();
+      f.close();
+    }
   }
 });
 

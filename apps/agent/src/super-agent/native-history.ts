@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite';
 import type { NativeEvent } from '@trine/core';
-import { clip, type Run } from './native-ledger.ts';
+import { clip, sameAuthority, type Run } from './native-ledger.ts';
 
 type Scope = Pick<Run,'id'|'topicId'|'projectId'|'grant'|'historyScope'>;
 type Turn = {
@@ -27,10 +27,10 @@ function* turns(db: Database, scope: Scope, resume?: string) {
     SELECT r.id,e.data,CASE WHEN json_extract(e.data,'$.kind')='request'
       THEN json_extract(r.data,'$.group.additions') END additions
     FROM native_runs r CROSS JOIN native_events e ON e.run=r.id
-    WHERE r.topic=? AND r.project=? AND r.id<>? AND r.live=0
-      AND json_extract(r.data,'$.grant')=? AND json_extract(r.data,'$.historyScope')=?
+    WHERE r.topic=?1 AND r.project=?2 AND r.id<>?3 AND r.live=0
+      AND ${sameAuthority("json_extract(r.data,'$.grant')",'?4')} AND json_extract(r.data,'$.historyScope')=?5
       AND (json_extract(r.data,'$.status')='answered'
-        OR (r.id=? AND json_extract(r.data,'$.status') IN ('blocked','cancelled')))
+        OR (r.id=?6 AND json_extract(r.data,'$.status') IN ('blocked','cancelled')))
       AND json_extract(e.data,'$.kind') IN ('request','question','answer','reply','blocked','cancelled')
     ORDER BY r.seq DESC,e.seq ASC`);
   let turn: Turn | undefined;

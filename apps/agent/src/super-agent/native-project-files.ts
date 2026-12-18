@@ -21,8 +21,18 @@ function validRoot(root: string) {
     parts.every((part, i) => visible(part) ||
       (['.claude', '.codex'].includes(part) && parts[i + 1] === 'worktrees' && i + 2 < parts.length));
 }
-export const workspace = z.strictObject({ kind: z.enum(['local', 'ssh']), alias, path });
-export type Workspace = z.infer<typeof workspace>;
+/** Reserved local alias: `path` is an absolute path of this machine without
+ * its leading slash. It reuses the wire shape of a granted directory, so a
+ * client that predates it still parses the frame. */
+export const HOST_ALIAS = 'host.local';
+export type Workspace = { kind: 'local' | 'ssh'; alias: string; path: string };
+export function isHostWorkspace(ref: unknown): boolean {
+  return !!ref && typeof ref === 'object' && (ref as Workspace).kind === 'local' && (ref as Workspace).alias === HOST_ALIAS;
+}
+export const workspace = z.strictObject({ kind: z.enum(['local', 'ssh']), alias, path: z.string().max(2048) })
+  .refine(w => isHostWorkspace(w) ? !!w.path && validRoot('/' + w.path) : path.safeParse(w.path).success);
+/** Enables machine paths. Only a machine grant with full access provides it. */
+export type HostPaths = { home?: string; protect?: string[] };
 export const readArgs = z.strictObject({
   alias, path, offset: z.number().int().min(0).max(2 ** 40).default(0),
   taskId: z.uuid().optional(), taskRevision: z.number().int().positive().optional(),
@@ -140,8 +150,15 @@ export class Workspaces {
     private ssh: Record<string, string>,
     private read: WorkspaceReader = readWorkspace,
     home?: string,
+    private host?: HostPaths,
   ) {
     if (home) this.home = realpathSync.native(resolve(home));
+    if (host) {
+      const real = (dir: string) => {
+        try { return realpathSync.native(resolve(dir)); } catch { return resolve(dir); }
+      };
+      this.host = { home: host.home && real(host.home), protect: (host.protect ?? []).map(real) };
+    }
     for (const [name, root] of Object.entries(roots)) {
       // An unmounted grant must not hide projects, receipts or independent
       // workspaces. Never silently grant a replacement after startup.
@@ -150,12 +167,31 @@ export class Workspaces {
     }
   }
 
+  get hostPaths() { return !!this.host; }
+
   list() {
     return { local: Object.keys(this.roots), ssh: Object.keys(this.ssh) };
   }
 
+  // A machine path is not a grant: every use repeats the whole check, and
+  // the caller pins the directory identity when it binds a project.
+  private hostPath(path: string) {
+    if (!this.host) throw new NativeToolError('本机路径仅在机器授权为完全访问时可用');
+    const absolute = '/' + path;
+    // The agent's own state, in either direction.
+    if (this.home && (isWithin(absolute, this.home) || isWithin(this.home, absolute)))
+      throw new NativeToolError('本机路径受保护');
+    // The account's home directory itself, anything above it, and a
+    // directory that holds the machine grant.
+    if ((this.host.home && isWithin(this.host.home, absolute)) ||
+        this.host.protect?.some(file => isWithin(file, absolute)))
+      throw new NativeToolError('本机路径受保护，请绑定具体的项目目录');
+    return { absolute, root: '/', pin: undefined };
+  }
+
   locate(ref: Workspace) {
     if (!workspace.safeParse(ref).success) throw new NativeToolError('工作区参数不合法');
+    if (isHostWorkspace(ref)) return this.hostPath(ref.path);
     const local = ref.kind === 'local';
     const map = local ? this.roots : this.ssh;
     const root = Object.hasOwn(map, ref.alias) && map[ref.alias];
@@ -176,6 +212,8 @@ export class Workspaces {
   }
 
   async inspect(ref: Workspace, offset: number, signal: AbortSignal) {
+    // The reader walks a pinned grant. A full-access engine reads the machine itself.
+    if (isHostWorkspace(ref)) throw new NativeToolError('本机路径不经此工具读取，请在完全访问的请求中直接使用原生工具');
     const { root, absolute, pin } = this.locate(ref);
     const program = reader(absolute.slice(1).split('/'), offset, pin ? [root.split('/').length - 1, pin] : undefined,
       ref.kind === 'local' && this.home ? identity(this.home) : undefined);

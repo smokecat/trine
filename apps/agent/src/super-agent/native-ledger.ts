@@ -29,6 +29,12 @@ export function digest(value: unknown): string {
   })).digest('hex');
 }
 
+/** SQL condition: the column holds this grant, or one recorded with the same authority. */
+export function sameAuthority(column:string, grant:string) {
+  return `(${column}=${grant} OR ${column} IN (SELECT a.grant FROM native_grant_authorities a
+    JOIN native_grant_authorities b ON b.authority=a.authority WHERE b.grant=${grant}))`;
+}
+
 type Data = { data: string };
 export function clip(text: string, limit = 32768) {
   if (text.length <= limit) return text;
@@ -76,6 +82,9 @@ export class NativeLedger {
         engine TEXT NOT NULL, id TEXT NOT NULL, run TEXT NOT NULL REFERENCES native_runs(id),
         PRIMARY KEY(engine,id), FOREIGN KEY(engine,id) REFERENCES native_sessions(engine,id)
       );
+      CREATE TABLE IF NOT EXISTS native_grant_authorities (
+        grant TEXT PRIMARY KEY, authority TEXT NOT NULL
+      );
     `);
     db.transaction(() => {
       // Each chat group owns its own writer. Legacy sessions still require
@@ -94,12 +103,42 @@ export class NativeLedger {
     })();
   }
 
+  /** Record that a grant file carries this authority and return every grant
+   * that carried the same one. A grant is a hash, so only a policy that was
+   * loaded by this version at least once can be recognised later. */
+  authorize(grant:string, authority:string) {
+    this.db.run(`INSERT INTO native_grant_authorities VALUES(?,?)
+      ON CONFLICT(grant) DO UPDATE SET authority=excluded.authority`,[grant,authority]);
+    return new Set(this.db.query<{grant:string},[string]>(
+      'SELECT grant FROM native_grant_authorities WHERE authority=?').all(authority).map(row => row.grant));
+  }
+
+  private unsettled(run:Run) {
+    return !!this.db.query(`SELECT 1 FROM native_calls WHERE origin=?
+      AND id LIKE ? AND effect IN ('write','delegate') AND result IS NULL LIMIT 1`).get(run.origin,run.id+':%');
+  }
+
+  /** What an interrupted attempt may have left behind. The next attempt is
+   * told to look first. Nothing here blocks the owner from continuing. */
+  leftovers(run:Run) {
+    const nativeTools = !!run.group?.nativePending || !!this.db.query(`SELECT 1 FROM native_events WHERE run=?
+      AND json_extract(data,'$.kind')='progress' AND substr(json_extract(data,'$.text'),1,7)='原生工具已启动' LIMIT 1`).get(run.id);
+    const workers = (run.group?.jobs ?? []).filter(job => job.status === 'unknown').length;
+    const calls = this.unsettled(run);
+    return nativeTools || workers || calls ? {
+      ...(nativeTools && {nativeToolsObserved:true as const}),
+      ...(workers && {unconfirmedWorkers:workers}),
+      ...(calls && {unconfirmedTrineCalls:true as const}),
+    } : undefined;
+  }
+
   interrupted(run:Run) {
     const group = run.group;
     if (!group) return;
     group.version++;
-    if (group.nativePending || this.db.query(`SELECT 1 FROM native_calls WHERE origin=?
-        AND id LIKE ? AND effect IN ('write','delegate') AND result IS NULL LIMIT 1`).get(run.origin,run.id+':%'))
+    // A full-access attempt runs as the owner, who can inspect and continue
+    // without a separate acknowledgement. Its leftovers go to the next prompt.
+    if (run.engineAccess !== 'full' && (group.nativePending || this.unsettled(run)))
       group.review = true;
     for (const job of group.jobs) if (job.status === 'running') {
       job.status = 'unknown';
@@ -138,7 +177,9 @@ export class NativeLedger {
       return {id:run.origin,runId:run.id,projectId,controller,access,workers,pending,calls,tokens,
         engineAccess:run.engineAccess ?? 'restricted',status:paused ? 'paused' : run.status,
         title,version,summary:clip((notice ? notice+'\n' : quote ? '答复：' : '')+summary,1024),
-        jobs,review,verified,updatedAt,...(draining(run.id) && {draining:true as const})};
+        // Also releases a full-access group that an earlier version left on hold.
+        jobs,review:run.engineAccess === 'full' ? undefined : review,verified,updatedAt,
+        ...(draining(run.id) && {draining:true as const})};
     });
     return {groups,...(rows.length > 24 && {nextGroupsAt:rows[23]!.cursor})};
   }
@@ -266,7 +307,7 @@ export class NativeLedger {
     const rows = this.db.query<Data & { seq:number; project:string },[string,string|null,string,number,string|null,string|null]>(`SELECT e.seq,e.data,r.project
       FROM native_events e JOIN native_runs r ON r.id=e.run
       WHERE r.topic=? AND (? IS NULL OR r.project=?) AND e.seq<?
-        AND (?5 IS NULL OR (json_extract(r.data,'$.historyScope')=?5 AND json_extract(r.data,'$.grant')=?6))
+        AND (?5 IS NULL OR (json_extract(r.data,'$.historyScope')=?5 AND ${sameAuthority("json_extract(r.data,'$.grant')",'?6')}))
       ORDER BY e.seq DESC LIMIT 101`)
       .all(topic,chat && !scope ? null : '',project ?? '',before,scope?.historyScope ?? null,scope?.grant ?? null);
     const events: NativeEvent[] = [];

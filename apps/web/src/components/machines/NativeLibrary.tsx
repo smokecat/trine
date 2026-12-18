@@ -51,7 +51,9 @@ export function NativeLibrary({api,topicId,projectId,close}: {
               <p className="whitespace-pre-wrap">{source.description}</p>
             </article>)}
           </>}
-          {data.workspace && <p>{data.workspace.kind === 'ssh' ? 'SSH' : '本地'} · {data.workspace.alias} / {data.workspace.path}</p>}
+          {data.workspace && (data.workspace.kind === 'local' && data.workspace.alias === 'host.local'
+            ? <p>本机路径 · /{data.workspace.path}</p>
+            : <p>{data.workspace.kind === 'ssh' ? 'SSH' : '本地'} · {data.workspace.alias} / {data.workspace.path}</p>)}
           <h3 className="font-semibold">项目任务</h3>
           {data.tasks.map(t => <button key={t.id} aria-pressed={t.id === query.taskId}
             className="border-border aria-pressed:bg-surface-2 block min-h-11 w-full rounded-lg border px-3 py-2 text-left"

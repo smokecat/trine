@@ -75,6 +75,15 @@ function namesProject(before:string, after:string, multiple:boolean, paired:bool
     projectQuestion.test(rest.split(clauseBreak,1)[0]!.trim().replace(/^并(?:检查|查看|核对|分析|总结)/u,''));
 }
 
+// 找到 xiami 的工作空间: a registered name between an explicit look-up verb
+// and a workspace noun that ends the request. Nothing else may surround it,
+// so a path segment, a longer noun or a second name does not qualify.
+const locateVerb = /^(?:请问|请|麻烦)?你?(?:能不能|能否|可以|可否|能)?(?:帮我)?(?:连接(?:到)?[^,。;]*?上?[,\s]*(?:帮我)?)?(?:找到|找一下|定位|查看|看看|检查|打开|进入)\s*$/u;
+const workspaceNoun = /^\s*的?(?:工作空间|工作区|代码仓|仓库|源码|项目目录)(?:么|吗|呢|吧)?$/u;
+function locatesWorkspace(before:string, after:string) {
+  return workspaceNoun.test(after) && locateVerb.test(before);
+}
+
 type Mention = {start:number; end:number; ids:Set<string>};
 const conjunction = /^\s*(?:(?:这个|那个)?项目)?(?:\s*(?:和|与|及|以及|跟|或|还是|、|\/|,|对比)\s*|\s+(?:and|vs)\s+)$/u;
 
@@ -108,7 +117,7 @@ export function matchProject(text:string, projects:ProjectLabel[], last?:string)
     const topic = standalone && (!needsReference || (!before && reportQuery.test(after.trimStart())));
     const marker = /^\s*(?:这个|那个)?项目/u.exec(after);
     if (marker && !joinedPrefix.test(before)) resolvedMarkerEnds.add(end+marker[0].length);
-    if (!topic && !namesProject(before,after,ids.size > 1,paired)) return;
+    if (!topic && !namesProject(before,after,ids.size > 1,paired) && !locatesWorkspace(before,after)) return;
     for (const id of ids) candidates.add(id);
   }
   // Check individual references and coordinated subjects. In 小米和青松的进度
@@ -150,7 +159,8 @@ export function selectModel(text:string, engines:NativeModel[], engine:NativeEng
   // Only the submitted text influences routing. No history, tool output,
   // login material or model call is needed to choose the recipient.
   const level:Tier = text.length > 1200 || /深入|架构|重构|并行|审计|综合|排查|多步|详细分析|验收|debug|design|implement|refactor|audit/iu.test(text)
-    ? 'deep' : text.length > 160 || /比较|分析|实现|编码|修复|代码|撰写|review|compare|fix/iu.test(text) ? 'standard' : 'fast';
+    // Work on another machine or environment takes several tool steps.
+    ? 'deep' : text.length > 160 || /比较|分析|实现|编码|修复|代码|撰写|review|compare|fix|\bssh\b|远程|工作空间|工作区|服务器|部署|日志|数据库/iu.test(text) ? 'standard' : 'fast';
   // A leading directive is scoped to this message. Names in quoted
   // evidence and mentions later in the request never switch providers.
   const explicit = engineDirective.exec(text);

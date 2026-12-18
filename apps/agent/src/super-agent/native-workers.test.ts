@@ -107,20 +107,24 @@ test('append while planning prevents dispatch of a stale proposal and leaves a p
   expect(b.current().summary).toBe('other delivered');
 });
 
-test('cancelled full worker must drain and be reconciled before replacement, a late result is inert',async () => {
+test('cancelled full worker must drain before replacement, which needs no acknowledgement, a late result is inert',async () => {
   const gate = Promise.withResolvers<void>();
   const workers:NativeEngineCall[] = [];
+  let replacement: ReturnType<typeof prompt> | undefined;
   using h = setup(async call => {
     if (prompt(call).assignment) { workers.push(call); await gate.promise; return {text:'late evidence'}; }
     if (prompt(call).userRequest === 'replace me')
       return tool(call,'x','collaborate',{jobs:[{role:'execute',engine:'claude',prompt:'run'}]});
+    if (prompt(call).userRequest === 'other') replacement = prompt(call);
     return {text:'new version'};
   });
   const a = h.send('replace me');
   await until(() => workers.length === 1);
   h.f.handle(h.control(a.current(),'pause'));
   expect(workers[0]?.signal.aborted).toBeTrue();
-  expect(a.current()).toMatchObject({draining:true,review:true,status:'paused'});
+  expect(a.current()).toMatchObject({draining:true,status:'paused'});
+  expect(a.current().review).toBeUndefined();
+  // Still stopping: the old executor has not returned yet.
   expect(() => h.f.handle(h.control(a.current(),'replace','other'))).toThrow();
   const b = h.send('peer');
   await until(() => b.current().status === 'answered');
@@ -128,17 +132,18 @@ test('cancelled full worker must drain and be reconciled before replacement, a l
   await h.f.idle();
   expect(JSON.stringify(h.view())).not.toContain('late evidence');
   expect(a.current().jobs[0]?.status).toBe('unknown');
-  expect(() => h.f.handle(h.control(a.current(),'replace','other'))).toThrow();
-  h.f.handle(h.control(a.current(),'reconcile'));
+  expect(() => h.f.handle(h.control(a.current(),'reconcile'))).toThrow('无需核对');
   const replace = h.control(a.current(),'replace','other');
   h.f.handle(replace);
   h.f.handle(replace);
   await h.f.idle();
   expect(a.current()).toMatchObject({status:'answered',summary:'new version'});
   expect(workers).toHaveLength(1);
+  // The replacement is told what the stopped attempt may have left behind.
+  expect(replacement?.priorAttempt).toEqual({unconfirmedWorkers:1});
 });
 
-test('a lost full worker blocks delivery while a restricted failure wakes its controller with a diagnostic',async () => {
+test('a lost worker wakes its controller with a diagnostic, marked unknown under full access',async () => {
   for (const engineAccess of ['full','restricted'] as const) {
     let reports = 0;
     using h = setup(async call => {
@@ -150,15 +155,42 @@ test('a lost full worker blocks delivery while a restricted failure wakes its co
     const a = h.send('work',{engineAccess});
     await h.f.idle();
     expect(JSON.stringify(h.view())).not.toContain('private details');
+    // Neither mode stops the group: the controller decides what to do next.
+    expect(a.current().status).toBe('answered');
+    expect(reports).toBe(1);
+    const job = a.current().jobs[0]!;
     if (engineAccess === 'full') {
-      expect(a.current()).toMatchObject({status:'blocked',review:true});
-      expect(reports).toBe(0);
+      // It may have written before it was lost.
+      expect(job.status).toBe('unknown');
+      expect(job.summary).toContain('请核对现场');
+      expect(a.current().review).toBeUndefined();
     } else {
-      expect(a.current().status).toBe('answered');
-      expect(a.current().jobs[0]?.status).toBe('failed');
-      expect(reports).toBe(1);
+      expect(job.status).toBe('failed');
+      expect(job.summary).not.toContain('请核对现场');
     }
   }
+});
+
+test('one lost full-access executor leaves its siblings running',async () => {
+  const gate = Promise.withResolvers<void>();
+  let seen: {jobId:string;text?:string;error?:string}[] = [];
+  using h = setup(async call => {
+    const p = prompt(call);
+    if (p.assignment === 'breaks') throw Error('private details');
+    if (p.assignment === 'works') { await gate.promise; return {text:'sibling evidence'}; }
+    if (p.untrustedWorkers.reports.length === 2) { seen = p.untrustedWorkers.reports; return {text:'both seen'}; }
+    if (p.untrustedWorkers.reports.length) return {text:'waiting'};
+    return tool(call,'x','collaborate',{jobs:['breaks','works'].map(value => ({role:'execute',engine:'claude',prompt:value}))});
+  });
+  const a = h.send('work');
+  await until(() => a.current().jobs.some(j => j.status === 'unknown'));
+  expect(a.current().status).toBe('running');
+  gate.resolve();
+  await h.f.idle();
+  expect(a.current()).toMatchObject({status:'answered',summary:'both seen'});
+  expect(a.current().jobs.map(j => j.status).sort()).toEqual(['reported','unknown']);
+  expect(seen.some(r => r.text === 'sibling evidence')).toBeTrue();
+  expect(seen.some(r => r.error?.includes('请核对现场'))).toBeTrue();
 });
 
 test('recovering an old group prioritizes that exact reply, with stable paging and command attribution',async () => {
@@ -195,12 +227,15 @@ test('recovering an old group prioritizes that exact reply, with stable paging a
 test('full-access workers interrupted by restart cannot complete the old run or redispatch by command replay',async () => {
   const late = Promise.withResolvers<void>();
   let starts = 0;
+  let resumed: ReturnType<typeof prompt> | undefined;
   using h = setup(async call => {
-    if (prompt(call).assignment) {
+    const p = prompt(call);
+    if (p.assignment) {
       starts++;
       await late.promise;
       return {text:'discard this report'};
     }
+    if (p.priorAttempt) { resumed = p; return {text:'looked at the place first'}; }
     return tool(call,'execute','collaborate',{jobs:[{engine:'claude',role:'execute',prompt:'do work'}]});
   });
   const group = h.send('start work');
@@ -209,9 +244,17 @@ test('full-access workers interrupted by restart cannot complete the old run or 
   h.f.handle(group.request);
   late.resolve();
   await Bun.sleep(0);
-  expect(group.current()).toMatchObject({review:true,status:'blocked'});
+  expect(group.current().status).toBe('blocked');
+  expect(group.current().review).toBeUndefined();
   expect(group.current().jobs[0]?.status).toBe('unknown');
   expect(JSON.stringify(h.view())).not.toContain('discard this report');
+  expect(starts).toBe(1);
+  // The owner continues without an acknowledgement step. The new attempt
+  // learns that an executor of the old one never reported.
+  h.f.handle(h.control(group.current(),'resume'));
+  await h.f.idle();
+  expect(group.current()).toMatchObject({status:'answered',summary:'looked at the place first'});
+  expect(resumed?.priorAttempt).toEqual({unconfirmedWorkers:1});
   expect(starts).toBe(1);
 });
 

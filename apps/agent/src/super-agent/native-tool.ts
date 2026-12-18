@@ -6,6 +6,8 @@ export interface NativeScope {
   runId: string;
   callId: string;
   readOnly: boolean;
+  /** Engine access of this request, which can be narrower than the machine's. */
+  engineAccess?: 'full' | 'restricted';
   approved?: boolean;
   /** Recheck the exact snapshot used for a write inside the tool transaction. */
   verifyPreview?(snapshot: unknown): void;

@@ -95,8 +95,12 @@ export class NativeWorkspace {
     const active = () => this.valid() && enabled();
     const db = this.db = storage(config.home,machine,epoch);
     try {
-      const projects = new NativeProjects(db,policy.roots,policy.ssh,{home:config.home,feeds:policy.feeds});
-      const {host} = setup;
+      // Machine paths exist only under a full-access grant. Narrowing the
+      // grant later makes every project bound to one unavailable again.
+      const projects = new NativeProjects(db,policy.roots,policy.ssh,{home:config.home,feeds:policy.feeds,
+        host:policy.engineAccess === 'full' ? {home:setup.host?.home,protect:[grant.path]} : undefined});
+      // Without an injected host the engines stay below the Trine home.
+      const host = setup.host && policy.workdir ? {...setup.host,workdir:policy.workdir} : setup.host;
       const engine = setup.engine ?? new NativeEngineHost({
         home:config.home,host,internalSessions:setup.internalSessions,
         logins:policy.cliAccounts && new NativeLogins(policy.cliAccounts,
@@ -118,6 +122,7 @@ export class NativeWorkspace {
         labels:() => projects.labels(),context:(project,text) => projects.context(project,text),
         library:(project,query) => projects.library(project,query),
         revision:id => projects.project(id).revision,
+        directory:id => projects.cwd(id),
         tasks:(topic,project,chat) => delegation.list(topic,project,chat),
         tools:[...projects.tools(),...(policy.longTasks ? delegation.tools() : [])],
         unavailableTools:policy.longTasks ? [] : delegation.tools().map(tool => tool.name),

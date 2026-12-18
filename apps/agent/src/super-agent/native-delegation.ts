@@ -5,6 +5,7 @@ import {
   isLongTaskTerminal, LONG_TASK_DEFAULTS, LongTaskSpecSchema,
   type LongTask, type LongTaskCommand, type LongTaskResult, type LongTaskSpec,
 } from '@trine/core';
+import { isHostWorkspace } from './native-project-files.ts';
 import { NativeToolError, type NativeScope, type NativeTool } from './native-tool.ts';
 
 interface Projects {
@@ -178,6 +179,10 @@ export class NativeDelegation {
   #plan(scope: NativeScope, input: unknown) {
     const projectId = this.#scope(scope, true);
     const { taskId, taskRevision, ...options } = parse(start, input);
+    // A machine path is listed by no grant. Only a request that itself runs
+    // with full access may hand it to a long task as the working directory.
+    if (isHostWorkspace(this.projects.project(projectId).workspace) && scope.engineAccess !== 'full')
+      throw new NativeToolError('本机路径项目的长任务需要本次请求使用完全访问');
     const task = this.projects.task(projectId, taskId);
     const spec = parse(LongTaskSpecSchema, {
       ...LONG_TASK_DEFAULTS, maxMinutes: Math.min(this.host.maxMinutes, LONG_TASK_DEFAULTS.maxMinutes),
