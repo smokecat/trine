@@ -15,10 +15,9 @@ const { MemoryRouter } = await import('react-router');
 const { runtimeState, store } = await import('@/app/runtime.ts');
 const { controls } = await import('@/app/notifications.ts');
 const { NewSessionSheet } = await import('@/components/sheets/NewSessionSheet.tsx');
-const { Workspace } = await import('@/components/machines/Workspace.tsx');
 const { TaskSheet } = await import('./TaskSheet.tsx');
 const { TaskForm } = await import('./TaskForm.tsx');
-const { newTaskSpec, specError, reviewDraft } = await import('./task-spec.ts');
+const { newTaskSpec, specError } = await import('./task-spec.ts');
 
 const engine: EngineSummary = {
   id: 'codex', displayName: 'Codex', available: true, capabilities: { interactive: true, effort: true },
@@ -36,7 +35,6 @@ const engine: EngineSummary = {
 const machineId = 'machine';
 const sessionId = 'session';
 const cwd = '/project';
-const topicId = crypto.randomUUID();
 const session = { engine: 'codex', engineMode: 'read-only', sessionId, model: 'pro', cwd } as SessionMeta;
 const initial = newTaskSpec(engine, { model: 'pro', effort: 'persistent' }, '交付测试产物');
 
@@ -65,17 +63,15 @@ afterEach(() => {
 
 type Reply = { task?: LongTask; tasks?: LongTaskSummary[]; next?: number; native?: NativeGoalSnapshot | null };
 type Handler = (command: LongTaskCommand) => Reply | Promise<Reply>;
-function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean; canStart?: boolean; home?: string; resolved?: string } = {}) {
+function setup(handle: Handler, options: { legacy?: boolean; canStart?: boolean; home?: string; resolved?: string } = {}) {
   const actions: LongTaskCommand[] = [];
   const events = new Set<(machineId: string, event: unknown) => void>();
   const calls: string[] = [];
   const createdModes: string[] = [];
-  const reviews: unknown[] = [];
   const machine = {
     machineId, name: 'Synthetic', online: true, parkedCount: 0, lastSeenAt: 1, cwd: { favorites: [cwd], defaultCwd: cwd },
     info: {
       name: 'Synthetic', files: { home: options.home }, engines: [engine], longTasks: !options.legacy, longTaskStart: options.canStart, cwd: { create: true },
-      superAgent: { version: 1, enabled: true, automaticText: true, subscriptionText: true, pairedChat: !!options.chatOnly },
     },
   };
   const client = {
@@ -86,25 +82,8 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
       if (type === 'event') events.add(handler);
       return () => { events.delete(handler); };
     },
-    async request(_machineId: string, body: { type: string; query?: { type: string }; command?: { action: unknown } }) {
+    async request(_machineId: string, body: { type: string }) {
       if (body.type === 'cwd.list.request') return { type: 'cwd.list.response' };
-      if (body.type === 'super.command.request') {
-        reviews.push(body.command?.action);
-        return { type: 'super.command.response', result: { ok: true, id: 'review' } };
-      }
-      if (body.type === 'super.open.request') return {
-        type: 'super.open.response', enabled: true, epoch: 'a', token: 'unused', revision: 1, cursor: 2,
-        projects: [{ projectId: 'synthetic', label: 'Project', revision: 1 }],
-      };
-      if (body.type === 'super.sync.request') return {
-        type: 'super.sync.response', epoch: 'a', cursor: 2,
-        changes: [{ kind: 'conversation.create', objectId: topicId, title: 'Demo', cursor: 1 },
-          { kind: 'message.append', objectId: topicId, cursor: 2 }],
-      };
-      if (body.type === 'super.read.request') return {
-        type: 'super.read.response', epoch: 'a', view: { type: body.query?.type, id: topicId, taskIds: [],
-          messages: [{ cursor: 2, text: '先写测试', reply: { taskId: 'plan', type: 'answer' } }] },
-      };
       calls.push(body.type);
       throw Error('Unexpected request');
     },
@@ -133,7 +112,7 @@ function setup(handle: Handler, options: { legacy?: boolean; chatOnly?: boolean;
   document.body.appendChild(host);
   root = createRoot(host);
   return {
-    client, actions, calls, reviews, createdModes,
+    client, actions, calls, createdModes,
     async render(view: ReactNode) {
       await act(async () => root!.render(<MemoryRouter>{view}</MemoryRouter>));
     },
@@ -385,30 +364,30 @@ test('人工验收需显式确认，不能绕过用户的命令验收条件', as
   expect(byText('人工验收通过')).toBeUndefined();
 });
 
-test('历史按话题分页去重，重连后从最近页核对；归档记录保留当时的检查快照', async () => {
+test('历史按会话分页去重，重连后从最近页核对；归档记录保留当时的检查快照', async () => {
   const past = example({
-    topicId, title: '已归档任务', archivedAt: 5, status: 'passed', report: '已完成',
+    title: '已归档任务', archivedAt: 5, status: 'passed', report: '已完成',
     spec: { ...initial, checks: [{ type: 'command', command: 'bun run build' }] },
     verifications: [{
       checks: [{ type: 'command', command: 'bun test' }], startedAt: 1, finishedAt: 2, status: 'failed',
       results: [{ index: 0, durationMs: 1, status: 'failed', exitCode: 1, output: '修复前<test>' }],
     }],
   });
-  const recent = example({ topicId, title: '刚完成的任务', createdAt: 6 });
+  const recent = example({ title: '刚完成的任务', createdAt: 6 });
   const ui = setup(cmd => {
     if (cmd.action !== 'list') return { task: past };
     return cmd.before ? { tasks: [past, recent] } : { tasks: [recent], next: 3 };
   });
-  await ui.render(<TaskSheet machineId={machineId} topicId={topicId} initialPage="history" close={() => {}} />);
+  await ui.render(<TaskSheet machineId={machineId} session={session} initialPage="history" close={() => {}} />);
   await click(byText('查看更早任务'));
-  expect(ui.actions.at(-1)).toMatchObject({ action: 'list', topicId, before: 3 });
-  await ui.notify(example({ topicId: 'another-topic', title: '其他话题' }));
-  expect(byId('task-sheet')!.textContent).not.toContain('其他话题');
+  expect(ui.actions.at(-1)).toMatchObject({ action: 'list', sessionId, before: 3 });
+  await ui.notify(example({ sessionId: 'another-session', title: '其他会话' }));
+  expect(byId('task-sheet')!.textContent).not.toContain('其他会话');
   const rows = () => Array.from(document.querySelectorAll('[aria-label="任务历史"] button')).filter(b => b.querySelector('svg'));
   expect(rows()).toHaveLength(2);
   await act(async () => store.setState({ connection: { ...clean.connection, status: 'idle' } }));
   await act(async () => store.setState({ connection: { ...clean.connection, status: 'open' } }));
-  expect(ui.actions.at(-1)).toMatchObject({ action: 'list', topicId });
+  expect(ui.actions.at(-1)).toMatchObject({ action: 'list', sessionId });
   expect(ui.actions.at(-1)).not.toHaveProperty('before');
   await click(rows()[1] as HTMLElement);
   const evidence = document.querySelector('[aria-label="验收记录"]')!;
@@ -417,57 +396,6 @@ test('历史按话题分页去重，重连后从最近页核对；归档记录�
   expect(evidence.textContent).toContain('退出码 1');
   expect(evidence.textContent).toContain('修复前<test>');
   expect(evidence.querySelector('test')).toBeNull();
-});
-
-test('Super Agent 从一条规划显式委派独立会话，结果回到原话题的可编辑草稿，不自动发送', async () => {
-  let task = example({
-    topicId, status: 'passed', report: '产物已生成',
-    verifications: [{
-      checks: [{ type: 'command', command: 'bun run private' }], startedAt: 1, finishedAt: 2, status: 'passed',
-      results: [{ index: 0, durationMs: 1, status: 'passed', exitCode: 0, output: 'local-check-output' }],
-    }],
-  });
-  const ui = setup(cmd => {
-    if (cmd.action === 'list') return { tasks: [] };
-    if (cmd.action === 'start') task = { ...task, id: cmd.id, spec: cmd.spec };
-    return { task };
-  });
-  await ui.render(<Workspace machineId={machineId} client={ui.client as never} online enabled />);
-  const composer = document.querySelector<HTMLTextAreaElement>('[aria-label="话题消息"]')!;
-  await fill(composer, '原有草稿');
-  await click(byText('按此回复委派长时任务'));
-  expect((byId('task-objective') as unknown as HTMLTextAreaElement).value).toBe('先写测试');
-  expect(ui.calls).toHaveLength(0);
-  await click(byId('task-submit'));
-  await click(byId('task-confirm-confirm'));
-  expect(ui.actions.find(c => c.action === 'start')).toMatchObject({
-    action: 'start', topicId, sessionId, spec: { objective: '先写测试' },
-  });
-  await click(byText('生成复核草稿'));
-  expect(composer.value).toContain('原有草稿');
-  expect(composer.value).toContain('产物已生成');
-  expect(composer.value).toContain('第 1 项通过');
-  expect(composer.value).not.toContain('local-check-output');
-  expect(composer.value).not.toContain('bun run private');
-  expect(ui.calls).toEqual(['mkdir', 'create', 'close']);
-  expect(reviewDraft({ ...task, report: 'r'.repeat(12_000) }).length).toBeLessThan(8192);
-  expect(ui.reviews).toHaveLength(0);
-  const draft = composer.value;
-  await click(host!.querySelector<HTMLButtonElement>('[aria-label="发送"]'));
-  expect(ui.reviews).toHaveLength(1);
-  expect(ui.reviews[0]).toMatchObject({ type: 'task.create', conversationId: topicId, goal: draft });
-  expect(ui.reviews[0]).not.toHaveProperty('source');
-  expect(ui.reviews[0]).not.toHaveProperty('inputs');
-});
-
-test('仅聊天权限不展示独立执行或查看长时任务入口', async () => {
-  const ui = setup(() => ({}), { chatOnly: true });
-  await ui.render(<Workspace machineId={machineId} client={ui.client as never} online enabled />);
-  expect(document.querySelector('[aria-label="话题消息"]')).toBeTruthy();
-  expect(document.querySelector('[aria-label="委派长时任务"]')).toBeNull();
-  expect(byText('按此回复委派长时任务')).toBeUndefined();
-  expect(byText('长时任务')).toBeUndefined();
-  expect(ui.actions).toHaveLength(0);
 });
 
 test('Codex 暂时不能启动目标时仍可查历史和停止，普通会话保持可用', async () => {

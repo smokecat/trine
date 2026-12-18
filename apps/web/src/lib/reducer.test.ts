@@ -652,12 +652,6 @@ describe('reducer · 本地斜杠命令', () => {
   });
 });
 
-test('Super Agent replies leave the ordinary timeline and sequence unchanged', () => {
-  const timeline = emptyTimeline();
-  const event = ev({ type: 'super.error', reason: 'reopen', reqId: 'synthetic' }, 100);
-  expect(applyEvent(timeline, event)).toBe(timeline);
-});
-
 test('CLI 标签在实时和历史消息上一致', () => {
   const live = apply(emptyTimeline(), ev({ type: 'user.message', ...S, messageId: 'id', text: 'x', origin: 'cli' }));
   const replay = mergeHistory(emptyTimeline(), { items: [{ kind: 'user', id: 'id', text: 'x', origin: 'cli', ts: 1 }], hasMore: false });

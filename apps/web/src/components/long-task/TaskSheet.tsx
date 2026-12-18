@@ -16,14 +16,11 @@ type Page = 'new' | 'history' | { id: string } | { edit: LongTask };
 interface Props {
   machineId: string;
   session?: SessionMeta;
-  topicId?: string;
-  objective?: string;
   initialPage?: Page;
-  onReview?(task: LongTask): void;
   close(): void;
 }
 
-export function TaskSheet({ machineId, session, topicId, objective, initialPage, onReview, close }: Props) {
+export function TaskSheet({ machineId, session, initialPage, close }: Props) {
   const client = useClient();
   const machine = useTrine(s => s.machines[machineId]);
   const defaults = useTrine(s => s.prefs.engineDefaults.codex);
@@ -40,7 +37,7 @@ export function TaskSheet({ machineId, session, topicId, objective, initialPage,
   const held = session && latest && !latest.clearedAt ? latest : undefined;
   const canStart = !startUnavailable && !edit && !creating && !held;
   const open = (id: string) => setPage({ id });
-  const context = session ? '当前会话' : onReview ? 'Super Agent · 独立 Codex 会话' : 'Codex';
+  const context = session ? '当前会话' : 'Codex';
   const title = edit ? '修改长时任务' : creating ? '新建长时任务' : detail ? '长时任务' : '长时任务历史';
 
   // 另一台设备刚开始目标，或本次启动广播早于回执时，直接核对已经占用会话的任务。
@@ -75,11 +72,11 @@ export function TaskSheet({ machineId, session, topicId, objective, initialPage,
             </div>
           )}
           {page === 'history' && (
-            <TaskHistory machineId={machineId} sessionId={session?.sessionId} topicId={topicId} open={open} />
+            <TaskHistory machineId={machineId} sessionId={session?.sessionId} open={open} />
           )}
           {detail && (
             <TaskDetails machineId={machineId} id={detail} inSession={session?.sessionId} engine={engine}
-              edit={task => setPage({ edit: task })} onReview={onReview} close={close} />
+              edit={task => setPage({ edit: task })} close={close} />
           )}
           {((creating && !held) || edit) && (
             !engine ? <p className="text-amber">这台机器没有可用的 Codex。</p> : <>
@@ -96,16 +93,11 @@ export function TaskSheet({ machineId, session, topicId, objective, initialPage,
                     onSetDefault={path => client?.send(machineId, { type: 'cwd.setDefault', path })} />
                 )}
               </section>
-              {!!onReview && creating && (
-                <p className="text-text-2 text-xs leading-relaxed">
-                  在独立的普通 Codex 会话执行。仅使用本页确认的目标、约束、目录和权限，不附带话题历史或附件。结果可带回话题复核。
-                </p>
-              )}
               <TaskForm machineId={machineId} cwd={edit?.cwd ?? cwd} engine={engine}
-                sessionId={session?.sessionId} topicId={topicId}
+                sessionId={session?.sessionId}
                 initial={edit?.spec ?? newTaskSpec(engine, session ? {
                   model: session.model, effort: session.effort, mode: session.engineMode,
-                } : defaults ?? {}, objective)}
+                } : defaults ?? {})}
                 edit={edit} onSuccess={task => open(task.id)} onCancel={() => edit ? open(edit.id) : close()} />
             </>
           )}

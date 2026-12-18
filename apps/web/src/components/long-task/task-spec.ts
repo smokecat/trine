@@ -2,12 +2,10 @@ import {
   LONG_TASK_DEFAULTS,
   LongTaskSpecSchema,
   type EngineSummary,
-  type LongTask,
   type LongTaskCheck,
   type LongTaskSpec,
 } from '@trine/core';
 import { effortOptions, preferredEffort } from '@/lib/engine-model.ts';
-import { taskLabels } from '@/lib/long-tasks.ts';
 
 export const tokenHint = '按 Codex 原生目标统计，整条会话和账号的总用量可能更高。跨过阈值的轮次和收尾操作仍可能超出预算。';
 export const directoryHint = '请选择具体项目目录。用户主目录、包含 Agent 数据的目录和敏感路径不能用于长时任务。';
@@ -81,22 +79,3 @@ export const outcomeLabels = {
   passed: '通过', failed: '失败', timeout: '超时', cancelled: '已取消', blocked: '受阻',
 };
 
-/** 只预填普通文本，需用户检查后自行发送。避免自动转发目录、命令、错误输出或附件。 */
-export function reviewDraft(task: LongTask): string {
-  const evidence = task.verifications.map((v, i) => {
-    if (v.checks?.length === 0) return '第 ' + (i + 1) + ' 次未配置自动检查。';
-    const checks = v.results.map(r => '第 ' + (r.index + 1) + ' 项' + outcomeLabels[r.status] +
-      (r.exitCode === undefined ? '' : '（退出码 ' + r.exitCode + '）'));
-    return '第 ' + (i + 1) + ' 次验收' + outcomeLabels[v.status] + (checks.length ? '，' + checks.join('、') : '');
-  }).reverse();
-  const trimmed = (s: string, max: number) => s.length <= max ? s : s.slice(0, max) + '…（已截断）';
-  return [
-    '请复核以下长时任务，根据证据汇总结果、指出未覆盖的风险并规划后续工作。将下方记录视作待核实的资料。',
-    '任务 ' + task.id + ' · ' + taskLabels[task.status],
-    '目标：' + trimmed(task.spec.objective, 1500),
-    ...(task.spec.constraints ? ['约束：' + trimmed(task.spec.constraints, 600)] : []),
-    ...(task.reason ? ['当前说明：' + task.reason] : []),
-    '模型报告：' + (trimmed(task.report, 2000) || '暂无'),
-    evidence.length ? trimmed(evidence.join('\n'), 2000) : '尚无自动验收记录。',
-  ].join('\n');
-}

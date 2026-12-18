@@ -1474,46 +1474,6 @@ describe('client · 扩展代发的消息（adoptAgentSentInput）', () => {
   });
 });
 
-test('Super Agent retries a lost receipt with a new request ID and identical command', async () => {
-  const { SuperWorkspace } = await import('./super-agent.ts');
-  const h = await connected();
-  const socket = h.sockets.last;
-  socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 1 });
-  socket.emitMessage(h.a2c({ type: 'machine.info', info: {
-    name: 'Synthetic', platform: 'test', osVersion: '1', agentVersion: '1', claudeVersion: '1',
-    activeSessionCount: 0, superAgent: { version: 1, enabled: true },
-  } }, 1));
-  const workspace = new SuperWorkspace(h.client, 'mbp');
-  const ready = workspace.refresh();
-  socket.emitMessage(h.a2c({ type: 'super.open.response', version: 1, reqId: 'u1', token: crypto.randomUUID(),
-    epoch: crypto.randomUUID(), enabled: true, revision: 1, cursor: 0 }, 2));
-  await ready;
-  const result = workspace.command({ type: 'conversation.create', title: 'Synthetic' });
-  function sent() {
-    const frame = socket.sentFrames.filter(f => f.type === 'relay').at(-1)!;
-    const event = openJson({ nonce: frame.nonce, ciphertext: frame.ciphertext }, h.client.publicKeys.box, agent.secretKey) as ClientToAgentEvent;
-    if (event.type !== 'super.command.request') throw Error('missing command');
-    return event;
-  }
-  const first = sent();
-  await h.clock.advance(10000);
-  await flushMicrotasks(10);
-  const retry = sent();
-  expect(retry.reqId).not.toBe(first.reqId);
-  expect(retry.command).toEqual(first.command);
-  const id = crypto.randomUUID();
-  socket.emitMessage(h.a2c({ type: 'super.command.response', reqId: first.reqId, result: { ok: false, reason: 'conflict' } }, 3));
-  socket.emitMessage(h.a2c({ type: 'super.command.response', reqId: retry.reqId, result: { ok: true, id, cursor: 1 } }, 4));
-  // The timeout also started a machine-stream probe. Until its boundary,
-  // responses stay buffered with replay frames, even for the retry.
-  expect(socket.sentFrames.filter(f => f.type === 'sync.request').at(-1)).toMatchObject({ sinceSeq: 2 });
-  expect(h.events).not.toContain('super.command.response');
-  socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 2 });
-  expect(await result).toBe(id);
-  workspace.close();
-  h.client.stop();
-});
-
 test('only the requested machine can settle a pending request', async () => {
   const kv = new MemoryKv();
   const sockets = new FakeSocketFactory();
@@ -1528,132 +1488,18 @@ test('only the requested machine can settle a pending request', async () => {
     sockets.last.emitMessage({ type: 'sync.done', machineId, upTo: 0 });
   }
   const reqId = 'shared';
-  type OpenRequest = Extract<import('./outbox.ts').OutboundBody, { type: 'super.open.request' }>;
-  const open = (machine: string) => client.request<OpenRequest>(machine, { type: 'super.open.request', version: 1, reqId });
-  const result = open('first');
-  await expect(open('second')).rejects.toThrow('正在使用');
-  const reply = (machineId: string, pair: BoxKeyPair, reason: 'reopen' | 'disabled') =>
-    sockets.last.emitMessage(sealA2c({ type: 'super.error', reqId, reason }, 1,
+  type TaskRequest = Extract<import('./outbox.ts').OutboundBody, { type: 'longTask.request' }>;
+  const command = { action: 'get', id: crypto.randomUUID() } as const;
+  const ask = (machine: string) => client.request<TaskRequest>(machine, { type: 'longTask.request', command, reqId });
+  const result = ask('first');
+  await expect(ask('second')).rejects.toThrow('正在使用');
+  const reply = (machineId: string, pair: BoxKeyPair, error: string) =>
+    sockets.last.emitMessage(sealA2c({ type: 'longTask.response', reqId, result: { ok: false, error } }, 1,
       { agentSecretKey: pair.secretKey, clientPublicKey: client.publicKeys.box }, machineId, client.deviceId));
-  reply('second', other, 'disabled');
-  reply('first', agent, 'reopen');
-  expect(await result).toMatchObject({ reason: 'reopen' });
+  reply('second', other, 'second');
+  reply('first', agent, 'first');
+  expect(await result).toMatchObject({ result: { error: 'first' } });
   client.stop();
-});
-
-test('reconnect invalidates live approvals before negotiation and discards older open responses', async () => {
-  const { SuperWorkspace } = await import('./super-agent.ts');
-  const ticket = 'action:' + crypto.randomUUID();
-  const sessions: string[] = [];
-  let actions = 0;
-  let release!: () => void;
-  const blocked = new Promise<void>(resolve => { release = resolve; });
-  const client = {
-    liveGeneration: 1,
-    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, liveActions: true } } }),
-    connection: { status: 'open' },
-    request: async (_machine: string, body: { type: string; liveSession: string }) => {
-      if (body.type !== 'super.open.request') {
-        actions++;
-        return { type: 'super.action.response', challenge: crypto.randomUUID(), accepted: true };
-      }
-      sessions.push(body.liveSession);
-      const first = sessions.length === 1;
-      if (sessions.length === 2) await blocked;
-      return { type: 'super.open.response', cursor: 0, epoch: crypto.randomUUID(), token: crypto.randomUUID(),
-        revision: 1, enabled: true, liveActions: first ? [{ ticket }] : [] };
-    },
-  };
-  const workspace = new SuperWorkspace(client as unknown as TrineClient, 'synthetic');
-  await workspace.refresh();
-  client.liveGeneration++;
-  const pending = workspace.refresh();
-  await expect(workspace.decide(ticket, true)).rejects.toThrow('失效');
-  client.liveGeneration++;
-  await workspace.refresh();
-  const current = workspace.generation;
-  release();
-  await expect(pending).rejects.toThrow('连接');
-  expect(workspace.generation).toBe(current);
-  expect(new Set(sessions).size).toBe(3);
-  expect(actions).toBe(0);
-  workspace.close();
-});
-
-test('Super Agent detail watermark never advances the change index', async () => {
-  const { SuperWorkspace } = await import('./super-agent.ts');
-  const epoch = crypto.randomUUID();
-  const id = crypto.randomUUID();
-  const token = crypto.randomUUID();
-  let head = 1;
-  const cursors: number[] = [];
-  const client = {
-    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true } } }),
-    connection: { status: 'open' },
-    request: async (_machine: string, body: { type: string; after: number; query: { type: string } }) => {
-      if (body.type === 'super.open.request') {
-        return { type: 'super.open.response', cursor: head, epoch, token, revision: 1, enabled: true };
-      }
-      if (body.type === 'super.sync.request') {
-        cursors.push(body.after);
-        return { type: 'super.sync.response', epoch, cursor: head, changes: [
-          { cursor: head, kind: head === 1 ? 'conversation.create' : 'message.append', objectId: id },
-        ] };
-      }
-      head = 2;
-      const view = body.query.type === 'conversation' ? { type: 'conversation', id, taskIds: [] }
-        : { type: 'messages', id, messages: [{ cursor: 2, text: 'Later' }] };
-      return { type: 'super.read.response', epoch, cursor: head, view };
-    },
-  } as unknown as TrineClient;
-  const workspace = new SuperWorkspace(client, 'synthetic');
-  await workspace.refresh();
-  expect((await workspace.refresh()).messages.map(m => m.text)).toEqual(['Later']);
-  expect(cursors).toEqual([0, 1]);
-});
-
-test('file reports follow the first page only and cannot survive a changed revision or pairing', async () => {
-  const { SuperWorkspace } = await import('./super-agent.ts');
-  const epoch = crypto.randomUUID();
-  const topic = crypto.randomUUID();
-  const target = { id: crypto.randomUUID(), taskRevision: 7 };
-  const links = Array.from({ length: 101 }, () => crypto.randomUUID()).sort();
-  const requests: (number | undefined)[] = [];
-  let token = crypto.randomUUID();
-  let changed = false;
-  const client = {
-    machine: () => ({ online: true, info: { superAgent: { version: 1, enabled: true, fileReport: true } } }),
-    connection: { status: 'open' },
-    request: async (_machine: string, { type, query }: {
-      type: string; query: { type: string; afterId?: string; fileReport?: number };
-    }) => {
-      if (type === 'super.open.request') return { type: 'super.open.response', cursor: 1, epoch, token, revision: 1, enabled: true };
-      if (type === 'super.sync.request') return { type: 'super.sync.response', epoch, cursor: 1, changes: [
-        { cursor: 1, kind: 'conversation.create', objectId: topic },
-      ] };
-      const reply = { type: 'super.read.response', epoch };
-      if (query.type === 'conversation') return { ...reply, view: { type: 'conversation', id: topic, taskIds: [target.id] } };
-      requests.push(query.fileReport);
-      const passed = { verdict: 'passed', items: ['passed'] };
-      return { ...reply, view: { type: 'task', ...target,
-        ...(query.afterId && changed && { taskRevision: 8 }),
-        ...(query.fileReport && { fileReport: { scope: 'file-check-v1', review: passed, tests: passed } }),
-        conversationIds: query.afterId ? links.slice(100) : links.slice(0, 100) } };
-    },
-  } as unknown as TrineClient;
-  const workspace = new SuperWorkspace(client, 'synthetic');
-  await workspace.refresh();
-  const read = () => workspace.refresh(topic, target);
-  const task = (await read()).tasks[0]!;
-  expect(task.conversationIds).toEqual(links);
-  expect(task.fileReport?.review.verdict).toBe('passed');
-  expect(requests).toEqual([undefined, undefined, 7, undefined]);
-  changed = true;
-  await expect(read()).rejects.toThrow('任务已更新');
-  changed = false;
-  token = crypto.randomUUID();
-  expect((await read()).tasks[0]).not.toHaveProperty('fileReport');
-  expect(requests.slice(-2)).toEqual([undefined, undefined]);
 });
 
 describe('client · 半开恢复', () => {
@@ -1819,21 +1665,23 @@ describe('client · 半开恢复', () => {
 });
 
 for (const boundary of ['timeout', 'disconnect', 'receipt'] as const) {
-  test(`Super Agent removes stale machine requests from retry buffers on ${boundary}`, async () => {
+  test(`connection-bound task requests never reach the retry buffer (${boundary})`, async () => {
     const h = await connected();
     const socket = h.sockets.last;
     const generation = h.client.liveGeneration;
     const reqId = 'bound';
-    type Open = Extract<import('./outbox.ts').OutboundBody, { type: 'super.open.request' }>;
-    const send = () => h.client.request<Open>('mbp', { type: 'super.open.request', version: 1, reqId });
+    type TaskRequest = Extract<import('./outbox.ts').OutboundBody, { type: 'longTask.request' }>;
+    const send = () => h.client.request<TaskRequest>('mbp', {
+      type: 'longTask.request', command: { action: 'get', id: '00000000-0000-4000-8000-000000000000' }, reqId,
+    });
     const response = send().catch((e: unknown) => e);
     const frame = socket.sentFrames.find(f => f.type === 'relay')!;
     if (boundary === 'timeout') {
       await h.clock.advance(10000);
       expect(await response).toBeInstanceOf(RequestTimeoutError);
     } else if (boundary === 'receipt') {
-      socket.emitMessage(h.a2c({ type: 'super.error', reqId, reason: 'disabled' }, 1));
-      expect(await response).toMatchObject({ type: 'super.error' });
+      socket.emitMessage(h.a2c({ type: 'longTask.response', reqId, result: { ok: false, error: 'synthetic' } }, 1));
+      expect(await response).toMatchObject({ type: 'longTask.response' });
     } else {
       socket.emitClose(1011);
       expect(await response).toBeInstanceOf(Error);

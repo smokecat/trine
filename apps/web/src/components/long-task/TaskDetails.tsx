@@ -29,11 +29,10 @@ interface Props {
   engine?: EngineSummary;
   inSession?: string;
   edit(task: LongTask): void;
-  onReview?(task: LongTask): void;
   close(): void;
 }
 
-export function TaskDetails({ machineId, id, inSession, engine, edit, onReview, close }: Props) {
+export function TaskDetails({ machineId, id, inSession, engine, edit, close }: Props) {
   const client = useClient();
   const online = useTaskOnline(machineId);
   const inRouter = useInRouterContext();
@@ -159,12 +158,6 @@ export function TaskDetails({ machineId, id, inSession, engine, edit, onReview, 
           {!terminal && <PushSetting task scope={[machineId, task.sessionId]} />}
           {terminal && !latest.clearedAt && !latest.pendingStop && (
             <p className="text-text-2 text-xs">如需在本会话启动新任务，请先清除原目标。</p>
-          )}
-          {onReview && (
-            <section className="space-y-1.5">
-              <Button variant="outline" disabled={disabled} onClick={() => onReview(task)}>生成复核草稿</Button>
-              <p className="text-text-3 text-xs">将目标、报告与验收结论填入 Super Agent 输入框。由你确认后发送。</p>
-            </section>
           )}
           <TaskEvidence task={task} />
           <details>

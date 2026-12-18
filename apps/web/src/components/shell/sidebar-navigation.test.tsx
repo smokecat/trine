@@ -44,28 +44,18 @@ test('sidebar create and cancel preserve the current session and other query par
   expect(host.querySelector('output')!.textContent).toBe('/s/demo-machine/demo-session?keep=1');
 });
 
-test('Super Agent links follow machine filters and include enabled workspaces in All', async () => {
-  const { SuperLink } = await import('../machines/SuperNavigation.tsx');
-  const machine = (id: string, enabled?: boolean) => ({
-    machineId: id, name: id, info: enabled === undefined ? {} : { superAgent: { version: 1, enabled, subscriptionText: true, automaticText: true, pairedChat: id === 'second' } },
-  });
+test('an older agent that still advertises Super Agent gets no workspace link', async () => {
+  // Data from an agent before the removal; the field is stripped on parse but may linger in tests.
+  const { emptyMachine } = await import('@/lib/reducer.ts');
   store.setState({ machines: {
-    first: machine('first', true), second: machine('second'), paused: machine('paused', false),
+    first: { ...emptyMachine('first'), info: { agentVersion: '0.37.0', superAgent: { version: 1, enabled: true } } },
   } as never });
   host = document.createElement('div');
   document.body.appendChild(host);
   root = createRoot(host);
-  const links = async (filter: string | null) => {
-    await act(async () => root!.render(<MemoryRouter><SuperLink filter={filter} /></MemoryRouter>));
-    return Array.from(host!.querySelectorAll('a'), link => link.getAttribute('href'));
-  };
-  expect(await links(null)).toEqual(['/machines/first/super']);
-  expect(await links('second')).toEqual([]);
-  expect(await links('paused')).toEqual([]);
-  expect(await links('missing')).toEqual([]);
-  await act(async () => store.setState({ machines: {
-    first: machine('first', true), second: machine('second', true),
-  } as never }));
-  expect(await links(null)).toEqual(['/machines/first/super', '/machines/second/super']);
-  expect(await links('second')).toEqual(['/machines/second/super']);
+  await act(async () => root!.render(<MemoryRouter><Sidebar filter={null} onFilterChange={() => {}} /></MemoryRouter>));
+  expect(host.textContent).toContain('工作空间'); // the section that used to hold the link
+  const hrefs = Array.from(host.querySelectorAll('a'), link => link.getAttribute('href') ?? '');
+  expect(hrefs.some(href => href.includes('/super'))).toBe(false);
+  expect(host.textContent).not.toContain('Super Agent');
 });

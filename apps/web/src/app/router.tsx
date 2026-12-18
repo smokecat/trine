@@ -23,11 +23,10 @@
  *
  * 其余视图（列表/归档/机器/设置）都很小，切分的收益抵不过多一次请求，保持静态。
  */
-import { createBrowserRouter } from 'react-router';
+import { createBrowserRouter, redirect } from 'react-router';
 import { lazyRoute, RouteErrorBoundary } from './lazy-route.tsx';
 import { Layout } from './Layout.tsx';
 import { ArchivedView } from '../views/ArchivedView.tsx';
-import { SuperAgentView } from "../views/SuperAgentView.tsx";
 import { MachineDetailView } from '../views/MachineDetailView.tsx';
 import { MachinesView } from '../views/MachinesView.tsx';
 import { SessionListView } from '../views/SessionListView.tsx';
@@ -48,7 +47,8 @@ export const router = createBrowserRouter([
       },
       { path: 'machines', Component: MachinesView },
       { path: 'machines/:machineId', Component: MachineDetailView },
-      { path: 'machines/:machineId/super', Component: SuperAgentView },
+      // The Super Agent workspace was removed. Old bookmarks land on the machine page.
+      { path: 'machines/:machineId/super', loader: ({ params }) => redirect(`/machines/${encodeURIComponent(params.machineId ?? '')}`) },
       {
         path: 'pair',
         lazy: lazyRoute('PairView', async () => (await import('../views/PairView.tsx')).PairView),

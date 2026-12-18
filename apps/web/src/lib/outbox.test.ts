@@ -369,20 +369,6 @@ describe('outbox · cancelQueued（超时撤销未发出的请求）', () => {
   });
 });
 
-test('live approvals never enter the offline or sequence-repair queues', () => {
-  const h = harness();
-  const body = { type: 'super.action.request', token: crypto.randomUUID(), ticket: 'action:' + crypto.randomUUID(),
-    reqId: 'live', allow: true, challenge: crypto.randomUUID() } as const;
-  h.online.value = false;
-  expect(() => h.outbox.send('mbp', body)).toThrow();
-  expect(h.outbox.queuedCount).toBe(0);
-  h.online.value = true;
-  h.outbox.flush();
-  const sent = h.outbox.send('mbp', body);
-  h.outbox.onReject(reject({ reason: 'seq_not_monotonic', seq: sent.seq, expectedAfter: 9 }));
-  expect(h.frames).toHaveLength(1);
-});
-
 test('长时任务控制不离线排队，序号修复也不会重发', () => {
   const h = harness();
   const body = { type: 'longTask.request', reqId: 'q', command: { action: 'resume', id: crypto.randomUUID(), revision: 2 } } as const;

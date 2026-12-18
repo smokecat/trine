@@ -28,7 +28,6 @@ import { ExtDialogsHost } from '@/components/ext/ExtDialogs.tsx';
 import { TooltipProvider } from '@/components/ui/tooltip.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { BannerStack } from '@/components/shell/BannerStack.tsx';
-import { SuperNavigation } from '@/components/machines/SuperNavigation.tsx';
 import { Sidebar } from '@/components/shell/Sidebar.tsx';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { useLongTaskSync } from '@/components/long-task/use-long-tasks.ts';
@@ -180,10 +179,7 @@ export function Layout(): React.JSX.Element {
     <TooltipProvider delayDuration={300}>
       <MachineFilterContext value={filterValue}>
         <ListFiltersContext value={listFilters}>
-          <SuperNavigation>
-          {/^\/machines\/[^/]+\/super\/?$/.test(location.pathname) ? (
-            <div className="mobile-shell flex flex-col overflow-hidden">{content}</div>
-          ) : isDesktop && !soloRoute ? (
+          {isDesktop && !soloRoute ? (
             // 横幅在侧栏**之上**通栏：断连、需升级这些是整个应用的状态，
             // 只压在右主区上会显得像某个视图自己的提示
             <div className="flex h-dvh flex-col overflow-hidden">
@@ -198,7 +194,6 @@ export function Layout(): React.JSX.Element {
           ) : (
             <div className="mobile-shell mx-auto flex h-dvh max-w-[560px] flex-col overflow-hidden">{content}</div>
           )}
-          </SuperNavigation>
         </ListFiltersContext>
       </MachineFilterContext>
       <Toaster

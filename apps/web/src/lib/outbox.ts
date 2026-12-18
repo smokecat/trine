@@ -134,10 +134,10 @@ export class Outbox {
       seq: this.#takeSeq(machineId, scope),
       dir: 'c2a',
     } as ClientToAgentEvent;
-    // A live decision or task command has no offline queue or sequence-repair replay.
-    if (event.type === 'super.native.request' || event.type === 'super.action.request' || event.type === 'super.resource.request' || event.type === 'longTask.request') {
+    // A task command has no offline queue or sequence-repair replay.
+    if (event.type === 'longTask.request') {
       if (this.#queue.length || !this.options.transmit(this.#frameFor(machineId, event))) {
-        throw Error(event.type === 'longTask.request' ? '连接尚未就绪，长时任务操作未发送。' : '审批连接已中断，请重新查看操作');
+        throw Error('连接尚未就绪，长时任务操作未发送。');
       }
       return event;
     }
@@ -212,22 +212,6 @@ export class Outbox {
     const k = key(machineId, sessionId);
     const buffer = this.#buffers.get(k);
     if (buffer) this.#buffers.set(k, buffer.filter(entry => !matches(entry.event)));
-  }
-
-  // A Super Agent request belongs to one connection. Remove all local
-  // copies, including resequenced ones, without touching ordinary requests.
-  forgetSuperRequest(machineId: string, reqId: string): boolean {
-    const matches = (event: ClientToAgentEvent) =>
-      event.type.startsWith('super.') && 'reqId' in event && event.reqId === reqId;
-    const k = key(machineId, '');
-    const buffer = this.#buffers.get(k);
-    if (buffer) this.#buffers.set(k, buffer.filter(entry => !matches(entry.event)));
-    const before = this.#queue.length;
-    for (let i = before - 1; i >= 0; i--) {
-      const item = this.#queue[i]!;
-      if (item.machineId === machineId && matches(item.event)) this.#queue.splice(i, 1);
-    }
-    return before !== this.#queue.length;
   }
 
   /** 缓冲里某 (scope, seq) 对应的 input.send 的 clientMsgId（input.parked 关联用） */

@@ -131,14 +131,6 @@ export function noticeView(notice: Notice, machineName: (machineId: string) => s
         placement: 'toast',
       };
     }
-    case 'brief_report':
-      return {
-        id: notice.id,
-        text: machineName(n.machineId) + (n.status === 'ready' ? ' 的晨报有更新，请在 Super Agent 查看。' :
-          ' 的晨报资料不完整，已停止重试，请检查来源。'),
-        actionLabel: null,
-        placement: 'toast',
-      };
     case 'cursor_regression':
       return {
         id: notice.id,

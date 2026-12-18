@@ -20,7 +20,6 @@ interface Props {
   initial: LongTaskSpec;
   cwd: string;
   sessionId?: string;
-  topicId?: string;
   edit?: LongTask;
   onSuccess(task: LongTask): void;
   onCancel(): void;
@@ -34,7 +33,7 @@ interface Preview {
   native?: NativeGoalSnapshot | null;
 }
 
-export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, edit, onSuccess, onCancel }: Props) {
+export function TaskForm({ machineId, engine, initial, cwd, sessionId, edit, onSuccess, onCancel }: Props) {
   const form = useTaskKeyboard();
   const client = useClient();
   const machine = useTrine(s => s.machines[machineId]);
@@ -146,7 +145,7 @@ export function TaskForm({ machineId, engine, initial, cwd, sessionId, topicId, 
       }
       submitted.current = true;
       const response = await client.longTask(machineId, {
-        action: 'start', id, sessionId: target, spec, expectedCwd: preview.path, ...(topicId && { topicId }),
+        action: 'start', id, sessionId: target, spec, expectedCwd: preview.path,
         ...(preview.native && { adopt: preview.native.stamp }),
       });
       if (mounted.current) onSuccess(response.task!);

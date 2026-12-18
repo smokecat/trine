@@ -70,12 +70,9 @@ describe('layout prefs schema', () => {
   });
 });
 
-test('planner settings are scoped to a machine, unique, and disabled by default', () => {
-  const saved = { ...defaultPrefs(), plannerDefaults: { 'machine/demo': { order: ['claude','gemini'] as import('@trine/core').PlannerOrder, singleTurn: false } } };
-  expect(PrefsSchema.parse(saved).plannerDefaults).toEqual(saved.plannerDefaults);
-  const enabled = { ...saved.plannerDefaults['machine/demo'], followMatter: true };
-  expect(PrefsSchema.parse({ ...saved, plannerDefaults: { 'machine/demo': enabled } }).plannerDefaults['machine/demo']).toEqual(enabled);
-  saved.plannerDefaults['machine/demo'].order.push('claude');
-  expect(PrefsSchema.parse(saved).plannerDefaults).toEqual({});
-  expect(PrefsSchema.parse(defaultPrefs()).plannerDefaults).toEqual({});
+test('saved Super Agent planner settings are dropped without resetting other preferences', () => {
+  const saved = { ...defaultPrefs(), theme: 'dark', plannerDefaults: { 'machine/demo': { order: ['claude', 'gemini'], singleTurn: false } } };
+  const parsed = PrefsSchema.parse(saved);
+  expect('plannerDefaults' in parsed).toBe(false);
+  expect(parsed.theme).toBe('dark');
 });

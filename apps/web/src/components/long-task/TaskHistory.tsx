@@ -14,8 +14,8 @@ function merge(current: LongTaskSummary[], incoming: LongTaskSummary[]) {
   return Array.from(map.values()).sort((a, b) => b.createdAt - a.createdAt);
 }
 
-export function TaskHistory({ machineId, sessionId, topicId, open }: {
-  machineId: string; sessionId?: string; topicId?: string; open(id: string): void;
+export function TaskHistory({ machineId, sessionId, open }: {
+  machineId: string; sessionId?: string; open(id: string): void;
 }) {
   const client = useClient();
   const online = useTaskOnline(machineId);
@@ -33,16 +33,15 @@ export function TaskHistory({ machineId, sessionId, topicId, open }: {
     if (machine !== machineId || event.type !== 'longTask.updated') return;
     const { task } = event;
     if (sessionId && sessionId !== task.sessionId) return;
-    if (topicId && topicId !== task.topicId) return;
     setItems(current => merge(current, [task]));
-  }), [client, machineId, sessionId, topicId]);
+  }), [client, machineId, sessionId]);
 
   useEffect(() => {
     if (!client || !online) return;
     setBusy(true);
     setError('');
     let cancelled = false;
-    void client.longTask(machineId, { action: 'list', sessionId, topicId, ...page }).then(
+    void client.longTask(machineId, { action: 'list', sessionId, ...page }).then(
       response => {
         if (cancelled) return;
         setItems(current => merge(current, response.tasks ?? []));
@@ -51,12 +50,12 @@ export function TaskHistory({ machineId, sessionId, topicId, open }: {
       cause => { if (!cancelled) setError(cause instanceof Error ? cause.message : '无法获取任务历史。'); },
     ).finally(() => { if (!cancelled) setBusy(false); });
     return () => { cancelled = true; };
-  }, [client, machineId, sessionId, topicId, online, page]);
+  }, [client, machineId, sessionId, online, page]);
 
   return (
     <section aria-label="任务历史" className="min-w-0 space-y-2">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="font-medium">{sessionId ? '本会话' : topicId ? '当前话题' : '本机全部会话'} · 含归档</h3>
+        <h3 className="font-medium">{sessionId ? '本会话' : '本机全部会话'} · 含归档</h3>
         <Button variant="ghost" size="sm" disabled={!online || busy} onClick={() => setPage({})}>刷新列表</Button>
       </div>
       {error && <p className="text-red" role="alert">{error}</p>}

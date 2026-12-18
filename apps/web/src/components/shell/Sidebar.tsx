@@ -6,7 +6,6 @@
  * Session data and filtering are shared with the mobile list view.
  * See docs/DESIGN.md for layout and component conventions.
  */
-import { SuperLink } from '@/components/machines/SuperNavigation.tsx';
 import { useMemo, useRef } from 'react';
 import { NavLink } from 'react-router';
 import { PanelLeftCloseIcon, PanelLeftOpenIcon, PlusIcon, RefreshCwIcon, SettingsIcon } from 'lucide-react';
@@ -293,7 +292,6 @@ function ExpandedSidebar({
       </div>
       <div className="text-text-3 px-4 pb-2 text-[11px] font-medium tracking-wider">工作空间</div>
       <MachineFilterSlot selected={filter} onSelect={onFilterChange} />
-      <SuperLink filter={filter} />
       <PlanUsageSlot filter={filter} />
       <ListControlsSlot filter={filter} />
       <div className="text-text-3 px-4 pt-2 pb-2 text-[11px] font-medium tracking-wider">会话</div>

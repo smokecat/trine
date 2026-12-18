@@ -9,7 +9,6 @@
  * 新建会话 sheet 的开关挂在 URL（`/?new=1`）上，因为侧栏底部的「新建」按钮
  * 在 PC 上跳的就是这个地址：一个开关两个入口，不需要跨组件传 state。
  */
-import { SuperLink } from '@/components/machines/SuperNavigation.tsx';
 import { useEffect, useMemo } from 'react';
 import { NavLink } from 'react-router';
 import { PlusIcon, RefreshCwIcon, SettingsIcon } from 'lucide-react';
@@ -115,7 +114,6 @@ export function SessionListView(): React.JSX.Element {
         className="px-3.5 pt-2.5 pb-1"
       />
 
-      <SuperLink filter={filter} />
       <PlanUsageStrip filter={filter} now={now} className="px-3.5 pt-1" />
 
       <ListControls

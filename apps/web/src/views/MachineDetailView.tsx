@@ -9,7 +9,6 @@
  * - **从本设备移除**只删本地（agent 未实现 `machine.unpair`，方案 §0 行 k），
  *   必须明说 agent 侧仍保留配对记录，否则用户以为已经解绑了。
  */
-import { SuperLink } from '@/components/machines/SuperNavigation.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -44,7 +43,6 @@ import { useListGroupBy, useListShowTemp } from '@/components/list/use-list-quer
 import { NewSessionSheetRoute, useNewSessionSheet } from '@/components/sheets/new-session-route.tsx';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { useClient, useTrine } from '@/app/runtime.ts';
-import { SuperAgentSection } from '@/components/machines/SuperAgentSection.tsx';
 import { TaskHistoryButton } from '@/components/long-task/TaskSheet.tsx';
 import { MachineStatsSection } from '@/components/machines/MachineStats.tsx';
 import { TrustedDirsSection } from '@/components/files/TrustedDirsSection.tsx';
@@ -179,12 +177,6 @@ export function MachineDetailView(): React.JSX.Element {
 
         <MachineStatsSection machine={machine} now={now} intervalMs={statsInterval} />
         {machine.info?.longTasks && <TaskHistoryButton machineId={machineId} />}
-        {client && machine.info?.superAgent?.version === 1 && <>
-          <Separator />
-          <SuperLink filter={machineId} />
-          <SuperAgentSection key={machineId} machineId={machineId} client={client}
-            online={connected && machine.online === true} enabled={machine.info.superAgent.enabled} />
-        </>}
 
         {machine.lastError && (
           <div className="border-red bg-red-soft text-red rounded-[12px] border px-3 py-2 text-xs">

@@ -139,7 +139,6 @@ type TaskNotice = Extract<AgentToClientEvent, { type: 'longTask.notice' }>;
 
 export type ClientNotice =
   | ({ kind: 'long_task'; machineId: string } & Pick<TaskNotice, 'sessionId' | 'taskId' | 'outcome' | 'revision' | 'reason'>)
-  | { kind: 'brief_report'; machineId: string; status: 'ready' | 'partial' }
   | { kind: 'cursor_regression'; machineId: string; scope: string }
   | { kind: 'scope_fatal'; machineId: string; scope: string; detail: string }
   | { kind: 'outbox_gave_up'; machineId: string; scope: string; detail: string }
@@ -676,15 +675,12 @@ export class TrineClient {
 
   #endLiveRequests(): void {
     this.#cancelHistoryReads();
-    let changed = false;
     for (const [id, pending] of this.#pending) {
       if (!pending.connectionBound) continue;
       this.#pending.delete(id);
       this.deps.clock.clearTimeout(pending.timer);
-      if (this.#outbox.forgetSuperRequest(pending.machineId, id)) changed = true;
       pending.reject(new Error('连接已断开，请刷新并核对操作结果'));
     }
-    if (changed) this.#emitQueue();
   }
 
   // 断链释放分页和详情；仅详情能力降级时，普通翻页及旧版回退仍有效。
@@ -929,7 +925,6 @@ export class TrineClient {
       if (pending?.machineId === machineId) {
         this.#pending.delete(event.reqId);
         this.deps.clock.clearTimeout(pending.timer);
-        if (pending.connectionBound && this.#outbox.forgetSuperRequest(machineId, event.reqId)) this.#emitQueue();
         // 业务拒绝（含墓碑命中的 deleted）一律 reject：调用方不必各自认这帧
         if (event.type === 'session.mutate.response' && !event.ok) {
           const error = event.error ?? { code: 'io' as const, message: 'agent 拒绝了请求（未给原因）' };
@@ -991,12 +986,6 @@ export class TrineClient {
           this.#touchSession(machineId, event.session.sessionId, event.session.lastActivityAt);
           this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
           break;
-        case 'super.brief.notice': {
-          const caps = this.#machines.get(machineId)?.info?.superAgent;
-          if (caps?.enabled && caps.briefNotice && Math.abs(this.deps.clock.now() - event.ts) < 120000)
-            this.#emit('notice', { kind: 'brief_report', machineId, status: event.status });
-          break;
-        }
         case 'machine.info':
         case 'machine.stats':
         case 'cwd.list.response':
@@ -1507,7 +1496,7 @@ export class TrineClient {
     const machine = this.#machines.get(machineId);
     if (machine === undefined) return Promise.reject(new Error(`机器 ${machineId} 未配对`));
     if (machine.online === false) return Promise.reject(new Error(`机器 ${machine.name} 离线，请求未发送`));
-    const connectionBound = body.type.startsWith('super.') || body.type === 'longTask.request';
+    const connectionBound = body.type === 'longTask.request';
     const { historyRead } = options;
     if ((connectionBound || historyRead) && !this.#connection?.isOpen) return Promise.reject(new Error('连接已断开'));
     const reqId = body.reqId ?? this.#uuid();
@@ -1517,8 +1506,8 @@ export class TrineClient {
     return new Promise<AgentToClientEvent>((resolve, reject) => {
       const timer = this.deps.clock.setTimeout(() => {
         this.#pending.delete(reqId);
-        const queued = connectionBound ? this.#outbox.forgetSuperRequest(machineId, reqId)
-          : this.#outbox.cancelQueued(machineId, (e) => 'reqId' in e && e.reqId === reqId);
+        // Connection-bound requests are never queued (see Outbox.send).
+        const queued = !connectionBound && this.#outbox.cancelQueued(machineId, (e) => 'reqId' in e && e.reqId === reqId);
         if (queued) this.#emitQueue();
         else if (connection === this.#connection) this.#probe();
         reject(new RequestTimeoutError((body as { type: string }).type, timeoutMs));
@@ -1529,7 +1518,6 @@ export class TrineClient {
         this.#emitQueue();
       } catch (err) {
         this.#pending.delete(reqId);
-        if (connectionBound) this.#outbox.forgetSuperRequest(machineId, reqId);
         this.deps.clock.clearTimeout(timer);
         reject(err instanceof Error ? err : new Error(String(err)));
       }
