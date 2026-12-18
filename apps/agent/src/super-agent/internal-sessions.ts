@@ -59,17 +59,23 @@ export class InternalSessionsStore implements InternalSessions {
     // Every epoch database, including ones written by a release without the index.
     let names: string[] = [];
     try { names = readdirSync(dir).filter(name => /^[0-9a-f]{64}\.sqlite$/.test(name)); } catch { /* listed below */ }
+    let unsaved = false;
     for (const name of names) {
-      try {
-        for (const row of ledgerSessions(join(dir, name))) {
-          if (store.#ids.has(row.id)) continue;
-          if (store.#path) store.add(row.engine, row.id);
-          else store.#ids.add(row.id);
-        }
-      } catch {
+      let rows: { engine: string; id: string }[];
+      try { rows = ledgerSessions(join(dir, name)); } catch {
         log('[super-agent] 无法从主控账本补齐内部会话索引，部分内部会话可能出现在列表中');
+        continue;
+      }
+      for (const row of rows) {
+        if (store.#ids.has(row.id)) continue;
+        // Hiding a recorded thread never depends on being able to write.
+        try {
+          if (store.#path) { store.add(row.engine, row.id); continue; }
+        } catch { unsaved = true; }
+        store.#ids.add(row.id);
       }
     }
+    if (unsaved) log('[super-agent] 内部会话索引无法写入，本次仅在内存中屏蔽账本里的内部会话');
     return store;
   }
 

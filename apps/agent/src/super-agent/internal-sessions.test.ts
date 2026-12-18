@@ -89,3 +89,24 @@ test('Index · an unusable index still hides ledger threads and refuses new ones
   if (process.getuid?.() !== 0) expect(() => store.add('codex', 'thread-c')).toThrow();
   expect(store.has('thread-c')).toBeFalse();
 });
+
+test('Index · a read-only index hides every ledger thread, not only the ones before the failed write', () => {
+  if (process.getuid?.() === 0) return;
+  const dir = home();
+  InternalSessionsStore.open(dir).add('codex', 'thread-a');
+  const db = new Database(join(dir, 'super-native', 'e'.repeat(64) + '.sqlite'));
+  new NativeLedger(db, () => 1);
+  for (const id of ['thread-one', 'thread-two', 'thread-three'])
+    db.run('INSERT INTO native_sessions VALUES(?,?,?,?)', ['claude', id, 'topic-' + id, '']);
+  db.close();
+  chmodSync(index(dir), 0o400);
+  const lines: string[] = [];
+  const store = InternalSessionsStore.open(dir, line => lines.push(line));
+  for (const id of ['thread-a', 'thread-one', 'thread-two', 'thread-three']) expect(store.has(id)).toBeTrue();
+  expect(lines).toEqual([expect.stringContaining('仅在内存中')]);
+  expect(readFileSync(index(dir), 'utf8')).not.toContain('thread-one');
+  // Once the file is writable again the next start saves them.
+  chmodSync(index(dir), 0o600);
+  InternalSessionsStore.open(dir);
+  expect(readFileSync(index(dir), 'utf8')).toContain('"thread-three"');
+});

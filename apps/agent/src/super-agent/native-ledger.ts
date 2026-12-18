@@ -29,10 +29,14 @@ export function digest(value: unknown): string {
   })).digest('hex');
 }
 
-/** SQL condition: the column holds this grant, or one recorded with the same authority. */
-export function sameAuthority(column:string, grant:string) {
-  return `(${column}=${grant} OR ${column} IN (SELECT a.grant FROM native_grant_authorities a
-    JOIN native_grant_authorities b ON b.authority=a.authority WHERE b.grant=${grant}))`;
+/** SQL condition on a run's JSON: it holds this grant, or it ran with full
+ * access under a grant recorded with the same authority. A run narrowed to
+ * restricted access depended on the directory lists of its exact grant. */
+export function sameAuthority(data:string, grant:string) {
+  const column = `json_extract(${data},'$.grant')`;
+  return `(${column}=${grant} OR (json_extract(${data},'$.engineAccess')='full' AND ${column} IN (
+    SELECT a.grant FROM native_grant_authorities a
+    JOIN native_grant_authorities b ON b.authority=a.authority WHERE b.grant=${grant})))`;
 }
 
 type Data = { data: string };
@@ -307,7 +311,7 @@ export class NativeLedger {
     const rows = this.db.query<Data & { seq:number; project:string },[string,string|null,string,number,string|null,string|null]>(`SELECT e.seq,e.data,r.project
       FROM native_events e JOIN native_runs r ON r.id=e.run
       WHERE r.topic=? AND (? IS NULL OR r.project=?) AND e.seq<?
-        AND (?5 IS NULL OR (json_extract(r.data,'$.historyScope')=?5 AND ${sameAuthority("json_extract(r.data,'$.grant')",'?6')}))
+        AND (?5 IS NULL OR (json_extract(r.data,'$.historyScope')=?5 AND ${sameAuthority('r.data','?6')}))
       ORDER BY e.seq DESC LIMIT 101`)
       .all(topic,chat && !scope ? null : '',project ?? '',before,scope?.historyScope ?? null,scope?.grant ?? null);
     const events: NativeEvent[] = [];

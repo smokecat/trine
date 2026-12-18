@@ -152,7 +152,11 @@ export class NativeController {
 
   get busy() { return this.active.size; }
 
-  private same(grant:string | undefined) { return !!grant && this.grants.has(grant); }
+  // A request narrowed to restricted access is bounded by the directory
+  // lists even on a full-access machine, so only the identical grant counts.
+  private same(run:Pick<Run,'grant'|'engineAccess'> | undefined) {
+    return !!run && (run.grant === this.grant || (run.engineAccess === 'full' && this.grants.has(run.grant)));
+  }
 
   /** Tools worth offering this turn. With full access the engine reads files
    * and hosts itself, so an empty reader only invites it to give up. */
@@ -259,12 +263,12 @@ export class NativeController {
   private recoveryNotice(run:Run,latest:Run|undefined) {
     const prefix = run.status === 'answered' ? NATIVE_REWORK_BLOCKED : NATIVE_RECOVERY_BLOCKED;
     let reason = '机器授权已变化';
-    if (this.same(run.grant)) {
+    if (this.same(run)) {
       try {
         const id = run.projectId;
         const revision = id ? this.verifiedRevision(id) : undefined;
         if (run.historyScope === digest([revision,run.engineAccess,run.access]))
-          return latest && !this.same(latest.grant) ? prefix + switchReason : undefined;
+          return latest && !this.same(latest) ? prefix + switchReason : undefined;
         reason = '项目或权限范围已变化';
       } catch {
         reason = '无法核验当前项目版本';
@@ -288,7 +292,7 @@ export class NativeController {
       projects,rules:policy.confirm,roots:Object.keys(policy.roots),ssh:Object.keys(policy.ssh),
       delegation:!!policy.longTasks,parallel:policy.parallel,callLimit:policy.callLimit,tokenBudget:policy.tokenBudget,
       ...(run && { run: {
-        id:run.id,status:run.status,...(!this.same(run.grant) && {grantChanged:true as const}),controller:run.controller,access:run.access,workers:run.workers,
+        id:run.id,status:run.status,...(!this.same(run) && {grantChanged:true as const}),controller:run.controller,access:run.access,workers:run.workers,
         ...(chat && {engineAccess:run.engineAccess ?? 'restricted',autoController:run.autoController,route:run.route}),
         calls:run.calls,tokens:run.tokens,costUsd:run.costUsd,unpriced:run.unpriced,unmetered:run.unmetered,
         ...(run.pending && {pending:run.pending}),
@@ -432,7 +436,7 @@ export class NativeController {
       this.record(run,commandId,hash,owner,'用户已核验本组答复。独立长任务仍以各自验收记录为准。');
       return;
     }
-    check(this.same(run.grant),'授权已变化，请核对现场后发起新请求');
+    check(this.same(run),'授权已变化，请核对现场后发起新请求');
     check(run.status === (action === 'rework' ? 'answered' : 'blocked'),'不能从当前状态启动新一轮');
     const original = this.ledger.request(run.id);
     const request = action === 'replace' ? text! : original;
@@ -458,7 +462,7 @@ export class NativeController {
     check(engineAccess !== 'full' || (policy.engineAccess === 'full' && access === 'auto'),'本次授权不允许完全访问');
     const latest = this.ledger.last(topicId,undefined,true);
     const projectId = autoProject && !op.resume ? matchProject(op.text,this.opts.labels?.() ?? this.opts.projects(),
-      latest?.historyScope && this.same(latest.grant) ? latest.projectId : undefined) : op.projectId;
+      latest?.historyScope && this.same(latest) ? latest.projectId : undefined) : op.projectId;
     const {controller,route} = autoController ? selectModel(op.text,policy.engines,this.opts.engine,policy.routes) :
       {controller:op.controller,route:'手动选择'};
     check(!projectId || this.opts.projects().some(p => p.id === projectId),'项目不存在');
@@ -467,8 +471,8 @@ export class NativeController {
       '未授权协作引擎');
     const previous = this.ledger.last(topicId,projectId);
     const switching = previous && (digest(previous.controller) !== digest(controller) ||
-      !this.same(previous.grant) || digest(previous.workers) !== digest(workers));
-    if (chat && latest && !this.same(latest.grant)) check(op.switchFrom === latest.id,'机器授权已变化，请核对并确认切换');
+      !this.same(previous) || digest(previous.workers) !== digest(workers));
+    if (chat && latest && !this.same(latest)) check(op.switchFrom === latest.id,'机器授权已变化，请核对并确认切换');
     if (!chat && switching) check(op.switchFrom === previous.id,'主控或披露范围已变化，请核对并确认切换');
     if (op.resume) check(previous?.id === op.resume && !previous.group && ['blocked','cancelled'].includes(previous.status),
       '接续目标已变化，请重新读取');
@@ -479,7 +483,7 @@ export class NativeController {
     // last() already matches topic and project. A manual run has no chat
     // historyScope. Never treat a missing legacy revision as a known one.
     const manualPrevious = !chat && previous && !previous.historyScope && !previous.group &&
-      this.same(previous.grant) && previous.access === access &&
+      this.same(previous) && previous.access === access &&
       (previous.engineAccess ?? 'restricted') === engineAccess && previous.manualProjectRevision === revision
       ? previous : undefined;
     check(!continuation || continuation.historyScope === historyScope,'项目或权限已变更，请另发请求');

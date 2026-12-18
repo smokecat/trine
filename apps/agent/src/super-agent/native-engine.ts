@@ -304,7 +304,8 @@ export class NativeEngineHost implements NativeEngine {
       // Full access uses the host login as it is and never copies a token.
       const profile = full
         ? hostNativeProfile(this.options.home, engine, bin, { host: this.options.host, cwd: call.cwd,
-          workDir: call.workDir, scope: call.scope, pinned: !!this.options.logins })
+          // Only an engine whose own account is registered loses outer credentials.
+          workDir: call.workDir, scope: call.scope, pinned: !!login })
         : nativeProfile(this.options.home, engine, bin, call.scope, login?.pin, 'restricted');
       if (!full && login?.engine === 'claude') profile.env.CLAUDE_CODE_OAUTH_TOKEN = login.token;
       if (!full && login?.engine === 'gemini') releaseLogin = installAgyLogin(profile.env,login);

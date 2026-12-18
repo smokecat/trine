@@ -295,6 +295,23 @@ test('Claude · a pinned account runs on the host login, survives token rotation
   expect(seen).toHaveLength(3);
 });
 
+test('Claude · an account registered for another engine leaves this engine its environment credentials', async () => {
+  const hostHome = temp('trine-owner-');
+  const seen: Options[] = [];
+  const { engine, call } = fixture({
+    claudeBin: 'synthetic',
+    host: { home: hostHome, env: { PATH: '/usr/bin', ANTHROPIC_API_KEY: 'synthetic-key', ANTHROPIC_BASE_URL: 'https://example.invalid' } },
+    // Only Codex is bound to an account. Claude keeps signing in the way the owner set it up.
+    logins: new NativeLogins({ codex: 'a'.repeat(64) }, loginPaths({}, hostHome)),
+    queryClaude: claude(async function* (options, message) {
+      yield init(options);
+      yield result(options, message);
+    }, seen),
+  });
+  expect(await engine.run(call)).toMatchObject({ text: 'Done' });
+  expect(seen[0]!.env).toMatchObject({ HOME: hostHome, ANTHROPIC_API_KEY: 'synthetic-key', ANTHROPIC_BASE_URL: 'https://example.invalid' });
+});
+
 test('Engine · every thread enters the internal index before its ledger binding and first prompt', async () => {
   const order: string[] = [];
   const home = temp('trine-host-');

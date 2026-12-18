@@ -28,7 +28,7 @@ function* turns(db: Database, scope: Scope, resume?: string) {
       THEN json_extract(r.data,'$.group.additions') END additions
     FROM native_runs r CROSS JOIN native_events e ON e.run=r.id
     WHERE r.topic=?1 AND r.project=?2 AND r.id<>?3 AND r.live=0
-      AND ${sameAuthority("json_extract(r.data,'$.grant')",'?4')} AND json_extract(r.data,'$.historyScope')=?5
+      AND ${sameAuthority('r.data','?4')} AND json_extract(r.data,'$.historyScope')=?5
       AND (json_extract(r.data,'$.status')='answered'
         OR (r.id=?6 AND json_extract(r.data,'$.status') IN ('blocked','cancelled')))
       AND json_extract(e.data,'$.kind') IN ('request','question','answer','reply','blocked','cancelled')

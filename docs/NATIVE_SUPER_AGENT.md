@@ -319,7 +319,11 @@ groups, the composer's permission choice and automatic project
 inheritance then carry over without a switch confirmation. The new values
 still apply to what a request may do from then on. Changing the access
 level, `autonomous`, `confirm` or an account fingerprint is a different
-authority and requires the review described above. A version 1 or
+authority and requires the review described above.
+
+This applies only to requests that ran with full engine access. A request
+sent with restricted engine access on the same machine depends on `roots`
+and `ssh`, so it stays tied to the exact grant file. A version 1 or
 restricted grant is compared in full, as before.
 
 A grant is stored as a hash. The agent can match an earlier grant only

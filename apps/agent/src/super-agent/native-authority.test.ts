@@ -161,6 +161,34 @@ test('a real tightening still cuts recall and direct continuation', async () => 
   }
 });
 
+test('a restricted turn on a full-access machine stays tied to the exact grant', async () => {
+  const prompts: ReturnType<typeof prompt>[] = [];
+  const h = harness(async call => {
+    const input = prompt(call);
+    prompts.push(input);
+    return {text:'reply to '+input.userRequest};
+  });
+  const original = {roots:{repo:'/srv/synthetic'},ssh:{box:'/srv/remote'}};
+  h.open(original);
+  h.send('restricted question',{engineAccess:'restricted'});
+  await h.idle();
+  // Dropping the directory lists changes what a restricted turn may reach.
+  h.open(trimmed);
+  const view = h.view();
+  expect(view.run).toMatchObject({engineAccess:'restricted',grantChanged:true});
+  expect(() => h.send('next',{engineAccess:'restricted'})).toThrow('机器授权已变化');
+  expect(() => h.send('next')).toThrow('机器授权已变化');
+  h.send('next',{switchFrom:view.run!.id});
+  await h.idle();
+  expect(prompts.at(-1)!.untrustedHistory).toEqual({});
+  // The full-access turn that followed is recognised across the next edit.
+  h.open({...trimmed,callLimit:90});
+  expect(h.view().run?.grantChanged).toBeUndefined();
+  h.send('after');
+  await h.idle();
+  expect(prompts.at(-1)!.untrustedHistory.recent.map((t: {request:string}) => t.request)).toEqual(['next']);
+});
+
 test('a grant this version never loaded is not recognised later', async () => {
   const h = await legacy();
   // The first step was skipped, so nothing ties the old hash to an authority.
