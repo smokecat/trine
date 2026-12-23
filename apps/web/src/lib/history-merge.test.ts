@@ -296,17 +296,16 @@ describe('agentSupportsHistory / shouldAutoLoadHistory', () => {
     expect(agentSupportsHistory(undefined)).toBe(false);
   });
 
-  test('在线 + 支持 + 同步结束 + 尚未拉过 才自动拉', () => {
+  test('在线 + 支持 + 尚未拉过 即可拉最新页', () => {
     const info = { name: 'm', platform: 'darwin', osVersion: '1', agentVersion: '0.3.0', claudeVersion: 'x', activeSessionCount: 0 };
     const machine = { ...emptyMachine('mbp'), online: true, info };
     const timeline = emptyTimeline();
-    expect(shouldAutoLoadHistory({ timeline, syncing: undefined, machine })).toBe(true);
-    expect(shouldAutoLoadHistory({ timeline, syncing: 'normal', machine })).toBe(false);
-    expect(shouldAutoLoadHistory({ timeline, syncing: undefined, machine: { ...machine, online: false } })).toBe(false);
-    expect(shouldAutoLoadHistory({ timeline, syncing: undefined, machine: { ...machine, info: null } })).toBe(false);
-    expect(shouldAutoLoadHistory({ timeline, syncing: undefined, machine: { ...machine, info: { ...info, agentVersion: '0.1.0' } } })).toBe(false);
-    expect(shouldAutoLoadHistory({ timeline: { ...timeline, history: { hasMore: false } }, syncing: undefined, machine })).toBe(false);
-    expect(shouldAutoLoadHistory({ timeline, syncing: undefined, machine: undefined })).toBe(false);
+    expect(shouldAutoLoadHistory({ timeline, machine })).toBe(true);
+    expect(shouldAutoLoadHistory({ timeline, machine: { ...machine, online: false } })).toBe(false);
+    expect(shouldAutoLoadHistory({ timeline, machine: { ...machine, info: null } })).toBe(false);
+    expect(shouldAutoLoadHistory({ timeline, machine: { ...machine, info: { ...info, agentVersion: '0.1.0' } } })).toBe(false);
+    expect(shouldAutoLoadHistory({ timeline: { ...timeline, history: { hasMore: false } }, machine })).toBe(false);
+    expect(shouldAutoLoadHistory({ timeline, machine: undefined })).toBe(false);
   });
 });
 

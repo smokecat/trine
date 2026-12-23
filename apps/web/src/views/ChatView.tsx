@@ -20,8 +20,8 @@
  *
  * ## 本机转录历史
  *
- * 服务端中转帧只覆盖「配对后、经 trine 跑过、7 天内」的 run。会话同步结束后
- * （`shouldAutoLoadHistory`）自动向 agent 要一页本机转录历史，前插到时间线开头；
+ * 服务端中转帧只覆盖「配对后、经 trine 跑过、7 天内」的 run。打开会话时
+ * 同时向 agent 要一页最新转录，旧帧按序补齐后按消息 ID 校对；
  * 还有更早的就在顶部给「加载更早」。加载中 / 失败只在顶部一行轻提示。
  *
  * ## 回退
@@ -85,6 +85,8 @@ import {
   bgTasksStale,
   emptyTimeline,
   isPendingEntry,
+  HISTORY_INITIAL_LIMIT,
+  HISTORY_OLDER_LIMIT,
   rewindTargetId,
   shouldAutoLoadHistory,
   type PermissionEntry,
@@ -114,11 +116,6 @@ import { composerPickerLabel, ExtComposerPicker, useComposerExtensions } from '@
 import { useExtRecords } from '@/components/ext/use-ext.ts';
 import { useIsDesktop } from '@/components/shell/use-media-query.ts';
 import { contentMaxWidth, effectiveContentWidth, setContentWidthOverride, type ContentWidth } from '@/lib/layout-prefs.ts';
-
-/** 首屏自动拉取本机历史的条数上限（比 agent 默认 200 小，减少初始传输，更早内容走「加载更早」按需翻页） */
-const HISTORY_INITIAL_LIMIT = 60;
-/** 点击「加载更早」时的单页条数上限 */
-const HISTORY_OLDER_LIMIT = 100;
 
 type InfoCardState =
   | { kind: 'status'; rows: { label: string; value: string }[] }
@@ -314,11 +311,12 @@ export function ChatView(): React.JSX.Element {
     [client, machineId, sessionId, key, supportsHistoryDetails],
   );
 
-  // 同步结束后自动要一页本机历史（每条时间线一次：拉过就记在 timeline.history 上）。
+  // 在线就要最新一页，和 relay 的按序补发并行。重连时重新尝试被中断的读取。
   // 失败不自动重试（避免对离线/出错的 agent 空转），顶部给「重试」；机器上下线
   // 翻转会让依赖变化、自然再试一次
   // （失败后依赖不变、effect 不会再跑，所以不会空转）
-  const autoLoad = shouldAutoLoadHistory({ timeline, syncing, machine });
+  const connected = useTrine((s) => s.connection.status === 'open');
+  const autoLoad = connected && shouldAutoLoadHistory({ timeline, machine });
   useEffect(() => {
     if (!autoLoad) return;
     loadHistory(false);
@@ -776,7 +774,7 @@ export function ChatView(): React.JSX.Element {
       ? historyLoad.state === 'loading'
         ? { kind: 'loading' }
         : { kind: 'error', message: historyLoad.message ?? '未知错误' }
-      : timeline.history?.hasMore === true && agentSupportsHistory(machine?.info?.agentVersion)
+      : syncing === undefined && timeline.history?.hasMore === true && agentSupportsHistory(machine?.info?.agentVersion)
         ? { kind: 'more' }
         : { kind: 'none' };
 

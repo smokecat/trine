@@ -62,6 +62,8 @@ export interface InboundOptions {
   };
   /** 历史回填可重建时间线，但已见过的帧不能再触发实时提醒。 */
   apply: (machineId: string, event: AgentToClientEvent, delivery: Delivery) => void;
+  /** 仅供显示通过全部校验、去重并且高于游标的暂存帧，不提交或触发业务事件。 */
+  onStaged?(machineId: string, event: AgentToClientEvent): void;
   onSyncProgress?: (progress: 'frame' | 'headChanged') => void;
   onDropped?: (info: DroppedInfo) => void;
   onCursorRegression?: (machineId: string, scope: string) => void;
@@ -157,6 +159,9 @@ export class Inbound {
     if (sync !== undefined) {
       if (frame.seq <= sync.committed || sync.stash.has(frame.seq)) return;
       sync.stash.set(frame.seq, event);
+      if (scope && frame.seq > this.options.cursor.get(frame.machineId, scope)) {
+        this.options.onStaged?.(frame.machineId, event);
+      }
       // relay 串行响应同步。只有队首流的新帧才算进展，其他流可能一直有 live。
       if (sync === this.#syncing.values().next().value &&
           (sync.mode === 'backfill' || frame.seq > this.options.cursor.get(frame.machineId, scope))) {

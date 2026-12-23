@@ -876,7 +876,7 @@ describe('web lib · 本机转录历史', () => {
     expect(client.timeline('mbp', 'broken').history).toBeUndefined();
   }, 20_000);
 
-  test('⑮ 打开本机终端建的会话（服务端无帧）→ sync 结束 → 拉到历史；翻页到底；刷新后仍在且不重拉', async () => {
+  test('⑮ 打开本机终端会话时并行读取转录和补发，刷新后仍在且不重拉', async () => {
     await pair();
     await waitFor(() => client.machine('mbp')?.info !== null, 'machine.info');
     const sid = 'term-1';
@@ -884,13 +884,15 @@ describe('web lib · 本机转录历史', () => {
     transcripts[sid] = terminalTranscript(sid, 3);
 
     client.openSession('mbp', sid);
-    await waitFor(() => client.syncing[`mbp/${sid}`] === undefined, 'sync.done');
+    expect(client.syncing[`mbp/${sid}`]).toBe('normal');
     expect(entries(sid)).toEqual([]);
     expect(
-      shouldAutoLoadHistory({ timeline: client.timeline('mbp', sid), syncing: client.syncing[`mbp/${sid}`], machine: client.machine('mbp') }),
+      shouldAutoLoadHistory({ timeline: client.timeline('mbp', sid), machine: client.machine('mbp') }),
     ).toBe(true);
 
     await client.loadHistory('mbp', sid);
+    expect(client.visibleTimeline('mbp', sid).entries).toHaveLength(9);
+    await waitFor(() => client.syncing[`mbp/${sid}`] === undefined, 'sync.done');
     expect(entries(sid).map((e) => `${e.kind}:${e.id}`)).toEqual([
       'user:u0', 'assistant:msg_0', 'tool:toolu_0',
       'user:u1', 'assistant:msg_1', 'tool:toolu_1',
@@ -900,7 +902,7 @@ describe('web lib · 本机转录历史', () => {
     expect(entries(sid)[2]).toMatchObject({ kind: 'tool', status: 'ok', argSummary: 'echo 0' });
     expect(client.timeline('mbp', sid).history).toEqual({ hasMore: false });
     expect(
-      shouldAutoLoadHistory({ timeline: client.timeline('mbp', sid), syncing: undefined, machine: client.machine('mbp') }),
+      shouldAutoLoadHistory({ timeline: client.timeline('mbp', sid), machine: client.machine('mbp') }),
     ).toBe(false);
 
     // 刷新：历史条目与翻页状态都落了盘

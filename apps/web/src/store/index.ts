@@ -67,7 +67,7 @@ export function bindClient(store: TrineStore, client: TrineClient, now: () => nu
       sessions[machineId] = client.sessions(machineId);
       for (const sessionId of Object.keys(mp.sessions)) {
         const key = timelineKey(machineId, sessionId);
-        timelines[key] = client.timeline(machineId, sessionId);
+        timelines[key] = client.visibleTimeline(machineId, sessionId);
         const caps = client.capabilities(machineId, sessionId);
         if (caps) capabilities[key] = caps;
       }

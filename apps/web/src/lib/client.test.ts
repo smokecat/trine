@@ -402,6 +402,96 @@ describe('client · 前台长时任务通知', () => {
 });
 
 describe('client · 同步范围', () => {
+  async function coldSessions(missing = false) {
+    const ids = Array.from({ length: 100 }, (_, i) => 's' + i);
+    const reads: string[] = [];
+    const gate = Promise.withResolvers<void>();
+    const h = await connected({
+      sessions: Object.fromEntries(ids.map((id, i) => [id, { lastActivityAt: i + 1 }])),
+      inCursors: { s0: 9 },
+    }, async docs => {
+      for (const id of ids) {
+        await saveTimeline(docs, 'mbp/' + id, { ...emptyTimeline(), lastAppliedSeq: 5,
+          history: { hasMore: false }, historyWindow: ['reply'],
+          entries: [{ kind: 'assistant', id: 'reply', text: 'a', done: false, thinking: false, seq: 5, ts: 1 }] });
+      }
+      const get = docs.get.bind(docs);
+      docs.get = async key => {
+        if (key.startsWith('timeline:')) reads.push(key);
+        const result = await get(key);
+        if (key === 'timeline:mbp/s0') {
+          await gate.promise;
+          if (missing) return undefined;
+        }
+        return result;
+      };
+    });
+    const socket = h.sockets.last;
+    const syncs = () => socket.sentFrames.filter(f => f.type === 'sync.request' && f.sessionId);
+    return { ...h, reads, socket, syncs, release: async () => { gate.resolve(); await flushMicrotasks(12); } };
+  }
+
+  test('启动只读最近三份缓存，打开旧会话与新帧共用一次读取，发送不等读盘', async () => {
+    const { client, socket, a2c, reads, syncs, release, clock, docs } = await coldSessions();
+    expect(reads).toEqual(['timeline:mbp/s99', 'timeline:mbp/s98', 'timeline:mbp/s97']);
+    expect(syncs()).toHaveLength(3);
+    client.openSession('mbp', 's0');
+    const id = client.sendInput('mbp', 's0', '继续');
+    expect(socket.sentFrames.at(-1)).toMatchObject({ type: 'relay', sessionId: 's0' });
+    socket.emitMessage(a2c({ type: 'assistant.delta', sessionId: 's0', messageId: 'reply', text: 'c' }, 7));
+    await clock.advance(100);
+    expect(reads).toHaveLength(4);
+    expect(client.timeline('mbp', 's0').entries[0]).toMatchObject({ id, status: 'sending' });
+    await release();
+    expect(syncs().at(-1)).toMatchObject({ sessionId: 's0', sinceSeq: 5 });
+    socket.emitMessage(a2c({ type: 'assistant.delta', sessionId: 's0', messageId: 'reply', text: 'b' }, 6));
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's0', upTo: 6 });
+    await clock.advance(100);
+    expect((await loadTimeline(docs, 'mbp/s0'))?.entries).toMatchObject([{ text: 'abc' }, { id }]);
+    client.stop();
+  });
+
+  test('延后读取时缓存已被清理，期间发送的消息不会阻止回填', async () => {
+    const { client, socket, a2c, release, syncs } = await coldSessions(true);
+    client.openSession('mbp', 's0');
+    const id = client.sendInput('mbp', 's0', '继续');
+    await release();
+    expect(syncs().at(-1)).toMatchObject({ sessionId: 's0', sinceSeq: 0 });
+    socket.emitMessage(a2c({ type: 'assistant.done', sessionId: 's0', messageId: 'old', text: '前文' }, 5));
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's0', upTo: 5 });
+    expect(client.timeline('mbp', 's0').entries.map(e => e.id).sort()).toEqual(['old', id]);
+    client.stop();
+  });
+
+  test('旧主标签退出后迟到的读取不覆盖新主写入，命中的短会话不重读转录', async () => {
+    const { client, kv, release, socket } = await coldSessions();
+    client.openSession('mbp', 's1');
+    await client.loadHistory('mbp', 's1');
+    client.openSession('mbp', 's0');
+    client.stop();
+    const newer = JSON.stringify(peerWith({}));
+    kv.set(KV_PEER, newer);
+    await release();
+    expect(kv.get(KV_PEER)).toBe(newer);
+    expect(socket.sentFrames.filter(f => f.type === 'relay')).toHaveLength(0);
+  });
+
+  test('首个新帧触发延迟缓存的增量同步，删除中的读取不会重建时间线', async () => {
+    const { client, socket, a2c, reads, syncs, release } = await coldSessions();
+    const live = (sessionId: string) => a2c({ type: 'run.state', sessionId, state: 'running' }, 7);
+    socket.emitMessage(live('s0'));
+    socket.emitMessage(live('s1'));
+    socket.emitMessage(a2c({ type: 'session.removed', targetSessionId: 's0' }, 1));
+    await release();
+    expect(reads).toHaveLength(5);
+    expect(syncs()).toHaveLength(4);
+    expect(syncs().at(-1)).toMatchObject({ sessionId: 's1', sinceSeq: 5 });
+    expect(client.timeline('mbp', 's0').entries).toEqual([]);
+    socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's1', upTo: 5 });
+    expect(client.timeline('mbp', 's1').entries.map(e => e.seq)).toEqual([5, 7]);
+    client.stop();
+  });
+
   test('500 个只有游标的活跃会话只同步机器，新帧触发单会话回填并排序去重', async () => {
     const ids = Array.from({ length: 500 }, (_, i) => 's' + i);
     const now = new FakeClock().now();
@@ -1699,6 +1789,207 @@ for (const boundary of ['timeout', 'disconnect', 'receipt'] as const) {
     h.client.stop();
   });
 }
+
+describe('最新转录与按序补发并行', () => {
+  const page = {
+    type: 'session.history.response', sessionId: 's', reqId: 'u1',
+    items: [{ kind: 'assistant', id: 'tail', text: '最新', ts: 123 }], hasMore: true, nextBefore: 'tail',
+  } satisfies A2cBody;
+  const boundary = { type: 'sync.done', machineId: 'mbp', sessionId: 's' } as const;
+  const old = { type: 'assistant.done', sessionId: 's', messageId: 'old', text: '旧消息' } as const;
+  const start = async () => {
+    const h = await connected();
+    const socket = h.sockets.last;
+    h.client.openSession('mbp', 's');
+    const read = h.client.loadHistory('mbp', 's');
+    return { ...h, socket, read, visible: () => h.client.visibleTimeline('mbp', 's').entries.map(e => e.id) };
+  };
+
+  test('最新页及新发送的回显先展示，旧页不闪回，最终只提交一次，delta 不重复', async () => {
+    const { client, socket, a2c, clock, docs, read, visible, events } = await start();
+    socket.emitMessage(a2c({ ...page, reqId: 'stale' }, 2));
+    socket.emitMessage(a2c({ ...page, nextBefore: 'invalid' }, 3));
+    socket.emitMessage({ ...a2c(page, 8), seq: 7 });
+    expect(visible()).toEqual([]);
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    expect(visible()).toEqual(['tail']);
+    expect(events).toEqual([]);
+    expect(client.peer!.machines.mbp!.inCursors.s).toBeUndefined();
+    const id = client.sendInput('mbp', 's', '继续');
+    expect(visible()).toEqual(['tail', id]);
+    const echo = a2c({ type: 'user.message', sessionId: 's', messageId: 'new', clientMsgId: id, text: '继续' }, 9);
+    const delta = a2c({ type: 'assistant.delta', sessionId: 's', messageId: 'reply', text: 'OK' }, 10);
+    socket.emitMessage(echo);
+    socket.emitMessage(delta);
+    socket.emitMessage(delta);
+    socket.emitMessage(a2c(old, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    expect(visible()).toEqual(['tail', id, 'reply']);
+    expect(client.visibleTimeline('mbp', 's').entries.at(-1)).toMatchObject({ text: 'OK' });
+    expect(client.visibleTimeline('mbp', 's').entries[1]).toMatchObject({ status: 'confirmed' });
+    expect(client.peer!.machines.mbp!.inCursors.s).toBe(1);
+    await clock.advance(20);
+    const saved = await loadTimeline(docs, 'mbp/s');
+    expect(saved?.lastAppliedSeq).toBe(1);
+    expect(saved?.history).toBeUndefined();
+    expect(saved?.entries.map(e => e.id)).not.toContain('tail');
+    socket.emitMessage(a2c({ ...old, messageId: 'tail', text: '最新全文' }, 6));
+    socket.emitMessage(echo);
+    socket.emitMessage({ ...boundary, upTo: 10 });
+    expect(visible()).toEqual(['old', 'tail', id, 'reply']);
+    expect(client.timeline('mbp', 's').entries.at(-1)).toMatchObject({ text: 'OK' });
+    expect(client.timeline('mbp', 's').entries[1]).toMatchObject({ text: '最新全文' });
+    expect(client.timeline('mbp', 's').history?.cursor).toBe('tail');
+    expect(events.filter(e => e === 'assistant.delta')).toHaveLength(1);
+    client.stop();
+  });
+
+  test('最新页慢于补发时保留当前视图，追上后不再等转录，同名请求不会串会话', async () => {
+    const { client, socket, a2c, visible, read } = await start();
+    socket.emitMessage(a2c({ ...page, sessionId: 'other' }, 1));
+    socket.emitMessage(a2c(old, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    expect(visible()).toEqual([]);
+    const id = client.sendInput('mbp', 's', '继续');
+    expect(visible()).toEqual([id]);
+    socket.emitMessage({ ...boundary, upTo: 1 });
+    expect(visible()).toEqual(['old', id]);
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    expect(visible()).toContain('tail');
+    client.stop();
+  });
+
+  test('等最新页时机器离线，马上回退到已提交的旧页，relay 仍继续补发', async () => {
+    const { client, socket, a2c, visible, read } = await start();
+    socket.emitMessage(a2c(old, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    expect(visible()).toEqual([]);
+    socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: false, lastSeenAt: 5 });
+    await expect(read).rejects.toThrow('连接已断开');
+    expect(visible()).toEqual(['old']);
+    socket.emitMessage(a2c({ ...old, messageId: 'next' }, 2));
+    socket.emitMessage({ ...boundary, upTo: 2 });
+    expect(visible()).toEqual(['old', 'next']);
+    client.stop();
+  });
+
+  test('补发结清预览中保留的审批卡，不用等所有旧页回放完', async () => {
+    const { client, socket, a2c, read } = await start();
+    socket.emitMessage(a2c({ type: 'permission.request', sessionId: 's', requestId: 'p', toolName: 'Write',
+      requestedAt: 1, input: {} }, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    const card = () => client.visibleTimeline('mbp', 's').entries.find(e => e.kind === 'permission');
+    expect(card()?.state).toBe('pending');
+    socket.emitMessage(a2c({ type: 'permission.resolved', sessionId: 's', requestId: 'p', verdict: 'allow' }, 2));
+    socket.emitMessage({ ...boundary, upTo: 2, more: true });
+    expect(card()?.state).toBe('resolved');
+    socket.emitMessage({ ...boundary, upTo: 8 });
+    expect(card()?.state).toBe('resolved');
+    client.stop();
+  });
+
+  test('已缓存的长会话发现多页积压后只刷新一次最新页，打开短会话不额外读取', async () => {
+    const h = await connected({}, async docs => {
+      await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
+        items: [{ kind: 'user', id: 'cached', text: '已缓存', ts: 1 }], hasMore: false,
+      }));
+    });
+    const socket = h.sockets.last;
+    socket.emitMessage({ type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 5 });
+    socket.emitMessage(h.a2c({ type: 'machine.info', info: {
+      name: 'agent', platform: 'linux', osVersion: '1', agentVersion: '0.38.0', claudeVersion: '1',
+      activeSessionCount: 0, historyDetails: true,
+    } }, 1));
+    h.client.openSession('mbp', 's');
+    const reads = () => socket.sentFrames.filter(f => f.type === 'relay');
+    expect(reads()).toHaveLength(0);
+    socket.emitMessage(h.a2c(old, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    const req = reads()[0]!;
+    expect(openJson(req, h.client.publicKeys.box, agent.secretKey)).toMatchObject({
+      type: 'session.history.request', limit: 60, omitToolDetails: true, sessionId: 's',
+    });
+    socket.emitMessage(h.a2c(page, 8));
+    socket.emitMessage(h.a2c({ ...old, messageId: 'more' }, 2));
+    socket.emitMessage({ ...boundary, upTo: 2, more: true });
+    expect(h.client.visibleTimeline('mbp', 's').entries.at(-1)?.id).toBe('tail');
+    expect(reads()).toHaveLength(1);
+    socket.emitMessage(h.a2c({ ...old, messageId: 'tail' }, 6));
+    socket.emitMessage({ ...boundary, upTo: 8 });
+    expect(h.client.timeline('mbp', 's').entries.map(e => e.id)).toEqual(['cached', 'old', 'more', 'tail']);
+    h.client.stop();
+  });
+
+  test('预览中的排队消息仍可撤回编辑，按序回放只恢复一次草稿', async () => {
+    const { client, socket, a2c, read } = await start();
+    const restored: string[] = [];
+    client.on('restoreDraft', (_m, _s, text) => restored.push(text));
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    const id = client.sendInput('mbp', 's', '我要修改');
+    socket.emitMessage(a2c({ type: 'input.queued', sessionId: 's', clientMsgId: id }, 9));
+    client.recallQueued('mbp', 's', id, { edit: true });
+    expect(client.visibleTimeline('mbp', 's').entries.at(-1)).toMatchObject({ recallForEdit: true });
+    socket.emitMessage(a2c({ type: 'input.cancelled', sessionId: 's', reason: 'recalled', clientMsgId: id }, 10));
+    socket.emitMessage({ ...boundary, upTo: 10 });
+    expect(restored).toEqual(['我要修改']);
+    expect(client.timeline('mbp', 's').entries.map(e => e.id)).toEqual(['tail']);
+    client.stop();
+  });
+
+  test('刷新与原窗口连续则保留更早的分页进度，存在缺口才从新页继续', async () => {
+    for (const hasMore of [true, false]) {
+      const h = await connected({}, async docs => {
+        await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
+          items: ['a', 'b', 'c'].map(id => ({ kind: 'user', id, text: id, ts: 1 })),
+          hasMore, ...(hasMore && { nextBefore: 'a' }),
+        }));
+      });
+      const refresh = (ids: string[]) => {
+        h.client.request = async () => ({ ...page, dir: 'a2c', seq: 1, ts: 1,
+          items: ids.map(id => ({ kind: 'user' as const, id, text: id, ts: 1 })), nextBefore: ids[0] });
+        return h.client.loadHistory('mbp', 's');
+      };
+      await refresh(['b', 'c', 'd']);
+      const tl = h.client.timeline('mbp', 's');
+      expect(tl.history).toEqual(hasMore ? { hasMore, cursor: 'a' } : { hasMore });
+      expect(tl.historyWindow).toEqual(['a', 'b', 'c', 'd']);
+      await refresh(['f', 'g']);
+      expect(h.client.timeline('mbp', 's').history).toEqual({ hasMore: true, cursor: 'f' });
+      h.client.stop();
+    }
+  });
+
+  test('断链只丢未提交的预览，重连以已提交的页为准', async () => {
+    const { client, sockets, socket, a2c, clock, read, visible } = await start();
+    socket.emitMessage(a2c(old, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    expect(visible()).toEqual(['tail']);
+    socket.emitClose();
+    expect(visible()).toEqual(['old']);
+    await clock.advance(1000);
+    sockets.last.emitOpen();
+    expect(sockets.last.sentFrames.at(-1)).toMatchObject({ sessionId: 's', sinceSeq: 1 });
+    client.stop();
+  });
+
+  test('同批响应后的回退不会被异步回调覆盖', async () => {
+    const { client, socket, a2c, read, visible } = await start();
+    socket.emitMessage(a2c(page, 8));
+    socket.emitMessage(a2c({ type: 'session.rewound', mode: 'conversation', sessionId: 's', targetMessageIds: ['missing'] }, 9));
+    socket.emitMessage({ ...boundary, upTo: 9 });
+    await read;
+    expect(visible()).toEqual([]);
+    expect(client.timeline('mbp', 's').history).toBeUndefined();
+    client.stop();
+  });
+});
 
 test('paged replay holds newer live events across page boundaries', async () => {
   const h = await connected();

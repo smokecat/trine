@@ -331,7 +331,7 @@ export type HeartbeatSnapshot = z.infer<typeof HeartbeatSnapshotSchema>;
 
 /**
  * 本机转录历史的翻页状态（`session.history.response`）。**加法改动**：
- * 省略 = 这条时间线还没向 agent 要过历史（打开会话 sync 结束后自动要一次）。
+ * 省略 = 这条时间线还没向 agent 要过历史（打开会话时自动要一次）。
  */
 export const HistoryStateSchema = z.object({
   /** agent 那边还有更早的（时间线顶部给「加载更早」） */
@@ -1608,18 +1608,17 @@ export function mergeCommandDescriptions(next: SlashCommand[], known: readonly S
   });
 }
 
-/**
- * 打开会话后是否该自动拉一次历史：机器在线、agent 支持、该会话同步已结束
- * （sync.done 后才有完整的实时尾部用于去重）、且这条时间线还没拉过。
- */
+/** 远端转录分页和本地时间线渲染使用相同的窗口大小。 */
+export const HISTORY_INITIAL_LIMIT = 60;
+export const HISTORY_OLDER_LIMIT = 100;
+
+/** 最新页可以和 relay 旧帧并行读取，按序回放时才合并到持久化的时间线。 */
 export function shouldAutoLoadHistory(args: {
   timeline: Timeline;
-  syncing: unknown;
   machine: Pick<MachineState, 'online' | 'info'> | undefined;
 }): boolean {
-  const { timeline, syncing, machine } = args;
+  const { timeline, machine } = args;
   if (machine === undefined || machine.online !== true) return false;
-  if (syncing !== undefined) return false;
   if (timeline.history !== undefined) return false;
   return agentSupportsHistory(machine.info?.agentVersion);
 }
