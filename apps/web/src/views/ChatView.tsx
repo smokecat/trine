@@ -4,7 +4,7 @@
  * 这里只做**组装与接线**，画面全在 `components/chat/**` 与
  * `components/composer/**`：
  *
- *   AppHead（标题 · 元信息行 → 设置 sheet · 机器 chip）
+ *   AppHead（手机点标题查看详情，桌面点元信息进入设置）
  *   Timeline（判别式渲染 + 自动跟随）
  *   HeartbeatFooter（运行中常驻）
  *   Composer（自增高 + / 菜单 + 发送/停止并存）
@@ -68,6 +68,7 @@ import { isPermissionMode } from '@/components/sheets/permission-mode.ts';
 import { useListSessionsOnce, useNow } from '@/components/list/use-session-refresh.ts';
 import { useSessionActions } from '@/components/list/use-session-actions.ts';
 import { RenameDialog } from '@/components/list/RenameDialog.tsx';
+import { MobileSessionTitle } from '@/components/chat/MobileSessionTitle.tsx';
 import { SessionHeadMenu } from '@/components/chat/SessionHeadMenu.tsx';
 import { SessionUsage } from '@/components/usage/PlanUsage.tsx';
 import { supportsContextRefresh } from '@/components/usage/usage-model.ts';
@@ -634,7 +635,7 @@ export function ChatView(): React.JSX.Element {
               label: '上下文',
               value:
                 res.contextLimitTokens === 0
-                  ? '暂无数据（每轮结束后更新，也可点头部的 ctx 刷新）'
+                  ? '暂无数据（每轮结束后更新，也可点 ctx 刷新）'
                   : `${res.contextUsedTokens.toLocaleString()} / ${res.contextLimitTokens.toLocaleString()} tokens`,
             },
             {
@@ -778,6 +779,7 @@ export function ChatView(): React.JSX.Element {
         ? { kind: 'more' }
         : { kind: 'none' };
 
+  const title = meta?.title || sessionId.slice(0, 8);
   const sessionMetaSummary =
     meta === undefined
       ? '会话设置'
@@ -793,16 +795,11 @@ export function ChatView(): React.JSX.Element {
       disabled={!sessionMetaInteractive}
       aria-haspopup={sessionMetaInteractive ? 'dialog' : undefined}
       aria-label={sessionMetaInteractive ? `${sessionMetaSummary}，打开会话设置` : `${sessionMetaSummary}（只读）`}
-      // 桌面与用量同行，留 10ch 避免被挤成 0 宽；移动端位于通栏 subhead 中允许自然换行与超长无空格 token 折行（[overflow-wrap:anywhere]）并放大触控热区
-      className={
-        isDesktop
-          ? 'hover:text-text-2 disabled:hover:text-inherit min-w-[10ch] truncate text-left transition-colors'
-          : 'text-text-2 hover:text-text disabled:hover:text-text-2 inline-flex min-h-9 min-w-0 max-w-full items-center rounded px-1.5 py-1 text-left font-mono text-[11.5px] leading-snug whitespace-normal [overflow-wrap:anywhere] transition-colors [@media(pointer:coarse)]:min-h-11'
-      }
+      className="hover:text-text-2 disabled:hover:text-inherit min-w-[10ch] truncate text-left transition-colors"
       onClick={() => openSettings(null)}
       title={sessionMetaInteractive ? `${sessionMetaSummary} · 会话设置：模型 / 权限模式 / 工作目录` : sessionMetaSummary}
     >
-      <span className={isDesktop ? undefined : 'min-w-0 max-w-full [overflow-wrap:anywhere]'}>
+      <span>
         {/* 多引擎机器上在最前面标出引擎图标（Claude 会话也标，两种会话一眼可分） */}
         {meta !== undefined && hasMultipleEngines(machine?.info) && (
           <EngineIcon
@@ -826,14 +823,20 @@ export function ChatView(): React.JSX.Element {
       model={meta?.model}
       now={usageNow}
       onRefreshContext={canRefreshContext ? refreshContext : undefined}
-      className={isDesktop ? undefined : 'text-text-2 font-mono text-[11.5px]'}
+      className={isDesktop ? undefined : 'text-text-2 mt-2 font-mono text-xs'}
     />
   );
 
   // 主回合空闲但后台任务在跑：pill 换成「后台 N」（运行中 / 等待批准优先）
+  const headerState = timeline.state ?? (isDesktop ? undefined : meta?.state);
   const statePillNode =
-    timeline.state !== null || bgRunning > 0 ? (
-      <StatePill state={timeline.state ?? 'idle'} waitingFor={waitingFor} bgRunning={bgRunning} />
+    headerState !== undefined || bgRunning > 0 ? (
+      <StatePill
+        state={headerState ?? 'idle'}
+        waitingFor={waitingFor}
+        bgRunning={bgRunning}
+        className={isDesktop ? undefined : 'gap-1 px-1.5 py-0 leading-4'}
+      />
     ) : null;
 
   const machineLabel = machine?.name ?? machineId;
@@ -841,11 +844,10 @@ export function ChatView(): React.JSX.Element {
   const machineChipNode = (
     <ChipLabel
       data-testid="session-machine-chip"
-      className={isDesktop ? undefined : 'max-w-full'}
       title={`${machineLabel}（${machineOnlineLabel}）`}
     >
       <StatusDot tone={machine?.online === true ? 'on' : 'off'} />
-      <span className={isDesktop ? undefined : 'min-w-0 truncate'}>{machineLabel}</span>
+      <span>{machineLabel}</span>
       <span className="sr-only">（{machineOnlineLabel}）</span>
     </ChipLabel>
   );
@@ -859,7 +861,21 @@ export function ChatView(): React.JSX.Element {
       <div data-testid="chat-column" className="flex min-h-0 min-w-0 flex-1 flex-col" inert={ws.maximized ? true : undefined}>
       <AppHead
         back={backTo}
-        title={meta?.title !== undefined && meta.title !== '' ? meta.title : sessionId.slice(0, 8)}
+        className={isDesktop ? undefined : 'gap-1 px-2 py-1'}
+        title={isDesktop ? title : (
+          <MobileSessionTitle
+            key={key}
+            title={title}
+            machineName={machineLabel}
+            machine={machine}
+            meta={meta}
+            engine={sessionEngine}
+            resolvedModel={resolvedModel}
+            status={statePillNode}
+            usage={sessionUsageNode}
+            onSettings={sessionMetaInteractive ? () => openSettings(null) : undefined}
+          />
+        )}
         meta={
           isDesktop ? (
             <span className="flex min-w-0 items-baseline gap-2.5">
@@ -893,21 +909,6 @@ export function ChatView(): React.JSX.Element {
               {...(fileLinks === null ? {} : { onBrowseFiles: () => fileLinks.open({ dir: true, target: 'auto' }) })}
             />
           </div>
-        }
-        subhead={
-          isDesktop ? undefined : (
-            <div
-              data-testid="session-mobile-subhead"
-              role="group"
-              aria-label="会话状态与配置"
-              className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1"
-            >
-              {statePillNode}
-              {machineChipNode}
-              {sessionMetaButton}
-              {sessionUsageNode}
-            </div>
-          )
         }
       />
 

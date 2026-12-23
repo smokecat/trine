@@ -112,7 +112,7 @@ function seedSession(overrides?: { info?: Partial<MachineInfo>; meta?: Partial<S
     },
     sessions: { [MACHINE_ID]: { [SESSION_ID]: meta } },
     timelines: {
-      [KEY]: { ...emptyTimeline(), state: 'running' },
+      [KEY]: { ...emptyTimeline(), state: meta.state },
     },
   });
   runtimeState.setState({
@@ -160,80 +160,59 @@ afterEach(() => {
 });
 
 describe('ChatView · 移动端与桌面端顶栏信息层次、触控与读屏', () => {
-  test('移动端：主行让位，subhead 支持超长无空格 token 折行与窄屏用量热区（无全局 coarse-pointer 撑高）', () => {
+  test('手机标题保留状态和权限，详情展示完整目录与可交互用量，转到设置只打开一张面板', async () => {
     installControllableMatchMedia(false);
     const el = renderChat();
-
     const head = el.querySelector('[data-testid="app-head"]')!;
-    const subhead = el.querySelector('[data-testid="session-mobile-subhead"]')!;
-    expect(subhead).not.toBeNull();
-    expect(subhead.getAttribute('role')).toBe('group');
-    expect(subhead.getAttribute('aria-label')).toBe('会话状态与配置');
-    expect(el.querySelector('[data-testid="app-head-meta"]')).toBeNull();
+    expect(head.querySelector('a[aria-label="返回"]')).not.toBeNull();
+    expect(head.querySelector('[data-testid="session-head-menu"]')).not.toBeNull();
+    expect(head.querySelector('[data-testid="app-head-subhead"]')).toBeNull();
+    expect(head.querySelector('[data-testid="session-usage"]')).toBeNull();
+    expect(head.textContent).not.toContain('prod-singapore-worker-01');
+    expect(head.textContent).not.toContain('opus[1m]');
+    const trigger = head.querySelector<HTMLButtonElement>('h1 [data-testid="session-details-trigger"]')!;
+    expect(trigger.textContent).toContain(sessionMeta.title);
+    expect(trigger.textContent).toContain('查看会话详情');
+    expect(trigger.textContent).toContain('运行中');
+    expect(trigger.textContent).toContain('default');
+    expect(trigger.getAttribute('aria-haspopup')).toBe('dialog');
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(classTokens(trigger).has('min-h-11')).toBe(true);
+    expect(document.querySelector('[data-testid="session-details"]')).toBeNull();
 
-    // 第一行只含返回键、标题（h1）与轻量操作，不包含状态 pill 或机器 chip
-    const primaryRow = head.firstElementChild!;
-    expect(primaryRow.querySelector('a[aria-label="返回"]')).not.toBeNull();
-    expect(primaryRow.querySelector('h1[data-testid="app-head-title"]')?.textContent).toBe(sessionMeta.title);
-    expect(primaryRow.querySelector('[data-testid="session-head-menu"]')).not.toBeNull();
-    expect(primaryRow.querySelector('[data-testid="state-pill"]')).toBeNull();
-    expect(primaryRow.querySelector('[data-testid="session-machine-chip"]')).toBeNull();
-
-    // 第二层通栏：状态、机器（完整名上限 + 读屏在线态）、超长无空格 token 可收缩折行元信息与用量
-    const pill = subhead.querySelector('[data-testid="state-pill"]')!;
-    const machineChip = subhead.querySelector('[data-testid="session-machine-chip"]')!;
-    const metaBtn = subhead.querySelector('[data-testid="session-meta"]') as HTMLButtonElement;
-    const metaInner = metaBtn.firstElementChild as HTMLSpanElement;
-    const usage = subhead.querySelector('[data-testid="session-usage"]')!;
-    expect(pill.textContent).toContain('运行中');
-    expect(machineChip.getAttribute('title')).toBe('prod-singapore-worker-01（在线）');
-    expect(classTokens(machineChip).has('max-w-full')).toBe(true);
-    expect(machineChip.querySelector('.sr-only')?.textContent).toBe('（在线）');
-
-    // 超长无空格路径在按钮及内层 flex 子元素上都具备 min-w-0 / max-w-full / [overflow-wrap:anywhere]
-    expect(metaBtn.textContent).toContain('…/superlongunbrokenprojectdirectorynamewithoutanyspaces0123456789');
-    expect(metaBtn.textContent).toContain('opus[1m]');
-    const metaTokens = classTokens(metaBtn);
-    expect(metaTokens.has('truncate')).toBe(false);
-    expect(metaTokens.has('-mx-1.5')).toBe(false);
-    expect(metaTokens.has('min-w-0')).toBe(true);
-    expect(metaTokens.has('max-w-full')).toBe(true);
-    expect(metaTokens.has('whitespace-normal')).toBe(true);
-    expect(metaTokens.has('[overflow-wrap:anywhere]')).toBe(true);
-    expect(metaTokens.has('min-h-9')).toBe(true);
-    expect(metaTokens.has('[@media(pointer:coarse)]:min-h-11')).toBe(true);
-    const metaInnerTokens = classTokens(metaInner);
-    expect(metaInnerTokens.has('min-w-0')).toBe(true);
-    expect(metaInnerTokens.has('max-w-full')).toBe(true);
-    expect(metaInnerTokens.has('[overflow-wrap:anywhere]')).toBe(true);
-    expect(metaBtn.getAttribute('aria-haspopup')).toBe('dialog');
-    expect(metaBtn.getAttribute('aria-label')).toContain('打开会话设置');
-
-    // 用量按钮采用严格限定 <900px 的 36×44 热区，不含无视口限制的 coarse-pointer 规则
+    act(() => trigger.click());
+    const details = document.querySelector('[data-testid="session-details"]')!;
+    expect(trigger.getAttribute('aria-expanded')).toBe('true');
+    expect(trigger.getAttribute('aria-controls')).toBe(details.id);
+    expect(details.getAttribute('role')).toBe('dialog');
+    expect(details.getAttribute('data-side')).toBe('bottom');
+    expect(details.textContent).toContain(sessionMeta.title);
+    expect(details.textContent).toContain('prod-singapore-worker-01');
+    expect(details.textContent).toContain('在线');
+    expect(details.textContent).toContain(LONG_SPACELESS_DIR);
+    expect(details.textContent).toContain('opus[1m]');
+    const usage = details.querySelector('[data-testid="session-usage"]')!;
     expect(usage.textContent).toContain('ctx 42%');
     expect(usage.textContent).toContain('5h62%');
     expect(usage.textContent).toContain('1w88%');
-    const fiveHourBtn = usage.querySelector('button[data-testid="usage-window-value"]') as HTMLButtonElement;
-    const fiveTokens = classTokens(fiveHourBtn);
-    expect(fiveTokens.has('max-[899px]:min-h-9')).toBe(true);
-    expect(fiveTokens.has('max-[899px]:min-w-11')).toBe(true);
-    expect(fiveTokens.has('max-[899px]:items-center')).toBe(true);
-    expect(fiveTokens.has('max-[899px]:justify-center')).toBe(true);
-    expect([...fiveTokens].filter((t) => t.includes('pointer:coarse') || t.includes('pointer-coarse'))).toEqual([]);
-    expect([...fiveTokens].filter((t) => /^min-h-/.test(t))).toEqual([]);
-    expect(fiveHourBtn.getAttribute('aria-label')).toContain('点击切换百分比 / 剩余时间');
+    const fiveHourBtn = usage.querySelector<HTMLButtonElement>('button[data-testid="usage-window-value"]')!;
     expect(fiveHourBtn.getAttribute('aria-pressed')).toBe('false');
     act(() => fiveHourBtn.click());
     expect(fiveHourBtn.getAttribute('aria-pressed')).toBe('true');
     expect(fiveHourBtn.querySelector('[data-testid="window-countdown"]')).not.toBeNull();
 
-    // 点击 session-meta 可打开会话设置面板
-    act(() => metaBtn.click());
-    expect(document.body.textContent).toContain('会话设置');
+    act(() => details.querySelector<HTMLButtonElement>('[data-testid="session-meta"]')!.click());
+    await act(() => new Promise<void>((r) => setTimeout(r, 0)));
+    expect(trigger.getAttribute('aria-expanded')).toBe('false');
+    expect(document.querySelector('[data-testid="session-details"]')).toBeNull();
+    expect(document.querySelector('[data-testid="session-settings"]')).not.toBeNull();
+    expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1);
   });
 
-  test('只读会话在移动端禁用设置按钮但超长元信息可换行可读，且读屏标注只读与离线', () => {
+  test('离线只读会话可查看长标题、目录和模型，关闭后焦点回到标题', async () => {
     installControllableMatchMedia(false);
+    const title = 'long-title-'.repeat(32);
+    const model = 'very-long-unbroken-readonly-model-identifier-v2';
     seedSession({
       online: false,
       info: {
@@ -241,17 +220,61 @@ describe('ChatView · 移动端与桌面端顶栏信息层次、触控与读屏'
           { id: 'readonly-eng', displayName: 'Viewer', available: true, capabilities: { interactive: false } },
         ],
       },
-      meta: { engine: 'readonly-eng', model: 'very-long-unbroken-readonly-model-identifier-v2', effort: 'high' },
+      meta: { title, engine: 'readonly-eng', model, effort: 'high' },
     });
     const el = renderChat();
-    const metaBtn = el.querySelector('[data-testid="session-meta"]') as HTMLButtonElement;
-    const machineChip = el.querySelector('[data-testid="session-machine-chip"]')!;
-    expect(metaBtn.disabled).toBe(true);
-    expect(classTokens(metaBtn).has('[overflow-wrap:anywhere]')).toBe(true);
-    expect(classTokens(metaBtn).has('truncate')).toBe(false);
-    expect(metaBtn.getAttribute('aria-haspopup')).toBeNull();
-    expect(metaBtn.getAttribute('aria-label')).toContain('（只读）');
-    expect(machineChip.querySelector('.sr-only')?.textContent).toBe('（离线）');
+    const trigger = el.querySelector<HTMLButtonElement>('[data-testid="session-details-trigger"]')!;
+    expect(trigger.textContent).toContain('离线');
+    expect(trigger.textContent).toContain('仅查看');
+    expect(trigger.querySelector('.truncate')?.textContent).toBe(title);
+    act(() => trigger.click());
+    const details = document.querySelector('[data-testid="session-details"]')!;
+    expect(details.textContent).toContain('Viewer（仅查看）');
+    expect(details.textContent).toContain('离线');
+    expect(details.textContent).toContain(title);
+    expect(details.textContent).toContain(model);
+    expect(details.textContent).toContain('high');
+    expect(details.textContent).toContain(LONG_SPACELESS_DIR);
+    expect(details.querySelector('[data-testid="session-meta"]')).toBeNull();
+    const scroll = details.querySelector('.overflow-y-auto')!;
+    expect(classTokens(scroll).has('[overflow-wrap:anywhere]')).toBe(true);
+    act(() => details.querySelector<HTMLButtonElement>('button[aria-label="关闭会话详情"]')!.click());
+    await act(() => new Promise<void>((r) => setTimeout(r, 0)));
+    expect(document.activeElement).toBe(trigger);
+    expect(document.querySelector('[data-testid="session-details"]')).toBeNull();
+  });
+
+  test('多引擎会话优先展示待审批状态和引擎权限，不把兼容字段当作实际权限', () => {
+    installControllableMatchMedia(false);
+    seedSession({
+      info: {
+        engines: [
+          { id: 'claude', displayName: 'Claude Code', available: true, capabilities: { interactive: true } },
+          {
+            id: 'codex', displayName: 'Codex', available: true, capabilities: { interactive: true },
+            modes: [{ id: 'full', label: '完全访问', dangerous: true }],
+            rateLimits: { windows: [{ id: 'w1', durationMins: 300, percent: 30 }], updatedAt: now },
+          },
+        ],
+      },
+      meta: { engine: 'codex', model: 'default', engineMode: 'full', state: 'waiting_permission', waitingFor: 'plan' },
+    });
+    const el = renderChat();
+    const trigger = el.querySelector<HTMLButtonElement>('[data-testid="session-details-trigger"]')!;
+    expect(trigger.textContent).toContain('完全访问');
+    expect(trigger.textContent).toContain('等待批准计划');
+    act(() => trigger.click());
+    const details = document.querySelector('[data-testid="session-details"]')!;
+    expect(details.querySelector('[data-engine-icon="codex"]')).not.toBeNull();
+    expect(details.textContent).toContain('Codex');
+    expect(details.textContent).toContain('默认模型');
+    expect(details.textContent).toContain('完全访问');
+    expect(details.textContent).toContain('5h30%');
+    expect(details.textContent).not.toContain('5h62%');
+    act(() => store.setState({ sessions: { [MACHINE_ID]: { [SESSION_ID]: { ...sessionMeta, engine: 'codex' } } } }));
+    expect(trigger.textContent).toContain('权限未知');
+    expect(details.textContent).not.toContain('default');
+    expect(details.textContent).not.toContain('完全访问');
   });
 
   test('跨 900px 动态切换并在卸载后清理 matchMedia 监听', () => {
@@ -259,12 +282,15 @@ describe('ChatView · 移动端与桌面端顶栏信息层次、触控与读屏'
     const el = renderChat();
 
     expect(mq.listenerCount()).toBeGreaterThan(0);
-    expect(el.querySelector('[data-testid="session-mobile-subhead"]')).not.toBeNull();
+    const trigger = el.querySelector<HTMLButtonElement>('[data-testid="session-details-trigger"]')!;
+    act(() => trigger.click());
+    expect(document.querySelector('[data-testid="session-details"]')).not.toBeNull();
     expect(el.querySelector('a[aria-label="返回"]')).not.toBeNull();
 
     // 切到桌面端（≥900px）
     act(() => mq.setDesktop(true));
-    expect(el.querySelector('[data-testid="session-mobile-subhead"]')).toBeNull();
+    expect(el.querySelector('[data-testid="session-details-trigger"]')).toBeNull();
+    expect(document.querySelector('[data-testid="session-details"]')).toBeNull();
     expect(el.querySelector('[data-testid="app-head-subhead"]')).toBeNull();
     expect(el.querySelector('a[aria-label="返回"]')).toBeNull();
     const head = el.querySelector('[data-testid="app-head"]')!;
@@ -275,7 +301,7 @@ describe('ChatView · 移动端与桌面端顶栏信息层次、触控与读屏'
 
     // 切回移动端（<900px）
     act(() => mq.setDesktop(false));
-    expect(el.querySelector('[data-testid="session-mobile-subhead"]')).not.toBeNull();
+    expect(el.querySelector('[data-testid="session-details-trigger"]')?.getAttribute('aria-expanded')).toBe('false');
     expect(el.querySelector('a[aria-label="返回"]')).not.toBeNull();
 
     // 卸载后所有 900px 监听均已移除，后续 change 事件不报错也不残留订阅

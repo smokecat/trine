@@ -114,7 +114,7 @@ export function SessionHeadMenu({
           variant="ghost"
           data-testid="session-head-menu"
           aria-label="会话操作"
-          className="text-text-3 hover:text-text"
+          className="text-text-3 hover:text-text max-[899px]:size-11"
         >
           <MoreHorizontalIcon />
         </Button>
