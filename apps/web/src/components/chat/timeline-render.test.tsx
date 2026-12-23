@@ -109,9 +109,16 @@ describe('Timeline 重渲染计数（N4）', () => {
     const entries = makeEntries(500);
     const render = mount(entries);
 
-    // 首帧：全部 502 条都画一次，这是应该的
+    // 首帧只画最新窗口，展开全部缓存后再验证 500 条记录的重绘成本。
     const first = render({ now: T0 + 1_000, runningElapsedMs: 1_000 });
+    expect(first.size).toBe(60);
+    expect(first.has('assistant:a-0')).toBe(false);
+    expect(first.has('assistant:a-499')).toBe(true);
+    for (let i = 0; i < 5; i++) {
+      act(() => host!.querySelector<HTMLButtonElement>('[data-testid="history-more"]')!.click());
+    }
     expect(first.size).toBe(502);
+    expect(host!.querySelectorAll('[data-testid="entry-assistant"]')).toHaveLength(500);
 
     // 下一秒的 tick：now 与 runningElapsedMs 都变了
     const second = render({ now: T0 + 2_000, runningElapsedMs: 2_000 });

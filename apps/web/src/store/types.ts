@@ -91,7 +91,7 @@ export interface TimelinesSlice {
   /**
    * 同步/回填进行中的 scope：key = 会话 `timelineKey` / 机器级 `machineId`，值为模式。
    * 来源：client 'sync' 事件（发出 sync.request 时置，收到该 scope 的 sync.done 或断连时清）。
-   * UI 据此显示「正在同步历史…」占位。
+   * UI 据此显示最近消息的加载占位或后台同步提示。
    */
   syncing: Record<string, 'normal' | 'backfill'>;
   /**

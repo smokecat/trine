@@ -245,7 +245,7 @@ export function SyncingRow({ mode }: { mode: 'normal' | 'backfill' }): React.JSX
   return (
     <li data-testid="syncing" className="text-text-3 self-center py-1 text-xs">
       <span className="motion-safe:animate-pulse">
-        {mode === 'backfill' ? '正在回填历史…' : '正在同步历史…'}
+        {mode === 'backfill' ? '正在后台补齐历史…' : '正在后台同步历史…'}
       </span>
     </li>
   );

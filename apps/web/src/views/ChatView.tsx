@@ -44,7 +44,7 @@ import { AppHead } from '@/components/shell/AppHead.tsx';
 import { ChipLabel, StatePill, StatusDot } from '@/components/shell/StatusDot.tsx';
 import { Button } from '@/components/ui/button.tsx';
 import { Skeleton } from '@/components/ui/skeleton.tsx';
-import { HistoryHead, InfoCard, type HistoryHeadState } from '@/components/chat/Messages.tsx';
+import { InfoCard, type HistoryHeadState } from '@/components/chat/Messages.tsx';
 import { HeartbeatFooter } from '@/components/chat/HeartbeatFooter.tsx';
 import { BgTaskBar } from '@/components/chat/BgTaskBar.tsx';
 import { Timeline, type TimelineHandlers } from '@/components/chat/Timeline.tsx';
@@ -940,14 +940,11 @@ export function ChatView(): React.JSX.Element {
           onRewind={canRewind ? openRewind : undefined}
           records={extRecords}
           recordsHideOlder={timeline.history?.hasMore === true}
-          head={
-            <HistoryHead
-              state={historyHead}
-              onLoadMore={() => loadHistory(true)}
-              // 首页就失败时 history 还没记上，重试即重拉首页；翻页失败则重试翻页
-              onRetry={() => loadHistory(timeline.history !== undefined)}
-            />
-          }
+          historyHead={{
+            state: historyHead,
+            onLoadMore: () => loadHistory(true),
+            onRetry: () => loadHistory(timeline.history !== undefined),
+          }}
           extra={
             infoCard !== null && (
               <InfoCardSlot card={infoCard} onDismiss={() => setInfoCard(null)} />
@@ -1198,7 +1195,7 @@ function TimelineSkeleton(): React.JSX.Element {
   return (
     <div data-testid="timeline-skeleton" className="flex min-h-0 flex-1 flex-col gap-3 px-3.5 py-3.5">
       <div className="text-text-3 self-center text-xs">
-        <span className="motion-safe:animate-pulse">正在同步历史…</span>
+        <span className="motion-safe:animate-pulse">正在获取最近消息…</span>
       </div>
       <Skeleton className="h-9 w-[55%] self-end rounded-[14px]" />
       <Skeleton className="h-16 w-[85%] rounded-lg" />

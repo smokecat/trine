@@ -12,19 +12,22 @@
  * 给一个「↓ 回到底部」——远程场景里翻历史时被强行拽回底部比不跟随更烦。
  * 判据是「距底部 <80px 即视为在底部」，避免亚像素与惯性滚动的抖动。
  *
- * 虚拟滚动不做（方案：时间线上限 500 条/会话，够用且不值那份复杂度）。
+ * 先渲染最近的消息。用户往回读时固定起点，先展开本地条目，再向 agent 翻页。
  */
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { ArrowDownIcon } from 'lucide-react';
 import type { BgTask, ExtRecord } from '@trine/core';
 import { placeRecords, recordText } from '@/lib/ext-model.ts';
 import { bgTasksByToolUseId, claudeSubagentView, codexAgentName, subagentTicking } from '@/lib/subagent-view.ts';
 import { isSubagentTool } from '@/lib/tool-tree.ts';
-import { rewindTargetId, type TimelineEntry, type ToolEntry, type UserEntry } from '@/lib/reducer.ts';
+import {
+  HISTORY_INITIAL_LIMIT, HISTORY_OLDER_LIMIT, isPendingEntry, rewindTargetId,
+  type TimelineEntry, type ToolEntry, type UserEntry,
+} from '@/lib/reducer.ts';
 import { formatDayLabel } from '@/lib/format.ts';
 import { timeMarkers } from '@/lib/time-markers.ts';
 import { cn } from '@/lib/utils.ts';
-import { AssistantMessage, SyncingRow, SystemNote, TimeDivider, UserMessage } from './Messages.tsx';
+import { AssistantMessage, HistoryHead, SyncingRow, SystemNote, TimeDivider, UserMessage } from './Messages.tsx';
 import { PermissionCard, type PermissionDecision } from './PermissionCard.tsx';
 import { ToolCard } from './ToolCard.tsx';
 import { ToolGroup } from './ToolGroup.tsx';
@@ -39,6 +42,12 @@ import type { RunStateEntry } from './entry-kinds.ts';
 
 /** 距底部多近算「在底部」 */
 const FOLLOW_THRESHOLD_PX = 80;
+
+/** 需要处理的卡片始终保留，即使后续有大量工具调用。 */
+function needsAction(entry: TimelineEntry): boolean {
+  return (entry.kind === 'permission' && entry.state === 'pending') || isPendingEntry(entry, true) ||
+    (entry.kind === 'error' && entry.level === 'fatal' && entry.errorKind === 'quota' && entry.retryAt !== undefined);
+}
 
 /**
  * run.state 迁移的一行说明；running/idle 不进时间线（pill 已经在头部了）。
@@ -108,8 +117,13 @@ export function subagentSourceOf(entry: TimelineEntry, labels: ReadonlyMap<strin
   return labels.get(entry.parentToolUseId) ?? short ?? '';
 }
 
-export function Timeline({
-  entries,
+export function Timeline(props: ComponentProps<typeof TimelineWindow>): React.JSX.Element {
+  // 路由切会话不卸载 ChatView。阅读起点、贴底状态、滚动锚点和工具组都只属于当前会话。
+  return <TimelineWindow key={props.sessionKey} {...props} />;
+}
+
+function TimelineWindow({
+  entries: all,
   syncing,
   deviceId,
   now,
@@ -117,12 +131,11 @@ export function Timeline({
   runningElapsedMs,
   handlers,
   extra,
-  head,
+  historyHead,
   onEntryRender,
   planOptions = true,
   subagentHistory = false,
   historyDetails = false,
-  sessionKey,
   onRewind,
   records,
   recordsHideOlder = false,
@@ -158,8 +171,8 @@ export function Timeline({
   handlers: TimelineHandlers;
   /** 追加在末尾的本地卡片（/status /mcp 信息卡） */
   extra?: React.ReactNode;
-  /** 放在最顶部的行（历史回看：加载中 / 加载更早），须是 `<li>` */
-  head?: React.ReactNode;
+  /** 本地条目全部展开后接着向 agent 翻页 */
+  historyHead?: ComponentProps<typeof HistoryHead>;
   /** 测试钩子：每个 `Entry` 真的重渲染一次就调一次（见 timeline-render.test.tsx） */
   onEntryRender?: (entryId: string) => void;
   /** agent 是否支持计划卡的附言 / 切模式（≥ 0.6.0，见 PlanCard）；缺省支持 */
@@ -180,19 +193,41 @@ export function Timeline({
 }): React.JSX.Element {
   const scrollRef = useRef<HTMLOListElement>(null);
   const [following, setFollowing] = useState(true);
-  // 只有有子 agent 权限卡时才需要（多数时间线一张都没有，省掉整树遍历）
+  // 上翻后按消息固定阅读起点。尾部追加不会挤掉正在读的内容，预览换成完整时间线时也不会
+  // 一次挂载全部旧消息。只有主动向 agent 翻页才解除窗口限制，直接展示前插的整页。
+  const [readFrom, setReadFrom] = useState<TimelineEntry | 'all'>();
+  const start = useMemo(() => {
+    const latest = Math.max(0, all.length - HISTORY_INITIAL_LIMIT);
+    if (!readFrom) return latest;
+    if (readFrom === 'all') return 0;
+    const index = all.findIndex(e => e.kind === readFrom.kind && (e.id === readFrom.id ||
+      (e.kind === 'user' && readFrom.kind === 'user' && e.uuid !== undefined && e.uuid === readFrom.uuid)));
+    return index < 0 ? latest : Math.min(index, latest);
+  }, [all, readFrom]);
+  const entries = useMemo(
+    () => start === 0 ? all : all.filter((entry, i) => i >= start || needsAction(entry)),
+    [all, start],
+  );
+  const localMore = entries.length < all.length;
+  const loadOlder = () => {
+    setFollowing(false);
+    setReadFrom(localMore ? all[Math.max(0, start - HISTORY_OLDER_LIMIT)] : 'all');
+    if (!localMore) historyHead?.onLoadMore();
+  };
   // 日期分隔 / 长间隔的时间标记（只依赖 entries，tick 不会重算）
   const markers = useMemo(() => timeMarkers(entries), [entries]);
-  const placed = useMemo(
-    () => (records === undefined || records.length === 0 ? undefined : placeRecords(entries, records, recordsHideOlder)),
-    [entries, records, recordsHideOlder],
-  );
+  const placed = useMemo(() => {
+    if (!records?.length) return undefined;
+    // 额外保留的审批卡可能比窗口早，仍按连续窗口的起点筛选扩展记录。
+    const visible = localMore ? records.filter(r => r.at >= all[start]!.ts) : records;
+    return placeRecords(entries, visible, recordsHideOlder);
+  }, [all, start, localMore, entries, records, recordsHideOlder]);
   const labels = useMemo(
     () =>
       entries.some((e) => e.kind === 'permission' && (e.parentToolUseId !== undefined || e.subagentId !== undefined))
-        ? toolLabels(entries)
+        ? toolLabels(all)
         : new Map<string, string>(),
-    [entries],
+    [all, entries],
   );
   const tasksByTool = useMemo(() => bgTasksByToolUseId(bgTasks), [bgTasks]);
   const loadChildren = subagentHistory === true ? handlers.onLoadSubagentHistory : undefined;
@@ -213,9 +248,6 @@ export function Timeline({
   // 记录用户手动展开的工具组锚点（存组内工具 id）：
   // 实时追加新工具或前插更早历史合并进同一组时，只要锚点仍在组内就保持展开。
   const [expandedAnchors, setExpandedAnchors] = useState<ReadonlySet<string>>(() => new Set());
-  useEffect(() => {
-    setExpandedAnchors(new Set());
-  }, [sessionKey]);
   const toggleToolGroup = useCallback((groupEntries: readonly ToolEntry[]) => {
     setExpandedAnchors((prev) => {
       const next = new Set(prev);
@@ -252,7 +284,8 @@ export function Timeline({
   // key 变了（前插）；尾部追加不动首条目，不会误触发。浏览器原生的 scroll
   // anchoring 会与这里重复补偿，所以列表上关掉了 overflow-anchor。
   const anchorRef = useRef<{ firstKey: string | undefined; height: number }>({ firstKey: undefined, height: 0 });
-  const firstKey = entries[0] === undefined ? undefined : `${entries[0].kind}:${entries[0].id}`;
+  const first = all[start];
+  const firstKey = first === undefined ? undefined : `${first.kind}:${first.id}`;
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (el === null) return;
@@ -274,7 +307,7 @@ export function Timeline({
     });
     for (const child of Array.from(el.children)) ro.observe(child);
     return () => ro.disconnect();
-  }, [following, entries.length]);
+  }, [following, entries.length, firstKey]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -291,10 +324,14 @@ export function Timeline({
         className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3.5 min-[900px]:px-[max(1.5rem,calc((100%_-_var(--chat-max,960px))/2))] min-[900px]:py-6 [overflow-anchor:none] [&>*]:shrink-0"
         onScroll={(e) => {
           const atBottom = isAtBottom(e.currentTarget);
+          if (!atBottom && !readFrom) setReadFrom(first);
           setFollowing((prev) => (prev === atBottom ? prev : atBottom));
         }}
       >
-        {head}
+        {localMore && <HistoryHead state={{ kind: 'more' }} onLoadMore={loadOlder} onRetry={loadOlder} />}
+        {historyHead && (!localMore || historyHead.state.kind !== 'more') && (
+          <HistoryHead {...historyHead} onLoadMore={loadOlder} />
+        )}
         {syncing !== undefined && <SyncingRow mode={syncing} />}
         {blocks.map((block) => {
           if (block.kind === 'tool_group') {
