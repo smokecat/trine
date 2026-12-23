@@ -227,6 +227,46 @@ describe('Timeline · 连续工具调用默认折叠与实时更新', () => {
 });
 
 describe('Timeline · 紧凑历史工具详情按需加载', () => {
+  test('展开时一次只取缺少的卡头，失败可重试，单卡详情和重开互不影响', async () => {
+    const calls: string[][] = [];
+    const compact = (id: string) => tool(id, {
+      seq: 0, argSummary: '', resultSummary: undefined, summaryOmitted: true, detailsOmitted: true,
+    });
+    const props = {
+      syncing: undefined, deviceId: null, now: T0, runningToolId: null, runningElapsedMs: 0, historyDetails: true,
+      handlers: {
+        ...baseHandlers,
+        onLoadToolSummaries: async (ids: readonly string[]) => {
+          calls.push([...ids]);
+          if (calls.length === 1) throw new Error('机器离线');
+        },
+        onLoadToolDetail: async (id: string) => { calls.push([id]); return { found: true }; },
+      },
+    };
+    const entries = [compact('a'), tool('live'), compact('b')];
+    const { host: el, render } = mountTimeline({ ...props, entries });
+    expect(calls).toEqual([]);
+    await act(async () => $(el, 'tool-group-toggle')!.click());
+    expect(calls).toEqual([['a', 'b']]);
+    expect($(el, 'tool-summaries')?.textContent).toContain('机器离线');
+    render({ ...props, entries: [...entries, tool('c')] });
+    expect(calls).toHaveLength(1);
+    await act(async () => $(el, 'tool-summaries')!.querySelector('button')!.click());
+    expect(calls).toEqual([['a', 'b'], ['a', 'b']]);
+    render({ ...props, entries: [tool('a', { detailsOmitted: true }), tool('live'), tool('b')] });
+    expect($(el, 'tool-summaries')).toBeNull();
+    click($(el, 'tool-group-toggle'));
+    click($(el, 'tool-group-toggle'));
+    expect(calls).toHaveLength(2);
+    await act(async () => $(el, 'tool-header')!.click());
+    expect(calls[2]).toEqual(['a']);
+    // 加载更多、时间标记、错误或扩展记录都可能拆组，单独露出的卡头也能补回。
+    render({ ...props, entries: [compact('d'), tool('failed', { status: 'error' })], historyDetails: null });
+    expect(calls).toHaveLength(3);
+    render({ ...props, entries: [compact('d'), tool('failed', { status: 'error' })] });
+    expect(calls[3]).toEqual(['d']);
+  });
+
   test('旧 Agent 能从已有紧凑卡片触发客户端的普通历史回退',async () => {
     const calls:string[] = [];
     const {host:el} = mountTimeline({

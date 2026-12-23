@@ -84,6 +84,73 @@ describe('client · 历史页完整性', () => {
       items:[{...tool,detailsOmitted:true},{kind:'assistant',id:'end',text:'ok',ts:5}],hasMore:true,nextBefore:'job',
     }));
   });
+  const grouped = async (count: number) => {
+    const ids = Array.from({ length: count }, (_, i) => 'tool-' + i);
+    const rows = ids.map(id => ({ ...tool, toolName: 'Read', id, argSummary: 'src/' + id, detailsOmitted: true }));
+    const h = await connected({}, async docs => {
+      await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
+        items: [...rows.map(row => ({ ...row, argSummary: '', summaryOmitted: true as const })),
+          { kind: 'assistant', id: 'next', text: 'ok', ts: 6 }], hasMore: true, nextBefore: ids[0]!,
+      }));
+    });
+    const info = { name: 'test', platform: 'darwin', osVersion: '1', agentVersion: '0.38.0',
+      claudeVersion: '1', activeSessionCount: 0, historyDetails: true } as const;
+    h.sockets.last.emitMessage(h.a2c({ type: 'machine.info', info: { ...info, historyToolSummaries: true } }, 1));
+    return { ...h, ids, rows, info };
+  };
+
+  test('展开大组按协议上限拆批，字节截断后只补缺口，重复点击、单卡详情与翻页互不干扰', async () => {
+    const { client, ids, rows } = await grouped(105);
+    try {
+      const batches: string[][] = [];
+      client.request = async (_, body) => {
+        expect(body).toMatchObject({ type: 'session.history.request', omitToolDetails: true });
+        expect(body).not.toHaveProperty('omitToolSummaries');
+        if (!('toolSummaryIds' in body) || !Array.isArray(body.toolSummaryIds)) throw new Error('缺少批量请求');
+        const batch = body.toolSummaryIds;
+        batches.push(batch);
+        const items = rows.filter(row => batch.includes(row.id)).slice(-80);
+        return { ...response, items, hasMore: items.length < batch.length, nextBefore: items[0]!.id };
+      };
+      const first = client.loadToolSummaries('mbp', 's', ids);
+      expect(client.loadToolSummaries('mbp', 's', ids)).toBe(first);
+      await first;
+      await client.loadToolSummaries('mbp', 's', ids);
+      expect(batches).toEqual([ids.slice(0, 100), [...ids.slice(0, 20), ...ids.slice(100)]]);
+      const tl = client.timeline('mbp', 's');
+      expect(tl.history).toEqual({ hasMore: true, cursor: ids[0]! });
+      expect(tl.entries.slice(0, -1).every(e => e.kind === 'tool' && e.detailsOmitted && !e.summaryOmitted)).toBeTrue();
+    } finally { client.stop(); }
+  });
+
+  test('摘要读取断链、缺失、应答不匹配可重试，降级后按普通历史补齐已有缓存', async () => {
+    const { client, ids, rows, sockets, clock, info, a2c } = await grouped(2);
+    const read = () => client.loadToolSummaries('mbp', 's', ids);
+    try {
+      const first = read();
+      sockets.last.emitClose(1011);
+      await expect(first).rejects.toThrow('断开');
+      await clock.advance(1000);
+      sockets.last.emitOpen();
+      sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 1 });
+      sockets.last.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 0 });
+      for (const bad of [{ items: [] }, { items: rows, sessionId: 'other' }, { items: [tool] }]) {
+        client.request = async () => ({ ...response, ...bad });
+        await expect(read()).rejects.toThrow();
+        expect(client.timeline('mbp', 's').entries[0]).toHaveProperty('summaryOmitted', true);
+      }
+      sockets.last.emitMessage(a2c({ type: 'machine.info', info }, 2));
+      client.request = async (_, body) => {
+        expect(body).toMatchObject({ type: 'session.history.request', before: 'next', limit: 2, omitToolDetails: true });
+        expect(body).not.toHaveProperty('toolSummaryIds');
+        return { ...response, items: rows };
+      };
+      await read();
+      expect(client.timeline('mbp', 's').entries[0]).toMatchObject(rows[0]!);
+      expect(client.timeline('mbp', 's').history).toEqual({ hasMore: true, cursor: ids[0]! });
+    } finally { client.stop(); }
+  });
+
   test('空游标响应、缺游标、游标不前进和失败均不宣告完成，可重试', async () => {
     const {client} = await setup();
     try {

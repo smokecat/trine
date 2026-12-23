@@ -30,7 +30,7 @@ import { cn } from '@/lib/utils.ts';
 import { AssistantMessage, HistoryHead, SyncingRow, SystemNote, TimeDivider, UserMessage } from './Messages.tsx';
 import { PermissionCard, type PermissionDecision } from './PermissionCard.tsx';
 import { ToolCard } from './ToolCard.tsx';
-import { ToolGroup } from './ToolGroup.tsx';
+import { type LoadToolSummaries, ToolGroup, ToolSummaryLoader } from './ToolGroup.tsx';
 import { type GroupEntry, groupTimelineEntries } from './tool-groups.ts';
 import { AskQuestionCard } from './AskQuestionCard.tsx';
 import { isAskQuestionRequest } from './ask-question-model.ts';
@@ -82,6 +82,8 @@ export interface TimelineHandlers {
   onLoadSubagentHistory?: (toolUseId: string) => Promise<void>;
   /** 按需拉取紧凑历史工具详情（session.history.detail.request）；不给 = 不支持按需详情 */
   onLoadToolDetail?: (toolUseId: string) => Promise<{ found: boolean }>;
+  /** 展开折叠组或单卡因分隔线露出时，批量补回工具卡头。 */
+  onLoadToolSummaries?: LoadToolSummaries;
   /** 加载用户消息的第 index 个附件，返回明文 URL；不给 = 附件点不开 */
   onOpenAttachment?: (entry: UserEntry, index: number) => Promise<string>;
   /** 已在本机的附件明文 URL */
@@ -236,6 +238,7 @@ function TimelineWindow({
   const historyUnknown = subagentHistory === null;
   // A downgraded agent can still return inline details via ordinary history.
   const loadDetails = historyDetails === null ? undefined : handlers.onLoadToolDetail;
+  const loadSummaries = historyDetails === null ? undefined : handlers.onLoadToolSummaries;
   const detailsUnknown = historyDetails === null;
   const blocks = useMemo(
     () =>
@@ -352,6 +355,7 @@ function TimelineWindow({
                   entries={block.entries}
                   open={open}
                   onToggleGroup={toggleToolGroup}
+                  onLoadSummaries={loadSummaries}
                   onLoadChildren={loadChildren}
                   onLoadDetails={loadDetails}
                   historyUnknown={historyUnknown}
@@ -379,6 +383,9 @@ function TimelineWindow({
                   // 日期标签依赖「今天」，用父级 now 算；divider 本身 memo，文字不变就不重画
                   day={marker.kind === 'day' ? formatDayLabel(marker.at, now) : undefined}
                 />
+              )}
+              {entry.kind === 'tool' && entry.summaryOmitted && (
+                <ToolSummaryLoader ids={[entry.id]} load={loadSummaries} />
               )}
               <Entry
                 entry={entry}

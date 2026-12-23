@@ -1047,12 +1047,21 @@ describe('web lib · 本机转录历史', () => {
       const fullWireBytes = wireBytes;
       expect(entries(sidFull)).toHaveLength(120);
 
-      // 优化后：首屏 60 条 + 紧凑模式（omitToolDetails: true）
+      // 同一页对比旧版紧凑模式与增加按组加载后的网络开销。
       client.openSession('mbp', sidCompact);
       await waitFor(() => client.syncing[`mbp/${sidCompact}`] === undefined, 'sync compact');
       wireBytes = 0;
+      const baselineRequest = {
+        type: 'session.history.request', sessionId: sidCompact, limit: 60, omitToolDetails: true,
+      } as const;
+      const baseline = await client.request('mbp', baselineRequest);
+      const inlineSummaryBytes = wireBytes;
+      if (baseline.type !== 'session.history.response') throw new Error('历史应答不匹配');
+      expect(baseline.items).toHaveLength(60);
+      wireBytes = 0;
       await client.loadHistory('mbp', sidCompact, { limit: 60, omitToolDetails: true });
       const compactInitWireBytes = wireBytes;
+      expect(compactInitWireBytes).toBeLessThan(inlineSummaryBytes * 0.9);
       expect(entries(sidCompact)).toHaveLength(60);
       expect(client.timeline('mbp', sidCompact).history?.hasMore).toBe(true);
       // 真实网络节省：首屏紧凑分页远小于全量传输
@@ -1066,6 +1075,27 @@ describe('web lib · 本机转录历史', () => {
       expect(okEntry.outputPreview).toBeUndefined();
       expect(errEntry.detailsOmitted).toBeUndefined();
       expect(errEntry.outputPreview).toContain('output for tool-9-7');
+      expect(okEntry.summaryOmitted).toBeTrue();
+      expect(okEntry.argSummary).toBe('');
+      expect(errEntry.summaryOmitted).toBeUndefined();
+      const cursor = client.timeline('mbp', sidCompact).history;
+      const ids = Array.from({ length: 7 }, (_, k) => `tool-9-${k}`);
+      wireBytes = 0;
+      await client.loadToolSummaries('mbp', sidCompact, ids);
+      expect(wireBytes).toBeLessThan(5 * 1024);
+      expect(client.timeline('mbp', sidCompact).history).toEqual(cursor);
+      for (const id of ids) {
+        const row = entries(sidCompact).find(e => e.id === id);
+        if (row?.kind !== 'tool') throw new Error('缺少工具卡');
+        expect(row.summaryOmitted).toBeUndefined();
+        expect(row.argSummary).toContain('bun test');
+        expect(row.detailsOmitted).toBeTrue();
+        expect(row.outputPreview).toBeUndefined();
+      }
+      expect(entries(sidCompact).find(e => e.id === 'tool-9-8')).toHaveProperty('summaryOmitted', true);
+      wireBytes = 0;
+      await client.loadToolSummaries('mbp', sidCompact, ids);
+      expect(wireBytes).toBe(0);
 
       // 按需展开单个工具：只传该条详情，不拉起会话进程
       wireBytes = 0;
@@ -1104,9 +1134,13 @@ describe('web lib · 本机转录历史', () => {
     expect(persistedOk.detailsOmitted).toBeUndefined();
     expect(persistedOk.outputPreview).toContain('output for tool-9-0');
     expect(persistedOmitted.detailsOmitted).toBe(true);
+    expect(persistedOmitted.summaryOmitted).toBe(true);
+    expect(persistedOk.summaryOmitted).toBeUndefined();
     expect(persistedOmitted.outputPreview).toBeUndefined();
 
     // 重连后按需拉取更早分页里的工具详情
+    await client.loadToolSummaries('mbp', sidCompact, ['tool-0-0']);
+    expect(entries(sidCompact).find(e => e.id === 'tool-0-0')).not.toHaveProperty('summaryOmitted');
     expect(await client.loadToolDetail('mbp', sidCompact, 'tool-0-0')).toEqual({ found: true });
     const afterReconnect = entries(sidCompact).find((e) => e.kind === 'tool' && e.id === 'tool-0-0') as Extract<TimelineEntry, { kind: 'tool' }>;
     expect(afterReconnect.detailsOmitted).toBeUndefined();

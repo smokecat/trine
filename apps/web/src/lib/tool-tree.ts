@@ -241,6 +241,7 @@ function replaceToolResult(base: ToolEntry, result: ToolEntry, subagent: ToolEnt
     ...(result.resultSummary !== undefined && { resultSummary: result.resultSummary }),
     ...(result.outputPreview !== undefined && { outputPreview: result.outputPreview }),
     ...(result.detailsOmitted && { detailsOmitted: true }),
+    ...(result.summaryOmitted && { summaryOmitted: true }),
     ...(result.durationMs !== undefined && { durationMs: result.durationMs }),
   };
 }
@@ -371,6 +372,7 @@ export function historyToolEntry(item: Extract<HistoryItem, { kind: 'tool' }>): 
     ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
     ...(item.subagent === undefined ? {} : { subagent: item.subagent }),
     ...(item.detailsOmitted === true ? { detailsOmitted: true } : {}),
+    ...(item.summaryOmitted && { summaryOmitted: true }),
     seq: 0,
     ts: item.ts,
   };

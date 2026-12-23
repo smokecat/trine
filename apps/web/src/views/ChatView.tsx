@@ -562,6 +562,8 @@ export function ChatView(): React.JSX.Element {
         client ? client.loadSubagentHistory(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
       onLoadToolDetail: (toolUseId) =>
         client ? client.loadToolDetail(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
+      onLoadToolSummaries: (ids) =>
+        client ? client.loadToolSummaries(machineId, sessionId, ids) : Promise.reject(new Error('未连接')),
     }),
     [client, machineId, sessionId, mayResend, stop],
   );

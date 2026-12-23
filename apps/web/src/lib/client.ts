@@ -22,7 +22,7 @@
 import { PromptLibrarySchema } from '@trine/core';
 import { sodiumReady } from '@trine/core/crypto';
 import { AuthClient, BlobClient, BlobClientError, httpBase, type AuthToken, type BlobConfig } from '@trine/core/net';
-import { ATTACHMENT_NAME_MAX } from '@trine/core/types';
+import { ATTACHMENT_NAME_MAX, TOOL_SUMMARY_BATCH_MAX } from '@trine/core/types';
 import { movePinOrder, normalizePinOrder } from '@trine/core/protocol';
 import { attachmentKind, attachmentRefs } from './attachment-model.ts';
 import { encryptFile, maybeCompressImage, xhrUpload, type UploadFn } from './attachment-transfer.ts';
@@ -38,6 +38,7 @@ import type {
   FsDeniedReason,
   FsErrorCode,
   FsFile,
+  HistoryItem,
   LongTaskCommand,
   LongTaskResult,
   LongTaskSummary,
@@ -84,6 +85,7 @@ import {
   mergeHistory,
   mergeSubagentHistory,
   mergeToolDetail,
+  mergeToolSummaries,
   nextParkedExpiry,
   setLocalStatus,
   setUserAttachment,
@@ -276,6 +278,7 @@ export interface PairingResult {
   token: AuthToken;
 }
 
+type HistoryTool = Extract<HistoryItem, { kind: 'tool' }>;
 type HistoryPage = Extract<AgentToClientEvent, { type: 'session.history.response' }>;
 
 function validPage(page: HistoryPage, before?: string): boolean {
@@ -298,7 +301,7 @@ function mergeRecent(tl: Timeline, page: HistoryPage): Timeline {
 interface HistoryRead {
   sessionId: string;
   key: string;
-  kind: 'page' | 'detail' | 'fallback' | 'subagent';
+  kind: 'page' | 'detail' | 'fallback' | 'subagent' | 'summaries';
   latest?: boolean;
   previewed?: boolean;
 }
@@ -361,6 +364,7 @@ export class TrineClient {
   readonly #subagentInflight = new Map<string, Promise<void>>();
   /** 单条历史工具详情的在途请求：key = timelineKey + toolUseId */
   readonly #toolDetailInflight = new Map<string, Promise<{ found: boolean }>>();
+  readonly #summaryInflight = new Map<string, Promise<void>>();
   /** 附件明文的 objectURL（blobId → url），页面生命周期内复用 */
   readonly #attachmentUrls = new Map<string, string>();
   /** 附件加载的在途请求：key = timelineKey + 条目 id + 下标 */
@@ -741,6 +745,7 @@ export class TrineClient {
         this.#historyInflight.delete(read.key);
         this.#releaseWaitingView(pending.machineId, read.sessionId);
       } else if (read.kind === 'subagent') this.#subagentInflight.delete(read.key);
+      else if (read.kind === 'summaries') this.#summaryInflight.delete(read.key);
       else this.#toolDetailInflight.delete(read.key);
       pending.reject(new Error(nativeOnly ? '历史详情能力已变化，请重试' : '连接已断开，请重试'));
     }
@@ -2068,6 +2073,7 @@ export class TrineClient {
         ...(before === undefined ? {} : { before }),
         ...(options.limit === undefined ? {} : { limit: options.limit }),
         ...(options.omitToolDetails === true ? { omitToolDetails: true } : {}),
+        ...(options.omitToolDetails && this.machine(machineId)?.info?.historyToolSummaries && { omitToolSummaries: true }),
       },
       { timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: read },
     )
@@ -2090,6 +2096,53 @@ export class TrineClient {
       });
     this.#historyInflight.set(key, task);
     return task;
+  }
+
+  /** 展开时只取缺少的工具卡头。大组按协议上限拆批，与正在进行的历史翻页互不影响。 */
+  loadToolSummaries(machineId: string, sessionId: string, ids: readonly string[]): Promise<void> {
+    const wanted = new Set(ids);
+    const missing = this.timeline(machineId, sessionId).entries.filter(
+      e => e.kind === 'tool' && e.summaryOmitted && wanted.has(e.id),
+    ).map(e => e.id);
+    if (!missing.length) return Promise.resolve();
+    const key = JSON.stringify([machineId, sessionId, missing]);
+    const inflight = this.#summaryInflight.get(key);
+    if (inflight) return inflight;
+    const task = this.#fetchToolSummaries(machineId, sessionId, missing, key).then(items => {
+      if (this.#isRemoved(machineId, sessionId)) return;
+      this.#updateTimeline(machineId, sessionId, tl => mergeToolSummaries(tl, items));
+      if (this.timeline(machineId, sessionId).entries.some(e => e.kind === 'tool' && e.summaryOmitted && wanted.has(e.id)))
+        throw new Error('部分工具记录未找到，请刷新历史或重试');
+    }).finally(() => {
+      if (this.#summaryInflight.get(key) === task) this.#summaryInflight.delete(key);
+    });
+    this.#summaryInflight.set(key, task);
+    return task;
+  }
+
+  async #fetchToolSummaries(machineId: string, sessionId: string, ids: string[], key: string): Promise<HistoryTool[]> {
+    if (!this.machine(machineId)?.info?.historyToolSummaries)
+      return this.#legacyTools(machineId, sessionId, ids, key, 'summaries');
+    const items: HistoryTool[] = [];
+    const pending = new Set(ids);
+    while (pending.size && !this.#isRemoved(machineId, sessionId)) {
+      const toolSummaryIds = [...pending].slice(0, TOOL_SUMMARY_BATCH_MAX);
+      const body = { type: 'session.history.request', sessionId, toolSummaryIds, omitToolDetails: true } as const;
+      const res = await this.request(machineId, body, {
+        timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: { sessionId, key, kind: 'summaries' },
+      });
+      if (res.type !== 'session.history.response' || res.sessionId !== sessionId) throw new Error('工具摘要应答不匹配');
+      if (res.error) throw new Error(res.error.message);
+      const batch = new Set(toolSummaryIds);
+      for (const row of res.items) {
+        if (row.kind !== 'tool' || row.summaryOmitted || !batch.delete(row.id)) throw new Error('工具摘要应答不匹配');
+        items.push(row);
+        pending.delete(row.id);
+      }
+      // 字节封顶只返回了部分卡头时，下一批再取余下的 id。确实不存在的记录留给手动重试。
+      if (!res.hasMore || !res.items.length) for (const id of batch) pending.delete(id);
+    }
+    return items;
   }
 
   /**
@@ -2129,11 +2182,22 @@ export class TrineClient {
       if (res.error !== undefined) throw new Error(res.error.message);
       return res;
     }
+    const [item] = await this.#legacyTools(machineId, sessionId, [toolUseId], key, 'fallback');
+    if (!item) throw new Error('未能从旧版 Agent 恢复工具详情，请刷新历史后重试');
+    return { found: true, argDetail: item.argDetail, outputPreview: item.outputPreview };
+  }
+
+  /** Agent 降级后，缓存中的卡头和详情都能从普通转录页恢复。 */
+  async #legacyTools(machineId: string, sessionId: string, ids: string[], key: string, kind: 'summaries' | 'fallback') {
+    const info = this.machine(machineId)?.info;
     if (!agentSupportsHistory(info?.agentVersion)) throw new Error('当前 Agent 不支持历史读取');
+    const timeoutMs = Math.max(this.#requestTimeoutMs, 30_000);
+    const pending = new Set(ids);
+    const items: HistoryTool[] = [];
     // Ask for the row immediately preceding its known successor. A cached tail
     // may have moved onto an older page. Never advance the main history cursor.
     const entries = this.timeline(machineId, sessionId).entries;
-    const index = entries.findIndex(e => e.kind === 'tool' && e.id === toolUseId);
+    const index = entries.findIndex(e => e.kind === 'tool' && e.id === ids.at(-1));
     const next = index < 0 ? undefined : entries[index + 1];
     let before = next && isHistoryEntry(next) ? next.id : undefined;
     const seen = new Set<string | undefined>();
@@ -2142,15 +2206,18 @@ export class TrineClient {
       const body = {
         type: 'session.history.request', sessionId,
         ...(before === undefined ? {} : { before }),
-        limit: before && seen.size === 1 ? 1 : 100,
+        limit: before && seen.size === 1 ? Math.min(ids.length, 500) : 100,
+        ...(kind === 'summaries' && info?.historyDetails && { omitToolDetails: true }),
       } as const;
-      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind: 'fallback' } });
+      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind } });
       if (res.type !== 'session.history.response' || res.sessionId !== sessionId)
         throw new Error('历史应答不匹配');
       if (res.error !== undefined) throw new Error(res.error.message);
-      const item = res.items.find(e => e.kind === 'tool' && e.id === toolUseId);
-      if (item?.kind === 'tool' && !item.detailsOmitted)
-        return { found: true, argDetail: item.argDetail, outputPreview: item.outputPreview };
+      for (const item of res.items) {
+        if (item.kind === 'tool' && !item.summaryOmitted && (kind === 'summaries' || !item.detailsOmitted) &&
+            pending.delete(item.id)) items.push(item);
+      }
+      if (!pending.size) break;
       if (!res.hasMore || !res.nextBefore) {
         if (seen.has(undefined)) break;
         // The cached successor may be stale or from a misordered legacy page.
@@ -2159,7 +2226,7 @@ export class TrineClient {
       }
       before = res.nextBefore;
     }
-    throw new Error('未能从旧版 Agent 恢复工具详情，请刷新历史后重试');
+    return items;
   }
 
   /**

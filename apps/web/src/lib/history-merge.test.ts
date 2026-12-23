@@ -16,6 +16,7 @@ import {
   emptyTimeline,
   mergeHistory,
   mergeToolDetail,
+  mergeToolSummaries,
   shouldAutoLoadHistory,
   type Timeline,
 } from './reducer.ts';
@@ -161,6 +162,35 @@ describe('实时工具结果优先于详情缓存', () => {
     const full = {...compact,...stale,detailsOmitted:undefined};
     expect(mergeHistory(tl,{items:[full],hasMore:false}).entries[0]).toMatchObject(stale);
   });
+});
+
+test('卡头落盘、展开和整页刷新不冲掉已到的实时结果和详情，迟到响应不能复活被移除的工具', async () => {
+  const item = {
+    kind: 'tool', id: 'one', toolName: 'Read', argSummary: 'sample.ts', filePath: 'src/sample.ts',
+    status: 'ok', durationMs: 10, resultSummary: '已读取', outputPreview: 'text', ts: 5,
+  } as const;
+  const items = [u('earlier', 1), item, { ...item, id: 'two' }];
+  const page = paginateHistory(items, { limit: 2, omitToolDetails: true, omitToolSummaries: true });
+  const docs = new MemoryDocStore();
+  await saveTimeline(docs, 'm/s', mergeHistory(emptyTimeline(), page));
+  const cached = (await loadTimeline(docs, 'm/s'))!;
+  expect(cached.entries[0]).toMatchObject({ summaryOmitted: true, detailsOmitted: true });
+  const detailed = mergeToolDetail(cached, 'one', { outputPreview: 'full' });
+  const live = applyEvent(detailed, ev({ type: 'tool.end', toolUseId: 'one', status: 'error',
+    resultSummary: 'failed', durationMs: 15, outputPreview: 'failure' }, 8, 6));
+  const rows = paginateHistory(items.slice(1), { omitToolDetails: true }).items;
+  const merged = mergeToolSummaries(live, rows);
+  expect(merged.entries[0]).toMatchObject({ argSummary: 'sample.ts', filePath: 'src/sample.ts',
+    resultSummary: 'failed', status: 'error', durationMs: 15, outputPreview: 'failure' });
+  expect(merged.entries[0]).not.toHaveProperty('summaryOmitted');
+  expect(merged.history).toBe(cached.history);
+  expect(merged.historyWindow).toBe(cached.historyWindow);
+  expect(merged.lastAppliedSeq).toBe(8);
+  expect(mergeToolSummaries(merged, rows)).toBe(merged);
+  expect(mergeToolSummaries(emptyTimeline(), rows).entries).toEqual([]);
+  const restored = mergeHistory(detailed, { ...page, items: rows }, {});
+  expect(restored.entries[0]).toMatchObject({ argSummary: 'sample.ts', resultSummary: '已读取', outputPreview: 'full' });
+  expect(mergeHistory(restored, page, {}).entries).toEqual(restored.entries);
 });
 
 describe('mergeHistory', () => {

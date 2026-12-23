@@ -184,6 +184,8 @@ export interface ToolEntry {
   subagent?: z.infer<typeof SubagentInfoSchema>;
   /** 紧凑历史模式下省略了 argDetail / outputPreview，展开该工具卡时按需拉取 */
   detailsOmitted?: boolean;
+  /** 折叠组的卡头还没取回，可独立于单卡详情加载。 */
+  summaryOmitted?: true;
   /** 实时收尾已经替换历史输出，详情只允许补参数（包括收尾没有输出的情况）。 */
   liveResult?: true;
   seq: number;
@@ -224,6 +226,7 @@ export const ToolEntrySchema = z.object({
   subagent: SubagentInfoSchema.optional(),
   /** 紧凑历史模式下省略了 argDetail / outputPreview（加法字段，旧数据省略） */
   detailsOmitted: z.boolean().optional(),
+  summaryOmitted: z.literal(true).optional(),
   liveResult: z.literal(true).optional(),
   ...entryBase,
 });
@@ -983,6 +986,38 @@ function fillToolDetail(cur: ToolEntry, detail: ToolDetail): ToolEntry {
   };
 }
 
+/** 卡头和详情可以独立到达。只补缺失字段，不把回放期间收到的实时结果换回旧摘要。 */
+function mergeHistoryTool(cur: ToolEntry, item: Extract<HistoryItem, { kind: 'tool' }>): ToolEntry {
+  let entry = reconcileToolHistory(cur, historyToolEntry(item));
+  if (entry.summaryOmitted && !item.summaryOmitted) {
+    const { summaryOmitted: _, ...rest } = entry;
+    entry = {
+      ...rest,
+      argSummary: entry.argSummary || item.argSummary,
+      ...(entry.filePath === undefined && item.filePath !== undefined && { filePath: item.filePath }),
+      ...(entry.resultSummary === undefined && item.resultSummary !== undefined && entry.status === item.status &&
+        { resultSummary: item.resultSummary }),
+    };
+  }
+  if (!item.detailsOmitted && (item.argDetail !== undefined || item.outputPreview !== undefined))
+    entry = fillToolDetail(entry, item);
+  return entry;
+}
+
+/** 按 id 补齐当前仍缺少卡头的顶层工具，不插入条目或推进分页游标。 */
+export function mergeToolSummaries(tl: Timeline, items: readonly HistoryItem[]): Timeline {
+  const rows = new Map(items.map(item => [item.id, item]));
+  let entries = tl.entries;
+  for (const [i, entry] of tl.entries.entries()) {
+    if (entry.kind !== 'tool' || !entry.summaryOmitted) continue;
+    const item = rows.get(entry.id);
+    if (item?.kind !== 'tool' || item.summaryOmitted || item.toolName !== entry.toolName) continue;
+    if (entries === tl.entries) entries = entries.slice();
+    entries[i] = mergeHistoryTool(entry, item);
+  }
+  return entries === tl.entries ? tl : { ...tl, entries };
+}
+
 /**
  * 单条历史工具调用的按需详情（`session.history.detail.response`）并进时间线（纯函数、幂等）。
  * 清掉 `detailsOmitted` 并补齐 `argDetail` / `outputPreview`；找不到目标条目或无变化时返回原引用。
@@ -1285,22 +1320,7 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
     case 'assistant':
       return { kind: 'assistant', id: item.id, text: item.text, done: true, thinking: false, seq: 0, ts: item.ts };
     case 'tool':
-      return {
-        kind: 'tool',
-        id: item.id,
-        toolName: item.toolName,
-        argSummary: item.argSummary,
-        ...(item.filePath === undefined ? {} : { filePath: item.filePath }),
-        ...(item.argDetail === undefined ? {} : { argDetail: item.argDetail }),
-        ...(item.status === undefined ? {} : { status: item.status }),
-        ...(item.durationMs === undefined ? {} : { durationMs: item.durationMs }),
-        ...(item.resultSummary === undefined ? {} : { resultSummary: item.resultSummary }),
-        ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
-        ...(item.subagent === undefined ? {} : { subagent: item.subagent }),
-        ...(item.detailsOmitted === true ? { detailsOmitted: true } : {}),
-        seq: 0,
-        ts: item.ts,
-      };
+      return historyToolEntry(item);
   }
 }
 
@@ -1368,11 +1388,7 @@ export function mergeHistory(
     if (used.has(index)) continue;
     for (const i of matches) used.add(i);
     let entry = tl.entries[index]!;
-    if (entry.kind === 'tool' && item.kind === 'tool') {
-      entry = reconcileToolHistory(entry, historyToolEntry(item));
-      if (!item.detailsOmitted && (item.argDetail !== undefined || item.outputPreview !== undefined))
-        entry = fillToolDetail(entry, item);
-    }
+    if (entry.kind === 'tool' && item.kind === 'tool') entry = mergeHistoryTool(entry, item);
     rows.push({ id: item.id, entry, index });
   }
 
