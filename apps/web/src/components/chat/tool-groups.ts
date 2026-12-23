@@ -3,34 +3,38 @@
  *
  * ## 分组边界与保真原则
  *
- * - 只合并**连续且已结束、无错误**的工具调用（`MIN_TOOL_GROUP_SIZE = 2`）；单条工具卡不包多余外壳。
+ * - 已结束、无错误的工具和空思考占位一起计入分组门槛。末尾正在思考的占位保持外露。
  * - **运行中**的工具（`status === undefined`、运行中的子 agent、或还有子工具在跑）绝不收起，留在原位显示实时状态与计时。
  * - **失败**的工具（`status === 'error'` 或子 agent 状态 `failed`）绝不收起，留在原位便于第一时间排查。
- * - 非工具条目（用户消息、助手回复、权限/提问/计划卡、运行状态提示、完成卡、错误卡）天然分段，不打乱消息顺序。
+ * - 用户消息、助手正文、权限/提问/计划卡、运行状态提示、完成卡、错误卡天然分段，不打乱消息顺序。
  * - 时间分隔线（`TimeDivider`）或扩展记录卡（`ExtRecord`）落在组中间时在此切开，保证日期/时间/记录归属不错位。
  */
 import type { BgTask, ExtRecord } from '@trine/core';
 import { formatClockSeconds, formatDuration } from '@/lib/format.ts';
-import type { TimelineEntry, ToolEntry } from '@/lib/reducer.ts';
+import type { AssistantEntry, TimelineEntry, ToolEntry } from '@/lib/reducer.ts';
 import { claudeSubagentView } from '@/lib/subagent-view.ts';
 import type { TimeMarker } from '@/lib/time-markers.ts';
 import { isSubagentTool } from '@/lib/tool-tree.ts';
 
-/** 至少连续多少条可折叠工具才收成一组（1 条折成 1 行没有省空间，徒增一次点击） */
+/** 单条记录不加折叠外壳 */
 export const MIN_TOOL_GROUP_SIZE = 2;
 
 /** 折叠摘要里最多列出几种工具名，超出后用「等 N 类」收尾 */
 const MAX_BREAKDOWN_KINDS = 3;
 
+export type GroupEntry = ToolEntry | AssistantEntry;
+
 export type TimelineBlock =
   | { kind: 'entry'; index: number; entry: TimelineEntry }
-  | { kind: 'tool_group'; startIndex: number; entries: ToolEntry[]; indices: number[] };
+  | { kind: 'tool_group'; startIndex: number; entries: GroupEntry[]; indices: number[] };
 
 export interface ToolGroupSummary {
   count: number;
+  thinkingCount: number;
   warnCount: number;
   breakdown: string;
   totalDurationMs: number | undefined;
+  durationText: string | undefined;
   timeRangeTitle: string | undefined;
   hasOmittedDetails: boolean;
 }
@@ -60,7 +64,7 @@ export function isCollapsibleTool(
 }
 
 /**
- * 把扁平时间线切分成渲染块：连续 ≥ MIN_TOOL_GROUP_SIZE 条可折叠工具合并为 `tool_group`，
+ * 把扁平时间线切分成渲染块：连续 ≥ MIN_TOOL_GROUP_SIZE 条过程记录合并为 `tool_group`，
  * 其余条目保持原位原序。组内的 `TimeDivider` 与 `ExtRecord` 也会在出现处切开分组。
  */
 export function groupTimelineEntries(
@@ -74,7 +78,7 @@ export function groupTimelineEntries(
 ): TimelineBlock[] {
   const { markers, beforeRecords, tasksByTool, bgStale = false } = options;
   const blocks: TimelineBlock[] = [];
-  let bufEntries: ToolEntry[] = [];
+  let bufEntries: GroupEntry[] = [];
   let bufIndices: number[] = [];
 
   const flush = (): void => {
@@ -96,7 +100,11 @@ export function groupTimelineEntries(
   for (let i = 0; i < entries.length; i++) {
     const entry = entries[i]!;
     const bgTask = entry.kind === 'tool' && isSubagentTool(entry.toolName) ? tasksByTool?.get(entry.id) : undefined;
-    if (!isCollapsibleTool(entry, bgTask, bgStale, tasksByTool)) {
+    // thinking.start 可能一直等不到同 id 的正文。只折叠已被后续活动接替的空占位，
+    // 首个 delta 到达后这条记录会重新成为分组边界。
+    const thinking = entry.kind === 'assistant' && entry.thinking && entry.text === '' &&
+      entry.command === undefined && i < entries.length - 1;
+    if (!thinking && !isCollapsibleTool(entry, bgTask, bgStale, tasksByTool)) {
       flush();
       blocks.push({ kind: 'entry', index: i, entry });
       continue;
@@ -114,8 +122,9 @@ export function groupTimelineEntries(
 }
 
 /** 折叠态的一行汇总：工具次数、常见工具分布、警告数、总耗时与起止时间提示 */
-export function summarizeToolGroup(entries: readonly ToolEntry[]): ToolGroupSummary {
+export function summarizeToolGroup(entries: readonly GroupEntry[]): ToolGroupSummary {
   const counts = new Map<string, number>();
+  let thinkingCount = 0;
   let warnCount = 0;
   let durationSum = 0;
   let hasDuration = false;
@@ -124,15 +133,19 @@ export function summarizeToolGroup(entries: readonly ToolEntry[]): ToolGroupSumm
   let hasOmittedDetails = false;
 
   for (const e of entries) {
+    if (e.ts > 0) {
+      if (e.ts < minTs) minTs = e.ts;
+      if (e.ts > maxTs) maxTs = e.ts;
+    }
+    if (e.kind === 'assistant') {
+      thinkingCount++;
+      continue;
+    }
     counts.set(e.toolName, (counts.get(e.toolName) ?? 0) + 1);
     if (e.status === 'warn') warnCount += 1;
     if (e.durationMs !== undefined) {
       durationSum += e.durationMs;
       hasDuration = true;
-    }
-    if (e.ts > 0) {
-      if (e.ts < minTs) minTs = e.ts;
-      if (e.ts > maxTs) maxTs = e.ts;
     }
     if (e.detailsOmitted === true) hasOmittedDetails = true;
   }
@@ -145,19 +158,22 @@ export function summarizeToolGroup(entries: readonly ToolEntry[]): ToolGroupSumm
   if (sorted.length > MAX_BREAKDOWN_KINDS) top.push(`等 ${sorted.length} 类`);
 
   const totalDurationMs = hasDuration ? durationSum : undefined;
+  const durationText = !hasDuration ? undefined : durationSum < 1000 ? `${durationSum}ms` : formatDuration(durationSum);
   const timeParts: string[] = [];
   if (Number.isFinite(minTs) && maxTs > 0) {
     const start = formatClockSeconds(minTs);
     const end = formatClockSeconds(maxTs);
     timeParts.push(start === end ? start : `${start} – ${end}`);
   }
-  if (totalDurationMs !== undefined) timeParts.push(`累计耗时 ${formatDuration(totalDurationMs)}`);
+  if (durationText !== undefined) timeParts.push(`${thinkingCount ? '工具' : ''}累计耗时 ${durationText}`);
 
   return {
-    count: entries.length,
+    count: entries.length - thinkingCount,
+    thinkingCount,
     warnCount,
     breakdown: top.join(' · '),
     totalDurationMs,
+    durationText,
     timeRangeTitle: timeParts.length > 0 ? timeParts.join(' · ') : undefined,
     hasOmittedDetails,
   };

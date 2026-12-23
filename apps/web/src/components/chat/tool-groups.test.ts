@@ -97,6 +97,24 @@ describe('isCollapsibleTool', () => {
 });
 
 describe('groupTimelineEntries', () => {
+  test('只收空思考占位，不跨失败、运行、权限、正文或时间边界', () => {
+    const thinking = { kind: 'assistant', id: 'a', text: '', thinking: true, done: false, ts: T0, seq: 1 } as const;
+    const pair = [thinking, tool('read')];
+    expect(groupTimelineEntries(pair).map(b => b.kind)).toEqual(['tool_group']);
+    expect(groupTimelineEntries([...pair, { ...thinking, id: 'active' }]).map(b => b.kind)).toEqual(['tool_group', 'entry']);
+    expect(groupTimelineEntries(pair, { markers: [undefined, { kind: 'gap', at: T0 }] })
+      .map(b => b.kind)).toEqual(['entry', 'entry']);
+    const boundaries: TimelineEntry[] = [
+      tool('fail', { status: 'error' }), tool('run', { status: undefined }),
+      { ...thinking, id: 'text', text: '正在处理' }, { ...thinking, id: 'command', command: 'usage' },
+      { kind: 'permission', id: 'ask', state: 'pending', toolName: 'Bash', input: {}, requestedAt: T0, ts: T0, seq: 1 },
+    ];
+    for (const boundary of boundaries) {
+      const blocks = groupTimelineEntries([...pair, boundary, { ...thinking, id: 'b' }, tool('write')]);
+      expect(blocks.map(b => b.kind)).toEqual(['tool_group', 'entry', 'tool_group']);
+    }
+  });
+
   test('单条工具不分组；连续 >= MIN_TOOL_GROUP_SIZE 条已完成工具合并为一组，保持严格顺序', () => {
     expect(MIN_TOOL_GROUP_SIZE).toBe(2);
     const entries: TimelineEntry[] = [

@@ -60,6 +60,37 @@ function mountTimeline(props: Parameters<typeof Timeline>[0]) {
 }
 
 describe('Timeline · 连续工具调用默认折叠与实时更新', () => {
+  test('交替的思考和工具只占一行，展开保序，最后的思考和随后的正文保持外露', () => {
+    const thought = (id: string) => ({
+      kind: 'assistant', id, thinking: true, done: false, text: '', ts: T0, seq: 1,
+    }) as const;
+    const entries = [
+      thought('a'), tool('a'), thought('b'), tool('b', { toolName: 'Write' }),
+      thought('c'), tool('c', { toolName: 'Bash' }), tool('d', { toolName: 'Bash', status: 'warn' }),
+      thought('tail'),
+    ];
+    const props = {
+      syncing: undefined, deviceId: null, now: T0, runningToolId: null, runningElapsedMs: 0, handlers: baseHandlers,
+    };
+    const { host: el, render } = mountTimeline({ ...props, entries });
+    expect($$(el, 'tool-group')).toHaveLength(1);
+    expect($(el, 'tool-group-count')?.textContent).toBe('3 次思考 · 4 次工具调用');
+    expect($(el, 'tool-group-summary')?.textContent).toBe('Bash ×2 · Read · Write');
+    expect($(el, 'tool-group-status')?.textContent).toBe('⚠ 1 警告 · 480ms');
+    expect($$(el, 'entry-thinking')).toHaveLength(1);
+    expect($$(el, 'entry-tool')).toHaveLength(0);
+    click($(el, 'tool-group-toggle'));
+    expect(Array.from($(el, 'tool-group-items')!.children, e => e.getAttribute('data-tool') ?? e.getAttribute('data-testid')))
+      .toEqual(['entry-thinking', 'Read', 'entry-thinking', 'Write', 'entry-thinking', 'Bash', 'Bash']);
+    const updated: TimelineEntry[] = entries.slice();
+    updated[0] = { ...thought('a'), text: '先看文件', thinking: false };
+    updated[7] = { ...thought('tail'), text: '已经完成', thinking: false, done: true };
+    render({ ...props, entries: updated });
+    expect($$(el, 'entry-assistant').map(e => e.textContent?.slice(0, 4))).toEqual(['先看文件', '已经完成']);
+    expect($(el, 'tool-group-toggle')?.getAttribute('aria-expanded')).toBe('true');
+    expect($(el, 'tool-group-count')?.textContent).toBe('2 次思考 · 4 次工具调用');
+  });
+
   test('20 条连续已完成工具默认收成 1 个折叠组，不挂载内部卡片；点击展开/收起保持顺序', () => {
     const entries: TimelineEntry[] = [
       { kind: 'user', id: 'u1', text: '帮我查一下', local: false, seq: 1, ts: T0 },

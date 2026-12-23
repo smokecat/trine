@@ -31,7 +31,7 @@ import { AssistantMessage, HistoryHead, SyncingRow, SystemNote, TimeDivider, Use
 import { PermissionCard, type PermissionDecision } from './PermissionCard.tsx';
 import { ToolCard } from './ToolCard.tsx';
 import { ToolGroup } from './ToolGroup.tsx';
-import { groupTimelineEntries } from './tool-groups.ts';
+import { type GroupEntry, groupTimelineEntries } from './tool-groups.ts';
 import { AskQuestionCard } from './AskQuestionCard.tsx';
 import { isAskQuestionRequest } from './ask-question-model.ts';
 import { PlanCard } from './PlanCard.tsx';
@@ -48,6 +48,8 @@ function needsAction(entry: TimelineEntry): boolean {
   return (entry.kind === 'permission' && entry.state === 'pending') || isPendingEntry(entry, true) ||
     (entry.kind === 'error' && entry.level === 'fatal' && entry.errorKind === 'quota' && entry.retryAt !== undefined);
 }
+
+const groupKey = (entry: GroupEntry) => `${entry.kind}:${entry.id}`;
 
 /**
  * run.state 迁移的一行说明；running/idle 不进时间线（pill 已经在头部了）。
@@ -245,17 +247,17 @@ function TimelineWindow({
       }),
     [entries, markers, placed, tasksByTool, bgStale],
   );
-  // 记录用户手动展开的工具组锚点（存组内工具 id）：
+  // 记录用户手动展开的工具组锚点，优先选不会变成正文的工具。
   // 实时追加新工具或前插更早历史合并进同一组时，只要锚点仍在组内就保持展开。
   const [expandedAnchors, setExpandedAnchors] = useState<ReadonlySet<string>>(() => new Set());
-  const toggleToolGroup = useCallback((groupEntries: readonly ToolEntry[]) => {
+  const toggleToolGroup = useCallback((groupEntries: readonly GroupEntry[]) => {
     setExpandedAnchors((prev) => {
       const next = new Set(prev);
-      const isOpen = groupEntries.some((e) => prev.has(e.id));
+      const isOpen = groupEntries.some((e) => prev.has(groupKey(e)));
       if (isOpen) {
-        for (const e of groupEntries) next.delete(e.id);
+        for (const e of groupEntries) next.delete(groupKey(e));
       } else if (groupEntries[0] !== undefined) {
-        next.add(groupEntries[0].id);
+        next.add(groupKey(groupEntries.find(e => e.kind === 'tool') ?? groupEntries[0]));
       }
       return next;
     });
@@ -336,9 +338,9 @@ function TimelineWindow({
         {blocks.map((block) => {
           if (block.kind === 'tool_group') {
             const marker = markers[block.startIndex];
-            const open = block.entries.some((e) => expandedAnchors.has(e.id));
+            const open = block.entries.some((e) => expandedAnchors.has(groupKey(e)));
             return (
-              <Fragment key={`tool-group:${block.entries[0]!.id}`}>
+              <Fragment key={`tool-group:${groupKey(block.entries[0]!)}`}>
                 {placed?.before.get(block.startIndex)?.map((r) => <ExtRecordNote key={`rec:${r.id}`} record={r} />)}
                 {marker !== undefined && (
                   <TimeDivider
