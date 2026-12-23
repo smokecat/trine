@@ -251,8 +251,11 @@ describe('Timeline · 紧凑历史工具详情按需加载', () => {
     expect($(el, 'tool-summaries')?.textContent).toContain('机器离线');
     render({ ...props, entries: [...entries, tool('c')] });
     expect(calls).toHaveLength(1);
+    // 补发期间预览先收到 a，剩余项已经在本批里，不能自动重发。手动重试只取 b。
+    render({ ...props, entries: [tool('a'), tool('live'), compact('b')] });
+    expect(calls).toHaveLength(1);
     await act(async () => $(el, 'tool-summaries')!.querySelector('button')!.click());
-    expect(calls).toEqual([['a', 'b'], ['a', 'b']]);
+    expect(calls).toEqual([['a', 'b'], ['b']]);
     render({ ...props, entries: [tool('a', { detailsOmitted: true }), tool('live'), tool('b')] });
     expect($(el, 'tool-summaries')).toBeNull();
     click($(el, 'tool-group-toggle'));

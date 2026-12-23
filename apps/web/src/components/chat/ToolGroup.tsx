@@ -17,23 +17,26 @@ export type LoadToolSummaries = (ids: readonly string[]) => Promise<void>;
 /** 只在卡头可见时挂载。同样的 id 在流式更新、计时或详情回填时不会反复发请求。 */
 export function ToolSummaryLoader({ ids, load }: { ids: string[]; load: LoadToolSummaries | undefined }) {
   const [error, setError] = useState<string>();
-  const [attempt, setAttempt] = useState(0);
-  const key = JSON.stringify(ids);
+  const [batch, setBatch] = useState(() => new Set(ids));
+  // 预览和正式回放可能分批补齐同一组。缺口缩小时仍等原请求，出现新工具才发起下一批。
+  useEffect(() => {
+    if (ids.some(id => !batch.has(id))) setBatch(new Set(ids));
+  }, [ids, batch]);
   useEffect(() => {
     if (!load) return;
     let current = true;
     setError(undefined);
-    void load(ids).catch((err: unknown) => {
+    void load([...batch]).catch((err: unknown) => {
       if (current) setError(err instanceof Error ? err.message : String(err));
     });
     return () => { current = false; };
-  }, [key, load, attempt]);
+  }, [batch, load]);
   return (
     <li role="status" data-testid="tool-summaries" className="text-text-3 px-2 text-xs">
       {!load ? '正在获取 Agent 信息…' : error === undefined ? '正在加载工具摘要…' : (
         <span className="text-amber">
           {error}
-          <button type="button" className="ml-2 underline pointer-coarse:min-h-11" onClick={() => setAttempt(n => n + 1)}>
+          <button type="button" className="ml-2 underline pointer-coarse:min-h-11" onClick={() => setBatch(new Set(ids))}>
             重试
           </button>
         </span>
