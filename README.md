@@ -30,9 +30,11 @@ your own machines, and each relay serves a single owner.
 - Shows the output of local slash commands such as `/usage` and `/cost` as a card that keeps the
   terminal layout; `/usage` gets progress bars for each limit.
 - The "/" menu matches command names loosely: prefixes first, then word starts, substrings and
-  initials, so `/dep` finds `/local-deploy`. Session settings (model, permission mode, working
-  directory) open from the header line or from "会话设置…" in the session menu, which stays
-  reachable on narrow phone screens.
+  initials, so `/dep` finds `/local-deploy`.
+- On phones, the compact header keeps the session title, status and permission mode in view.
+  Tap the title to see the machine, working directory, model and usage in a bottom sheet.
+  Choose **会话设置** there to change settings. On desktop, click the details below the title.
+  The session menu also offers **会话设置…** on both layouts.
 - Attaches images and files to messages: pick them, paste them or drop them onto the page.
   Attachments are encrypted in the browser and relayed as ciphertext; small images go to
   Claude inline, other files are saved on the agent's machine and handed over by path.
@@ -381,11 +383,23 @@ new line; tap the send button to send. With a physical keyboard, Settings → Se
 chooses between Enter to send (Shift+Enter for a new line, the default) and Cmd/Ctrl+Enter
 to send (Enter for a new line). Cmd/Ctrl+Enter sends in both modes.
 
-On reconnect, the browser requests machine updates for all paired machines first,
-then open sessions, then other cached timelines. A session with only a saved
-cursor can wait until opened or until new activity triggers a backfill.
-With paged replay, an interrupted sync resumes from its last committed page
-when the same page reconnects. Requests already sent keep their order.
+On startup, the browser preloads the three most recently active cached timelines
+from IndexedDB. On reconnect, it requests updates for paired machines first, then
+open sessions and up to three other recently active cached sessions. Other sessions
+can wait until you open them or new activity arrives. Interrupted paged replay
+resumes from the last committed page when the same tab reconnects.
+
+When you open a session without a saved history page, the browser asks a compatible
+online agent for up to 60 recent entries while the relay replays older events.
+With cached history, a replay spanning multiple pages can trigger one extra request
+for recent entries. You can read the preview while replay commits events in order.
+The preview itself never advances or saves the replay cursor. Choose **加载更早**
+to reveal up to 100 more local entries at a time, then fetch older pages from the agent.
+
+Update both the web app and agent to get all these improvements. Some engines still
+read the entire transcript. You can send messages, stop a run or respond to approval
+requests during the read. These changes require no relay protocol upgrade or extra
+model calls.
 
 While the page is visible, the browser checks the relay when returning to the foreground,
 after a request times out and after a minute without a sync. It uses an incremental sync

@@ -80,20 +80,24 @@
 
 ### 1.7 历史回看（agent 读本机转录，按需拉取）
 
-决策 D8 的落地：会话时间线默认只来自服务端中转帧（7 天 TTL、且只有经 trine 跑过的 run 才有帧），
-本机终端创建的、配对前的、超 TTL 的会话打开是空的。补法是 client 在会话 sync 结束后按需向 agent 要历史：
+relay 默认保留 7 天内经 trine 中转的事件。对于终端创建、配对前或超出留存期的会话，
+Web 按决策 D8 向 agent 读取本机转录。打开会话时，若尚未缓存历史页且 agent 在线并支持回看，
+Web 在请求 relay 补发的同时请求最新一页，最多 60 条。已有历史页时，只有补发返回
+`sync.done.more: true` 才会为打开的会话额外请求最新页，每轮补发最多一次。
 
-- `session.history.request`（client→agent，会话级）— `{ reqId, before?, limit?(1..500) }`；
-  `before` 是上一页响应给的不透明游标，省略即最新一页。agent **不为它拉起会话进程**
-  （读的是 `~/.claude/projects` 转录，SDK `getSessionMessages`）
-- `session.history.response`（agent→client，**只发给请求方设备**）— `{ reqId, items[], hasMore, nextBefore?, error? }`；
-  读取出错（agent ≥ 0.29.1）回空页带 `error{message}`，不发会话级 `error.fatal`，client 按失败处理、可重试；
-  items 旧→新，三种：`user{id,text,attachments?,ts}` / `assistant{id=SDK message.id,text,ts}` /
-  `tool{id=toolUseId,toolName,argSummary,filePath?,argDetail?,status?,durationMs?,resultSummary?,outputPreview?,ts}`，
-  id 与实时流同源以便去重。单条文本截断（~8KB），整帧体积封顶（~512KB，超了少给并 hasMore）——
-  它会进服务端离线补发存储。会话找不到 → 空 items，不报错
-- client 合并：只收早于时间线里「agent 产生的条目（seq>0）」最早 ts 的历史项，按 id 去重，
-  以 seq 0 前插到时间线开头；`hasMore` 时时间线顶部给「加载更早」
+- `session.history.request`（client→agent，会话级）— `{ reqId, before?, limit?(1..500), omitToolDetails? }`。
+  `before` 是上一页响应给的不透明游标，省略即最新一页。若 agent 声明 `historyDetails` 能力，
+  Web 可请求省略部分工具详情，展开时再发 `session.history.detail.request`。
+- `session.history.response`（agent→client，**只发给请求方设备**）— `{ reqId, items[], hasMore, nextBefore?, error? }`。
+  读取出错（agent ≥ 0.29.1）回空页带 `error{message}`，不发会话级 `error.fatal`，client 可重试。
+  会话找不到时返回空页。`items` 按转录顺序从旧到新排列，包含 `user{id,text,attachments?,origin?,ts}`、
+  `assistant{id,text,ts}` 和 `tool{id,toolName,argSummary,filePath?,argDetail?,status?,durationMs?,resultSummary?,outputPreview?,subagent?,detailsOmitted?,ts}`。
+  Claude 转录的单条用户和助手文本超过 8192 字符时截断。每页条目预算为 512 KiB，
+  超出时减少条数并设置 `hasMore`。加密后的响应进入 relay 补发存储。
+- Web 按转录顺序、条目标识和翻页游标合并历史与实时事件。点「加载更早」先展开本地条目，
+  每次最多 100 条。展开完且补发结束后，若 `hasMore` 为真，可向 agent 请求更早的一页。
+- agent 将同一会话的历史页、工具详情和子转录读取放在独立队列中串行执行，发送、停止和审批
+  可同时进行。回退或删除成功后，在途的旧结果和详情缓存失效。部分引擎仍会读取完整转录。
 
 ### 1.8 回退（rewind，agent ≥ 0.9.0）
 
@@ -424,11 +428,20 @@ agent 在 `user.message` 与历史 user 项中可附加 `origin: "cli"`。缺失
 
 ### Web 分页补发（#4）
 
+Web 启动时只预读 IndexedDB 中最近活跃的三份时间线缓存。重连时先请求已配对机器的更新，
+再请求已打开的会话，随后从其他缓存会话中选取最近活跃的至多三个进行同步。其余会话可等打开或收到新活动
+再同步。中断的分页补发在同一页面重连后从上次提交的边界继续。
+
 Web 的 a2c 请求可带 `paged: true`。relay 每页最多 32 帧，累计编码长度达到
 1 MiB 或出现背压就停止追加（单帧可越过阈值）。`sync.done.more: true`
 表示本页边界，客户端从 upTo 继续，最后一页可能为空。高于边界的实时帧
 继续暂存。冷回填按页提交，原游标不倒退。关闭会话且没有新实时帧时可在页边界暂停，
 再次打开从已提交的边界继续。旧 relay 忽略请求扩展，旧 Web 和 agent 仍走整流补发。
+
+补发期间，已通过解密、结构和信封校验的非空最新页可先显示为预览。该页还须与当前请求的
+机器、会话和 `reqId` 匹配并通过分页游标检查。预览仅在内存中显示，不提前推进或持久化
+补发游标。按序回放到该响应时才正式合并。连接重置时丢弃预览。此优化沿用现有协议，
+无需升级 relay 或增加模型调用。
 
 ### 本地 CLI 来源（#9）
 
