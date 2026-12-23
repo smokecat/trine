@@ -166,34 +166,25 @@ export function Layout(): React.JSX.Element {
   // 配对页在两种布局下都独占整页——还没有机器，侧栏是空的，没有意义
   const soloRoute = location.pathname === '/pair' || !paired;
 
-  const content = (
-    <>
-      <BannerStack persistent={runtime.persistent} />
-      <div className="flex min-h-0 flex-1 flex-col">
-        <Outlet />
-      </div>
-    </>
-  );
+  // Keep the outlet mounted across breakpoint changes. A remount would
+  // discard the in-memory side chat when rotating a tablet.
+  const split = isDesktop && !soloRoute;
 
   return (
     <TooltipProvider delayDuration={300}>
       <MachineFilterContext value={filterValue}>
         <ListFiltersContext value={listFilters}>
-          {isDesktop && !soloRoute ? (
-            // 横幅在侧栏**之上**通栏：断连、需升级这些是整个应用的状态，
-            // 只压在右主区上会显得像某个视图自己的提示
-            <div className="flex h-dvh flex-col overflow-hidden">
-              <BannerStack persistent={runtime.persistent} />
-              <div className="flex min-h-0 flex-1">
-                <Sidebar filter={machineFilter} onFilterChange={setMachineFilter} />
-                <div className="workspace-panel flex min-w-0 flex-1 flex-col overflow-hidden min-[1100px]:my-3 min-[1100px]:mr-3 min-[1100px]:rounded-2xl min-[1100px]:border min-[1100px]:border-border">
-                  {location.pathname === '/' ? <EmptyMain /> : <Outlet />}
-                </div>
+          <div className={split ? 'flex h-dvh flex-col overflow-hidden' : 'mobile-shell mx-auto flex h-dvh max-w-[560px] flex-col overflow-hidden'}>
+            <BannerStack persistent={runtime.persistent} />
+            <div className={split ? 'flex min-h-0 flex-1' : 'contents'}>
+              {split && <Sidebar filter={machineFilter} onFilterChange={setMachineFilter} />}
+              <div className={split
+                ? 'workspace-panel flex min-w-0 flex-1 flex-col overflow-hidden min-[1100px]:my-3 min-[1100px]:mr-3 min-[1100px]:rounded-2xl min-[1100px]:border min-[1100px]:border-border'
+                : 'flex min-h-0 flex-1 flex-col'}>
+                {split && location.pathname === '/' ? <EmptyMain /> : <Outlet />}
               </div>
             </div>
-          ) : (
-            <div className="mobile-shell mx-auto flex h-dvh max-w-[560px] flex-col overflow-hidden">{content}</div>
-          )}
+          </div>
         </ListFiltersContext>
       </MachineFilterContext>
       <Toaster

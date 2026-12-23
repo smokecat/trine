@@ -23,7 +23,8 @@ import type {
   RelayFrame,
   TransportFrame,
 } from '@trine/core';
-import { sodiumReady } from '@trine/core/crypto';
+import { SideRequestSchema, type SideReply, type SideRequest } from '@trine/core/protocol';
+import { openLive, sealLive, sodiumReady } from '@trine/core/crypto';
 import { AuthClient, AuthClientError, assertEnrollmentUrl, httpBase, wsEndpoint } from '@trine/core/net';
 import {
   openInbound,
@@ -58,6 +59,8 @@ export interface AgentNodeOptions {
 
   /** 入站事件（已解密 + schema + 信封绑定校验） */
   onEvent?: (event: ClientToAgentEvent, sender: Recipient) => void;
+  onSideRequest?: (deviceId: string, request: SideRequest) => void;
+  onClose?: () => void;
   /** 入站帧被丢弃时的归因回调（分类计数/告警用） */
   onInboundDropped?: (failure: OpenFailure, detail: string) => void;
   /** 收到 pair.begin 且 token 对得上——上层据此展示 SAS 等用户确认 */
@@ -186,6 +189,7 @@ export class AgentNode {
       refreshToken: async () => (await this.auth.authenticate({ signal: AbortSignal.timeout(15_000) })).token,
       onFrame: (frame) => this.#onFrame(frame),
       onOpen: () => this.#onOpen(),
+      onClose: () => this.options.onClose?.(),
       onError: (err) => this.log(`[net] 连接出错：${String(err)}`),
       ...(this.options.createSocket !== undefined
         ? { createSocket: this.options.createSocket }
@@ -347,8 +351,22 @@ export class AgentNode {
     if (sent && sessionId === undefined) this.pendingMachineSync++;
   }
 
+  sendSideReply(deviceId: string, body: SideReply): boolean {
+    const recipient = this.recipients.get(deviceId);
+    if (!recipient || !this.online) return false;
+    const route = { machineId: this.machineId, deviceId };
+    return this.#ws?.send(sealLive(route, body, recipient.boxPubKey, this.identity.box.secretKey)) ?? false;
+  }
+
   #onFrame(frame: TransportFrame): void {
     switch (frame.type) {
+      case 'live': {
+        const peer = this.recipients.get(frame.deviceId);
+        if (!peer || frame.machineId !== this.machineId) return;
+        const parsed = SideRequestSchema.safeParse(openLive(frame, peer.boxPubKey, this.identity.box.secretKey));
+        if (parsed.success) this.options.onSideRequest?.(peer.deviceId, parsed.data);
+        return;
+      }
       case 'relay':
         this.#onRelay(frame);
         return;

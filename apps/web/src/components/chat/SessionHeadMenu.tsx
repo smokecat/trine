@@ -11,6 +11,7 @@
  *
  * 归档与列表一致：运行中 / 待批准时**灰显但仍可点**，以 agent 应答为准（评审 M3）。
  */
+import { useRef } from 'react';
 import { MoreHorizontalIcon } from 'lucide-react';
 import type { SessionMeta } from '@trine/core';
 import { Button } from '@/components/ui/button.tsx';
@@ -74,6 +75,8 @@ export function SessionHeadMenu({
   onBrowseFiles,
   onOpenSettings,
   onOpenLongTask,
+  onSideChat,
+  triggerRef,
   contentWidth,
 }: {
   machineId: string;
@@ -87,9 +90,13 @@ export function SessionHeadMenu({
   /** 打开会话设置 sheet（模型 / 权限 / 工作目录）；会话不可交互时不给 */
   onOpenSettings?: (() => void) | undefined;
   onOpenLongTask?: (() => void) | undefined;
+  onSideChat?: (() => void) | undefined;
+  triggerRef?: React.Ref<HTMLButtonElement>;
   /** 本会话内容宽度（PC 才给；手机上内容本来就铺满） */
   contentWidth?: SessionContentWidthControl | undefined;
 }): React.JSX.Element | null {
+  // Wait for Radix to release the menu focus before focusing the side chat.
+  const openAfterMenu = useRef<(() => void) | undefined>(undefined);
   const canRename = actions.onRename !== undefined;
   const canArchive = actions.onArchive !== undefined && meta !== undefined;
   const cwd = meta?.cwd ?? '';
@@ -97,7 +104,7 @@ export function SessionHeadMenu({
   const canLink = actions.onLink !== undefined && (actions.supportsLinks === undefined || actions.supportsLinks(machineId));
   const canBrowse = onBrowseFiles !== undefined;
   const canSettings = onOpenSettings !== undefined;
-  if (!canSettings && !onOpenLongTask && !canRename && !canArchive && !canCopyCwd && !canLink && !canBrowse && contentWidth === undefined) {
+  if (!canSettings && !onSideChat && !onOpenLongTask && !canRename && !canArchive && !canCopyCwd && !canLink && !canBrowse && contentWidth === undefined) {
     return null;
   }
   const archived = meta?.archived === true;
@@ -112,6 +119,7 @@ export function SessionHeadMenu({
         <Button
           size="icon-xs"
           variant="ghost"
+          ref={triggerRef}
           data-testid="session-head-menu"
           aria-label="会话操作"
           className="text-text-3 hover:text-text max-[899px]:size-11"
@@ -119,7 +127,22 @@ export function SessionHeadMenu({
           <MoreHorizontalIcon />
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="end" className="w-auto min-w-36" data-testid="session-head-menu-content">
+      <DropdownMenuContent align="end" className="w-auto min-w-36" data-testid="session-head-menu-content"
+        onCloseAutoFocus={event => {
+          if (openAfterMenu.current) {
+            event.preventDefault();
+            openAfterMenu.current();
+            openAfterMenu.current = undefined;
+          }
+        }}
+      >
+        {onSideChat && (
+          <DropdownMenuItem data-testid="head-menu-side-chat" onSelect={() => {
+            openAfterMenu.current = onSideChat;
+          }}>
+            侧边聊天…
+          </DropdownMenuItem>
+        )}
         {onOpenLongTask && (
           <DropdownMenuItem data-testid="head-menu-long-task" onSelect={onOpenLongTask}>
             长时任务…

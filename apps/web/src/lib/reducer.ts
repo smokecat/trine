@@ -406,6 +406,7 @@ export interface MachineCwd {
 
 export interface MachineState {
   machineId: string;
+  liveRelay?: boolean;
   /** null = 还没收到过 machine.status（连接刚建立） */
   online: boolean | null;
   lastSeenAt: number | null;
@@ -1726,8 +1727,8 @@ export function applyMachineEvent(machine: MachineState, event: AgentToClientEve
   }
 }
 
-export function applyMachineStatus(machine: MachineState, status: { online: boolean; lastSeenAt: number }): MachineState {
-  return { ...machine, online: status.online, lastSeenAt: status.lastSeenAt };
+export function applyMachineStatus(machine: MachineState, status: { online: boolean; lastSeenAt: number; liveRelay?: true }): MachineState {
+  return { ...machine, online: status.online, lastSeenAt: status.lastSeenAt, liveRelay: status.liveRelay === true };
 }
 
 export function applyParkedCount(machine: MachineState, parkedCount: number): MachineState {

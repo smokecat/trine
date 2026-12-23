@@ -254,6 +254,7 @@ export interface StartEchoAgentOptions {
    * 用 agent home——测试绝不能碰网络或真 ~/.claude。
    */
   claudeLatest?: AgentAppDeps['claudeLatest'];
+  sideRunner?: AgentAppDeps['sideRunner'];
 }
 
 export interface EchoAgent {
@@ -309,6 +310,7 @@ export async function startEchoAgent(
     renameSessionFn: transcripts.renameSession,
     deleteSessionFn: transcripts.deleteSession,
     getSessionMessagesFn: options.getSessionMessagesFn ?? ((async () => []) as typeof getSessionMessages),
+    sideRunner: options.sideRunner ?? (async q => 'echo: ' + q.text),
     commandsQueryFn:
       options.commandsQueryFn ??
       ((() => ({ supportedCommands: async () => [], close: () => {} })) as unknown as typeof query),

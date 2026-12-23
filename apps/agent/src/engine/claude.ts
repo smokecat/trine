@@ -16,6 +16,7 @@ export function claudeEngineSummary(version: string): EngineSummary {
     available: true,
     capabilities: {
       interactive: true,
+      sideChat: true,
       rewind: ['code', 'conversation', 'both'],
       backgroundTasks: true,
       planMode: true,

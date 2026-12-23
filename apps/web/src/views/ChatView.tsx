@@ -69,6 +69,7 @@ import { useListSessionsOnce, useNow } from '@/components/list/use-session-refre
 import { useSessionActions } from '@/components/list/use-session-actions.ts';
 import { RenameDialog } from '@/components/list/RenameDialog.tsx';
 import { MobileSessionTitle } from '@/components/chat/MobileSessionTitle.tsx';
+import { SideChat } from '@/components/chat/SideChat.tsx';
 import { SessionHeadMenu } from '@/components/chat/SessionHeadMenu.tsx';
 import { SessionUsage } from '@/components/usage/PlanUsage.tsx';
 import { supportsContextRefresh } from '@/components/usage/usage-model.ts';
@@ -152,6 +153,13 @@ export function ChatView(): React.JSX.Element {
 
   const [settingsSection, setSettingsSection] = useState<SettingsSection | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const menuTrigger = useRef<HTMLButtonElement>(null);
+  const [sideKey, setSideKey] = useState<string>();
+  useEffect(() => setSideKey(undefined), [key]);
+  const closeSideChat = useCallback(() => {
+    setSideKey(undefined);
+    menuTrigger.current?.focus({ preventScroll: true });
+  }, []);
   const [taskKey, setTaskKey] = useState<string>();
   const taskAvailable = meta?.engine === 'codex' && machine?.info?.longTasks === true;
   const { task, online: taskOnline } = useSessionTask(machineId, sessionId, taskAvailable);
@@ -393,6 +401,9 @@ export function ChatView(): React.JSX.Element {
   /** 非 Claude 会话在头部标出引擎，且不显示 Claude 的权限模式 */
   const engineTagText = meta?.engine === undefined ? undefined : (sessionEngineTag(machine?.info, meta) ?? meta.engine);
   const sessionEngine = engineOf(machine?.info, meta);
+  const sideEngine = sessionEngine?.id;
+  const sideSupported = meta && client && machine?.liveRelay && sessionEngine?.available &&
+    engineCaps.sideChat && (sideEngine === 'claude' || sideEngine === 'codex');
   const engineModeText = engineModeLabel(sessionEngine, meta?.engineMode);
   const attachDisabledReason = !agentSupportsAttachments(machine?.info?.agentVersion)
     ? machine?.info === undefined
@@ -896,6 +907,8 @@ export function ChatView(): React.JSX.Element {
               sessionId={sessionId}
               meta={meta}
               actions={sessionActions}
+              triggerRef={menuTrigger}
+              onSideChat={sideSupported && sideKey !== key ? () => setSideKey(key) : undefined}
               onRequestRename={() => setRenameOpen(true)}
               onOpenLongTask={taskAvailable ? openLongTask : undefined}
               {...(engineCaps.interactive === true ? { onOpenSettings: () => openSettings(null) } : {})}
@@ -1031,6 +1044,12 @@ export function ChatView(): React.JSX.Element {
         />
       )}
       </div>
+      {sideKey === key && sideSupported && (
+        <SideChat key={key} machineId={machineId} sessionId={sessionId} engine={sideEngine}
+          channel={client.sideChat} entries={timeline.entries} sendKey={prefs.sendKey}
+          docked={isDesktop && mainWidth >= 880 && !ws.shown}
+          online={connected && machine.online === true} close={closeSideChat} />
+      )}
       <WorkspacePane
         ws={ws}
         mainWidth={mainWidth}

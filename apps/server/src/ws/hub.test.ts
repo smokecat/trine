@@ -260,6 +260,29 @@ describe('身份与方向', () => {
     expect(pushed).toHaveLength(0);
   });
 
+  test('live 双向只在线定向投递，不写库、不补发、不推送', () => {
+    const phone = connectClient();
+    const other = connectClient('other');
+    const frame = { type: 'live', machineId: 'mbp', deviceId: 'phone', nonce: 'n', ciphertext: 'sealed' } as const;
+    const raw = JSON.stringify(frame);
+    expect(hub.handleRaw(phone, raw)).toMatchObject({ targets: 0 });
+    const agent = connectAgent();
+    expect(agent.ws.ofType('live')).toHaveLength(0);
+    expect(phone.ws.ofType('machine.status').at(-1)?.liveRelay).toBe(true);
+    expect(hub.handleRaw(other, raw).kind).toBe('rejected');
+    expect(hub.handleRaw(agent, JSON.stringify({ ...frame, machineId: 'other' })).kind).toBe('rejected');
+    expect(hub.handleRaw(phone, JSON.stringify({ ...frame, seq: 1 })).kind).toBe('rejected');
+    expect(hub.handleRaw(phone, raw)).toEqual({ kind: 'relayed', dir: 'c2a', targets: 1 });
+    expect(hub.handleRaw(agent, raw)).toEqual({ kind: 'relayed', dir: 'a2c', targets: 1 });
+    expect(agent.ws.ofType('live')).toEqual([frame]);
+    expect(phone.ws.ofType('live')).toEqual([frame]);
+    expect(other.ws.ofType('live')).toHaveLength(0);
+    expect(store.db.query('SELECT * FROM relay_frames').all()).toHaveLength(0);
+    expect(store.db.query('SELECT * FROM stream_hwm').all()).toHaveLength(0);
+    expect(hub.parked.pendingCount('mbp', clock)).toBe(0);
+    expect(pushed).toHaveLength(0);
+  });
+
   test('方向由已认证角色决定，落库的 dir 与角色一致', () => {
     const agent = connectAgent();
     hub.handleRaw(agent, a2cRelay({ seq: 1 }));

@@ -561,6 +561,7 @@ export type EngineRewindTarget = z.infer<typeof EngineRewindTargetSchema>;
  * 全部可选、缺省为不支持：新增能力时，旧 agent 不发就是没有。
  */
 export const EngineCapabilitiesSchema = z.object({
+  sideChat: z.literal(true).optional(),
   /** 能在 trine 里发消息；否则会话只读 */
   interactive: z.boolean().optional(),
   rewind: z.array(EngineRewindTargetSchema).max(3).optional(),

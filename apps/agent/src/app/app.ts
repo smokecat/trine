@@ -57,6 +57,8 @@ import type { Recipient } from '../net/recipients.ts';
 import type { BackoffOptions, SocketLike } from '../net/ws-client.ts';
 import { agentPaths, type AgentConfig } from './config.ts';
 import { CommandsProbe } from './commands-probe.ts';
+import { SideChats, type SideRunner } from './side-chat.ts';
+import { claudeSideAnswer, codexSideAnswer, supportsIsolatedCodex } from './side-engines.ts';
 import { MachineStatsSampler, MachineStatsWatcher } from './machine-stats.ts';
 import { PlanUsageTracker } from './plan-usage.ts';
 import { CwdStore } from './cwd-store.ts';
@@ -112,6 +114,7 @@ function headlessProbeOption(deps: AgentAppDeps): { headlessProbe?: HeadlessProb
 }
 
 export interface AgentAppDeps {
+  sideRunner?: SideRunner;
   titleQueue?: import('../bridge/auto-title.ts').TitleQueue;
   /** 注入 Codex 的 app-server（测试）；给了就启用 Codex 引擎，不看配置 */
   spawnCodexAppServer?: SpawnAppServer;
@@ -202,6 +205,7 @@ export class AgentApp {
   #autoUpdate!: EngineAutoUpdater;
   /** 斜杠命令探测（router 用；退出时收掉在跑的探测子进程） */
   #commandsProbe!: CommandsProbe;
+  #sideChats!: SideChats;
   /** 文件查看；undefined = 关闭（machine.info 不带 files） */
   #files: FileService | undefined;
   #planUsage!: PlanUsageTracker;
@@ -428,6 +432,10 @@ export class AgentApp {
       now,
       log,
       onEvent: (event, sender) => app.#onInbound(event, sender),
+      onSideRequest: (deviceId, request) => {
+        if (!app.#stopped && !app.#restart.exiting) app.#sideChats.receive(deviceId, request);
+      },
+      onClose: () => app.#sideChats.clear(),
       onInboundDropped: (failure, detail) => log(`[app] 丢弃入站帧 ${failure}: ${detail}`),
       onTransportFrame: (frame) => app.#onTransportFrame(frame),
       onPairingRequest: (session) => app.onPairingRequest?.(session),
@@ -579,6 +587,23 @@ export class AgentApp {
       claudeVersion,
     );
     app.#commandsProbe = commandsProbe;
+    app.#sideChats = new SideChats(
+      (deviceId, body) => node.sendSideReply(deviceId, body),
+      async (q, abort, delta) => {
+        // Read metadata only. Opening an existing session can resume work or a goal.
+        if (isInternalSession(q.sessionId) || flags.isDeleted(q.sessionId)) throw new Error('Unknown parent');
+        const parent = state.sessionParams(q.sessionId) ?? manager.metaOf(q.sessionId) ?? await manager.snapshot(q.sessionId);
+        if (!parent || abort.signal.aborted || flags.isDeleted(q.sessionId) ||
+            (parent.engine ?? CLAUDE_ENGINE_ID) !== q.engine) throw new Error('Unknown parent');
+        if (deps.sideRunner) return deps.sideRunner(q, abort, delta);
+        if (q.engine === 'codex') {
+          if (!codexSpawn || !supportsIsolatedCodex(codex?.summary().version)) throw new Error('Unsupported Codex');
+          return codexSideAnswer(q, parent.model, abort, delta, codexSpawn);
+        }
+        return claudeSideAnswer(q, parent.model || config.defaultModel, abort, delta, claude.path);
+      },
+      now,
+    );
     app.#autoUpdate = autoUpdate;
     autoUpdate.onChange = () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
     app.#codex = codex;
@@ -752,7 +777,7 @@ export class AgentApp {
           }).finally(() => {
             precheckProc = undefined;
           })),
-      busySessions: () => manager.busyCount + router.inFlight,
+      busySessions: () => manager.busyCount + router.inFlight + app.#sideChats.busy,
       exit: async (marker) => {
         if (app.onRestart === undefined) throw new Error('这个 agent 进程不支持自重启');
         await writeRestartMarker(paths.restartMarker, marker);
@@ -837,6 +862,7 @@ export class AgentApp {
   async stop(reason = 'agent 正在退出'): Promise<void> {
     if (this.#stopped) return;
     this.#stopped = true;
+    this.#sideChats.clear();
     const quiet = !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
     clearInterval(this.#taskTimer);
     this.router.tasks?.close();
@@ -910,6 +936,7 @@ export class AgentApp {
     const removed = await this.node.recipients.remove(deviceId);
     if (removed) {
       this.router.tasks?.tick();
+      this.#sideChats.clear(deviceId);
       this.#extensions.forgetDevice(deviceId);
       this.log(`[app] 已移除配对设备 ${deviceId}`);
     }
@@ -957,7 +984,10 @@ export class AgentApp {
 
   #codexSummary(codex: CodexEngine): EngineSummary {
     const base = codex.summary();
-    const summary = { ...base, capabilities: { ...base.capabilities, restart: true } };
+    const summary = { ...base, capabilities: {
+      ...base.capabilities, restart: true,
+      ...(supportsIsolatedCodex(base.version) && { sideChat: true as const }),
+    } };
     if (this.#codexUpdate === undefined) return summary;
     const { install, ...latest } = this.#codexUpdate.latest.current;
     return withAutoUpdate(

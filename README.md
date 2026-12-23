@@ -172,6 +172,8 @@ your own machines, and each relay serves a single owner.
   in, its engine card says so; sign in by running `agy` on the machine, then use "重启 Gemini 进程".
   `TRINE_ENGINES` lists the engines to enable (default `claude,codex,gemini`), `TRINE_GEMINI_BIN`
   chooses the `agy` executable.
+- Opens a [side chat](#side-chat) from **⋯ → 侧边聊天** while the main session keeps running.
+  You can ask follow-up questions and optionally include recent conversation text.
 - Hides temporary sessions by default (working directory under a system temp directory, or
   non-interactive runs such as `claude -p`); a list filter shows them again.
 - Relays tool approval requests and interactive questions to your browser.
@@ -183,6 +185,27 @@ your own machines, and each relay serves a single owner.
 Chinese. macOS agent development and a Linux relay are the primary targets;
 Windows is not validated. This is not a multi-tenant service or an official
 Anthropic product. There is no hosted service or prebuilt installer.
+
+## Side chat
+
+Update the web app, relay and agent together. The session menu offers side chat for
+Claude Code and for Codex CLI 0.179.0 or later with isolated ephemeral threads.
+Gemini stays unavailable because agy saves its conversations. A wide window shows
+the two chats side by side. Narrow windows use a drawer.
+
+By default, opening the panel captures recent text already loaded in that tab.
+Turn off **引用主会话** before the first question to start without it. The snapshot
+includes delivered user text and finished replies. It excludes attachments, queued
+messages, command output and tools. Later activity in the main session stays separate.
+Each question sends the snapshot and recent side-chat turns to the same engine,
+using the session model when known or the engine default. Each history is limited
+to the latest 40 messages and 24,000 UTF-16 code units. Calls use model quota
+separately from the main session and have no tools.
+
+Closing the panel, switching sessions or reloading clears the side chat and its
+draft. Trine requests cancellation of any active answer. Side chats require a live
+connection and cannot be recovered through the temporary-session list filter.
+See [data handling and cancellation](SECURITY.md#side-chat).
 
 ## Requirements
 

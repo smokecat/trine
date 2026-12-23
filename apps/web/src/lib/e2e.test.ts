@@ -55,6 +55,7 @@ let agentLogs: string[];
 let kv: MemoryKv;
 let docs: MemoryDocStore;
 let clientLogs: string[];
+let sideRunner: NonNullable<StartEchoAgentOptions['sideRunner']>;
 let client: TrineClient;
 let sockets: ControlledSockets;
 // web 不直接依赖 SDK：转录行类型从 echo agent 的注入点推出来
@@ -144,7 +145,9 @@ beforeEach(async () => {
     sweepIntervalMs: 60_000,
     blobDir: join(home, 'relay-blobs'),
   });
+  sideRunner = async q => q.text;
   agent = await startEchoAgent({
+    sideRunner: (...args) => sideRunner(...args),
     serverUrl: `http://127.0.0.1:${server.port}`,
     getInvitation: async () => createInvitation(server.store).token,
     home,
@@ -260,6 +263,72 @@ function isStrictlyIncreasing(seqs: number[]): boolean {
 // ---------------------------------------------------------------------------
 
 describe('web lib · in-process e2e', () => {
+  test('可引用仅在终端存在的会话，不启动或写入主线', async () => {
+    const files = new FakeTranscripts();
+    const sessionId = crypto.randomUUID();
+    files.write(sessionId, { cwd: home, firstPrompt: 'already on disk' });
+    await agent.stop();
+    agent = await startEchoAgent({
+      serverUrl: 'http://127.0.0.1:' + server.port, home, machineId: 'mbp', transcripts: files,
+    });
+    await pair();
+    await waitFor(() => client.machine('mbp')?.liveRelay === true, 'online');
+    const q = { engine: 'claude' as const, sessionId, context: [], conversation: [], text: 'question' };
+    const signal = new AbortController().signal;
+    expect(await client.sideChat.ask('mbp', q, signal, () => {})).toBe('echo: question');
+    expect(agent.app.manager.get(sessionId)).toBeUndefined();
+    expect(agent.app.state.sessionParams(sessionId)).toBeUndefined();
+    expect(files.calls).toContain('info:' + sessionId);
+    await expect(client.sideChat.ask('mbp', { ...q, engine: 'codex' }, signal, () => {})).rejects.toThrow('侧聊');
+  });
+
+  test('侧聊可和主线并行，未完成时可取消，消息不进入主线、日志或本地存储', async () => {
+    await pair();
+    const sid = await createSession();
+    await chat(sid, 'main');
+    expect(client.machine('mbp')?.liveRelay).toBe(true);
+    expect(client.machine('mbp')?.info?.engines?.[0]?.capabilities.sideChat).toBe(true);
+    const request = { engine: 'claude' as const, sessionId: sid, context: [{ role: 'user' as const, text: 'main' }],
+      conversation: [], text: 'private-question' };
+    let calls = 0;
+    let aborted = false;
+    sideRunner = async (q, abort, delta) => {
+      calls++;
+      if (q.text !== 'wait') return q.context[0]?.text + ' private-answer';
+      delta('private-partial');
+      return new Promise(resolve => abort.signal.addEventListener('abort', () => {
+        aborted = true;
+        resolve('stale');
+      }));
+    };
+    let liveFrames = 0;
+    sockets.hold = frame => {
+      if (frame.type === 'live') {
+        liveFrames++;
+        expect(JSON.stringify(frame)).not.toContain('private-');
+      }
+      return false;
+    };
+    const controller = new AbortController();
+    const ask = (text: string, delta = (_chunk: string) => {}) =>
+      client.sideChat.ask('mbp', { ...request, text }, controller.signal, delta);
+    expect(await ask(request.text)).toBe('main private-answer');
+    expect(liveFrames).toBe(2);
+    let partial = '';
+    const running = ask('wait', chunk => { partial += chunk; }).catch((e: Error) => e.message);
+    await waitFor(() => partial === 'private-partial', '侧聊文本流');
+    await chat(sid, 'still active');
+    controller.abort();
+    expect(await running).toBe('已停止');
+    await waitFor(() => aborted, 'agent 取消');
+    await settle();
+    expect(calls).toBe(2);
+    expect(entries(sid).filter(e => e.kind === 'user')).toHaveLength(2);
+    expect(JSON.stringify([entries(sid), agentLogs, clientLogs, [...kv.map],
+      await Promise.all((await docs.keys()).map(k => docs.get(k)))])).not.toContain('private-');
+    expect(Object.keys(client.sessions('mbp'))).toEqual([sid]);
+  });
+
   test('① 配对 → 换 token → hello → 收 machine.info 与在线状态', async () => {
     const machineId = await pair();
     expect(machineId).toBe('mbp');

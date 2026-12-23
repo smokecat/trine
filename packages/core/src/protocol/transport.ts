@@ -140,6 +140,16 @@ export const RelayFrameSchema = z.object({
 });
 export type RelayFrame = z.infer<typeof RelayFrameSchema>;
 
+/** Online-only ciphertext. A distinct type prevents legacy relays from storing it. */
+export const LiveFrameSchema = z.object({
+  type: z.literal('live'),
+  machineId: z.string().min(1).max(128),
+  deviceId: z.string().min(1).max(128),
+  nonce: Base64Schema.max(64),
+  ciphertext: Base64Schema.max(512 * 1024),
+}).strict();
+export type LiveFrame = z.infer<typeof LiveFrameSchema>;
+
 // ---------------------------------------------------------------------------
 // 断线补发
 // ---------------------------------------------------------------------------
@@ -214,6 +224,7 @@ export const SyncDoneSchema = z.object({
 export const MachineStatusFrameSchema = z.object({
   type: z.literal('machine.status'),
   ...MachineStatusSchema.shape,
+  liveRelay: z.literal(true).optional(),
 });
 
 /** agent 离线时 server 排队（决策 1：默认 24h TTL 可配置）的回执 */
@@ -435,6 +446,7 @@ export const TransportFrameSchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('push.visible'), requestId }),
   HelloSchema,
   RelayFrameSchema,
+  LiveFrameSchema,
   SyncRequestSchema,
   SyncDoneSchema,
   MachineStatusFrameSchema,

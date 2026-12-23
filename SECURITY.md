@@ -33,6 +33,22 @@ Opting into Web Push gives the relay a browser subscription endpoint, subscripti
 The relay must still enforce authentication, quotas and replay checks. Encryption
 is not a substitute for those controls, backups or TLS.
 
+## Side chat
+
+The browser holds the side chat in memory. Trine uses the paired device keys for
+online-only frames. The relay sees the machine, device, frame size, timing and
+delivery mode. It forwards ciphertext without saving it for sync, offline delivery
+or push. The agent checks a fresh one-use challenge before starting each model call.
+No main-session permissions, tools, goals or approvals are inherited.
+
+The agent requests a fresh nonpersistent Claude query or an isolated ephemeral
+Codex thread for each question. Closing the panel sends a cancellation. A lost
+connection can leave a call running until the agent misses 30 seconds of keepalives.
+Cancellation cannot retract text already submitted or charges already incurred.
+The engine, operating system and model provider can have their own diagnostic
+logging and data retention policies. The original history remains in its usual
+locations.
+
 ## What encryption does not protect
 
 - Browser private keys are stored in localStorage; cached conversations use IndexedDB.

@@ -168,6 +168,8 @@ export class RelayHub<T extends Sendable = Sendable> {
       case 'hello':
         // 握手在连接建立时已完成，重复的 hello 无意义但也无害
         return { kind: 'ignored', reason: 'duplicate_hello' };
+      case 'live':
+        return this.handleLive(conn, frame);
       case 'relay':
         return this.handleRelay(conn, frame);
       case 'sync.request':
@@ -192,6 +194,25 @@ export class RelayHub<T extends Sendable = Sendable> {
   // -------------------------------------------------------------------------
   // relay 中转
   // -------------------------------------------------------------------------
+
+  /** No durable queue, sync cursor, receipt, push or fallback to relay. */
+  private handleLive(conn: Conn<T>, frame: Extract<TransportFrame, { type: 'live' }>): HandleOutcome {
+    const { registry, store } = this.deps;
+    if (conn.role === 'client') {
+      if (conn.deviceId !== frame.deviceId) return { kind: 'rejected', reason: 'device_id_mismatch' };
+      if (store.restricted(frame.machineId)) return { kind: 'rejected', reason: 'recovery_required' };
+      const agent = registry.agent(frame.machineId);
+      const sent = agent && this.send(agent, encodeTransportFrame(frame));
+      return { kind: 'relayed', dir: 'c2a', targets: sent ? 1 : 0 };
+    }
+    if (conn.machineId !== frame.machineId) return { kind: 'rejected', reason: 'machine_id_mismatch' };
+    const payload = encodeTransportFrame(frame);
+    let targets = 0;
+    for (const client of registry.allClients()) {
+      if (client.deviceId === frame.deviceId && this.send(client, payload)) targets++;
+    }
+    return { kind: 'relayed', dir: 'a2c', targets };
+  }
 
   private handleRelay(
     conn: Conn<T>,
@@ -981,6 +1002,7 @@ export class RelayHub<T extends Sendable = Sendable> {
       conn,
       encodeTransportFrame({
         type: 'machine.status',
+        liveRelay: true,
         machineId,
         online,
         lastSeenAt: online ? this.now() : (device?.lastSeenAt ?? 0),
@@ -999,6 +1021,7 @@ export class RelayHub<T extends Sendable = Sendable> {
     const device = this.deps.store.getDevice(machineId);
     const payload = encodeTransportFrame({
       type: 'machine.status',
+      liveRelay: true,
       machineId,
       online,
       lastSeenAt: online ? now : (device?.lastSeenAt ?? now),
