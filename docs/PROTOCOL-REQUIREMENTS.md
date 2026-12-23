@@ -85,13 +85,22 @@ Web 按决策 D8 向 agent 读取本机转录。打开会话时，若尚未缓�
 Web 在请求 relay 补发的同时请求最新一页，最多 60 条。已有历史页时，只有补发返回
 `sync.done.more: true` 才会为打开的会话额外请求最新页，每轮补发最多一次。
 
-- `session.history.request`（client→agent，会话级）— `{ reqId, before?, limit?(1..500), omitToolDetails? }`。
+- `session.history.request`（client→agent，会话级）— `{ reqId, before?, limit?(1..500), omitToolDetails?, omitToolSummaries?, toolSummaryIds? }`。
   `before` 是上一页响应给的不透明游标，省略即最新一页。若 agent 声明 `historyDetails` 能力，
   Web 可请求省略部分工具详情，展开时再发 `session.history.detail.request`。
+  当 agent 同时声明 `historyToolSummaries` 时，Web 在紧凑页请求中附加 `omitToolSummaries: true`。
+  同一页内相邻的已完成普通工具可再省略卡头，标记 `summaryOmitted: true`，`argSummary` 留空，
+  不发 `filePath` 和 `resultSummary`。保留 id、名称、状态、时长和时间，供去重、分组和警告计数。
+  运行中、失败和子 agent 卡头照常发送。旧版客户端不请求此选项，旧版 agent 不声明能力。
+- 展开工具组或分隔线使卡片单独露出时，Web 用 `toolSummaryIds` 批量读取缺少的卡头，
+  每次 1 至 100 个 id，每个最多 512 字符。更长的 id 随历史页内联卡头。此模式优先于分页参数，
+  只返回匹配的工具，仍省略可按需读取的详情。若字节限制触发 `hasMore`，仅重取缺少的 id。
+  Web 只原位填充工具，保持分页进度。已取回的卡头随时间线缓存，agent 降级后可从普通历史页补齐。
+  补发中先更新预览，按序提交后才持久化。实时事件和 relay 补发格式不变。
 - `session.history.response`（agent→client，**只发给请求方设备**）— `{ reqId, items[], hasMore, nextBefore?, error? }`。
   读取出错（agent ≥ 0.29.1）回空页带 `error{message}`，不发会话级 `error.fatal`，client 可重试。
   会话找不到时返回空页。`items` 按转录顺序从旧到新排列，包含 `user{id,text,attachments?,origin?,ts}`、
-  `assistant{id,text,ts}` 和 `tool{id,toolName,argSummary,filePath?,argDetail?,status?,durationMs?,resultSummary?,outputPreview?,subagent?,detailsOmitted?,ts}`。
+  `assistant{id,text,ts}` 和 `tool{id,toolName,argSummary,filePath?,argDetail?,status?,durationMs?,resultSummary?,outputPreview?,subagent?,detailsOmitted?,summaryOmitted?,ts}`。
   Claude 转录的单条用户和助手文本超过 8192 字符时截断。每页条目预算为 512 KiB，
   超出时减少条数并设置 `hasMore`。加密后的响应进入 relay 补发存储。
 - Web 按转录顺序、条目标识和翻页游标合并历史与实时事件。点「加载更早」先展开本地条目，

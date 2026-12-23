@@ -22,6 +22,10 @@ your own machines, and each relay serves a single owner.
   Cards warn about missing failures, active calls and unresolved background launches, including in nested tools.
   The client uses transcript order and message IDs to resume history after a reload. It rechecks
   older caches on upgrade. With older agents that omit user IDs, a prompt can appear twice.
+- Folds consecutive thinking indicators and completed tool calls into one row. Expand it to see
+  their order. Active work, failures and approvals stay visible. With a compatible agent,
+  opening a group fetches any missing tool summaries in batches. Opening an individual card
+  loads its detailed arguments and output preview. Older agents still include summaries in history.
 - Shows message times like a chat app: day separators, a time marker after gaps of 10+ minutes,
   the time under each of your messages, and start times for replies and tools on hover or expand.
 - Rewinds a session to before one of your messages, restoring code, the conversation or both.
