@@ -141,5 +141,6 @@ export function buildMachineInfo(input: {
     cwd: { pinOrder: true, create: true },
     // 历史回看支持按需加载工具详情（omitToolDetails + session.history.detail.request）
     historyDetails: true,
+    historyToolSummaries: true,
   };
 }

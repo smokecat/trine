@@ -73,6 +73,8 @@ import {
   TimestampSchema,
   ToolArgDetailSchema,
   ToolResultStatusSchema,
+  TOOL_SUMMARY_BATCH_MAX,
+  TOOL_SUMMARY_ID_MAX,
 } from '../types/index.ts';
 
 /**
@@ -1192,6 +1194,13 @@ export const SessionHistoryRequestSchema = z.object({
    * 省略 / false = 原样内联全部详情（旧 client 行为不变）。
    */
   omitToolDetails: z.boolean().optional(),
+  /** 与 omitToolDetails 一起开启。只在组内省略工具卡头，保留名称、状态、耗时和定位字段。 */
+  omitToolSummaries: z.boolean().optional(),
+  /**
+   * 批量读取已折叠工具的卡头，优先于其他分页参数。仍走定向历史应答，
+   * hasMore 只表示本批受字节预算截断，不能更新会话翻页游标。
+   */
+  toolSummaryIds: z.array(z.string().min(1).max(TOOL_SUMMARY_ID_MAX)).min(1).max(TOOL_SUMMARY_BATCH_MAX).optional(),
 });
 
 /**

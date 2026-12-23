@@ -122,6 +122,11 @@ describe('E2E 事件帧', () => {
     expect(() => ClientToAgentEventSchema.parse({ ...req, limit: 501 })).toThrow();
     expect(() => ClientToAgentEventSchema.parse({ ...req, limit: 1.5 })).toThrow();
     expect(() => ClientToAgentEventSchema.parse({ ...req, before: '' })).toThrow();
+    expect(ClientToAgentEventSchema.parse({ ...req, omitToolSummaries: true })).toHaveProperty('omitToolSummaries', true);
+    expect(ClientToAgentEventSchema.parse({ ...req, toolSummaryIds: ['a', 'b'] })).toHaveProperty('toolSummaryIds', ['a', 'b']);
+    for (const toolSummaryIds of [[], [''], ['x'.repeat(513)], Array(101).fill('a')]) {
+      expect(() => ClientToAgentEventSchema.parse({ ...req, toolSummaryIds })).toThrow();
+    }
     // 方向钉死
     expect(() => AgentToClientEventSchema.parse({ ...req, dir: 'a2c' })).toThrow();
   });
@@ -176,6 +181,7 @@ describe('E2E 事件帧', () => {
           ts: 3,
         },
         { kind: 'tool', id: 'toolu_2', toolName: 'Read', argSummary: 'a.ts', ts: 4 },
+        { kind: 'tool', id: 'toolu_3', toolName: 'Write', argSummary: '', status: 'ok', summaryOmitted: true, ts: 5 },
       ],
     };
     expect(AgentToClientEventSchema.parse(res)).toEqual(res as never);

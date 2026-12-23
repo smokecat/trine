@@ -2238,6 +2238,33 @@ describe('Router · session.history.request', () => {
     expect(h.created).toHaveLength(0);
   });
 
+  test('折叠组批量展开只返回选中卡头，复用详情缓存且不启动会话', async () => {
+    const lines = ['a', 'b', 'c'].flatMap((id, i) => [
+      tline('assistant', 'row-' + id, { id: 'msg-' + id, content: [
+        { type: 'tool_use', id, name: 'Read', input: { file_path: 'src/' + id + '.ts' } },
+      ] }, i * 2),
+      tline('user', 'result-' + id, { content: [{ type: 'tool_result', tool_use_id: id, content: 'output' }] }, i * 2 + 1),
+    ]);
+    const h = await makeHarness({ transcripts: { old: [...transcript(1), ...lines] } });
+    const req = { type: 'session.history.request', ...c2a('old'), omitToolDetails: true } as const;
+    await h.router.handle({ ...req, reqId: 'start', omitToolSummaries: true }, tablet);
+    await h.router.handle({ ...req, reqId: 'open', seq: 2, toolSummaryIds: ['a', 'b', 'a'] }, tablet);
+    expect(h.historyCalls).toHaveLength(1);
+    const [page, open] = h.byType('session.history.response') as Extract<OutboundEvent['event'], { type: 'session.history.response' }>[];
+    expect(page!.items.slice(2).every(e => e.kind === 'tool' && e.summaryOmitted)).toBeTrue();
+    expect(open!.items.map(e => e.id)).toEqual(['a', 'b']);
+    for (const item of open!.items) {
+      expect(item).toMatchObject({ filePath: 'src/' + item.id + '.ts', detailsOmitted: true });
+      expect(item).not.toHaveProperty('outputPreview');
+      expect(item).not.toHaveProperty('summaryOmitted');
+    }
+    expect(h.events.find(e => e.event === open)?.to).toBe('tablet');
+    await h.router.handle({ ...req, reqId: 'missing', seq: 3, toolSummaryIds: ['u0', 'missing', 'c'] }, tablet);
+    expect(h.historyCalls).toHaveLength(2);
+    expect((h.byType('session.history.response')[2] as typeof open)!.items.map(e => e.id)).toEqual(['c']);
+    expect(h.created).toHaveLength(0);
+  });
+
   test('omitToolDetails + session.history.detail.request：紧凑页剥离详情、按需命中缓存/回源、不拉起会话、失败与不存在温和返回', async () => {
     const base = { session_id: 'dense', parent_tool_use_id: null, parent_agent_id: null };
     const at = (s: number) => `2026-09-20T00:00:${String(s).padStart(2, '0')}.000Z`;

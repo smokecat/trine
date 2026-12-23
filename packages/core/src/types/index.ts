@@ -292,6 +292,10 @@ export const SubagentInfoSchema = z.object({
 });
 export type SubagentInfo = z.infer<typeof SubagentInfoSchema>;
 
+/** 按组读取卡头的单次上限。超长 id 的工具保留原卡头。 */
+export const TOOL_SUMMARY_BATCH_MAX = 100;
+export const TOOL_SUMMARY_ID_MAX = 512;
+
 /**
  * 历史回看条目（`session.history.response`，决策 D8：agent 读本机会话存储按需拉取）。
  *
@@ -341,6 +345,8 @@ export const HistoryItemSchema = z.discriminatedUnion('kind', [
      * client 展开该工具卡时按需发 `session.history.detail.request` 拉取；旧 client 忽略。
      */
     detailsOmitted: z.boolean().optional(),
+    /** 折叠组只保留分组元数据。argSummary 置空，filePath 和 resultSummary 在展开时一起取回。 */
+    summaryOmitted: z.literal(true).optional(),
     ts: TimestampSchema,
   }),
 ]);
@@ -703,6 +709,8 @@ export const MachineInfoSchema = z.object({
    * `session.history.detail.request`）。缺失 = 旧 agent，历史页照旧内联全部详情。
    */
   historyDetails: z.literal(true).optional(),
+  /** 支持 omitToolSummaries 与 toolSummaryIds，旧客户端仍按原格式取历史。 */
+  historyToolSummaries: z.literal(true).optional(),
   cwd: z.object({ pinOrder: z.boolean().optional(), create: z.boolean().optional() }).optional(),
 });
 export type MachineInfo = z.infer<typeof MachineInfoSchema>;

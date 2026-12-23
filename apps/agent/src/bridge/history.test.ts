@@ -289,6 +289,35 @@ describe('paginateHistory', () => {
     expect(paginateHistory(items,{omitToolDetails:true}).items).toEqual(items);
   });
 
+  test('折叠摘要在页内成对省略，单卡、失败、运行与子 agent 的卡头不变', () => {
+    const ok = {
+      kind: 'tool', toolName: 'Read', argSummary: 'sample.ts', filePath: 'src/sample.ts',
+      resultSummary: '✓ 120 行', status: 'ok', durationMs: 32, outputPreview: 'sample', ts: 1,
+    } as const;
+    const items: HistoryItem[] = [
+      { ...ok, id: 'a' }, { ...ok, id: 'b', status: 'warn' },
+      { ...ok, id: 'failure', status: 'error' }, { ...ok, id: 'single' },
+      { ...ok, id: 'active', status: undefined }, { ...ok, id: 'child', toolName: 'Agent' },
+      { ...ok, id: 'other', subagent: { state: 'running' } },
+    ];
+    const options = { omitToolDetails: true, omitToolSummaries: true };
+    const page = paginateHistory(items, options);
+    expect(page.items.slice(0, 2)).toEqual(['a', 'b'].map((id, index) => ({
+      kind: 'tool', id, toolName: 'Read', argSummary: '', summaryOmitted: true, detailsOmitted: true,
+      status: index === 0 ? 'ok' : 'warn', durationMs: 32, ts: 1,
+    })));
+    expect(page.items.slice(2)).toEqual(items.slice(2).map(stripToolDetails));
+    expect(paginateHistory(items, { omitToolSummaries: true }).items).toEqual(items);
+    const one = paginateHistory(items, { ...options, before: 'failure', limit: 1 });
+    expect(one.items).toEqual([stripToolDetails(items[1]!)]);
+    expect(one.nextBefore).toBe('b');
+    const maxBytes = Buffer.byteLength(JSON.stringify(page.items.slice(0, 2)));
+    const pair = paginateHistory(items, { ...options, before: 'failure', maxBytes });
+    expect(pair.items).toEqual(page.items.slice(0, 2));
+    expect(pair.hasMore).toBeFalse();
+    expect(paginateHistory(items, { ...options, before: 'failure', maxBytes: 1 })).toEqual(one);
+  });
+
   test('omitToolDetails：剥离非错误工具的 argDetail/outputPreview 并标 detailsOmitted，保留错误工具且显著减小字节', () => {
     const items: HistoryItem[] = [
       { kind: 'user', id: 'u0', text: 'run', ts: 1 },

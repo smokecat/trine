@@ -418,11 +418,8 @@ interface ListedSession {
   seed: SessionSeed;
 }
 
-/** 紧凑历史页剥离出的工具详情短时缓存（减少展开多张工具卡时的重复读盘/回放） */
-interface ToolDetailEntry {
-  argDetail?: string;
-  outputPreview?: string;
-}
+/** 展开工具组和单卡共用同一份转录工具记录，避免逐卡重复读盘或回放。 */
+type ToolDetailEntry = Extract<HistoryItem, { kind: 'tool' }>;
 const HISTORY_DETAIL_CACHE_MAX_SESSIONS = 4;
 const HISTORY_DETAIL_CACHE_TTL_MS = 5 * 60_000;
 
@@ -1151,9 +1148,12 @@ export class Router {
     sender: Recipient,
     current: () => boolean,
   ): Promise<void> {
+    const ids = event.toolSummaryIds && new Set(event.toolSummaryIds);
+    const cached = ids && this.#cachedTools(sessionId);
+    const hit = cached && ids && [...ids].every(id => cached.has(id));
     let items: HistoryItem[];
     try {
-      items = await this.#historyItems(sessionId);
+      items = hit ? [...ids].map(id => cached.get(id)!) : await this.#historyItems(sessionId);
     } catch (err) {
       if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
@@ -1172,13 +1172,17 @@ export class Router {
       return;
     }
     if (!current()) return;
-    const page = paginateHistory(items, {
+    if (!hit && (ids || event.omitToolDetails)) this.#cacheToolDetails(sessionId, items);
+    const page = ids ? paginateHistory(
+      hit ? items : items.filter(item => item.kind === 'tool' && ids.has(item.id)),
+      { omitToolDetails: true, limit: ids.size },
+    ) : paginateHistory(items, {
       before: event.before,
       limit: event.limit,
       omitToolDetails: event.omitToolDetails,
+      omitToolSummaries: event.omitToolSummaries,
     });
-    if (event.omitToolDetails === true) this.#cacheToolDetails(sessionId, items);
-    if (this.#deps.cliOrigins) {
+    if (!ids && this.#deps.cliOrigins) {
       try {
         const engine = this.#deps.state.sessionParams(sessionId)?.engine ?? this.#deps.manager.metaOf(sessionId)?.engine ?? CLAUDE_ENGINE_ID;
         // ACP 回放的 ID 按位置合成，不能与本机提交 ID 关联。
@@ -1198,16 +1202,20 @@ export class Router {
     );
   }
 
-  /** 缓存已结束工具项的详情，供用户随即展开时命中（无界增长防护：只保留最近 N 个会话） */
+  #cachedTools(sessionId: string): Map<string, ToolDetailEntry> | undefined {
+    const cached = this.#historyDetailCache.get(sessionId);
+    if (!cached) return undefined;
+    if (this.#now() - cached.at < HISTORY_DETAIL_CACHE_TTL_MS) return cached.details;
+    this.#historyDetailCache.delete(sessionId);
+    return undefined;
+  }
+
+  /** 缓存已结束工具项，供用户随即展开时命中（只保留最近 N 个会话） */
   #cacheToolDetails(sessionId: string, items: readonly HistoryItem[]): void {
     const details = new Map<string, ToolDetailEntry>();
     for (const item of items) {
       if (item.kind !== 'tool' || item.status === undefined) continue;
-      if (item.argDetail === undefined && item.outputPreview === undefined) continue;
-      details.set(item.id, {
-        ...(item.argDetail === undefined ? {} : { argDetail: item.argDetail }),
-        ...(item.outputPreview === undefined ? {} : { outputPreview: item.outputPreview }),
-      });
+      details.set(item.id, item);
     }
     this.#historyDetailCache.delete(sessionId);
     if (details.size === 0) return;
@@ -1228,27 +1236,21 @@ export class Router {
     sender: Recipient,
     current: () => boolean,
   ): Promise<void> {
-    const now = this.#now();
-    const cached = this.#historyDetailCache.get(sessionId);
-    if (cached !== undefined && now - cached.at < HISTORY_DETAIL_CACHE_TTL_MS) {
-      const hit = cached.details.get(event.toolUseId);
-      if (hit !== undefined) {
-        this.#deps.emitter.emit(
-          {
-            type: 'session.history.detail.response',
-            reqId: event.reqId,
-            toolUseId: event.toolUseId,
-            found: true,
-            ...(hit.argDetail === undefined ? {} : { argDetail: hit.argDetail }),
-            ...(hit.outputPreview === undefined ? {} : { outputPreview: hit.outputPreview }),
-          },
-          sessionId,
-          { to: sender.deviceId },
-        );
-        return;
-      }
-    } else if (cached !== undefined) {
-      this.#historyDetailCache.delete(sessionId);
+    const hit = this.#cachedTools(sessionId)?.get(event.toolUseId);
+    if (hit !== undefined) {
+      this.#deps.emitter.emit(
+        {
+          type: 'session.history.detail.response',
+          reqId: event.reqId,
+          toolUseId: event.toolUseId,
+          found: true,
+          ...(hit.argDetail === undefined ? {} : { argDetail: hit.argDetail }),
+          ...(hit.outputPreview === undefined ? {} : { outputPreview: hit.outputPreview }),
+        },
+        sessionId,
+        { to: sender.deviceId },
+      );
+      return;
     }
 
     let items: HistoryItem[];

@@ -33,6 +33,7 @@
  */
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { HistoryAttachment, HistoryItem } from '@trine/core';
+import { TOOL_SUMMARY_ID_MAX } from '@trine/core/types';
 import { stripAttachedFiles, transcriptImageMeta, type TranscriptImage } from './attachments.ts';
 import {
   backgroundSubagentEnd,
@@ -450,6 +451,21 @@ export function stripToolDetails(item: HistoryItem): HistoryItem {
   return { ...rest, detailsOmitted: true };
 }
 
+// 子 agent 的卡头也被用作权限来源和后台状态提示。只延后普通、已结束、无错误的工具。
+function canDeferSummary(item: HistoryItem | undefined): item is ToolItem {
+  return item?.kind === 'tool' && (item.status === 'ok' || item.status === 'warn') &&
+    item.id.length <= TOOL_SUMMARY_ID_MAX && !item.subagent &&
+    !isClaudeSubagentTool(item.toolName) && item.toolName !== 'SubAgent';
+}
+
+function stripSummary(item: ToolItem): ToolItem {
+  if (item.summaryOmitted) return item;
+  const { filePath, resultSummary, ...rest } = item;
+  // 短到连标记都比正文大的卡头无需延后。
+  if (filePath === undefined && resultSummary === undefined && item.argSummary.length < 24) return item;
+  return { ...rest, argSummary: '', summaryOmitted: true };
+}
+
 /**
  * 取 `before` 之前最近的 `limit` 条，并按体积封顶。
  *
@@ -461,7 +477,13 @@ export function stripToolDetails(item: HistoryItem): HistoryItem {
  */
 export function paginateHistory(
   all: readonly HistoryItem[],
-  options: { before?: string | undefined; limit?: number | undefined; maxBytes?: number; omitToolDetails?: boolean | undefined } = {},
+  options: {
+    before?: string | undefined;
+    limit?: number | undefined;
+    maxBytes?: number;
+    omitToolDetails?: boolean | undefined;
+    omitToolSummaries?: boolean | undefined;
+  } = {},
 ): HistoryPage {
   const limit = Math.max(1, Math.min(options.limit ?? HISTORY_DEFAULT_LIMIT, 500));
   const maxBytes = options.maxBytes ?? HISTORY_PAGE_MAX_BYTES;
@@ -479,9 +501,19 @@ export function paginateHistory(
   const reversed: HistoryItem[] = [];
   while (cut > start) {
     const raw = all[cut - 1]!;
-    const item = compact ? stripToolDetails(raw) : raw;
-    const size = itemBytes(item);
+    let item = compact ? stripToolDetails(raw) : raw;
+    const newer = reversed.at(-1);
+    let replace: ToolItem | undefined;
+    let delta = 0;
+    // 成对精简并一起计入预算。跨页或被字节上限切断的单张卡仍可立即阅读。
+    if (compact && options.omitToolSummaries && canDeferSummary(item) && canDeferSummary(newer)) {
+      item = stripSummary(item);
+      replace = stripSummary(newer);
+      if (replace !== newer) delta = itemBytes(replace) - itemBytes(newer);
+    }
+    const size = itemBytes(item) + delta;
     if (bytes + size > maxBytes && cut < end) break;
+    if (replace) reversed[reversed.length - 1] = replace;
     bytes += size;
     cut -= 1;
     reversed.push(item);
