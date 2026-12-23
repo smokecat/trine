@@ -45,7 +45,8 @@
  *
  * 历史回看读的是本机转录（SDK `getSessionMessages`，纯文件读），**不拉起会话进程**、
  * 不占并发名额，也不走 resolveSession——否则打开一个老会话看一眼历史就会起一个
- * claude 子进程。它仍挂在该会话的命令链上，和同会话的其他命令保持先后。
+ * claude 子进程。会话链只负责检查墓碑和安排读取，同会话的历史页、工具详情与子转录
+ * 在独立的读链上串行执行。发送、停止、审批不用等读盘，回退与删除使旧读失效。
  * 响应只定向发给请求方设备（大帧，别的设备用不上）。
  *
  * ## 不 resolve 的会话级读命令：subagent.history.request
@@ -403,6 +404,9 @@ export interface RouterDeps {
 }
 
 type SessionEvent = Extract<ClientToAgentEvent, { sessionId?: string }>;
+type HistoryRequest = Extract<ClientToAgentEvent, {
+  type: 'session.history.request' | 'session.history.detail.request' | 'subagent.history.request';
+}>;
 type SessionMetaEvent = Extract<
   ClientToAgentEvent,
   { type: 'session.rename' | 'session.archive' | 'session.pin' | 'session.delete' }
@@ -453,6 +457,7 @@ export class Router {
   readonly #prepared = new Map<string, PreparedInput>();
   /** 扩展服务：app 在构造后接上（它要用 extHost()） */
   #extensions: ExtensionService | undefined = undefined;
+  readonly #historyReads = new Map<string, { tail: Promise<void>; revision: number }>();
   /** 紧凑历史页已剥离的工具详情缓存（sessionId → { at, details }，有界且受 TTL 与回退/删除失效约束） */
   readonly #historyDetailCache = new Map<string, { at: number; details: Map<string, ToolDetailEntry> }>();
 
@@ -497,11 +502,11 @@ export class Router {
   }
 
   /**
-   * 还在处理中的入站命令数：命令链上没跑完的、附件还在准备的、会话还在 resume 的。
+   * 还在处理中的入站命令数：命令链、历史读取、附件准备、会话 resume。
    * agent 重启的排空要等它们归零——它们还没进 manager，busyCount 看不到（见 restart.ts）
    */
   get inFlight(): number {
-    return this.#chains.size + this.#inputPrep.size + this.#resolving.size;
+    return this.#chains.size + this.#historyReads.size + this.#inputPrep.size + this.#resolving.size;
   }
 
   get hasPendingWork(): boolean {
@@ -607,6 +612,14 @@ export class Router {
       return Promise.resolve();
     }
     if (event.type === 'input.send' || event.type === 'longTask.input') return this.#handleInput(sessionId, event, sender);
+    if (event.type === 'session.history.request' || event.type === 'session.history.detail.request' ||
+        event.type === 'subagent.history.request') {
+      // handle() 仍在响应发出后完成，只有会话命令链提前放行。
+      let read: Promise<void> | undefined;
+      return this.#enqueue(sessionId, async () => {
+        if (!this.#sessionBlocked(sessionId, event)) read = this.#queueHistory(sessionId, event, sender);
+      }).then(() => read);
+    }
     return this.#enqueue(sessionId, () => this.#handleSession(sessionId, event, sender));
   }
 
@@ -735,21 +748,26 @@ export class Router {
   // 会话级
   // -------------------------------------------------------------------------
 
+  #sessionBlocked(sessionId: string, event: SessionEvent): boolean {
+    // 在链上判：排在 delete 后面的帧要看到它刚写的墓碑
+    if (this.#deps.flags.isDeleted(sessionId)) {
+      this.#onTombstoned(sessionId, event);
+      return true;
+    }
+    // 原生主控的内部会话：对普通会话的每一种操作都当它不存在（统一在分流入口拦，不按事件名枚举）
+    if (this.#internal(sessionId)) {
+      this.#onTombstoned(sessionId, event, { ok: false, code: 'not_found', message: '找不到会话' });
+      return true;
+    }
+    return false;
+  }
+
   async #handleSession(
     sessionId: string,
     event: SessionEvent,
     sender: Recipient,
   ): Promise<void> {
-    // 在链上判：排在 delete 后面的帧要看到它刚写的墓碑
-    if (this.#deps.flags.isDeleted(sessionId)) {
-      this.#onTombstoned(sessionId, event);
-      return;
-    }
-    // 原生主控的内部会话：对普通会话的每一种操作都当它不存在（统一在分流入口拦，不按事件名枚举）
-    if (this.#internal(sessionId)) {
-      this.#onTombstoned(sessionId, event, { ok: false, code: 'not_found', message: '找不到会话' });
-      return;
-    }
+    if (this.#sessionBlocked(sessionId, event)) return;
     // Attachments and parked frames may arrive after a cancel or replacement.
     // Never reinterpret a delayed steering message as a fresh ordinary turn.
     const binding = event.type === 'longTask.input' ? event.task : undefined;
@@ -811,21 +829,6 @@ export class Router {
       // 只作用于已活跃实例（不为它拉起会话——没有子进程就没有后台任务），
       // 但与 ACTIVE_ONLY 那三类不同，它有 reqId，必须应答（复用 mutate.response）
       await this.#stopBgTask(sessionId, event);
-      return;
-    }
-    if (event.type === 'session.history.request') {
-      // 必须在 resolveSession 之前拦截：只读转录，不拉起会话（见文件头）
-      await this.#history(sessionId, event, sender);
-      return;
-    }
-    if (event.type === 'session.history.detail.request') {
-      // 同上：只读按需工具详情，不拉起会话
-      await this.#historyDetail(sessionId, event, sender);
-      return;
-    }
-    if (event.type === 'subagent.history.request') {
-      // 同上：只读子转录，不拉起会话
-      await this.#subagentHistory(sessionId, event, sender);
       return;
     }
     if (event.type === 'attachment.fetch.request') {
@@ -1025,7 +1028,7 @@ export class Router {
         case 'session.delete':
           outcome = await this.#mutations.delete(sessionId);
           if (outcome.ok) {
-            this.#historyDetailCache.delete(sessionId);
+            this.#invalidateHistory(sessionId);
             this.#deps.links?.forget(sessionId);
             this.#deps.records?.forget(sessionId);
             await this.#deps.attachments?.removeSession(sessionId).catch((err: unknown) => {
@@ -1099,6 +1102,41 @@ export class Router {
     this.#resolving.delete(sessionId);
   }
 
+  #invalidateHistory(sessionId: string): void {
+    this.#historyDetailCache.delete(sessionId);
+    const queue = this.#historyReads.get(sessionId);
+    if (queue) queue.revision++;
+  }
+
+  #queueHistory(sessionId: string, event: HistoryRequest, sender: Recipient): Promise<void> {
+    const queue = this.#historyReads.get(sessionId) ?? { tail: Promise.resolve(), revision: 0 };
+    const { revision } = queue;
+    // 在排队结束和读盘结束时都检查，旧数据不能应答或重新填入工具详情缓存。
+    const current = (): boolean => {
+      if (this.#sessionBlocked(sessionId, event)) return false;
+      if (queue.revision === revision) return true;
+      this.#deps.emitter.emit({
+        type: 'session.mutate.response', reqId: event.reqId, targetSessionId: sessionId,
+        ok: false, error: { code: 'busy', message: '会话历史已变化，请重新加载' },
+      }, null, { to: sender.deviceId });
+      return false;
+    };
+    const read = this.#runBackground(queue.tail.then(() => {
+      if (!current()) return;
+      switch (event.type) {
+        case 'session.history.request': return this.#history(sessionId, event, sender, current);
+        case 'session.history.detail.request': return this.#historyDetail(sessionId, event, sender, current);
+        case 'subagent.history.request': return this.#subagentHistory(sessionId, event, sender, current);
+      }
+    }));
+    queue.tail = read;
+    this.#historyReads.set(sessionId, queue);
+    void read.finally(() => {
+      if (queue.tail === read) this.#historyReads.delete(sessionId);
+    });
+    return read;
+  }
+
   /**
    * 历史回看：读转录 → HistoryItem[] → 按 before/limit 分页 + 体积封顶 → 定向回给请求方。
    *
@@ -1111,11 +1149,13 @@ export class Router {
     sessionId: string,
     event: Extract<ClientToAgentEvent, { type: 'session.history.request' }>,
     sender: Recipient,
+    current: () => boolean,
   ): Promise<void> {
     let items: HistoryItem[];
     try {
       items = await this.#historyItems(sessionId);
     } catch (err) {
+      if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
       this.#log(`[router] 读取历史失败 session=${sessionId}: ${message}`);
       this.#deps.emitter.emit(
@@ -1131,6 +1171,7 @@ export class Router {
       );
       return;
     }
+    if (!current()) return;
     const page = paginateHistory(items, {
       before: event.before,
       limit: event.limit,
@@ -1185,6 +1226,7 @@ export class Router {
     sessionId: string,
     event: Extract<ClientToAgentEvent, { type: 'session.history.detail.request' }>,
     sender: Recipient,
+    current: () => boolean,
   ): Promise<void> {
     const now = this.#now();
     const cached = this.#historyDetailCache.get(sessionId);
@@ -1213,6 +1255,7 @@ export class Router {
     try {
       items = await this.#historyItems(sessionId);
     } catch (err) {
+      if (!current()) return;
       const message = err instanceof Error ? err.message : String(err);
       this.#log(`[router] 读取工具详情失败 session=${sessionId} tool=${event.toolUseId}: ${message}`);
       this.#deps.emitter.emit(
@@ -1228,6 +1271,7 @@ export class Router {
       );
       return;
     }
+    if (!current()) return;
     this.#cacheToolDetails(sessionId, items);
     const match = items.find((i): i is Extract<HistoryItem, { kind: 'tool' }> => i.kind === 'tool' && i.id === event.toolUseId);
     this.#deps.emitter.emit(
@@ -1520,7 +1564,7 @@ export class Router {
       reply({ type: 'session.rewind.response', reqId: event.reqId, ok: false, error: result.error });
       return;
     }
-    this.#historyDetailCache.delete(sessionId);
+    this.#invalidateHistory(sessionId);
     this.#log(`[router] 会话 ${sessionId} 已回退（${event.mode}）`);
     this.#emitSession(sessionId, { type: 'session.rewound', ...result.rewound });
     reply({
@@ -1537,10 +1581,12 @@ export class Router {
     sessionId: string,
     event: Extract<ClientToAgentEvent, { type: 'subagent.history.request' }>,
     sender: Recipient,
+    current: () => boolean,
   ): Promise<void> {
     const read = this.#deps.readSubagentTranscriptFn ?? readSubagentTranscript;
     const cwd = this.#deps.state.sessionParams(sessionId)?.cwd ?? this.#deps.manager.metaOf(sessionId)?.cwd;
     const lines = await read(sessionId, event.toolUseId, { cwd });
+    if (!current()) return;
     const page = subagentHistoryPage(toSubagentHistoryItems(lines));
     this.#deps.emitter.emit(
       {
@@ -1590,12 +1636,13 @@ export class Router {
   }
 
   /** 链外任务：登记到 #background（idle() 等它），异常只 log */
-  #runBackground(task: Promise<void>): void {
+  #runBackground(task: Promise<void>): Promise<void> {
     const tracked = task.catch((err: unknown) => {
       this.#log(`[router] 后台任务失败：${err instanceof Error ? err.message : String(err)}`);
     });
     this.#background.add(tracked);
     void tracked.finally(() => this.#background.delete(tracked));
+    return tracked;
   }
 
   /** 只作用于已活跃实例的三类事件 */

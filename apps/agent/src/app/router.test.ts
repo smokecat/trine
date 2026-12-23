@@ -235,6 +235,7 @@ async function makeHarness(options: {
   transcriptOnlyWithoutDir?: boolean;
   /** 假子转录：`${sid}/${toolUseId}` → jsonl 行；subagentCalls 记每次调用 */
   subagentTranscripts?: Record<string, unknown[]>;
+  beforeHistoryRead?: () => Promise<void>;
   /** 注入 claude update 执行（默认回 not_found） */
   updateClaude?: () => Promise<ClaudeUpdateOutcome>;
   /** 注入 claude 最新版本检查；省略 = router 回「不支持」 */
@@ -377,12 +378,14 @@ async function makeHarness(options: {
     },
     getSessionMessagesFn: (async (sessionId: string, opts?: { dir?: string }) => {
       historyCalls.push({ sessionId, dir: opts?.dir });
+      if (options.beforeHistoryRead) await options.beforeHistoryRead();
       if (options.historyThrows) throw new Error('读转录炸了');
       if (options.transcriptOnlyWithoutDir && opts?.dir !== undefined) return [];
       return options.transcripts?.[sessionId] ?? [];
     }) as typeof getSessionMessages,
     readSubagentTranscriptFn: async (sessionId, toolUseId, locator) => {
       subagentCalls.push({ sessionId, toolUseId, cwd: locator?.cwd });
+      if (options.beforeHistoryRead) await options.beforeHistoryRead();
       return options.subagentTranscripts?.[`${sessionId}/${toolUseId}`] ?? [];
     },
     ...(options.readTranscriptOriginsFn === undefined ? {} : { readTranscriptOriginsFn: options.readTranscriptOriginsFn }),
@@ -2100,6 +2103,58 @@ function transcript(n: number): SessionMessage[] {
 const tablet: Recipient = { deviceId: 'tablet', boxPubKey: 'B2', signPubKey: 'S2', pairedAt: 0 };
 
 describe('Router · session.history.request', () => {
+  for (const request of [
+    { type: 'session.history.request' },
+    { type: 'session.history.detail.request', toolUseId: 't1' },
+    { type: 'subagent.history.request', toolUseId: 't1' },
+  ] as const) {
+    test(`${request.type} 慢读时同一会话仍能发消息、响应权限和停止；后续读取单独排队`, async () => {
+      const started = Promise.withResolvers<void>();
+      const gate = Promise.withResolvers<void>();
+      const h = await makeHarness({ beforeHistoryRead: () => {
+        started.resolve();
+        return gate.promise;
+      } });
+      h.state.rememberSession('old', params);
+      const first = h.router.handle({ ...request, ...c2a('old'), reqId: 'first' }, phone);
+      await started.promise;
+      const next = h.router.handle({ type: 'session.history.request', ...c2a('old'), reqId: 'next' }, tablet);
+      await h.router.handle({ type: 'input.send', ...c2a('old'), seq: 2, clientMsgId: 'm1', text: 'hi' }, phone);
+      await h.router.handle({ type: 'permission.respond', ...c2a('old'), seq: 3, requestId: 'req-1', verdict: 'allow' }, phone);
+      await h.router.handle({ type: 'run.stop', ...c2a('old'), seq: 4 }, phone);
+      expect(h.created[0]!.calls).toEqual(['send:m1', 'stop:begin', 'stop:end']);
+      expect(h.created[0]!.verdicts).toMatchObject([{ requestId: 'req-1', resolvedBy: 'phone' }]);
+      expect(h.historyCalls.length + h.subagentCalls.length).toBe(1);
+      expect(h.router.inFlight).toBeGreaterThan(0);
+      gate.resolve();
+      await h.router.idle();
+      expect(h.events.filter(e => e.event.type.includes('history.')).map(e => e.to)).toEqual(['phone', 'tablet']);
+      expect(h.router.hasPendingWork).toBe(false);
+      await Promise.all([first, next]);
+    });
+  }
+
+  test('删除使在读的子转录和排队中的历史页失效，不发送旧内容', async () => {
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    const h = await withHistorical('old', { beforeHistoryRead: () => {
+      started.resolve();
+      return gate.promise;
+    } });
+    await h.router.handle(archive('old', 'archive'), phone);
+    const read = h.router.handle({ type: 'subagent.history.request', ...c2a('old'), reqId: 'child', toolUseId: 't1' }, tablet);
+    await started.promise;
+    const queued = h.router.handle({ type: 'session.history.request', ...c2a('old'), seq: 2, reqId: 'page' }, tablet);
+    await h.router.handle(del('old', 'remove'), phone);
+    expect(responseOf(h, 'remove').ok).toBe(true);
+    gate.resolve();
+    await Promise.all([read, queued]);
+    expect(h.historyCalls).toHaveLength(0);
+    expect(h.byType('subagent.history.response')).toHaveLength(0);
+    expect(h.byType('session.history.response')).toHaveLength(0);
+    for (const id of ['child', 'page']) expect(responseOf(h, id)).toMatchObject({ ok: false, error: { code: 'deleted' } });
+  });
+
   test('不 resolve、不拉起会话、不查 listSessions；响应定向给请求方', async () => {
     const h = await makeHarness({ transcripts: { old: transcript(2) } });
     await h.router.handle({ type: 'session.history.request', ...c2a('old'), reqId: 'h1' }, tablet);
@@ -3357,6 +3412,35 @@ describe('Router · Codex 引擎', () => {
       expect.objectContaining({ reqId: 'r-boom', ok: false, error: expect.objectContaining({ code: 'failed', message: expect.stringContaining('炸了') }) }),
     );
     expect(res).toContainEqual(expect.objectContaining({ reqId: 'r-busy', ok: false, error: { code: 'busy', message: '1 个会话在忙' } }));
+  });
+
+  test('Codex 回退废弃迟到的历史响应，工具详情重新读取', async () => {
+    const started = Promise.withResolvers<void>();
+    const gate = Promise.withResolvers<void>();
+    let reads = 0;
+    const h = await makeHarness({ codexEngine: { ...codexEngine, history: async () => {
+      if (++reads > 1) return [];
+      started.resolve();
+      await gate.promise;
+      return [{ kind: 'tool', id: 't1', toolName: 'Read', ts: 1, argSummary: '', status: 'ok', outputPreview: 'old' }];
+    } } });
+    const sid = 'codex-1';
+    h.state.rememberSession(sid, { ...params, engine: 'codex' });
+    await h.router.resolveSession(sid);
+    Object.assign(h.created[0]!, { rewindThread: async () => ({
+      ok: true, text: 'q1', rewound: { mode: 'conversation', targetMessageIds: ['u1'] },
+    }) });
+    const page = h.router.handle({ type: 'session.history.request', ...c2a(sid), reqId: 'h1', omitToolDetails: true }, tablet);
+    await started.promise;
+    await h.router.handle({ type: 'session.rewind', ...c2a(sid), reqId: 'undo', targetMessageId: 'u1', mode: 'conversation' }, phone);
+    expect(h.byType('session.rewound')).toHaveLength(1);
+    gate.resolve();
+    await page;
+    expect(h.byType('session.history.response')).toHaveLength(0);
+    expect(responseOf(h, 'h1')).toMatchObject({ ok: false, error: { code: 'busy' } });
+    await h.router.handle({ type: 'session.history.detail.request', ...c2a(sid), seq: 2, reqId: 'd1', toolUseId: 't1' }, tablet);
+    expect(reads).toBe(2);
+    expect(h.byType('session.history.detail.response')[0]).toMatchObject({ found: false });
   });
 
   test('历史走引擎，不读 Claude 转录', async () => {
