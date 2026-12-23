@@ -304,6 +304,7 @@ interface HistoryRead {
   kind: 'page' | 'detail' | 'fallback' | 'subagent' | 'summaries';
   latest?: boolean;
   previewed?: boolean;
+  toolIds?: readonly string[];
 }
 
 interface PendingRequest {
@@ -899,6 +900,20 @@ export class TrineClient {
         }));
       }
       preview.view = applyEvent(preview.view, event);
+      // 展开的是尚未提交的最新页。只把本次请求的工具补到预览，正式合并等 #apply 按序兑现请求。
+      if ((event.type === 'session.history.response' || event.type === 'session.history.detail.response') && !event.error) {
+        const pending = this.#pending.get(event.reqId);
+        const read = pending?.historyRead;
+        if (pending?.machineId === machineId && read?.sessionId === sessionId && read.toolIds) {
+          if (event.type === 'session.history.response' && read.kind === 'summaries') {
+            const ids = new Set(read.toolIds);
+            preview.view = mergeToolSummaries(preview.view, event.items.filter(item => ids.has(item.id)));
+          } else if (event.type === 'session.history.detail.response' && read.kind === 'detail' &&
+              event.found && read.toolIds[0] === event.toolUseId) {
+            preview.view = mergeToolDetail(preview.view, event.toolUseId, event);
+          }
+        }
+      }
       this.#emit('timeline', machineId, sessionId, preview.view);
       return;
     }
@@ -2101,7 +2116,7 @@ export class TrineClient {
   /** 展开时只取缺少的工具卡头。大组按协议上限拆批，与正在进行的历史翻页互不影响。 */
   loadToolSummaries(machineId: string, sessionId: string, ids: readonly string[]): Promise<void> {
     const wanted = new Set(ids);
-    const missing = this.timeline(machineId, sessionId).entries.filter(
+    const missing = this.visibleTimeline(machineId, sessionId).entries.filter(
       e => e.kind === 'tool' && e.summaryOmitted && wanted.has(e.id),
     ).map(e => e.id);
     if (!missing.length) return Promise.resolve();
@@ -2129,7 +2144,7 @@ export class TrineClient {
       const toolSummaryIds = [...pending].slice(0, TOOL_SUMMARY_BATCH_MAX);
       const body = { type: 'session.history.request', sessionId, toolSummaryIds, omitToolDetails: true } as const;
       const res = await this.request(machineId, body, {
-        timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: { sessionId, key, kind: 'summaries' },
+        timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: { sessionId, key, kind: 'summaries', toolIds: toolSummaryIds },
       });
       if (res.type !== 'session.history.response' || res.sessionId !== sessionId) throw new Error('工具摘要应答不匹配');
       if (res.error) throw new Error(res.error.message);
@@ -2176,7 +2191,7 @@ export class TrineClient {
       const body = {
         type: 'session.history.detail.request', sessionId, toolUseId,
       } as const;
-      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind: 'detail' } });
+      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind: 'detail', toolIds: [toolUseId] } });
       if (res.type !== 'session.history.detail.response' || res.sessionId !== sessionId || res.toolUseId !== toolUseId)
         throw new Error('工具详情应答不匹配');
       if (res.error !== undefined) throw new Error(res.error.message);
@@ -2196,7 +2211,7 @@ export class TrineClient {
     const items: HistoryTool[] = [];
     // Ask for the row immediately preceding its known successor. A cached tail
     // may have moved onto an older page. Never advance the main history cursor.
-    const entries = this.timeline(machineId, sessionId).entries;
+    const entries = this.visibleTimeline(machineId, sessionId).entries;
     const index = entries.findIndex(e => e.kind === 'tool' && e.id === ids.at(-1));
     const next = index < 0 ? undefined : entries[index + 1];
     let before = next && isHistoryEntry(next) ? next.id : undefined;
@@ -2209,7 +2224,7 @@ export class TrineClient {
         limit: before && seen.size === 1 ? Math.min(ids.length, 500) : 100,
         ...(kind === 'summaries' && info?.historyDetails && { omitToolDetails: true }),
       } as const;
-      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind } });
+      const res = await this.request(machineId, body, { timeoutMs, historyRead: { sessionId, key, kind, toolIds: ids } });
       if (res.type !== 'session.history.response' || res.sessionId !== sessionId)
         throw new Error('历史应答不匹配');
       if (res.error !== undefined) throw new Error(res.error.message);

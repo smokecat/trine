@@ -1912,6 +1912,39 @@ describe('最新转录与按序补发并行', () => {
     client.stop();
   });
 
+  test('补发中展开最新页工具组和单卡详情，只提前渲染匹配的记录，按序到达才提交', async () => {
+    const { client, socket, a2c, read } = await start();
+    const info = { name: 'test', platform: 'darwin', osVersion: '1', agentVersion: '0.38.0',
+      claudeVersion: '1', activeSessionCount: 0, historyDetails: true, historyToolSummaries: true } as const;
+    const rows = ['a', 'b'].map(id => ({
+      kind: 'tool', id, toolName: 'Read', argSummary: id + '.ts', status: 'ok', detailsOmitted: true, ts: 1,
+    } as const));
+    const first = () => client.visibleTimeline('mbp', 's').entries[0];
+    socket.emitMessage(a2c({ type: 'machine.info', info }, 1));
+    socket.emitMessage(a2c({ ...page, nextBefore: 'a',
+      items: rows.map(row => ({ ...row, argSummary: '', summaryOmitted: true as const })),
+    }, 8));
+    await read;
+    expect(first()).toHaveProperty('summaryOmitted', true);
+    const summaries = client.loadToolSummaries('mbp', 's', ['a', 'b']);
+    socket.emitMessage(a2c({ ...page, reqId: 'old', items: rows, hasMore: false }, 9));
+    expect(first()).toHaveProperty('summaryOmitted', true);
+    socket.emitMessage(a2c({ ...page, reqId: 'u2', items: rows, hasMore: false }, 10));
+    expect(first()).toMatchObject({ argSummary: 'a.ts', detailsOmitted: true });
+    const detail = client.loadToolDetail('mbp', 's', 'a');
+    socket.emitMessage(a2c({ type: 'session.history.detail.response', sessionId: 's', reqId: 'u3',
+      toolUseId: 'a', found: true, outputPreview: 'example' }, 11));
+    expect(first()).toHaveProperty('outputPreview', 'example');
+    expect(client.timeline('mbp', 's').entries).toEqual([]);
+    expect(client.peer!.machines.mbp!.inCursors.s).toBeUndefined();
+    socket.emitMessage({ ...boundary, upTo: 11 });
+    await Promise.all([summaries, detail]);
+    expect(client.timeline('mbp', 's').entries[0]).toMatchObject({ argSummary: 'a.ts', outputPreview: 'example' });
+    expect(client.timeline('mbp', 's').history).toEqual({ hasMore: true, cursor: 'a' });
+    expect(client.peer!.machines.mbp!.inCursors.s).toBe(11);
+    client.stop();
+  });
+
   test('最新页慢于补发时保留当前视图，追上后不再等转录，同名请求不会串会话', async () => {
     const { client, socket, a2c, visible, read } = await start();
     socket.emitMessage(a2c({ ...page, sessionId: 'other' }, 1));

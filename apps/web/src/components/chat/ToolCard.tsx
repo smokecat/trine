@@ -439,12 +439,12 @@ export function ToolCard({
       )}
       {expandable && open && (
         <div className="border-border border-t">
-          {detailLoad === 'loading' && (
+          {needsDetails && detailLoad === 'loading' && (
             <div data-testid="tool-details-loading" className="text-text-3 px-3 py-2 text-[12px]">
               正在加载工具详情…
             </div>
           )}
-          {detailLoad === 'error' && (
+          {needsDetails && detailLoad === 'error' && (
             <div data-testid="tool-details-error" className="text-amber px-3 py-2 text-[12px]">
               加载工具详情失败{detailError ? `：${detailError}` : ''}{' '}
               <button type="button" className="text-brand underline" onClick={fetchDetails}>
