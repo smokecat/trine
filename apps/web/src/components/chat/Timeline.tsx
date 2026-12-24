@@ -27,6 +27,7 @@ import {
 import { formatDayLabel } from '@/lib/format.ts';
 import { timeMarkers } from '@/lib/time-markers.ts';
 import { cn } from '@/lib/utils.ts';
+import type { LoadHistoryText } from './HistoryText.tsx';
 import { AssistantMessage, HistoryHead, SyncingRow, SystemNote, TimeDivider, UserMessage } from './Messages.tsx';
 import { PermissionCard, type PermissionDecision } from './PermissionCard.tsx';
 import { ToolCard } from './ToolCard.tsx';
@@ -74,6 +75,7 @@ export function runStateNote(entry: RunStateEntry): { text: string; tone: 'muted
 }
 
 export interface TimelineHandlers {
+  onLoadText?: LoadHistoryText | undefined;
   onUserAction: (action: UserEntryAction, entry: UserEntry) => void;
   onRespondPermission: (requestId: string, decision: PermissionDecision) => void;
   onResumeAt: (at: number) => void;
@@ -504,6 +506,7 @@ const Entry = memo(function Entry({
       return (
         <UserMessage
           entry={entry}
+          loadText={handlers.onLoadText}
           now={now}
           onAction={handlers.onUserAction}
           onRewind={onRewind}
@@ -512,7 +515,7 @@ const Entry = memo(function Entry({
         />
       );
     case 'assistant':
-      return <AssistantMessage entry={entry} />;
+      return <AssistantMessage entry={entry} loadText={handlers.onLoadText} />;
     case 'tool':
       // 运行中工具的耗时只在它就是心跳里那个 currentTool 时才给
       // （toolUseId 的匹配在上游 map 里做，这里 -1 即「不是它」）

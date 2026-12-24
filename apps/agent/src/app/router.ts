@@ -128,6 +128,10 @@ import type { EventEmitter } from '../bridge/emitter.ts';
 import {
   cutAtRewind,
   paginateHistory,
+  HISTORY_TEXT_MAX,
+  splitsSurrogatePair,
+  textSegment,
+  textVersion,
   subagentHistoryPage,
   toHistoryItems,
   toSubagentHistoryItems,
@@ -455,6 +459,10 @@ export class Router {
   /** 扩展服务：app 在构造后接上（它要用 extHost()） */
   #extensions: ExtensionService | undefined = undefined;
   readonly #historyReads = new Map<string, { tail: Promise<void>; revision: number }>();
+  // 同一条消息连续翻段时避免反复读取整份转录。按 UTF-16 长度限制总缓存。
+  readonly #texts = new Map<string, { sessionId: string; text: string; at: number }>();
+  #textUnits = 0;
+
   /** 紧凑历史页已剥离的工具详情缓存（sessionId → { at, details }，有界且受 TTL 与回退/删除失效约束） */
   readonly #historyDetailCache = new Map<string, { at: number; details: Map<string, ToolDetailEntry> }>();
 
@@ -1099,7 +1107,26 @@ export class Router {
     this.#resolving.delete(sessionId);
   }
 
+  #forgetText(key: string): void {
+    this.#textUnits -= this.#texts.get(key)?.text.length ?? 0;
+    this.#texts.delete(key);
+  }
+
+  #rememberText(sessionId: string, item: Exclude<HistoryItem, { kind: 'tool' }>, version: string): void {
+    const budget = 4 * 1024 * 1024;
+    if (item.text.length <= HISTORY_TEXT_MAX || item.text.length > budget) return;
+    const key = JSON.stringify([sessionId, item.kind, item.id, version]);
+    this.#forgetText(key);
+    this.#texts.set(key, { sessionId, text: item.text, at: this.#now() });
+    this.#textUnits += item.text.length;
+    for (const id of this.#texts.keys()) {
+      if (this.#textUnits <= budget) break;
+      this.#forgetText(id);
+    }
+  }
+
   #invalidateHistory(sessionId: string): void {
+    for (const [id, cached] of this.#texts) if (cached.sessionId === sessionId) this.#forgetText(id);
     this.#historyDetailCache.delete(sessionId);
     const queue = this.#historyReads.get(sessionId);
     if (queue) queue.revision++;
@@ -1153,6 +1180,36 @@ export class Router {
     const hit = cached && ids && [...ids].every(id => cached.has(id));
     let items: HistoryItem[];
     try {
+      const range = event.textRange;
+      if (range) {
+        const { id, kind, offset } = range;
+        let { version, total } = range;
+        const key = JSON.stringify([sessionId, kind, id, version]);
+        const cachedText = offset > 0 ? this.#texts.get(key) : undefined;
+        let text: string;
+        if (cachedText && this.#now() - cachedText.at < HISTORY_DETAIL_CACHE_TTL_MS) {
+          text = cachedText.text;
+        } else {
+          const item = (await this.#historyItems(sessionId)).find(row => row.kind === kind && row.id === id);
+          if (!current()) return;
+          if (!item || item.kind === 'tool') throw new Error('未找到消息');
+          const actual = textVersion(item.text);
+          if (offset === 0) {
+            version = actual;
+            total = item.text.length;
+          }
+          if (actual !== version) throw new Error('消息已变化，请刷新历史');
+          text = item.text;
+          this.#rememberText(sessionId, item, version);
+        }
+        if (!version || text.length !== total || offset >= total || splitsSurrogatePair(text, offset))
+          throw new Error('正文位置无效，请刷新历史');
+        this.#deps.emitter.emit({
+          type: 'session.history.response', reqId: event.reqId, items: [], hasMore: false,
+          textChunk: { id, kind, offset, version, total, text: textSegment(text, offset) },
+        }, sessionId, { to: sender.deviceId });
+        return;
+      }
       items = hit ? [...ids].map(id => cached.get(id)!) : await this.#historyItems(sessionId);
     } catch (err) {
       if (!current()) return;
@@ -1179,6 +1236,8 @@ export class Router {
     ) : paginateHistory(items, {
       before: event.before,
       limit: event.limit,
+      textChunks: event.textChunks,
+      rememberText: (item, version) => this.#rememberText(sessionId, item, version),
       omitToolDetails: event.omitToolDetails,
       omitToolSummaries: event.omitToolSummaries,
     });

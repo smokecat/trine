@@ -142,5 +142,6 @@ export function buildMachineInfo(input: {
     // 历史回看支持按需加载工具详情（omitToolDetails + session.history.detail.request）
     historyDetails: true,
     historyToolSummaries: true,
+    historyTextChunks: true,
   };
 }

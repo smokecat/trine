@@ -89,6 +89,9 @@ import {
   mergeSubagentHistory,
   mergeToolDetail,
   mergeToolSummaries,
+  appendHistoryText,
+  legacyHistoryText,
+  type AssistantEntry,
   nextParkedExpiry,
   setLocalStatus,
   setUserAttachment,
@@ -304,7 +307,7 @@ function mergeRecent(tl: Timeline, page: HistoryPage): Timeline {
 interface HistoryRead {
   sessionId: string;
   key: string;
-  kind: 'page' | 'detail' | 'fallback' | 'subagent' | 'summaries';
+  kind: 'text' | 'page' | 'detail' | 'fallback' | 'subagent' | 'summaries';
   latest?: boolean;
   previewed?: boolean;
   toolIds?: readonly string[];
@@ -369,6 +372,7 @@ export class TrineClient {
   readonly #subagentInflight = new Map<string, Promise<void>>();
   /** 单条历史工具详情的在途请求：key = timelineKey + toolUseId */
   readonly #toolDetailInflight = new Map<string, Promise<{ found: boolean }>>();
+  readonly #textInflight = new Map<string, Promise<void>>();
   readonly #summaryInflight = new Map<string, Promise<void>>();
   /** 附件明文的 objectURL（blobId → url），页面生命周期内复用 */
   readonly #attachmentUrls = new Map<string, string>();
@@ -758,6 +762,7 @@ export class TrineClient {
         this.#historyInflight.delete(read.key);
         this.#releaseWaitingView(pending.machineId, read.sessionId);
       } else if (read.kind === 'subagent') this.#subagentInflight.delete(read.key);
+      else if (read.kind === 'text') this.#textInflight.delete(read.key);
       else if (read.kind === 'summaries') this.#summaryInflight.delete(read.key);
       else this.#toolDetailInflight.delete(read.key);
       pending.reject(new Error(nativeOnly ? '历史详情能力已变化，请重试' : '连接已断开，请重试'));
@@ -2109,6 +2114,7 @@ export class TrineClient {
         sessionId,
         ...(before === undefined ? {} : { before }),
         ...(options.limit === undefined ? {} : { limit: options.limit }),
+        ...(this.machine(machineId)?.info?.historyTextChunks && { textChunks: true }),
         ...(options.omitToolDetails === true ? { omitToolDetails: true } : {}),
         ...(options.omitToolDetails && this.machine(machineId)?.info?.historyToolSummaries && { omitToolSummaries: true }),
       },
@@ -2154,6 +2160,35 @@ export class TrineClient {
       if (this.#summaryInflight.get(key) === task) this.#summaryInflight.delete(key);
     });
     this.#summaryInflight.set(key, task);
+    return task;
+  }
+
+  loadHistoryText(machineId: string, sessionId: string, entry: UserEntry | AssistantEntry): Promise<void> {
+    const { id, kind, historyText } = entry;
+    if (!historyText && !legacyHistoryText(entry)) return Promise.resolve();
+    const offset = historyText ? entry.text.length : 0;
+    if (offset === historyText?.total) return Promise.resolve();
+    const textRange = { id, kind, offset, ...historyText };
+    const key = JSON.stringify([machineId, sessionId, textRange]);
+    const running = this.#textInflight.get(key);
+    if (running) return running;
+    const body = { type: 'session.history.request', sessionId, textRange } as const;
+    const task = this.request(machineId, body, {
+      timeoutMs: Math.max(this.#requestTimeoutMs, 30_000), historyRead: { sessionId, key, kind: 'text' },
+    }).then(res => {
+      if (res.type !== 'session.history.response' || res.sessionId !== sessionId) throw new Error('正文应答不匹配');
+      if (res.error) throw new Error(res.error.message);
+      const chunk = res.textChunk;
+      if (!chunk || chunk.id !== id || chunk.kind !== kind || chunk.offset !== offset ||
+          !chunk.text || offset + chunk.text.length > chunk.total ||
+          (historyText && (chunk.version !== historyText.version || chunk.total !== historyText.total)))
+        throw new Error('正文应答不匹配');
+      if (!this.#isRemoved(machineId, sessionId))
+        this.#updateTimeline(machineId, sessionId, tl => appendHistoryText(tl, chunk));
+    }).finally(() => {
+      if (this.#textInflight.get(key) === task) this.#textInflight.delete(key);
+    });
+    this.#textInflight.set(key, task);
     return task;
   }
 

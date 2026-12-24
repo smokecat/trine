@@ -111,8 +111,16 @@ Web 在请求 relay 补发的同时请求最新一页，最多 60 条。已有�
   读取出错（agent ≥ 0.29.1）回空页带 `error{message}`，不发会话级 `error.fatal`，client 可重试。
   会话找不到时返回空页。`items` 按转录顺序从旧到新排列，包含 `user{id,text,attachments?,origin?,ts}`、
   `assistant{id,text,ts}` 和 `tool{id,toolName,argSummary,filePath?,argDetail?,status?,durationMs?,resultSummary?,outputPreview?,subagent?,detailsOmitted?,summaryOmitted?,ts}`。
-  Claude 转录的单条用户和助手文本超过 8192 字符时截断。每页条目预算为 512 KiB，
+  每页条目预算为 512 KiB，
   超出时减少条数并设置 `hasMore`。加密后的响应进入 relay 补发存储。
+- `machine.info.historyTextChunks` 为真时，Web 在请求历史页时传入 `textChunks: true`。
+  用户和助手长消息先发最多 8192 个 UTF-16 码元，附带 `historyText{total,version}`。
+  旧客户端或旧 agent 仍显示截断提示。新版可识别旧缓存的提示，使用偏移 0 重新读取首段。
+  消息可见时，Web 通过 `session.history.request.textRange{kind,id,offset,total?,version?}`
+  续读，每次最多 32768 个码元，避免切开代理对。正偏移必须带总长度和全文版本。
+  定向应答的 `textChunk` 包含以上定位字段及 `text`，`items` 为空，不改变历史翻页游标。
+  仅在版本、长度、偏移都匹配时追加，已加载的部分随时间线保存，重连后可继续。
+  续段同样经过加密和补发存储，增加传输量与本地缓存占用。全文到齐后可复制或导出该条消息。
 - Web 按转录顺序、条目标识和翻页游标合并历史与实时事件。点「加载更早」先展开本地条目，
   每次最多 100 条。展开完且补发结束后，若 `hasMore` 为真，可向 agent 请求更早的一页。
 - agent 将同一会话的历史页、工具详情和子转录读取放在独立队列中串行执行，发送、停止和审批

@@ -296,6 +296,11 @@ export type SubagentInfo = z.infer<typeof SubagentInfoSchema>;
 export const TOOL_SUMMARY_BATCH_MAX = 100;
 export const TOOL_SUMMARY_ID_MAX = 512;
 
+export const HistoryTextSchema = z.object({
+  total: z.number().int().positive(),
+  version: z.string().regex(/^[a-f0-9]{64}$/),
+});
+
 /**
  * 历史回看条目（`session.history.response`，决策 D8：agent 读本机会话存储按需拉取）。
  *
@@ -314,6 +319,7 @@ export const HistoryItemSchema = z.discriminatedUnion('kind', [
     origin: z.literal('cli').optional(),
     id: z.string().min(1),
     text: z.string(),
+    historyText: HistoryTextSchema.optional(),
     /** 附件（agent ≥ 0.11.0）；下标即 `attachment.fetch.request` 的 index */
     attachments: z.array(HistoryAttachmentSchema).max(ATTACHMENTS_MAX_COUNT).optional(),
     ts: TimestampSchema,
@@ -322,6 +328,7 @@ export const HistoryItemSchema = z.discriminatedUnion('kind', [
     kind: z.literal('assistant'),
     id: z.string().min(1),
     text: z.string(),
+    historyText: HistoryTextSchema.optional(),
     ts: TimestampSchema,
   }),
   z.object({
@@ -712,6 +719,8 @@ export const MachineInfoSchema = z.object({
   historyDetails: z.literal(true).optional(),
   /** 支持 omitToolSummaries 与 toolSummaryIds，旧客户端仍按原格式取历史。 */
   historyToolSummaries: z.literal(true).optional(),
+  /** 按消息版本与正文偏移分段取回长消息。 */
+  historyTextChunks: z.literal(true).optional(),
   cwd: z.object({ pinOrder: z.boolean().optional(), create: z.boolean().optional() }).optional(),
 });
 export type MachineInfo = z.infer<typeof MachineInfoSchema>;

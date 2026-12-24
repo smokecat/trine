@@ -219,6 +219,53 @@ describe('client · 历史页完整性', () => {
       expect(h.client.timeline('mbp', 's').history).toEqual({ hasMore: false });
     } finally { h.client.stop(); }
   });
+  test('正文断链重试保留偏移，迟到应答不改变分页或覆盖新段', async () => {
+    const historyText = { total: 6, version: 'a'.repeat(64) };
+    const item = { kind: 'assistant', id: 'reply', text: 'abcd', historyText, ts: 5 } as const;
+    const h = await connected({}, async docs => {
+      await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
+        items: [item], hasMore: true, nextBefore: item.id,
+      }));
+    });
+    const read = () => {
+      const entry = h.client.timeline('mbp','s').entries[0]!;
+      if (entry.kind !== 'assistant') throw new Error('missing reply');
+      return h.client.loadHistoryText('mbp', 's', entry);
+    };
+    const range = { ...historyText, kind: item.kind, id: item.id, offset: 4 };
+    const lastRequest = () => {
+      const frame = h.sockets.last.sentFrames.at(-1)!;
+      if (frame.type !== 'relay') throw new Error('missing request');
+      const req = openJson({ nonce: frame.nonce, ciphertext: frame.ciphertext }, h.client.publicKeys.box, agent.secretKey) as { reqId: string };
+      expect(req).toMatchObject({ type: 'session.history.request', textRange: range });
+      return req.reqId;
+    };
+    try {
+      const first = read();
+      expect(read()).toBe(first);
+      const result = first.then(() => 'resolved', () => 'rejected');
+      const old = lastRequest();
+      h.sockets.last.emitClose(1011);
+      await h.clock.advance(1000);
+      const socket = h.sockets.last;
+      socket.emitOpen();
+      socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 0 });
+      socket.emitMessage({ type: 'sync.done', machineId: 'mbp', sessionId: 's', upTo: 0 });
+      expect(await result).toBe('rejected');
+      const retry = read();
+      const next = lastRequest();
+      const respond = (reqId: string, text: string, seq: number) => socket.emitMessage(h.a2c({
+        type: 'session.history.response', sessionId: 's', reqId, items: [], hasMore: false, textChunk: { ...range, text },
+      }, seq));
+      respond(old, 'xx', 1);
+      respond(next, 'ef', 2);
+      await retry;
+      const tl = h.client.timeline('mbp', 's');
+      expect(tl.entries[0]).toHaveProperty('text', 'abcdef');
+      expect(tl.history).toEqual({ hasMore: true, cursor: 'reply' });
+    } finally { h.client.stop(); }
+  });
+
   test('详情断链后立即允许旧 Agent 回退，迟到响应不覆盖重试', async () => {
     const h = await setup();
     const info = { name: 'test', platform: 'darwin', osVersion: '1', agentVersion: '0.35.0',

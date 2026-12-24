@@ -2103,6 +2103,29 @@ function transcript(n: number): SessionMessage[] {
 const tablet: Recipient = { deviceId: 'tablet', boxPubKey: 'B2', signPubKey: 'S2', pairedAt: 0 };
 
 describe('Router · session.history.request', () => {
+  test('正文续读保留跨段 emoji，拒绝拼接其他版本', async () => {
+    const text = '中'.repeat(8191) + '🙂' + 'x'.repeat(40000);
+    const h = await makeHarness({ transcripts: { old: [tline('user', 'u', { role: 'user', content: text }, 0)] } });
+    const body = { type: 'session.history.request', ...c2a('old'), textChunks: true } as const;
+    await h.router.handle({ ...body, reqId: 'head' }, tablet);
+    const latest = () => h.events.at(-1)!.event as Extract<OutboundEvent['event'], { type: 'session.history.response' }>;
+    const head = latest().items[0]!;
+    if (head.kind !== 'user' || !head.historyText) throw new Error('missing text metadata');
+    let result = head.text;
+    expect(result.length).toBe(8191);
+    const range = { kind: head.kind, id: head.id, ...head.historyText };
+    for (const seq of [2, 3]) {
+      await h.router.handle({ ...body, seq, reqId: 'part' + seq, textRange: { ...range, offset: result.length } }, tablet);
+      expect(latest().items).toEqual([]);
+      expect(latest().textChunk?.offset).toBe(result.length);
+      result += latest().textChunk!.text;
+    }
+    expect(result).toBe(text);
+    await h.router.handle({ ...body, seq: 4, reqId: 'bad', textRange: { ...range, offset: 8191, version: '0'.repeat(64) } }, tablet);
+    expect(latest().error).toBeDefined();
+    expect(h.events.at(-1)!.to).toBe('tablet');
+  });
+
   for (const request of [
     { type: 'session.history.request' },
     { type: 'session.history.detail.request', toolUseId: 't1' },

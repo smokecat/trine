@@ -27,10 +27,11 @@
  *
  * ## 分页与封顶（paginateHistory）
  *
- * 响应帧会进服务端 SQLite 做离线补发，不能无界：单条文本截断到
+ * 响应帧会进服务端 SQLite 做离线补发，不能无界：单条文本首段不超过
  * `HISTORY_TEXT_MAX`，整页序列化体积封顶 `HISTORY_PAGE_MAX_BYTES`，超了就从
  * 最旧那头少给几条并 `hasMore: true`。
  */
+import { createHash } from 'node:crypto';
 import type { SessionMessage } from '@anthropic-ai/claude-agent-sdk';
 import type { HistoryAttachment, HistoryItem } from '@trine/core';
 import { TOOL_SUMMARY_ID_MAX } from '@trine/core/types';
@@ -49,7 +50,7 @@ import {
 } from './summarize.ts';
 import { noticeOnChain, taskNotificationLines, type TaskNotice, type TranscriptOrigins } from './task-notification.ts';
 
-/** 单条 user/assistant 文本上限（字符数），超出截断并标注 */
+/** 单条 user/assistant 首段上限，旧客户端超出截断并标注 */
 export const HISTORY_TEXT_MAX = 8 * 1024;
 /** 默认每页条数 */
 export const HISTORY_DEFAULT_LIMIT = 200;
@@ -61,7 +62,23 @@ export const HISTORY_PAGE_MAX_BYTES = 512 * 1024;
 
 type ToolItem = Extract<HistoryItem, { kind: 'tool' }>;
 
-/** 截断过长文本，尾部说明原长 */
+export function textVersion(text: string): string {
+  return createHash('sha256').update(text, 'utf16le').digest('hex');
+}
+
+export function splitsSurrogatePair(text: string, offset: number): boolean {
+  return offset > 0 && offset < text.length &&
+    /[\uD800-\uDBFF]/.test(text[offset - 1]!) && /[\uDC00-\uDFFF]/.test(text[offset]!);
+}
+
+// 不在代理对中间切开。续段放大到 32K，JSON 最坏转义仍在页预算内。
+export function textSegment(text: string, offset: number): string {
+  let end = offset + (offset ? 4 : 1) * HISTORY_TEXT_MAX;
+  if (splitsSurrogatePair(text, end)) end--;
+  return text.slice(offset, end);
+}
+
+/** 旧版客户端仍显示截断提示 */
 export function truncateText(text: string, max = HISTORY_TEXT_MAX): string {
   if (text.length <= max) return text;
   return `${text.slice(0, max)}\n\n…（已截断，原文共 ${text.length} 字）`;
@@ -311,10 +328,7 @@ export function toHistoryItems(
 
   backfillSubagentEnds(items, toolIdx, notices, origins?.finished);
 
-  // 截断放最后：合并期间要拼的是全文
-  return items.map((item) =>
-    item.kind === 'tool' || item.text.length <= HISTORY_TEXT_MAX ? item : { ...item, text: truncateText(item.text) },
-  );
+  return items;
 }
 
 /**
@@ -481,6 +495,8 @@ export function paginateHistory(
     before?: string | undefined;
     limit?: number | undefined;
     maxBytes?: number;
+    textChunks?: boolean | undefined;
+    rememberText?: (item: Exclude<HistoryItem, ToolItem>, version: string) => void;
     omitToolDetails?: boolean | undefined;
     omitToolSummaries?: boolean | undefined;
   } = {},
@@ -502,6 +518,12 @@ export function paginateHistory(
   while (cut > start) {
     const raw = all[cut - 1]!;
     let item = compact ? stripToolDetails(raw) : raw;
+    if (raw.kind !== 'tool' && raw.text.length > HISTORY_TEXT_MAX) {
+      if (options.textChunks) {
+        const version = textVersion(raw.text);
+        item = { ...raw, text: textSegment(raw.text, 0), historyText: { total: raw.text.length, version } };
+      } else item = { ...raw, text: truncateText(raw.text) };
+    }
     const newer = reversed.at(-1);
     let replace: ToolItem | undefined;
     let delta = 0;
@@ -513,6 +535,8 @@ export function paginateHistory(
     }
     const size = itemBytes(item) + delta;
     if (bytes + size > maxBytes && cut < end) break;
+    if (raw.kind !== 'tool' && item.kind !== 'tool' && item.historyText)
+      options.rememberText?.(raw, item.historyText.version);
     if (replace) reversed[reversed.length - 1] = replace;
     bytes += size;
     cut -= 1;

@@ -445,6 +445,7 @@ export function safeUrlTransform(url: string, key: string): string | null {
 export const Markdown = memo(function Markdown({
   text,
   streaming,
+  partial = false,
   className,
   restricted = false,
   fileBase,
@@ -454,6 +455,7 @@ export const Markdown = memo(function Markdown({
   text: string;
   /** 还在流式接收：开 streaming 模式（增量解析 + 未闭合语法修补） */
   streaming: boolean;
+  partial?: boolean;
   className?: string;
   /** 扩展输出：禁图、链接只留 https（见 restrictedComponents） */
   restricted?: boolean;
@@ -487,8 +489,8 @@ export const Markdown = memo(function Markdown({
       // 代码块只留复制（下载会触发浏览器下载，远程场景意义不大）
       // 图表：全屏 + 缩放平移；不给下载 / 复制（源码在文件里，PNG 导出要走 canvas）
       controls={{
-        code: { copy: true, download: false },
-        table: { copy: true, download: false },
+        code: { copy: !partial, download: false },
+        table: { copy: !partial, download: false },
         mermaid: { copy: false, download: false, fullscreen: true, panZoom: true },
       }}
       lineNumbers={false}

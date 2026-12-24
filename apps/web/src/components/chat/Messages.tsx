@@ -12,6 +12,7 @@ import { formatClock, formatDateTime } from '@/lib/format.ts';
 import { cn } from '@/lib/utils.ts';
 import { MessageAttachments } from './Attachments.tsx';
 import { CommandOutputCard } from './CommandOutputCard.tsx';
+import { HistoryText, incompleteText, type LoadHistoryText } from './HistoryText.tsx';
 import { Markdown } from './Markdown.tsx';
 import { userEntryBadge, type UserEntryAction } from './entry-status.ts';
 
@@ -32,6 +33,7 @@ function formatExpiry(at: number): string {
 
 export function UserMessage({
   entry,
+  loadText,
   now,
   onAction,
   onRewind,
@@ -39,6 +41,7 @@ export function UserMessage({
   attachmentUrl,
 }: {
   entry: UserEntry;
+  loadText?: LoadHistoryText | undefined;
   /** 撤回乐观态的超时判据（Timeline 的统一 tick） */
   now: number;
   onAction: (action: UserEntryAction, entry: UserEntry) => void;
@@ -77,6 +80,7 @@ export function UserMessage({
           {entry.text}
         </div>
       )}
+      <HistoryText entry={entry} load={loadText} />
       {/* 时间、回退入口、状态同一行：回退平时透明但本来就占着这行，时间放进来不加高度 */}
       {(entry.ts > 0 || onRewind !== undefined || badge.label !== undefined) && (
         <div className="flex items-center gap-2 text-[11.5px]">
@@ -125,8 +129,9 @@ export function UserMessage({
  * assistant 文本。`thinking && text === ''` 是「思考中…」占位——首个 delta
  * 一到（text 非空）就自然消失，不需要单独的隐藏逻辑。
  */
-export function AssistantMessage({ entry }: { entry: AssistantEntry }): React.JSX.Element {
+export function AssistantMessage({ entry, loadText }: { entry: AssistantEntry; loadText?: LoadHistoryText | undefined }): React.JSX.Element {
   const streaming = !entry.done;
+  const partial = incompleteText(entry);
   const [revealed, setRevealed] = useState(false);
   if (entry.thinking && entry.text === '') {
     return (
@@ -148,10 +153,11 @@ export function AssistantMessage({ entry }: { entry: AssistantEntry }): React.JS
       }}
     >
       {entry.command === undefined ? (
-        <Markdown text={entry.text} streaming={streaming} />
+        <Markdown text={entry.text} streaming={streaming || partial} partial={partial} />
       ) : (
         <CommandOutputCard command={entry.command} text={entry.text} />
       )}
+      <HistoryText entry={entry} load={loadText} />
       {streaming && (
         <span aria-hidden className="text-brand ml-0.5 motion-safe:animate-pulse">
           ▍

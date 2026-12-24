@@ -56,6 +56,7 @@ import {
   ATTACHMENTS_MAX_COUNT,
   BgTaskSchema,
   HistoryAttachmentSchema,
+  HistoryTextSchema,
   McpServerStatusSchema,
   PermissionModeSchema,
   RunPhaseSchema,
@@ -109,6 +110,7 @@ const entryBase = {
 } as const;
 
 export const UserEntrySchema = z.object({
+  historyText: HistoryTextSchema.optional(),
   kind: z.literal('user'),
   origin: z.literal('cli').optional(),
   /** 本地条目 = clientMsgId；其他设备发的 = messageId */
@@ -149,6 +151,7 @@ export const UserEntrySchema = z.object({
 });
 
 export const AssistantEntrySchema = z.object({
+  historyText: HistoryTextSchema.optional(),
   kind: z.literal('assistant'),
   id: z.string().min(1),
   text: z.string(),
@@ -1303,6 +1306,29 @@ function hasTranscriptAnchor(entry: TimelineEntry): boolean {
   return entry.kind === 'user' && entry.uuid !== undefined;
 }
 
+type TextEntry = UserEntry | AssistantEntry;
+type TextChunk = NonNullable<Extract<AgentToClientEvent, { type: 'session.history.response' }>['textChunk']>;
+
+// 识别旧版已落盘的截断提示，仅对来自转录的行重新取首段。
+export function legacyHistoryText(entry: TextEntry): boolean {
+  return isHistoryEntry(entry) && !entry.historyText && entry.text.length > 8192 &&
+    /^\n\n…（已截断，原文共 \d+ 字）$/.test(entry.text.slice(8192));
+}
+
+export function appendHistoryText(tl: Timeline, chunk: TextChunk): Timeline {
+  const index = findIndex(tl, chunk.kind, chunk.id);
+  const entry = tl.entries[index];
+  if (!entry || entry.kind !== chunk.kind || !isHistoryEntry(entry)) return tl;
+  const { offset, total, version, text } = chunk;
+  if (!text || offset + text.length > total) return tl;
+  if (offset === 0) {
+    if (!legacyHistoryText(entry)) return tl;
+  } else if (entry.historyText?.version !== version || entry.historyText.total !== total ||
+      entry.text.length !== offset) return tl;
+  const next = { ...entry, text: offset ? entry.text + text : text, historyText: { total, version } };
+  return { ...tl, entries: replaceEntry(tl.entries, index, next) };
+}
+
 function historyToEntry(item: HistoryItem): TimelineEntry {
   switch (item.kind) {
     case 'user':
@@ -1310,6 +1336,7 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
         kind: 'user',
         id: item.id,
         text: item.text,
+        ...(item.historyText && { historyText: item.historyText }),
         ...(item.origin && { origin: item.origin }),
         local: false,
         messageId: item.id,
@@ -1319,7 +1346,7 @@ function historyToEntry(item: HistoryItem): TimelineEntry {
         ts: item.ts,
       };
     case 'assistant':
-      return { kind: 'assistant', id: item.id, text: item.text, done: true, thinking: false, seq: 0, ts: item.ts };
+      return { kind: 'assistant', id: item.id, ...(item.historyText && { historyText: item.historyText }), text: item.text, done: true, thinking: false, seq: 0, ts: item.ts };
     case 'tool':
       return historyToolEntry(item);
   }
@@ -1390,6 +1417,12 @@ export function mergeHistory(
     for (const i of matches) used.add(i);
     let entry = tl.entries[index]!;
     if (entry.kind === 'tool' && item.kind === 'tool') entry = mergeHistoryTool(entry, item);
+    if (item.kind !== 'tool' && entry.kind === item.kind && isHistoryEntry(entry) &&
+        (legacyHistoryText(entry) || (item.historyText && entry.historyText?.version !== item.historyText.version &&
+          (entry.historyText || entry.text.length < item.historyText.total)) ||
+          (entry.historyText && !item.historyText && item.text.length <= 8192))) {
+      entry = historyToEntry(item);
+    }
     rows.push({ id: item.id, entry, index });
   }
 

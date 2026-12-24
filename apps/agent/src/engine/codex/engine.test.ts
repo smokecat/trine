@@ -1,5 +1,6 @@
 import { describe, expect, test } from 'bun:test';
 import { HistoryItemSchema, MachineInfoSchema, SessionMetaSchema } from '@trine/core';
+import { paginateHistory } from '../../bridge/history.ts';
 import { buildMachineInfo } from '../../app/machine-info.ts';
 import { AppServerClient, AppServerError } from './app-server.ts';
 import { CodexEngine, modelFromList, rateWindows, threadToMeta } from './engine.ts';
@@ -304,12 +305,17 @@ describe('codexItemToHistory', () => {
     expect(ok({ type: 'webSearch', id: 'w', query: 'q' })).toMatchObject({ toolName: 'WebSearch', argSummary: 'q' });
   });
 
-  test('长消息截断，否则会突破历史分页的体积上限', () => {
-    const long = 'x'.repeat(20 * 1024);
-    const assistant = ok({ type: 'agentMessage', id: 'a', text: long }) as { text: string };
-    const user = ok({ type: 'userMessage', id: 'u', content: [{ type: 'text', text: long }] }) as { text: string };
-    expect(assistant.text.length).toBeLessThan(9 * 1024);
-    expect(user.text.length).toBeLessThan(9 * 1024);
+  test('长消息在引擎保留全文，分页只发送有界的首段', () => {
+    const text = '文'.repeat(8450);
+    const items = [
+      ok({ type: 'agentMessage', id: 'a', text }),
+      ok({ type: 'userMessage', id: 'u', content: [{ type: 'text', text }] }),
+    ];
+    for (const item of items) expect(item).toMatchObject({ text });
+    const page = paginateHistory(items, { textChunks: true });
+    expect(page.items).toHaveLength(2);
+    for (const item of page.items)
+      expect(item).toMatchObject({ text: text.slice(0, 8192), historyText: { total: 8450 } });
   });
 
   test('不认识的条目与形状不对的条目跳过', () => {

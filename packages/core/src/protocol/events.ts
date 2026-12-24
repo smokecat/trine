@@ -57,6 +57,7 @@ import {
   ExtWirePickItemSchema,
   ExtWireViewSchema,
   HistoryItemSchema,
+  HistoryTextSchema,
   EngineIdSchema,
   EngineEffortSchema,
   EngineModeSchema,
@@ -1175,6 +1176,12 @@ export const McpStatusResponseSchema = z.object({
   servers: z.array(McpServerStatusSchema),
 });
 
+const HistoryTextRangeSchema = HistoryTextSchema.extend({
+  kind: z.enum(['user', 'assistant']),
+  id: z.string().min(1),
+  offset: z.number().int().nonnegative(),
+});
+
 /**
  * client → agent：拉取本机转录历史（决策 D8：历史回看由 agent 读本机会话存储
  * 按需拉取）。会话级帧（sessionId 在信封），但 agent **不会**为它拉起会话进程。
@@ -1184,6 +1191,10 @@ export const McpStatusResponseSchema = z.object({
  */
 export const SessionHistoryRequestSchema = z.object({
   type: z.literal('session.history.request'),
+  textChunks: z.boolean().optional(),
+  /** 续读正文，偏移量为 UTF-16 码元数，与翻页游标独立。 */
+  textRange: HistoryTextRangeSchema.partial({ total: true, version: true })
+    .refine(r => r.offset === 0 || (!!r.version && r.total !== undefined && r.offset < r.total)).optional(),
   ...c2aBase,
   reqId: ReqIdSchema,
   before: z.string().min(1).optional(),
@@ -1244,6 +1255,7 @@ export const SessionHistoryDetailResponseSchema = z.object({
  */
 export const SessionHistoryResponseSchema = z.object({
   type: z.literal('session.history.response'),
+  textChunk: HistoryTextRangeSchema.extend({ text: z.string().min(1) }).optional(),
   ...a2cBase,
   reqId: ReqIdSchema,
   items: z.array(HistoryItemSchema),

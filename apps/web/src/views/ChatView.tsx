@@ -528,6 +528,7 @@ export function ChatView(): React.JSX.Element {
     return true;
   }, [pendingEntries, onPendingAction]);
 
+  const canLoadText = connected && machine?.online && machine.info?.historyTextChunks;
   const handlers: TimelineHandlers = useMemo(
     () => ({
       onUserAction: (action, entry) => {
@@ -571,12 +572,13 @@ export function ChatView(): React.JSX.Element {
       attachmentUrl: (blobId) => client?.attachmentUrl(blobId),
       onLoadSubagentHistory: (toolUseId) =>
         client ? client.loadSubagentHistory(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
+      onLoadText: canLoadText && client ? entry => client.loadHistoryText(machineId, sessionId, entry) : undefined,
       onLoadToolDetail: (toolUseId) =>
         client ? client.loadToolDetail(machineId, sessionId, toolUseId) : Promise.reject(new Error('未连接')),
       onLoadToolSummaries: (ids) =>
         client ? client.loadToolSummaries(machineId, sessionId, ids) : Promise.reject(new Error('未连接')),
     }),
-    [client, machineId, sessionId, mayResend, stop],
+    [client, machineId, sessionId, mayResend, stop, canLoadText],
   );
 
   // 回退入口：条件不满足时不给回调，用户消息上就不出按钮（见文件头「回退」）

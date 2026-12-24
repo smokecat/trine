@@ -6,7 +6,6 @@
  * 重放里没有时间戳和消息 id：时间统一用会话的更新时间，id 按位置合成（同一段历史每次读出来一样）。
  */
 import type { HistoryItem, ToolResultStatus } from '@trine/core';
-import { truncateText } from '../../bridge/history.ts';
 import { outputPreview, toSingleLine } from '../../bridge/summarize.ts';
 import { acpContentText, commandResult, toolFromAcp } from './tools.ts';
 
@@ -96,5 +95,5 @@ export function replayToHistory(sessionId: string, updates: readonly Rec[], ts: 
       ts,
     });
   }
-  return items.map((item) => (item.kind === 'tool' ? item : { ...item, text: truncateText(item.text) }));
+  return items;
 }

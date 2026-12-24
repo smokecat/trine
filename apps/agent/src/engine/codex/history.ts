@@ -6,7 +6,6 @@
  * 文件预览等能力因此不用另接；只有命令用 Shell，因为 Codex 不一定跑在 bash 上。
  */
 import { SUBAGENT_LABEL_MAX, type HistoryItem, type SubagentInfo, type SubagentState, type ToolResultStatus } from '@trine/core';
-import { truncateText } from '../../bridge/history.ts';
 import { capArgDetail, detailIfHidden, formatDuration, outputPreview, toSingleLine } from '../../bridge/summarize.ts';
 
 type Rec = Record<string, unknown>;
@@ -428,9 +427,9 @@ export function codexItemToHistory(item: unknown, fallbackTs: number): HistoryIt
   switch (item['type']) {
     case 'userMessage':
       // 经 trine 发的消息有 clientId，等于实时流的 messageId，client 才能去重
-      return { kind: 'user', id: str(item['clientId']) ?? id, text: truncateText(userText(item['content'])), ts };
+      return { kind: 'user', id: str(item['clientId']) ?? id, text: userText(item['content']), ts };
     case 'agentMessage':
-      return { kind: 'assistant', id, text: truncateText(str(item['text']) ?? ''), ts };
+      return { kind: 'assistant', id, text: str(item['text']) ?? '', ts };
     case 'commandExecution':
       return commandItem(item, id, ts);
     case 'fileChange':

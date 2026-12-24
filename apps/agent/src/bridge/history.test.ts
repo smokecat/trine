@@ -180,7 +180,8 @@ describe('toHistoryItems', () => {
     const long = 'x'.repeat(HISTORY_TEXT_MAX + 10);
     const noTs = { ...user('u2', 'later', T0), timestamp: undefined } as unknown as SessionMessage;
     const items = toHistoryItems([user('u1', long, T1), noTs]);
-    const first = items[0] as Extract<HistoryItem, { kind: 'user' }>;
+    expect(items[0]).toMatchObject({ text: long });
+    const first = paginateHistory(items).items[0] as Extract<HistoryItem, { kind: 'user' }>;
     expect(first.text.length).toBeLessThan(long.length + 100);
     expect(first.text).toStartWith('x'.repeat(HISTORY_TEXT_MAX));
     expect(first.text).toContain('已截断');
@@ -194,7 +195,7 @@ describe('toHistoryItems', () => {
       assistant('a2', 'msg_A', [{ type: 'text', text: half }], T0),
     ]);
     expect(items).toHaveLength(1);
-    expect((items[0] as Extract<HistoryItem, { kind: 'assistant' }>).text).toContain(`原文共 ${HISTORY_TEXT_MAX * 2} 字`);
+    expect((paginateHistory(items).items[0] as Extract<HistoryItem, { kind: 'assistant' }>).text).toContain(`原文共 ${HISTORY_TEXT_MAX * 2} 字`);
   });
 
   test('非对象 message / 未知行型不抛错', () => {
