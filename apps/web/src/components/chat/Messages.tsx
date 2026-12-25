@@ -32,6 +32,7 @@ function formatExpiry(at: number): string {
 }
 
 export function UserMessage({
+  ref,
   entry,
   loadText,
   now,
@@ -40,6 +41,7 @@ export function UserMessage({
   onOpenAttachment,
   attachmentUrl,
 }: {
+  ref?: React.Ref<HTMLLIElement>;
   entry: UserEntry;
   loadText?: LoadHistoryText | undefined;
   /** 撤回乐观态的超时判据（Timeline 的统一 tick） */
@@ -57,9 +59,11 @@ export function UserMessage({
   const [revealed, setRevealed] = useState(false);
   return (
     <li
+      ref={ref}
+      tabIndex={-1}
       data-testid="entry-user"
       data-status={entry.status ?? 'remote'}
-      className="group flex max-w-[85%] flex-col items-end gap-1 self-end"
+      className="group flex max-w-[85%] flex-col items-end gap-1 self-end rounded-xl"
     >
       {entry.origin === 'cli' && <span className="text-text-2 font-mono text-xs" title="由本机命令行发送">CLI</span>}
       {entry.attachments !== undefined && entry.attachments.length > 0 && (

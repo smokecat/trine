@@ -14,7 +14,7 @@
  *
  * 先渲染最近的消息。用户往回读时固定起点，先展开本地条目，再向 agent 翻页。
  */
-import { Fragment, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
+import { Fragment, memo, useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRef, useState, type ComponentProps } from 'react';
 import { ArrowDownIcon } from 'lucide-react';
 import type { BgTask, ExtRecord } from '@trine/core';
 import { placeRecords, recordText } from '@/lib/ext-model.ts';
@@ -29,6 +29,7 @@ import { timeMarkers } from '@/lib/time-markers.ts';
 import { cn } from '@/lib/utils.ts';
 import type { LoadHistoryText } from './HistoryText.tsx';
 import { AssistantMessage, HistoryHead, SyncingRow, SystemNote, TimeDivider, UserMessage } from './Messages.tsx';
+import { readingTurn, TimelineOutline } from './TimelineOutline.tsx';
 import { PermissionCard, type PermissionDecision } from './PermissionCard.tsx';
 import { ToolCard } from './ToolCard.tsx';
 import { type LoadToolSummaries, ToolGroup, ToolSummaryLoader } from './ToolGroup.tsx';
@@ -137,6 +138,7 @@ function TimelineWindow({
   runningElapsedMs,
   handlers,
   extra,
+  outlineSlot,
   historyHead,
   onEntryRender,
   planOptions = true,
@@ -177,6 +179,8 @@ function TimelineWindow({
   handlers: TimelineHandlers;
   /** 追加在末尾的本地卡片（/status /mcp 信息卡） */
   extra?: React.ReactNode;
+  /** 窄屏 / 触屏在页头放目录按钮，避免遮住正文。 */
+  outlineSlot?: HTMLElement | null;
   /** 本地条目全部展开后接着向 agent 翻页 */
   historyHead?: ComponentProps<typeof HistoryHead>;
   /** 测试钩子：每个 `Entry` 真的重渲染一次就调一次（见 timeline-render.test.tsx） */
@@ -215,6 +219,15 @@ function TimelineWindow({
     [all, start],
   );
   const localMore = entries.length < all.length;
+  const turns = useMemo(() => all.filter((e): e is UserEntry =>
+    e.kind === 'user' && (e.status === undefined || e.status === 'confirmed')), [all]);
+  // 最近一页可能全是工具，仍需从目录继续向前查找。
+  const showOutline = turns.length >= 2 || (localMore && turns.length > 0) ||
+    (all.length > 0 && historyHead && historyHead.state.kind !== 'none');
+  const bubbles = useRef(new Map<string, HTMLLIElement>());
+  const [activeId, setActiveId] = useState<string>();
+  const pendingJump = useRef<UserEntry | null>(null);
+  const jumpedTop = useRef<number | null>(null);
   const loadOlder = () => {
     setFollowing(false);
     setReadFrom(localMore ? all[Math.max(0, start - HISTORY_OLDER_LIMIT)] : 'all');
@@ -275,9 +288,37 @@ function TimelineWindow({
   const scrollToBottom = useCallback((behavior: ScrollBehavior = 'auto') => {
     const el = scrollRef.current;
     if (el === null) return;
+    jumpedTop.current = null;
     el.scrollTo({ top: el.scrollHeight, behavior });
     setFollowing(true);
   }, []);
+
+  function showTurn(entry: UserEntry) {
+    const el = scrollRef.current;
+    const bubble = bubbles.current.get(entry.id);
+    if (!el || !bubble) return;
+    el.scrollTop += bubble.getBoundingClientRect().top - el.getBoundingClientRect().top - 16;
+    // 最后几轮可能同时在一屏内。保留点选的轮次，直到下一次主动滚动。
+    jumpedTop.current = el.scrollTop;
+    setActiveId(entry.id);
+    setFollowing(entry.id === turns.at(-1)?.id && isAtBottom(el));
+    bubble.focus({ preventScroll: true });
+    if (!window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      bubble.animate?.([{ boxShadow: '0 0 0 3px var(--accent-border)' }, { boxShadow: 'none' }], 1200);
+    }
+  }
+
+  function jumpToTurn(entry: UserEntry) {
+    if (bubbles.current.has(entry.id)) {
+      if (!readFrom) setReadFrom(first);
+      showTurn(entry);
+      return;
+    }
+    // 目录包含本地窗口外的消息。先挂载到目标，再在同一帧内定位。
+    pendingJump.current = entry;
+    setFollowing(false);
+    setReadFrom(entry);
+  }
 
   // 内容变了就贴底——用 layout effect，避免先画在半路再跳
   useLayoutEffect(() => {
@@ -297,24 +338,29 @@ function TimelineWindow({
     const el = scrollRef.current;
     if (el === null) return;
     const prev = anchorRef.current;
-    if (!following && prev.firstKey !== undefined && firstKey !== prev.firstKey) {
+    if (pendingJump.current) {
+      showTurn(pendingJump.current);
+      pendingJump.current = null;
+    } else if (!following && prev.firstKey !== undefined && firstKey !== prev.firstKey) {
       el.scrollTop += el.scrollHeight - prev.height;
     }
     anchorRef.current = { firstKey, height: el.scrollHeight };
+  });
+
+  const onResize = useEffectEvent((el: HTMLOListElement) => {
+    if (following) el.scrollTop = el.scrollHeight;
+    else if (jumpedTop.current === null) setActiveId(readingTurn(el, turns, bubbles.current));
   });
 
   // 流式期间 entries 引用不变但内容在长，尺寸变化也要跟
   useEffect(() => {
     const el = scrollRef.current;
     if (el === null || typeof ResizeObserver !== 'function') return;
-    const ro = new ResizeObserver(() => {
-      if (following && scrollRef.current !== null) {
-        scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
-      }
-    });
+    const ro = new ResizeObserver(() => onResize(el));
+    ro.observe(el);
     for (const child of Array.from(el.children)) ro.observe(child);
     return () => ro.disconnect();
-  }, [following, entries.length, firstKey]);
+  }, [entries.length, firstKey]);
 
   return (
     <div className="relative flex min-h-0 flex-1 flex-col">
@@ -330,8 +376,11 @@ function TimelineWindow({
         data-following={String(following)}
         className="flex min-h-0 flex-1 flex-col gap-3 overflow-y-auto px-3.5 py-3.5 min-[900px]:px-[max(1.5rem,calc((100%_-_var(--chat-max,960px))/2))] min-[900px]:py-6 [overflow-anchor:none] [&>*]:shrink-0"
         onScroll={(e) => {
+          if (jumpedTop.current === e.currentTarget.scrollTop) return;
+          jumpedTop.current = null;
           const atBottom = isAtBottom(e.currentTarget);
           if (!atBottom && !readFrom) setReadFrom(first);
+          if (!atBottom) setActiveId(readingTurn(e.currentTarget, turns, bubbles.current));
           setFollowing((prev) => (prev === atBottom ? prev : atBottom));
         }}
       >
@@ -391,6 +440,7 @@ function TimelineWindow({
               )}
               <Entry
                 entry={entry}
+                bubbles={bubbles}
                 deviceId={deviceId}
                 planOptions={planOptions}
                 engineName={engineName}
@@ -423,6 +473,15 @@ function TimelineWindow({
         {placed?.tail.map((r) => <ExtRecordNote key={`rec:${r.id}`} record={r} />)}
         {extra}
       </ol>
+      {showOutline && (
+        <TimelineOutline
+          turns={turns}
+          active={following ? turns.length - 1 : Math.max(0, turns.findIndex(t => t.id === activeId))}
+          onJump={jumpToTurn}
+          headerSlot={outlineSlot}
+          history={historyHead}
+        />
+      )}
       {!following && (
         <button
           type="button"
@@ -461,6 +520,7 @@ function needsTick(entry: TimelineEntry): boolean {
 
 const Entry = memo(function Entry({
   entry,
+  bubbles,
   deviceId,
   now,
   runningElapsedMs,
@@ -478,6 +538,7 @@ const Entry = memo(function Entry({
   bgStale,
 }: {
   entry: TimelineEntry;
+  bubbles: React.RefObject<Map<string, HTMLLIElement>>;
   /** 子 agent 卡对应的后台任务（见 Timeline）；其余条目 undefined */
   bgTask: BgTask | undefined;
   bgStale: boolean;
@@ -505,6 +566,10 @@ const Entry = memo(function Entry({
     case 'user':
       return (
         <UserMessage
+          ref={node => {
+            if (node) bubbles.current.set(entry.id, node);
+            else bubbles.current.delete(entry.id);
+          }}
           entry={entry}
           loadText={handlers.onLoadText}
           now={now}

@@ -22,7 +22,7 @@
  *
  * 服务端中转帧只覆盖「配对后、经 trine 跑过、7 天内」的 run。打开会话时
  * 同时向 agent 要一页最新转录，旧帧按序补齐后按消息 ID 校对；
- * 还有更早的就在顶部给「加载更早」。加载中 / 失败只在顶部一行轻提示。
+ * 还有更早的可从时间线顶部或消息目录继续翻页，两处共享进度和重试。
  *
  * ## 回退
  *
@@ -56,6 +56,7 @@ import type { PermissionDecision } from '@/components/chat/PermissionCard.tsx';
 import { heartbeatView } from '@/components/chat/heartbeat-model.ts';
 import { resolvedAliasModel, shortModel } from '@/components/list/sorting.ts';
 import { Composer } from '@/components/composer/Composer.tsx';
+import { TOUCH_QUERY } from '@/components/composer/composer-keys.ts';
 import { useAttachmentDrafts } from '@/components/composer/use-attachment-drafts.ts';
 import { attachmentRefs, hasFiles } from '@/lib/attachment-model.ts';
 import type { SlashItem } from '@/components/composer/slash-model.ts';
@@ -116,7 +117,7 @@ import { createFileLinks, FileLinksContext, type FileLinks } from '@/components/
 import { useFilePanelRoute, viewForIntent } from '@/components/files/use-file-panel.ts';
 import { composerPickerLabel, ExtComposerPicker, useComposerExtensions } from '@/components/ext/ExtComposerPicker.tsx';
 import { useExtRecords } from '@/components/ext/use-ext.ts';
-import { useIsDesktop } from '@/components/shell/use-media-query.ts';
+import { useIsDesktop, useMediaQuery } from '@/components/shell/use-media-query.ts';
 import { contentMaxWidth, effectiveContentWidth, setContentWidthOverride, type ContentWidth } from '@/lib/layout-prefs.ts';
 
 type InfoCardState =
@@ -147,6 +148,8 @@ export function ChatView(): React.JSX.Element {
   const deviceId = useTrine((s) => s.deviceId);
   const prefs = useTrine((s) => s.prefs);
   const isDesktop = useIsDesktop();
+  const touch = useMediaQuery(TOUCH_QUERY);
+  const [outlineSlot, setOutlineSlot] = useState<HTMLDivElement | null>(null);
   const contentWidth = effectiveContentWidth(prefs.contentWidth, prefs.sessionContentWidth, key);
   const setSessionContentWidth = (width: ContentWidth | null): void =>
     client?.updatePrefs({ sessionContentWidth: setContentWidthOverride(prefs.sessionContentWidth, key, width) });
@@ -904,6 +907,7 @@ export function ChatView(): React.JSX.Element {
             {isDesktop && statePillNode}
             <ExtHeadEntry machineId={machineId} sessionId={sessionId} meta={meta} onOpen={() => setExtOpen(true)} />
             {isDesktop && machineChipNode}
+            {(!isDesktop || touch) && <div className="contents" ref={setOutlineSlot} />}
             <SessionHeadMenu
               machineId={machineId}
               sessionId={sessionId}
@@ -938,6 +942,7 @@ export function ChatView(): React.JSX.Element {
         <Timeline
           sessionKey={key}
           entries={timelineEntries}
+          outlineSlot={outlineSlot}
           syncing={syncing}
           deviceId={deviceId}
           now={now}

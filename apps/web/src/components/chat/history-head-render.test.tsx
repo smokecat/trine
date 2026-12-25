@@ -172,3 +172,109 @@ describe('HistoryHead', () => {
     expect(el.querySelector('[data-testid^="history-"]')).toBeNull();
   });
 });
+
+describe('消息目录', () => {
+  const trigger = () => host!.querySelector<HTMLButtonElement>('button[aria-label="消息目录"]');
+  const panel = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="消息目录"]');
+  const click = async (button: HTMLButtonElement) => { await act(async () => button.click()); };
+
+  test('短会话隐藏，只收录已发送的消息，按对话顺序保留同文、附件和多行消息', async () => {
+    const rows: TimelineEntry[] = [
+      { kind: 'user', local: true, status: 'confirmed', text: '继续', id: 'first', ts: 40, seq: 1 },
+      { kind: 'user', local: true, status: 'recalled', text: '撤回', id: 'recalled', ts: 40, seq: 0 },
+      { kind: 'user', local: true, status: 'queued', text: '排队', id: 'queued', ts: 40, seq: 0 },
+      { kind: 'assistant', id: 'reply', text: '回复', ts: 40, seq: 2, done: true, thinking: false },
+    ];
+    const el = render({ kind: 'none' }, [], rows);
+    expect(trigger()).toBeNull();
+    draw({ kind: 'none' }, [], [
+      ...rows,
+      { kind: 'user', local: false, text: '继续', id: 'second', ts: 40, seq: 3 },
+      { kind: 'user', local: false, text: '', id: 'file', ts: 10, seq: 4,
+        attachments: [{ kind: 'file', name: '路线.txt', mime: 'text/plain', size: 12 }] },
+      { kind: 'user', local: false, text: '  看看\n  路线', id: 'last', ts: 10, seq: 5 },
+    ]);
+    await click(trigger()!);
+    const buttons = [...panel()!.querySelectorAll('button')];
+    expect(buttons.map(b => b.title)).toEqual(['继续', '继续', '路线.txt', '看看 路线']);
+    expect(buttons.at(-1)?.getAttribute('aria-current')).toBe('location');
+    await click(buttons[1]!);
+    expect(document.activeElement === el.querySelectorAll('[data-testid="entry-user"]')[3]).toBe(true);
+    expect(panel()).toBeNull();
+  });
+
+  test('悬停不抢焦点，不增加首屏条目，选取窗口外消息后固定阅读位置，切会话清理', async () => {
+    const rows = messages(120);
+    const el = render({ kind: 'more' }, [], rows);
+    const list = el.querySelector('ol')!;
+    Object.defineProperty(list, 'scrollHeight', { get: () => list.querySelectorAll('[data-testid="entry-user"]').length * 100 });
+    const more = el.querySelector<HTMLButtonElement>('[data-testid="history-more"]')!;
+    more.focus();
+    await act(async () => {
+      trigger()!.dispatchEvent(new window.PointerEvent('pointerover', { bubbles: true, pointerType: 'mouse' }));
+    });
+    expect(document.activeElement === more).toBe(true);
+    expect(list.querySelectorAll('[data-testid="entry-user"]')).toHaveLength(60);
+    expect(panel()!.querySelectorAll('button[title]')).toHaveLength(120);
+    await click(panel()!.querySelector<HTMLButtonElement>('button[title="消息 #24。"]')!);
+    expect(list.querySelectorAll('[data-testid="entry-user"]')).toHaveLength(96);
+    expect(document.activeElement?.textContent).toContain('消息 #24。');
+    expect(list.dataset.following).toBe('false');
+    const top = list.scrollTop;
+    draw({ kind: 'more' }, [], messages(131));
+    expect(list.scrollTop).toBe(top);
+    expect(list.textContent).toContain('消息 #24。');
+    await click(trigger()!);
+    expect(panel()!.querySelector('[aria-current]')?.textContent).toContain('消息 #24。');
+    draw({ kind: 'none' }, [], rows, 'other');
+    expect(panel()).toBeNull();
+    expect(el.querySelector('ol')!.dataset.following).toBe('true');
+  });
+
+  test('滚动跟踪当前轮，前插历史不改变选中消息，键盘可选中上一轮并跳转', async () => {
+    const rows = messages(90);
+    const el = render({ kind: 'more' }, [], rows.slice(20));
+    const list = el.querySelector('ol')!;
+    Object.defineProperty(list, 'scrollHeight', { value: 6000 });
+    const users = list.querySelectorAll<HTMLElement>('[data-testid="entry-user"]');
+    users.forEach((user, i) => {
+      user.getBoundingClientRect = () => new DOMRect(0, i * 100 - list.scrollTop, 150, 50);
+    });
+    list.scrollTop = 780;
+    act(() => { list.dispatchEvent(new Event('scroll')); });
+    await click(trigger()!);
+    draw({ kind: 'none' }, [], rows);
+    const current = panel()!.querySelector<HTMLButtonElement>('[aria-current]')!;
+    expect(current.title).toBe('消息 #38。');
+    act(() => { current.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true })); });
+    const previous = document.activeElement as HTMLButtonElement;
+    expect(previous.title).toBe('消息 #37。');
+    await click(previous);
+    expect(list.scrollTop).toBe(684);
+    expect(document.activeElement === users[7]).toBe(true);
+  });
+
+  test('从目录向机器翻页、重试，新增的早期消息可以直接跳转', async () => {
+    const calls: string[] = [];
+    const rows = messages(180);
+    const el = render({ kind: 'more' }, calls, rows.slice(100));
+    await click(trigger()!);
+    expect(calls).toEqual([]);
+    const load = () => panel()!.querySelector('button')!;
+    await click(load());
+    draw({ kind: 'loading' }, calls, rows.slice(100));
+    expect(load().disabled).toBe(true);
+    draw({ kind: 'error', message: '超时' }, calls, rows.slice(100));
+    await click(load());
+    expect(calls).toEqual(['more', 'retry']);
+    draw({ kind: 'none' }, calls, rows);
+    expect(el.querySelectorAll('[data-testid="entry-user"]')).toHaveLength(60);
+    expect(document.activeElement === panel()).toBe(true);
+    act(() => { panel()!.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true })); });
+    const first = document.activeElement as HTMLButtonElement;
+    expect(first.title).toBe('消息 #0。');
+    await click(first);
+    expect(document.activeElement?.textContent).toContain('消息 #0。');
+    expect(el.querySelectorAll('[data-testid="entry-user"]')).toHaveLength(180);
+  });
+});

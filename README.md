@@ -28,6 +28,10 @@ your own machines, and each relay serves a single owner.
   loads its detailed arguments and output preview. Older agents still include summaries in history.
 - Shows message times like a chat app: day separators, a time marker after gaps of 10+ minutes,
   the time under each of your messages, and start times for replies and tools on hover or expand.
+- Jump to an earlier message from the conversation outline. Hover over or click the small lines
+  on the left of the chat, or tap the outline icon in the header on narrow or touch screens.
+  The outline highlights the current turn and lists sent messages from all loaded history.
+  Choose **加载更早的消息** at the top of the list to fetch another page.
 - Rewinds a session to before one of your messages, restoring code, the conversation or both.
 - Shows usage: each session's context window use, and per machine the 5-hour and weekly plan limits
   with their reset times (subscription accounts only). Limits refresh while sessions run, or on demand.
