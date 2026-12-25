@@ -41,14 +41,17 @@ function formatExpiry(at: number): string {
 
 /** 托盘标题：排着的有几条、要等什么；没送进去的另计 */
 export function pendingHeadline(entries: readonly UserEntry[]): string {
+  let sending = 0;
   let waiting = 0;
   let parked = 0;
   for (const e of entries) {
-    if (e.status === 'queued' || e.status === 'sending') waiting += 1;
+    if (e.status === 'sending') sending += 1;
+    if (e.status === 'queued') waiting += 1;
     if (e.status === 'parked') parked += 1;
   }
-  const leftOver = entries.length - waiting - parked;
+  const leftOver = entries.length - sending - waiting - parked;
   const parts: string[] = [];
+  if (sending > 0) parts.push(`${sending} 条等待发送确认`);
   if (waiting > 0) parts.push(`${waiting} 条排队中 · 当前任务结束后依次发送`);
   if (parked > 0) parts.push(`${parked} 条等机器上线后发送`);
   if (leftOver > 0) parts.push(`${leftOver} 条未发送`);

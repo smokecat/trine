@@ -67,6 +67,8 @@ import {
   applyMachineStatus,
   applyParkedCount,
   applySessionsEvent,
+  canConfirmLocal,
+  confirmLocalIdentity,
   emptyMachine,
   emptyTimeline,
   expireParked,
@@ -286,6 +288,35 @@ export interface PairingResult {
 
 type HistoryTool = Extract<HistoryItem, { kind: 'tool' }>;
 type HistoryPage = Extract<AgentToClientEvent, { type: 'session.history.response' }>;
+type UserEcho = Extract<AgentToClientEvent, { type: 'user.message' }>;
+type LocalReceipts = Map<string, UserEcho | Pick<UserEntry, 'messageId' | 'uuid' | 'ts'>>;
+
+// 仅对账预览里已有的本地输入。回显能给出 clientMsgId ↔ 转录 UUID，
+// 也可能确认读取转录期间刚发出的消息，不能把无关的旧轮次追加到末尾。
+function reconcilePreviewEcho(view: Timeline, echo: UserEcho): Timeline {
+  return echo.clientMsgId && view.entries.some(e => e.id === echo.clientMsgId && canConfirmLocal(e))
+    ? applyEvent(view, echo) : view;
+}
+
+// 断线或等待转录时仍能展示本轮已核实的本地输入。只替换还在等待的原条目，
+// 不恢复已被撤回、回退或删除的内容，也不采用预览的游标。
+function withLocalReceipts(view: Timeline, receipts?: LocalReceipts, identityOnly = false): Timeline {
+  if (!receipts?.size) return view;
+  const original = view;
+  for (const [id, receipt] of receipts) {
+    if (!identityOnly && 'type' in receipt) {
+      view = reconcilePreviewEcho(view, receipt);
+    } else {
+      const index = view.entries.findIndex(e => e.id === id && canConfirmLocal(e));
+      const entry = view.entries[index];
+      if (entry?.kind !== 'user') continue;
+      const entries = view.entries.slice();
+      entries[index] = confirmLocalIdentity(entry, receipt);
+      view = { ...view, entries };
+    }
+  }
+  return view === original ? view : { ...view, lastAppliedSeq: original.lastAppliedSeq };
+}
 
 function validPage(page: HistoryPage, before?: string): boolean {
   if (before !== undefined && (!page.items.length || page.items.some(item => item.id === before))) return false;
@@ -397,6 +428,7 @@ export class TrineClient {
   readonly #unfinished = new Map<string, {
     machineId: string; scope: string; sinceSeq: number; mode: SyncMode;
     cancel?: boolean; paged?: boolean; refreshed?: boolean;
+    receipts?: LocalReceipts;
   }>();
   readonly #restartSync = new Set<string>();
   #hidden = false;
@@ -576,7 +608,10 @@ export class TrineClient {
     return this.#timelines.get(timelineKey(machineId, sessionId)) ?? emptyTimeline();
   }
   visibleTimeline(machineId: string, sessionId: string): Timeline {
-    return this.#previews.get(timelineKey(machineId, sessionId))?.view ?? this.timeline(machineId, sessionId);
+    const key = timelineKey(machineId, sessionId);
+    const preview = this.#previews.get(key);
+    if (preview?.page) return preview.view;
+    return withLocalReceipts(preview?.view ?? this.timeline(machineId, sessionId), this.#unfinished.get(key)?.receipts);
   }
   capabilities(machineId: string, sessionId: string): Capabilities | undefined {
     return this.#capabilities.get(timelineKey(machineId, sessionId));
@@ -776,9 +811,9 @@ export class TrineClient {
     this.#inbound.onConnectionReset();
     for (const key of this.#previews.keys()) {
       const parsed = parseTimelineKey(key)!;
-      this.#emit('timeline', parsed.machineId, parsed.sessionId, this.timeline(parsed.machineId, parsed.sessionId));
+      this.#previews.delete(key);
+      this.#emit('timeline', parsed.machineId, parsed.sessionId, this.visibleTimeline(parsed.machineId, parsed.sessionId));
     }
-    this.#previews.clear();
     if (Object.keys(this.#syncing).length > 0) {
       this.#syncing = {};
       this.#emitSync();
@@ -830,18 +865,22 @@ export class TrineClient {
     this.#requestSync(machineId, sessionId, backfill ? 0 : cursor, backfill ? 'backfill' : 'normal');
   }
 
-  // 命中缓存的小增量不用重读转录。确认有多页积压时才为当前会话额外取一次最新页。
+  // 多页补发时提前取最新页。小增量等补发结束，仍有待确认的本地输入才核对一次：
+  // agent 掉线期间的回显可能根本没进 relay，已有历史缓存会挡住视图的自动读取。
   #refreshRecent(machineId: string, sessionId: string): void {
     const key = timelineKey(machineId, sessionId);
     const request = this.#unfinished.get(key);
     const machine = this.machine(machineId);
-    if (!request?.paged || request.refreshed || !this.#openSessions.has(key) ||
-        !this.#timelines.get(key)?.history || this.#previews.has(key) ||
+    const timeline = this.#timelines.get(key);
+    if (!this.#openSessions.has(key) || !timeline?.history || this.#previews.has(key) ||
         !machine?.online || !agentSupportsHistory(machine.info?.agentVersion)) return;
-    request.refreshed = true;
+    if (request) {
+      if (!request.paged || request.refreshed) return;
+    } else if (!timeline.entries.some(e => e.kind === 'user' && e.local &&
+        (e.status === 'sending' || e.status === 'queued'))) return;
     void this.loadHistory(machineId, sessionId, {
       limit: HISTORY_INITIAL_LIMIT, omitToolDetails: agentSupportsHistoryDetails(machine.info),
-    }).catch(() => {}); // 已有缓存，失败时继续按序回放
+    }).catch(() => {}); // 已有缓存，读取失败不改状态、不重发输入。
   }
 
   #syncKey(machineId: string, scope: string): string {
@@ -892,7 +931,7 @@ export class TrineClient {
     const preview = this.#previews.get(key);
     if (!preview || preview.page) return;
     this.#previews.delete(key);
-    this.#emit('timeline', machineId, sessionId, this.timeline(machineId, sessionId));
+    this.#emit('timeline', machineId, sessionId, this.visibleTimeline(machineId, sessionId));
   }
 
   // 补发时仍可先读最新一页。只接受本次定向请求的响应，历史里旧的响应、
@@ -903,7 +942,27 @@ export class TrineClient {
     const key = timelineKey(machineId, sessionId);
     if (this.#restartSync.has(key) || this.#isRemoved(machineId, sessionId)) return;
     const preview = this.#previews.get(key);
-    if (preview?.page && event.seq <= preview.view.lastAppliedSeq) return;
+    const request = this.#unfinished.get(key);
+    if (request && event.type === 'user.message' && event.clientMsgId) {
+      const local = this.#localEntry(machineId, sessionId, event.clientMsgId);
+      if (local && canConfirmLocal(local)) {
+        (request.receipts ??= new Map()).set(event.clientMsgId, event);
+        if (!preview?.page) {
+          this.#emit('timeline', machineId, sessionId, this.visibleTimeline(machineId, sessionId));
+          return;
+        }
+      }
+    }
+    if (preview?.page && event.seq <= preview.view.lastAppliedSeq) {
+      if (event.type === 'user.message') {
+        const next = reconcilePreviewEcho(preview.view, event);
+        if (next !== preview.view) {
+          preview.view = next;
+          this.#emit('timeline', machineId, sessionId, next);
+        }
+      }
+      return;
+    }
     // 排队条目上的撤回、编辑也读正式时间线。仅同步本地状态，不跳过旧帧；
     // 撤回成功的草稿恢复和拒收重试仍由按序处理的回执负责。
     if (event.type === 'input.queued' && this.#localEntry(machineId, sessionId, event.clientMsgId)?.status === 'sending') {
@@ -945,12 +1004,22 @@ export class TrineClient {
     // 主时间线这时可能只回放到几天前，不能把那一段当成最新页的尾部。
     const current = this.timeline(machineId, sessionId);
     const entries = current.entries.filter(e =>
+      (e.kind === 'user' && e.local && request?.receipts?.has(e.id)) ||
       isPendingEntry(e, true) || (e.kind === 'permission' && e.state === 'pending'));
-    const view = mergeHistory({
+    let view = mergeHistory({
       ...emptyTimeline(), lastAppliedSeq: event.seq, entries,
       state: this.#sessions.get(machineId)?.[sessionId]?.state ?? current.state,
       ...(current.bgTasks && { bgTasks: current.bgTasks }),
     }, event);
+    if (request && entries.length) {
+      // 转录本身也可凭同一个用户消息 ID 确认。只记本地条目，不保留未提交的其他历史。
+      for (const e of view.entries) {
+        if (e.kind === 'user' && e.local && e.status === 'confirmed' && e.seq === 0 && !request.receipts?.has(e.id)) {
+          (request.receipts ??= new Map()).set(e.id, { messageId: e.messageId, uuid: e.uuid, ts: e.ts });
+        }
+      }
+      view = withLocalReceipts(view, request.receipts);
+    }
     this.#previews.set(key, { page: event, view });
     read.previewed = true;
     this.#pending.delete(event.reqId);
@@ -960,7 +1029,7 @@ export class TrineClient {
   }
 
   // 每页只通知和安排保存一次。业务事件、回执及游标仍逐帧按原顺序处理。
-  #commitPage(frame: Extract<TransportFrame, { type: 'sync.done' }>): boolean {
+  #commitPage(frame: Extract<TransportFrame, { type: 'sync.done' }>, receipts?: LocalReceipts): boolean {
     const { machineId, sessionId } = frame;
     const key = this.#syncKey(machineId, sessionId ?? MACHINE_SCOPE);
     const before = this.#timelines.get(key);
@@ -969,16 +1038,23 @@ export class TrineClient {
     try {
       if (frame.more) return this.#inbound.onPage(frame);
       this.#inbound.onSyncDone(frame);
+      // 断线前核实的输入可能没有对应的补发帧（例如旧 reqId 已失效）。只保留本地确认。
+      if (sessionId && receipts?.size) {
+        this.#updateTimeline(machineId, sessionId, tl => withLocalReceipts(tl, receipts, true));
+      }
       return true;
     } finally {
       this.#replaying = undefined;
       const current = this.#timelines.get(key);
       if (sessionId && current) {
         if (current !== before) this.#scheduleTimelineSave(key);
-        // 补发已追上最新进度，哪怕转录还没读完也可以交给视图。
-        if (!frame.more) this.#previews.delete(key);
+        // 转录页后可能已显示了更新的回显、运行状态和流式回复，等补发追上它们再切回。
+        const preview = this.#previews.get(key);
+        if (!frame.more || (preview?.page && current.lastAppliedSeq >= preview.view.lastAppliedSeq)) {
+          this.#previews.delete(key);
+        }
         const next = this.#previews.get(key)?.view ?? current;
-        if (next !== visible) this.#emit('timeline', machineId, sessionId, next);
+        if (next !== visible) this.#emit('timeline', machineId, sessionId, this.visibleTimeline(machineId, sessionId));
       }
     }
   }
@@ -1056,7 +1132,8 @@ export class TrineClient {
           }
         }
         this.#unfinished.delete(key);
-        this.#commitPage(frame);
+        this.#commitPage(frame, request?.receipts);
+        if (scope && request && !request.refreshed) this.#refreshRecent(frame.machineId, scope);
         if (key in this.#syncing) {
           delete this.#syncing[key];
           this.#emitSync();
@@ -1177,20 +1254,26 @@ export class TrineClient {
       const preview = this.#previews.get(key);
       const page = preview?.page;
       if (page === event) {
-        this.#previews.delete(key);
         this.#updateTimeline(machineId, sessionId, tl => mergeRecent(applyEvent(tl, event), page));
       } else {
         this.#updateTimeline(machineId, sessionId, (tl) => applyEvent(tl, event));
-        // 预览沿用了缓存里的待审批卡。旧页若已结清它，立即同步该卡的结果。
-        if (preview && (event.type === 'permission.resolved' || event.type === 'permission.invalidated') &&
-            preview.view.entries.some(e => e.kind === 'permission' && e.id === event.requestId && e.state === 'pending')) {
-          preview.view = applyEvent(preview.view, event);
+        // 预览沿用了本地发送条目和待审批卡。旧页提交回执后同步结果，重试和草稿恢复仍只走正式时间线。
+        if (preview) {
+          const receipt = (event.type === 'input.queued' || event.type === 'input.cancelled' || event.type === 'input.rejected') &&
+            preview.view.entries.some(e => e.id === event.clientMsgId && canConfirmLocal(e));
+          const resolved = (event.type === 'permission.resolved' || event.type === 'permission.invalidated') &&
+            preview.view.entries.some(e => e.kind === 'permission' && e.id === event.requestId && e.state === 'pending');
+          if (receipt || resolved) preview.view = applyEvent(preview.view, event);
         }
       }
       if (restore !== undefined) this.#emit('restoreDraft', machineId, sessionId, restore);
       if (event.type === 'longTask.notice' && delivery !== 'replay') this.#notifyTask(machineId, event);
       if (event.type === 'run.state') {
-        this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
+        // 机器流可能已经给出较新的会话快照。旧状态仍按序进入时间线，但不倒退列表和预览的状态。
+        const meta = this.#sessions.get(machineId)?.[sessionId];
+        if (delivery === 'live' || !meta || event.ts >= meta.lastActivityAt) {
+          this.#updateSessions(machineId, (s) => applySessionsEvent(s, event));
+        }
       }
       if (event.type === 'session.capabilities') {
         const key = timelineKey(machineId, sessionId);
@@ -1281,9 +1364,7 @@ export class TrineClient {
 
   /** 重发一条 failed 的本地消息（沿用 clientMsgId，agent 按它去重） */
   retryInput(machineId: string, sessionId: string, clientMsgId: string): boolean {
-    const entry = this.timeline(machineId, sessionId).entries.find(
-      (e): e is UserEntry => e.kind === 'user' && e.local && e.id === clientMsgId,
-    );
+    const entry = this.#pendingInput(machineId, sessionId, clientMsgId);
     if (!entry || entry.status !== 'failed') return false;
     this.#sendInputWith(machineId, sessionId, clientMsgId, entry.text, attachmentRefs(entry), entry.task);
     return true;
@@ -1344,6 +1425,12 @@ export class TrineClient {
     );
   }
 
+  /** 旧按钮的操作也必须服从已收到的执行确认，不能等正式时间线追上再禁用。 */
+  #pendingInput(machineId: string, sessionId: string, clientMsgId: string): UserEntry | undefined {
+    if (this.#unfinished.get(timelineKey(machineId, sessionId))?.receipts?.has(clientMsgId)) return undefined;
+    return this.#localEntry(machineId, sessionId, clientMsgId);
+  }
+
   /** 可以放回输入框的文本（带附件的放不回去：草稿附件要原始文件）；`onlyIfMarked` = 只认为编辑而撤回的 */
   #editableText(machineId: string, sessionId: string, clientMsgId: string, onlyIfMarked = false): string | undefined {
     const entry = this.#localEntry(machineId, sessionId, clientMsgId);
@@ -1358,7 +1445,7 @@ export class TrineClient {
    * 也因为没有回执，不提供「撤回并编辑」：撞上时旧消息照样执行，再发就是两条。
    */
   recallParked(machineId: string, sessionId: string, clientMsgId: string): boolean {
-    const entry = this.#localEntry(machineId, sessionId, clientMsgId);
+    const entry = this.#pendingInput(machineId, sessionId, clientMsgId);
     if (!entry || entry.status !== 'parked' || entry.parkedSeq === undefined) return false;
     const sent = this.#connection?.send({ type: 'park.recall', machineId, sessionId, seq: entry.parkedSeq }) ?? false;
     if (sent) this.#updateTimeline(machineId, sessionId, (tl) => removeLocalEntry(tl, clientMsgId));
@@ -1373,6 +1460,7 @@ export class TrineClient {
    * 移进时间线）。都等不到就在 RECALL_PENDING_MS 后恢复按钮。
    */
   recallQueued(machineId: string, sessionId: string, clientMsgId: string, options: { edit?: boolean } = {}): void {
+    if (this.#pendingInput(machineId, sessionId, clientMsgId)?.status !== 'queued') return;
     if (!this.#safeSend(machineId, { type: 'input.recall', sessionId, clientMsgId })) return;
     this.#updateTimeline(machineId, sessionId, (tl) =>
       markRecalling(tl, clientMsgId, this.deps.clock.now(), options.edit === true),
@@ -1385,7 +1473,7 @@ export class TrineClient {
    * 两种都删掉本地条目。排队中 / 离线暂存的要先撤回，走 recallQueued / recallParked。
    */
   discardPending(machineId: string, sessionId: string, clientMsgId: string, options: { edit?: boolean } = {}): boolean {
-    const entry = this.#localEntry(machineId, sessionId, clientMsgId);
+    const entry = this.#pendingInput(machineId, sessionId, clientMsgId);
     if (!entry || (entry.status !== 'cancelled' && entry.status !== 'expired' && entry.status !== 'failed')) return false;
     const text = options.edit === true ? this.#editableText(machineId, sessionId, clientMsgId) : undefined;
     this.#updateTimeline(machineId, sessionId, (tl) => removeLocalEntry(tl, clientMsgId));
@@ -1398,7 +1486,7 @@ export class TrineClient {
    * cancelled / expired 换新 clientMsgId（agent 的去重表可能还记着旧的），旧条目删掉。
    */
   resendPending(machineId: string, sessionId: string, clientMsgId: string): boolean {
-    const entry = this.#localEntry(machineId, sessionId, clientMsgId);
+    const entry = this.#pendingInput(machineId, sessionId, clientMsgId);
     if (!entry) return false;
     if (entry.status === 'failed') return this.retryInput(machineId, sessionId, clientMsgId);
     if (entry.status !== 'cancelled' && entry.status !== 'expired') return false;
@@ -2041,7 +2129,7 @@ export class TrineClient {
     if (!wasOpen && this.#connection?.isOpen && !this.#inbound.isSyncing(machineId, sessionId)) {
       if (this.#deferredSync.has(key) || !this.#timelines.get(key)?.entries.length) this.#syncSession(machineId, sessionId);
     }
-    this.#refreshRecent(machineId, sessionId);
+    if (!wasOpen) this.#refreshRecent(machineId, sessionId);
     return true;
   }
 
@@ -2823,7 +2911,15 @@ export class TrineClient {
     const cancelled = this.#orphanCancels.get(key);
     this.#orphanCancels.delete(key);
     if (cancelled === 'recalled') return;
+    // 扩展动作结果走机器流。会话流的回显可能已通过校验，但当时还没有本地条目可匹配。
+    const scope = timelineKey(machineId, sessionId);
+    const request = this.#unfinished.get(scope);
+    if (request && !cancelled && !this.#restartSync.has(scope)) {
+      const echo = this.#inbound.stagedUserMessage(machineId, sessionId, clientMsgId);
+      if (echo) (request.receipts ??= new Map()).set(clientMsgId, echo);
+    }
     this.#updateTimeline(machineId, sessionId, (tl) => {
+      if (tl.entries.some(e => e.kind === 'user' && e.id === clientMsgId)) return tl;
       const added = addLocalUserEntry(tl, { clientMsgId, text, ts: this.deps.clock.now() });
       return cancelled === undefined
         ? setLocalStatus(added, clientMsgId, 'queued')
@@ -2913,8 +3009,11 @@ export class TrineClient {
     this.#scheduleTimelineSave(key);
     // 同步期间新写的本地条目（发送、撤回等）在预览与正式时间线上同时可见。
     const preview = this.#previews.get(key);
-    if (preview) preview.view = fn(preview.view);
-    this.#emit('timeline', machineId, sessionId, preview?.view ?? next);
+    if (preview) {
+      preview.view = fn(preview.view);
+      if (preview.page) preview.view = withLocalReceipts(preview.view, this.#unfinished.get(key)?.receipts);
+    }
+    this.#emit('timeline', machineId, sessionId, this.visibleTimeline(machineId, sessionId));
   }
 
   #updateSessions(machineId: string, fn: (s: Record<string, SessionMeta>) => Record<string, SessionMeta>): void {
@@ -2937,6 +3036,13 @@ export class TrineClient {
     // online / lastSeenAt / parkedCount 是 transport 帧，每次接入都会重来，不落。
     if (next.info !== cur.info || next.cwd !== cur.cwd) this.#scheduleMachineDocSave(machineId);
     this.#emit('machine', next);
+    if (next.online && (!cur.online || !agentSupportsHistory(cur.info?.agentVersion)) &&
+        agentSupportsHistory(next.info?.agentVersion)) {
+      for (const key of this.#openSessions) {
+        const parsed = parseTimelineKey(key)!;
+        if (parsed.machineId === machineId) this.#refreshRecent(machineId, parsed.sessionId);
+      }
+    }
   }
 
   /**

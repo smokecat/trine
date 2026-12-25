@@ -367,6 +367,35 @@ describe('web lib · in-process e2e', () => {
     );
   }, 15_000);
 
+  test('补发被延迟时先显示本机输入的回显，断线重连后问答和业务事件各一份', async () => {
+    await pair();
+    sockets.hold = f => f.type === 'sync.request' && f.sessionId !== undefined;
+    const sid = await createSession();
+    const displayed: UserEntry['status'][] = [];
+    let echoes = 0;
+    client.on('timeline', (_m, session, view) => {
+      if (session !== sid) return;
+      const row = view.entries.find((e): e is UserEntry => e.kind === 'user' && e.local);
+      if (row) displayed.push(row.status);
+    });
+    client.on('event', (_m, e) => {
+      if (e.type === 'user.message' && e.sessionId === sid) echoes++;
+    });
+    const id = client.sendInput('mbp', sid, 'one input');
+    await waitFor(() => sockets.heldCount === 1 && displayed.includes('confirmed'), '只收到实时回显');
+    expect(client.timeline('mbp', sid).lastAppliedSeq).toBe(0);
+    expect(echoes).toBe(0);
+    sockets.current.close();
+    await waitFor(() => client.connection.status === 'backoff', '进入退避');
+    sockets.release();
+    await waitFor(() => client.timeline('mbp', sid).state === 'idle', '补发至本轮结束');
+    expect(displayed.slice(displayed.indexOf('confirmed')).every(s => s === 'confirmed')).toBeTrue();
+    expect(userEntry(sid, id)).toMatchObject({ status: 'confirmed', local: true });
+    expect(entries(sid).filter(e => e.kind === 'user' || e.kind === 'assistant').map(e => e.text))
+      .toEqual(['one input', 'echo: one input']);
+    expect(echoes).toBe(1);
+  }, 15_000);
+
   test('③ 权限往返：permission.request 卡 → allow → resolved（resolvedBy=本设备）→ 完成', async () => {
     await pair();
     const sid = await createSession();

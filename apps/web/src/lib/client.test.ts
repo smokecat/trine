@@ -1153,6 +1153,29 @@ describe('client · 会话元数据命令与永久删除清理（session-list-v2
   };
   const reqIdOf = (e: ClientToAgentEvent): string => (e as { reqId: string }).reqId;
 
+  test('补发旧的运行状态时，会话列表和最新页不覆盖机器已推送的新状态', async () => {
+    const { client, sockets, a2c } = await connected();
+    const socket = sockets.last;
+    client.openSession('mbp', 's');
+    const read = client.loadHistory('mbp', 's');
+    const session = { ...meta('s'), state: 'running' as const };
+    socket.emitMessage(a2c({ type: 'session.updated', session }, 1));
+    socket.emitMessage(a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, 1, session.lastActivityAt - 100));
+    const boundary = { type: 'sync.done', machineId: 'mbp', sessionId: 's' } as const;
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    socket.emitMessage(a2c({ type: 'session.history.response', sessionId: 's', reqId: 'u1',
+      items: [{ kind: 'user', id: 'sent', text: '继续', ts: session.lastActivityAt }], hasMore: false }, 8));
+    await read;
+    expect(client.sessions('mbp').s?.state).toBe('running');
+    expect(client.visibleTimeline('mbp', 's').state).toBe('running');
+    socket.emitMessage(a2c({ type: 'run.state', sessionId: 's', state: 'running' }, 7));
+    socket.emitMessage({ ...boundary, upTo: 8 });
+    socket.emitMessage(a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, 9));
+    expect(client.sessions('mbp').s?.state).toBe('idle');
+    expect(client.visibleTimeline('mbp', 's').state).toBe('idle');
+    client.stop();
+  });
+
   test('session.removed：sessions / 时间线（内存+文档）/ peer.sessions / inCursors（含落盘）/ capabilities 全清，只报一次', async () => {
     const h = await connected(
       { inCursors: { '': 0, gone: 3, keep: 1 }, sessions: { gone: { lastActivityAt: 1_700_000_000_000 }, keep: { lastActivityAt: 1_700_000_000_000 } } },
@@ -1919,6 +1942,255 @@ describe('最新转录与按序补发并行', () => {
     return { ...h, socket, read, visible: () => h.client.visibleTimeline('mbp', 's').entries.map(e => e.id) };
   };
 
+  for (const first of ['动作结果', '最新页']) {
+    test('扩展代发，执行回显先到，随后收到' + first + '时没有多余的排队条目', async () => {
+      const { client, socket, a2c, read } = await start();
+      socket.emitMessage(a2c({ type: 'user.message', sessionId: 's', clientMsgId: 'ext',
+        messageId: 'ext', uuid: 'row', text: '继续' }, 3));
+      const adopt = () => client.adoptAgentSentInput('mbp', 's', 'ext', '继续');
+      const check = () => {
+        const rows = client.visibleTimeline('mbp', 's').entries.filter(e => e.kind === 'user');
+        expect(rows).toHaveLength(1);
+        expect(rows[0]).toMatchObject({ id: 'ext', status: 'confirmed', uuid: 'row' });
+      };
+      if (first === '动作结果') {
+        adopt();
+        check();
+      }
+      socket.emitMessage(a2c({ ...page, nextBefore: 'row', items: [
+        { kind: 'user', id: 'row', ts: 2, text: '继续' }, ...page.items,
+      ] }, 4));
+      await read;
+      if (first === '最新页') adopt();
+      check();
+      socket.emitMessage({ ...boundary, upTo: 4 });
+      check();
+      client.stop();
+    });
+  }
+
+  test('等最新页时排队输入已经出队，回显先显示，跨页提交和滞后的转录都不能把它藏回去', async () => {
+    const { client, socket, a2c, read, visible, events } = await start();
+    const id = client.sendInput('mbp', 's', '继续');
+    const row = () => client.visibleTimeline('mbp', 's').entries.find(e => e.id === id);
+    socket.emitMessage(a2c({ type: 'input.queued', clientMsgId: id, sessionId: 's' }, 1));
+    expect(row()).toMatchObject({ status: 'queued' });
+    socket.emitMessage(a2c({ ...old, messageId: 'tail' }, 3));
+    socket.emitMessage(a2c({ type: 'user.message', clientMsgId: id, messageId: id, text: '继续', sessionId: 's' }, 7));
+    expect(row()).toMatchObject({ status: 'confirmed' });
+    client.recallQueued('mbp', 's', id, { edit: true });
+    expect(socket.sentFrames.filter(f => f.type === 'relay')).toHaveLength(2);
+    expect(client.timeline('mbp', 's').lastAppliedSeq).toBe(0);
+    expect(events).toEqual([]);
+    socket.emitMessage({ ...boundary, upTo: 7, more: true });
+    expect(row()).toMatchObject({ status: 'confirmed' });
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    expect(visible()).toEqual(['tail', id]);
+    socket.emitMessage(a2c({ ...old, messageId: 'reply' }, 9));
+    expect(visible()).toEqual(['tail', id, 'reply']);
+    socket.emitMessage({ ...boundary, upTo: 9 });
+    expect(visible()).toEqual(['tail', id, 'reply']);
+    expect(events.filter(e => e === 'user.message')).toHaveLength(1);
+    client.stop();
+  });
+
+  test('无需读转录时也即时显示已出队的输入，断线不倒退，补发仍按序定位', async () => {
+    const { client, sockets, clock, a2c, events } = await connected();
+    const socket = sockets.last;
+    const id = client.sendInput('mbp', 's', '继续');
+    const other = client.sendInput('mbp', 's', '继续');
+    const queued = a2c({ type: 'input.queued', sessionId: 's', clientMsgId: id }, 1);
+    const echo = a2c({ type: 'user.message', sessionId: 's', clientMsgId: id, messageId: id, text: '继续' }, 4);
+    const check = () => {
+      const rows = client.visibleTimeline('mbp', 's').entries;
+      expect(rows.find(e => e.id === id)).toMatchObject({ status: 'confirmed' });
+      expect(rows.find(e => e.id === other)).toMatchObject({ status: 'queued' });
+    };
+    socket.emitMessage(queued);
+    socket.emitMessage(a2c({ type: 'input.queued', sessionId: 's', clientMsgId: other }, 2));
+    socket.emitMessage(echo);
+    check();
+    socket.emitClose();
+    check();
+    expect(events).toEqual([]);
+    expect(client.timeline('mbp', 's').lastAppliedSeq).toBe(0);
+    await clock.advance(1000);
+    const next = sockets.last;
+    next.emitOpen();
+    next.emitMessage(queued);
+    next.emitMessage(a2c(old, 3));
+    next.emitMessage({ ...boundary, upTo: 3, more: true });
+    check();
+    next.emitMessage(echo);
+    next.emitMessage({ ...boundary, upTo: 4 });
+    check();
+    expect(client.timeline('mbp', 's').entries.map(e => e.id)).toEqual([other, 'old', id]);
+    expect(events.filter(e => e === 'user.message')).toHaveLength(1);
+    client.stop();
+  });
+
+  test('已收到执行回显的失败条目不能重发，断线丢失回显帧不会将其序号写入缓存', async () => {
+    const { client, sockets, a2c, clock, docs, events } = await connected();
+    const id = client.sendInput('mbp', 's', '继续');
+    const socket = sockets.last;
+    socket.emitMessage(a2c({ type: 'input.rejected', clientMsgId: id, sessionId: 's', reason: '未确认' }, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    socket.emitMessage(a2c({ type: 'user.message', sessionId: 's', clientMsgId: id, messageId: id, text: '继续' }, 7));
+    expect(client.visibleTimeline('mbp', 's').entries[0]).toMatchObject({ status: 'confirmed' });
+    expect(client.retryInput('mbp', 's', id)).toBeFalse();
+    expect(client.discardPending('mbp', 's', id)).toBeFalse();
+    socket.emitClose();
+    await clock.advance(1000);
+    sockets.last.emitOpen();
+    sockets.last.emitMessage({ ...boundary, upTo: 1 });
+    await clock.advance(20);
+    const saved = await loadTimeline(docs, 'mbp/s');
+    expect(saved?.lastAppliedSeq).toBe(1);
+    expect(saved?.entries[0]).toMatchObject({ id, status: 'confirmed', seq: 0 });
+    expect(events).toEqual(['input.rejected']);
+    client.stop();
+  });
+
+  test('转录已确认本地排队消息，断线只丢预览的其他内容，旧排队帧不复活', async () => {
+    const { client, socket, a2c, read, visible, sockets, clock, docs } = await start();
+    const id = client.sendInput('mbp', 's', '继续');
+    const queued = a2c({ type: 'input.queued', sessionId: 's', clientMsgId: id }, 1);
+    socket.emitMessage(queued);
+    const history = a2c({ ...page, nextBefore: id, items: [
+      { kind: 'user', id, ts: 100, text: '继续' }, ...page.items,
+    ] }, 8);
+    socket.emitMessage(history);
+    await read;
+    expect(visible()).toEqual([id, 'tail']);
+    const check = () => expect(client.visibleTimeline('mbp', 's').entries[0]).toMatchObject({ id, status: 'confirmed' });
+    check();
+    socket.emitClose();
+    expect(visible()).toEqual([id]);
+    check();
+    await clock.advance(1000);
+    const saved = await loadTimeline(docs, 'mbp/s');
+    expect(saved?.lastAppliedSeq).toBe(0);
+    expect(saved?.entries.map(e => e.id)).toEqual([id]);
+    expect(saved?.history).toBeUndefined();
+    const next = sockets.last;
+    next.emitOpen();
+    next.emitMessage(queued);
+    next.emitMessage({ ...boundary, upTo: 1, more: true });
+    check();
+    next.emitMessage(history);
+    next.emitMessage({ ...boundary, upTo: 8 });
+    check();
+    expect(visible()).toEqual([id]);
+    client.stop();
+  });
+
+  test('发送后断线，重连时最新转录已含同 ID 提问和回复，补发追上前也只显示一份', async () => {
+    const { client, sockets, socket, a2c, clock, docs, read, visible, events } = await start();
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    const id = client.sendInput('mbp', 's', '继续');
+    const echo = a2c({ type: 'user.message', sessionId: 's', messageId: id, clientMsgId: id, text: '继续' }, 10);
+    socket.emitMessage(echo);
+    socket.emitMessage(a2c(old, 1));
+    socket.emitMessage({ ...boundary, upTo: 1, more: true });
+    socket.emitClose();
+    await clock.advance(1000);
+    const next = sockets.last;
+    next.emitOpen();
+    const refresh = client.loadHistory('mbp', 's');
+    next.emitMessage(a2c({ ...page, reqId: 'u3', items: [
+      ...page.items, { kind: 'user', id, text: '继续', ts: 124 },
+      { kind: 'assistant', id: 'reply', text: '回答', ts: 125 },
+    ] }, 20));
+    await refresh;
+    const check = () => {
+      expect(visible()).toEqual(['tail', id, 'reply']);
+      expect(client.visibleTimeline('mbp', 's').entries[1]).toMatchObject({ local: true, status: 'confirmed' });
+    };
+    check();
+    expect(client.peer!.machines.mbp!.inCursors.s).toBe(1);
+    expect(events).toEqual(['assistant.done']);
+    expect((await loadTimeline(docs, 'mbp/s'))?.entries.some(e => e.id === 'reply')).toBeFalse();
+    next.emitMessage(echo);
+    next.emitMessage({ ...boundary, upTo: 10, more: true });
+    check();
+    next.emitMessage(a2c({ ...old, messageId: 'reply', text: '回答' }, 18));
+    next.emitMessage({ ...boundary, upTo: 20 });
+    expect(visible()).toEqual(['old', 'tail', id, 'reply']);
+    expect(client.timeline('mbp', 's').entries[2]).toMatchObject({ status: 'confirmed', seq: 10 });
+    expect(events.filter(e => e === 'user.message')).toHaveLength(1);
+    client.stop();
+  });
+
+  for (const first of ['echo', 'page']) {
+    test('回显用 UUID 关联转录，旧帧未补完也能确认，先到的是 ' + first, async () => {
+      const { client, socket, a2c, read, visible } = await start();
+      const id = client.sendInput('mbp', 's', '同文');
+      const other = client.sendInput('mbp', 's', '同文');
+      const echo = a2c({ type: 'user.message', sessionId: 's', messageId: id, clientMsgId: id,
+        uuid: 'transcript', text: '同文' }, 7);
+      if (first === 'echo') socket.emitMessage(echo);
+      socket.emitMessage(a2c({ ...page, nextBefore: 'transcript', items: [
+        { kind: 'user', id: 'transcript', text: '同文', ts: 123 }, ...page.items,
+      ] }, 8));
+      await read;
+      if (first === 'page') socket.emitMessage(echo);
+      expect(visible()).toEqual([id, 'tail', other]);
+      expect(client.visibleTimeline('mbp', 's').entries[0]).toMatchObject({ status: 'confirmed', uuid: 'transcript' });
+      expect(client.visibleTimeline('mbp', 's').entries[2]).toMatchObject({ status: 'sending' });
+      expect(client.timeline('mbp', 's').lastAppliedSeq).toBe(0);
+      socket.emitMessage({ ...boundary, upTo: 8 });
+      expect(visible()).toEqual([id, 'tail', other]);
+      client.stop();
+    });
+  }
+
+  test('历史快照还不含刚发送的消息，迟到的回显仍能在回复前确认它，不追加已翻过的旧轮次', async () => {
+    const { client, socket, a2c, read, visible } = await start();
+    const id = client.sendInput('mbp', 's', '继续');
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    socket.emitMessage(a2c({ ...old, messageId: 'reply', text: '答复' }, 9));
+    socket.emitMessage(a2c({ type: 'user.message', sessionId: 's', clientMsgId: 'earlier',
+      messageId: 'earlier', text: '继续' }, 1));
+    socket.emitMessage(a2c({ type: 'user.message', sessionId: 's', clientMsgId: id,
+      messageId: id, text: '继续' }, 7));
+    expect(visible()).toEqual(['tail', id, 'reply']);
+    expect(client.visibleTimeline('mbp', 's').entries[1]).toMatchObject({ status: 'confirmed', seq: 7 });
+    expect(client.timeline('mbp', 's').lastAppliedSeq).toBe(0);
+    socket.emitMessage({ ...boundary, upTo: 9 });
+    expect(client.timeline('mbp', 's').entries.filter(e => e.id === id)).toHaveLength(1);
+    client.stop();
+  });
+
+  test('补发先越过历史页、还没追上已展示的实时回复时，消息和运行状态不倒退', async () => {
+    const { client, socket, a2c, read, visible } = await start();
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    const id = client.sendInput('mbp', 's', '继续');
+    socket.emitMessage(a2c({ type: 'user.message', sessionId: 's', clientMsgId: id, messageId: id, text: '继续' }, 10));
+    socket.emitMessage(a2c({ type: 'run.state', sessionId: 's', state: 'running' }, 11));
+    socket.emitMessage(a2c({ type: 'assistant.delta', sessionId: 's', messageId: 'reply', text: 'A' }, 12));
+    const check = (text: string) => {
+      expect(visible()).toEqual(['tail', id, 'run.state:11', 'reply']);
+      const tl = client.visibleTimeline('mbp', 's');
+      expect(tl.entries[1]).toMatchObject({ status: 'confirmed' });
+      expect(tl.state).toBe('running');
+      expect(tl.entries.at(-1)).toMatchObject({ text });
+    };
+    check('A');
+    socket.emitMessage({ ...boundary, upTo: 8, more: true });
+    expect(client.timeline('mbp', 's').lastAppliedSeq).toBe(8);
+    check('A');
+    socket.emitMessage(a2c({ type: 'assistant.delta', sessionId: 's', messageId: 'reply', text: 'B' }, 13));
+    socket.emitMessage({ ...boundary, upTo: 11, more: true });
+    check('AB');
+    socket.emitMessage({ ...boundary, upTo: 13 });
+    check('AB');
+    client.stop();
+  });
+
   test('最新页及新发送的回显先展示，旧页不闪回，最终只提交一次，delta 不重复', async () => {
     const { client, socket, a2c, clock, docs, read, visible, events } = await start();
     socket.emitMessage(a2c({ ...page, reqId: 'stale' }, 2));
@@ -2039,6 +2311,58 @@ describe('最新转录与按序补发并行', () => {
     client.stop();
   });
 
+  for (const reconnect of ['Web', 'Agent']) {
+    test(reconnect + ' 重连且没有积压页，已缓存的会话仍为未结清的排队输入核对一次转录', async () => {
+      const { client, sockets, clock, a2c } = await connected({}, async docs => {
+        await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
+          items: [{ kind: 'assistant', id: 'tail', text: '前文', ts: 1 }], hasMore: false,
+        }));
+      });
+      let socket = sockets.last;
+      const online = { type: 'machine.status', machineId: 'mbp', online: true, lastSeenAt: 5 } as const;
+      socket.emitMessage(online);
+      socket.emitMessage(a2c({ type: 'machine.info', info: {
+        name: 'agent', platform: 'linux', osVersion: '1', agentVersion: '0.38.0', claudeVersion: '1',
+        activeSessionCount: 0, historyDetails: true,
+      } }, 1));
+      client.openSession('mbp', 's');
+      socket.emitMessage({ ...boundary, upTo: 0 });
+      const id = client.sendInput('mbp', 's', '继续');
+      socket.emitMessage(a2c({ type: 'input.queued', sessionId: 's', clientMsgId: id }, 1));
+      const other = client.sendInput('mbp', 's', '继续');
+      socket.emitMessage(a2c({ type: 'input.queued', sessionId: 's', clientMsgId: other }, 2));
+      const sent = () => sockets.sockets.flatMap(s => s.sentFrames.filter(f => f.type === 'relay'))
+        .map(f => openJson(f, client.publicKeys.box, agent.secretKey) as ClientToAgentEvent);
+      expect(sent().map(e => e.type)).toEqual(['input.send', 'input.send']);
+      if (reconnect === 'Web') {
+        socket.emitClose();
+        await clock.advance(1000);
+        socket = sockets.last;
+        socket.emitOpen();
+        socket.emitMessage(online);
+        socket.emitMessage({ type: 'sync.done', machineId: 'mbp', upTo: 1 });
+        expect(sent()).toHaveLength(2);
+        socket.emitMessage({ ...boundary, upTo: 2 });
+      } else {
+        socket.emitMessage({ ...online, online: false });
+        socket.emitMessage(online);
+      }
+      expect(sent().at(-1)).toMatchObject({ type: 'session.history.request', sessionId: 's', limit: 60 });
+      socket.emitMessage(a2c({ ...page, reqId: 'u3', items: [
+        ...page.items, { kind: 'user', id, ts: 124, text: '继续' }, { kind: 'assistant', id: 'reply', ts: 125, text: '答复' },
+      ] }, 8));
+      await flushMicrotasks();
+      const rows = client.visibleTimeline('mbp', 's').entries;
+      expect(rows.map(e => e.id)).toEqual(['tail', id, 'reply', other]);
+      expect(rows[1]).toMatchObject({ local: true, status: 'confirmed' });
+      expect(rows[3]).toMatchObject({ local: true, status: 'queued' });
+      socket.emitMessage(online);
+      socket.emitMessage(a2c({ type: 'run.state', sessionId: 's', state: 'idle' }, 9));
+      expect(sent().map(e => e.type)).toEqual(['input.send', 'input.send', 'session.history.request']);
+      client.stop();
+    });
+  }
+
   test('已缓存的长会话发现多页积压后只刷新一次最新页，打开短会话不额外读取', async () => {
     const h = await connected({}, async docs => {
       await saveTimeline(docs, 'mbp/s', mergeHistory(emptyTimeline(), {
@@ -2085,6 +2409,20 @@ describe('最新转录与按序补发并行', () => {
     socket.emitMessage({ ...boundary, upTo: 10 });
     expect(restored).toEqual(['我要修改']);
     expect(client.timeline('mbp', 's').entries.map(e => e.id)).toEqual(['tail']);
+    client.stop();
+  });
+
+  test('旧页提交的拒收回执及时更新预览，只在正式提交后允许重试', async () => {
+    const { client, socket, a2c, read } = await start();
+    const id = client.sendInput('mbp', 's', '继续');
+    socket.emitMessage(a2c(page, 8));
+    await read;
+    socket.emitMessage(a2c({ type: 'input.rejected', sessionId: 's', clientMsgId: id, reason: '未接收' }, 5));
+    expect(client.retryInput('mbp', 's', id)).toBeFalse();
+    socket.emitMessage({ ...boundary, upTo: 5, more: true });
+    expect(client.visibleTimeline('mbp', 's').entries.at(-1)).toMatchObject({ status: 'failed', failReason: '未接收' });
+    expect(client.retryInput('mbp', 's', id)).toBeTrue();
+    expect(client.visibleTimeline('mbp', 's').entries.at(-1)).toMatchObject({ status: 'sending' });
     client.stop();
   });
 

@@ -32,6 +32,7 @@
  * 对重复 clientMsgId 仍回 `input.queued`，parked 投递与 agent 自己的补发
  * 也可能让同一条 input.send 两次进 agent，于是 `input.queued` 可能在
  * `confirmed` 之后才到（评审 C4）。
+ * 刷新时未收到确认也会标为 failed。只有匹配的回显或转录能证明它已进入对话。
  */
 import { PermissionOptionSchema } from '@trine/core';
 import { LongTaskInputSchema } from '@trine/core/protocol';
@@ -489,6 +490,22 @@ function findIndex(tl: Timeline, kind: TimelineEntry['kind'], id: string): numbe
   return tl.entries.findIndex((e) => e.kind === kind && e.id === id);
 }
 
+/** 匹配的转录或回显可纠正未收到回执的失败。过期、撤回和取消仍是终态。 */
+export function canConfirmLocal(entry: TimelineEntry): boolean {
+  return entry.kind === 'user' && entry.local &&
+    (entry.status === 'failed' || !isTerminalStatus(entry.status ?? 'sending'));
+}
+
+function confirmLocal(entry: UserEntry): UserEntry {
+  const { recallingAt: _r, recallForEdit: _e, failReason: _f, parkedSeq: _p, expiresAt: _x, ...rest } = entry;
+  return { ...rest, status: 'confirmed' };
+}
+
+/** 已经核对身份但没有按序收到回显时，只确认本地输入，不引入未提交的正文和序号。 */
+export function confirmLocalIdentity(entry: UserEntry, receipt: Pick<UserEntry, 'messageId' | 'uuid' | 'ts'>): UserEntry {
+  return { ...confirmLocal(entry), messageId: receipt.messageId, uuid: receipt.uuid, ts: receipt.ts };
+}
+
 /**
  * 把一条**会话级** a2c 事件应用到时间线。机器级事件（machine.info / cwd.* /
  * session.list.response 等）不该进来；进来了原样返回（只推进 lastAppliedSeq
@@ -543,19 +560,20 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
     }
     case 'user.message': {
       // 回显迟于历史页到达时，转录已经给出这条消息的位置。保留附件及本地发送状态。
-      const historical = event.uuid === undefined ? -1 : tl.entries.findIndex(e =>
-        e.kind === 'user' && isHistoryEntry(e) && e.id === event.uuid);
+      const historical = tl.entries.findIndex(e =>
+        e.kind === 'user' && !e.local && isHistoryEntry(e) && e.id === (event.uuid ?? event.messageId));
       // 带 clientMsgId **且命中本地条目**才升级；否则追加（agent 对所有设备的
       // 回显都带 clientMsgId，不能用「带不带」判断是不是自己发的——评审 C4）
       if (event.clientMsgId !== undefined) {
         const idx = tl.entries.findIndex((e) => e.kind === 'user' && e.local && e.id === event.clientMsgId);
         if (idx >= 0) {
-          const { recallingAt: _r, recallForEdit: _e, ...cur } = tl.entries[idx] as UserEntry;
-          const status = transitionLocalStatus(cur.status ?? 'sending', 'confirmed');
+          const cur = tl.entries[idx] as UserEntry;
           // 回显的位置就是它进入对话的位置：挪到末尾。排队 / 离线暂存的自不必说；sending
           // 也要挪——上一轮快结束时发出的，到 agent 时可能已空闲、直接执行，而上一轮最后
           // 的回复已经追加在这条本地条目后面了
-          const moved = cur.status === undefined || !isTerminalStatus(cur.status);
+          // 预览可能已展示了本轮的回复。迟到的旧回显只能原位确认，或与转录行合并。
+          const confirming = canConfirmLocal(cur);
+          const moved = confirming && seq >= tl.lastAppliedSeq;
           const entries = historical >= 0 ? tl.entries.filter((_, i) => i !== idx)
             : moved ? [...tl.entries.slice(0, idx), ...tl.entries.slice(idx + 1), tl.entries[idx]!] : tl.entries;
           const target = historical >= 0 ? historical - Number(idx < historical) : moved ? entries.length - 1 : idx;
@@ -563,8 +581,7 @@ export function applyEvent(tl: Timeline, event: AgentToClientEvent): Timeline {
             tl,
             replaceEntry(entries, target, {
               ...(historical >= 0 && (tl.entries[historical] as UserEntry)),
-              ...cur,
-              status,
+              ...(confirming ? confirmLocal(cur) : cur),
               messageId: event.messageId,
               text: event.text,
               ...(event.origin && { origin: event.origin }),
@@ -1227,7 +1244,7 @@ export function markSendingAsFailed(tl: Timeline): Timeline {
   const entries = tl.entries.map((e) => {
     if (e.kind !== 'user' || !e.local || e.status !== 'sending') return e;
     changed = true;
-    return { ...e, status: 'failed' as const, failReason: '页面刷新时尚未发出' };
+    return { ...e, status: 'failed' as const, failReason: '刷新时尚未收到发送确认，请先核对会话' };
   });
   return changed ? { ...tl, entries } : tl;
 }
@@ -1284,17 +1301,16 @@ export function rewindTargetId(entry: UserEntry): string | undefined {
 // ---------------------------------------------------------------------------
 
 /**
- * 历史条目：由 mergeHistory 以 seq 0 前插的条目（本地发出的 user 条目确认前也是
- * seq 0，但它 `local: true`，不算）。
+ * 由转录给出位置、尚无实时帧的条目。未确认的本地消息也是 seq 0，但不能充当翻页锚点。
  */
 export function isHistoryEntry(entry: TimelineEntry): boolean {
-  return entry.seq === 0 && !(entry.kind === 'user' && entry.local);
+  return entry.seq === 0 && (entry.kind !== 'user' || !entry.local || entry.status === 'confirmed');
 }
 
 /** 只有转录身份可用于对账；旧版缺失 uuid 时不按同文或时间猜测。 */
 export function transcriptIds(entry: TimelineEntry): string[] {
   if (entry.kind === 'assistant' || entry.kind === 'tool') return [entry.id];
-  if (entry.kind !== 'user' || (entry.local && entry.seq === 0)) return [];
+  if (entry.kind !== 'user' || (entry.seq === 0 && !isHistoryEntry(entry))) return [];
   return [entry.id, entry.messageId, entry.uuid].filter((id): id is string => id !== undefined);
 }
 
@@ -1378,11 +1394,14 @@ export function mergeHistory(
   let checkedEnd = 0;
   for (const [i, entry] of tl.entries.entries()) {
     if (i === prefix && isHistoryEntry(entry)) prefix++;
-    for (const id of new Set(transcriptIds(entry))) {
+    // Codex 转录用 clientMsgId 标识本机输入。它可与本页精确匹配，但确认前不能用作游标。
+    const pending = entry.seq === 0 && canConfirmLocal(entry);
+    for (const id of pending ? [entry.id] : new Set(transcriptIds(entry))) {
       const key = `${entry.kind}:${id}`;
       const matches = positions.get(key);
       if (matches) matches.push(i);
       else positions.set(key, [i]);
+      if (pending) continue;
       if (id === before) anchor = i;
       if (id === lastChecked) checkedEnd = i + 1;
     }
@@ -1416,8 +1435,13 @@ export function mergeHistory(
     if (used.has(index)) continue;
     for (const i of matches) used.add(i);
     let entry = tl.entries[index]!;
-    if (entry.kind === 'tool' && item.kind === 'tool') entry = mergeHistoryTool(entry, item);
-    if (item.kind !== 'tool' && entry.kind === item.kind && isHistoryEntry(entry) &&
+    if (entry.kind === 'user' && item.kind === 'user' && entry.local) {
+      if (entry.seq === 0 && canConfirmLocal(entry)) {
+        // 保留本地完整正文、附件和任务关联。真正的 seq 只由回显补上，迟到时不再挪动。
+        entry = confirmLocalIdentity(entry, { messageId: item.id, uuid: item.id, ts: item.ts });
+      }
+    } else if (entry.kind === 'tool' && item.kind === 'tool') entry = mergeHistoryTool(entry, item);
+    else if (item.kind !== 'tool' && entry.kind === item.kind && isHistoryEntry(entry) &&
         (legacyHistoryText(entry) || (item.historyText && entry.historyText?.version !== item.historyText.version &&
           (entry.historyText || entry.text.length < item.historyText.total)) ||
           (entry.historyText && !item.historyText && item.text.length <= 8192))) {
@@ -1494,7 +1518,8 @@ export function mergeHistory(
       }
       if (i < leading) slot = Math.min(slot, headSlot);
       if (isHistoryEntry(entry)) {
-        while (slot > 0 && isPendingEntry(retained[slot - 1]!, false)) slot--;
+        // 另一条仍在 sending 的输入也尚未进入对话，历史回复不能插到它后面。
+        while (slot > 0 && isPendingEntry(retained[slot - 1]!, true)) slot--;
       }
       const group = inserts.get(slot) ?? [];
       group.push(entry, ...carry);

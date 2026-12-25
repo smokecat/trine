@@ -516,6 +516,10 @@ describe('pendingItemView（排队托盘的一行）', () => {
   });
 
   test('发送中：转圈、没有动作', () => {
+    const sending = user({ status: 'sending' });
+    expect(pendingHeadline([sending])).toBe('1 条等待发送确认');
+    expect(pendingHeadline([sending, user({ id: 'b', status: 'queued' })]))
+      .toBe('1 条等待发送确认 · 1 条排队中 · 当前任务结束后依次发送');
     expect(pendingItemView(user({ status: 'sending' }), expiry, T0)).toEqual({
       label: '发送中…',
       tone: 'muted',

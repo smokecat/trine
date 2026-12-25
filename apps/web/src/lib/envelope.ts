@@ -117,6 +117,16 @@ export class Inbound {
     return this.#syncing.size;
   }
 
+  /** 跨流的扩展结果可能比执行回显晚到。只查 onStaged 会放行的暂存帧。 */
+  stagedUserMessage(machineId: string, sessionId: string, clientMsgId: string) {
+    const sync = this.#syncing.get(scopeKey(machineId, sessionId));
+    if (!sync) return;
+    const cursor = this.options.cursor.get(machineId, sessionId);
+    for (const event of sync.stash.values()) {
+      if (event.seq > cursor && event.type === 'user.message' && event.clientMsgId === clientMsgId) return event;
+    }
+  }
+
   /** 新连接建立前：清暂存、清同步标记、清倒退计数 */
   onConnectionReset(): void {
     this.#syncing.clear();

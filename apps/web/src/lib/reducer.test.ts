@@ -80,6 +80,16 @@ describe('reducer · user.message 判别', () => {
     expect(tl.entries[0]?.ts).toBe(5000);
   });
 
+  test('刷新时没有回执，补发给出确切确认后移出失败托盘并恢复对话顺序', () => {
+    let tl = addLocalUserEntry(emptyTimeline(), { clientMsgId: 'c1', text: '继续', ts: 1 });
+    tl = markSendingAsFailed(tl);
+    tl = apply(tl, ev({ type: 'assistant.done', ...S, messageId: 'prior', text: '上轮' }, 3));
+    tl = apply(tl, ev({ type: 'user.message', ...S, messageId: 'c1', clientMsgId: 'c1', text: '继续' }, 4));
+    expect(tl.entries.map(e => e.id)).toEqual(['prior', 'c1']);
+    expect(tl.entries[1]).toMatchObject({ status: 'confirmed', seq: 4 });
+    expect(tl.entries[1]).not.toHaveProperty('failReason');
+  });
+
   test('带 clientMsgId 但不命中（别的设备发的）→ 追加为非本地条目', () => {
     const tl = apply(emptyTimeline(), ev({ type: 'user.message', ...S, messageId: 'u2', clientMsgId: 'other-device-msg', text: 'yo' }));
     expect(tl.entries).toEqual([expect.objectContaining({ kind: 'user', id: 'u2', local: false, text: 'yo' })]);
@@ -577,6 +587,29 @@ describe('reducer · 后台任务（background-tasks）', () => {
 describe('reducer · 附件', () => {
   const ref = { name: 'a.png', mime: 'image/png', size: 3, kind: 'image' as const, blobId: 'b'.repeat(22), key: 'k'.repeat(43) };
   const fresh = { ...ref, blobId: 'n'.repeat(22) };
+
+  test('转录先确认本地输入，保留正文和附件，落盘后迟到的无 UUID 回显只更新原位置', async () => {
+    const page = { items: [
+      { kind: 'user' as const, id: 'c1', text: '摘要', ts: 3 },
+      { kind: 'assistant' as const, id: 'reply', text: '答复', ts: 4 },
+    ], hasMore: false };
+    const local = addLocalUserEntry(emptyTimeline(), { clientMsgId: 'c1', text: '完整提问', ts: 1, attachments: [ref] });
+    for (const pending of [local, markSendingAsFailed(local), markRecalling(setLocalStatus(local, 'c1', 'queued'), 'c1', 2, true)]) {
+      const merged = mergeHistory(pending, page);
+      expect(merged.entries.map(e => e.id)).toEqual(['c1', 'reply']);
+      expect(merged.entries[0]).toMatchObject({ local: true, status: 'confirmed', attachments: [ref], text: '完整提问', seq: 0, ts: 3 });
+      expect(merged.entries[0]).not.toHaveProperty('recallingAt');
+      expect(merged.entries[0]).not.toHaveProperty('failReason');
+      expect(merged.lastAppliedSeq).toBe(0);
+      expect(mergeHistory(merged, page)).toBe(merged);
+      const docs = new MemoryDocStore();
+      await saveTimeline(docs, 'm/s', merged);
+      const restored = (await loadTimeline(docs, 'm/s'))!;
+      const final = apply(restored, ev({ type: 'user.message', ...S, messageId: 'c1', clientMsgId: 'c1', text: '完整提问' }, 8));
+      expect(final.entries.map(e => e.id)).toEqual(['c1', 'reply']);
+      expect(final.entries[0]).toMatchObject({ local: true, status: 'confirmed', attachments: [ref], seq: 8 });
+    }
+  });
 
   test('本地条目带附件；回显确认后保留，别的设备的回显也带上', () => {
     let tl = addLocalUserEntry(emptyTimeline(), { clientMsgId: 'c1', text: '', ts: 1, attachments: [ref] });
