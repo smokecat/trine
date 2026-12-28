@@ -23,7 +23,9 @@ import { CliOrigins } from '../control/origins.ts';
 import { homedir } from 'node:os';
 import { PromptStore } from './prompt-store.ts';
 import { join, resolve } from 'node:path';
-import { CLAUDE_ENGINE_ID, FS_READ_DEFAULT_MAX_BYTES, type AgentToClientEvent, type EngineSummary, type MachineInfo, type SessionMeta, type TransportFrame } from '@trine/core';
+import { CLAUDE_ENGINE_ID, FS_READ_DEFAULT_MAX_BYTES, SPEECH_MAX_AUDIO_BYTES, SPEECH_MAX_DURATION_SEC, type AgentToClientEvent, type EngineSummary, type MachineInfo, type SessionMeta, type TransportFrame } from '@trine/core';
+import { SpeechService, type SpeechRunner } from '../speech/service.ts';
+import { createSpeechWorker, probeSpeech, type SpeechWorker } from '../speech/worker.ts';
 import type {
   deleteSession,
   getSessionInfo,
@@ -162,6 +164,8 @@ export interface AgentAppDeps {
   probeGeminiQuota?: (signal: AbortSignal) => Promise<NonNullable<EngineSummary['rateLimits']>['windows'] | undefined>;
   /** 扩展进程执行（测试注入假 runner）；默认真起子进程 */
   extRunner?: Pick<ExtensionRunner, 'run'>;
+  /** 本机语音听写执行器（测试注入假 runner）；注入时直接启用 speech 能力 */
+  speechRunner?: SpeechRunner;
   /** 首次生成身份时指定 machineId（测试） */
   machineId?: string;
   /**
@@ -206,6 +210,8 @@ export class AgentApp {
   /** 斜杠命令探测（router 用；退出时收掉在跑的探测子进程） */
   #commandsProbe!: CommandsProbe;
   #sideChats!: SideChats;
+  #speech: SpeechService | undefined;
+  #speechWorker: SpeechWorker | undefined;
   /** 文件查看；undefined = 关闭（machine.info 不带 files） */
   #files: FileService | undefined;
   #planUsage!: PlanUsageTracker;
@@ -435,7 +441,13 @@ export class AgentApp {
       onSideRequest: (deviceId, request) => {
         if (!app.#stopped && !app.#restart.exiting) app.#sideChats.receive(deviceId, request);
       },
-      onClose: () => app.#sideChats.clear(),
+      onSpeechRequest: (deviceId, request) => {
+        if (!app.#stopped && !app.#restart.exiting) app.#speech?.receive(deviceId, request);
+      },
+      onClose: () => {
+        app.#sideChats.clear();
+        app.#speech?.clear();
+      },
       onInboundDropped: (failure, detail) => log(`[app] 丢弃入站帧 ${failure}: ${detail}`),
       onTransportFrame: (frame) => app.#onTransportFrame(frame),
       onPairingRequest: (session) => app.onPairingRequest?.(session),
@@ -604,6 +616,28 @@ export class AgentApp {
       },
       now,
     );
+    if (deps.speechRunner) {
+      app.#speech = new SpeechService(
+        (deviceId, body) => node.sendSpeechReply(deviceId, body),
+        deps.speechRunner,
+        now,
+      );
+    } else if (config.speech) {
+      const { python, model } = config.speech;
+      const probed = await probeSpeech(python, model);
+      if (probed.ok) {
+        const worker = createSpeechWorker(python, model);
+        app.#speechWorker = worker;
+        app.#speech = new SpeechService(
+          (deviceId, body) => node.sendSpeechReply(deviceId, body),
+          (mime, audio, signal) => worker.transcribe(mime, audio, signal),
+          now,
+        );
+        log('[speech] 本机离线语音听写已启用');
+      } else {
+        log(`[speech] 语音听写探测失败，已忽略（普通会话照常运行）：${probed.reason}`);
+      }
+    }
     app.#autoUpdate = autoUpdate;
     autoUpdate.onChange = () => app.#emitMachine({ type: 'machine.info', info: app.machineInfo() });
     app.#codex = codex;
@@ -777,7 +811,7 @@ export class AgentApp {
           }).finally(() => {
             precheckProc = undefined;
           })),
-      busySessions: () => manager.busyCount + router.inFlight + app.#sideChats.busy,
+      busySessions: () => manager.busyCount + router.inFlight + app.#sideChats.busy + (app.#speech?.busy ?? 0),
       exit: async (marker) => {
         if (app.onRestart === undefined) throw new Error('这个 agent 进程不支持自重启');
         await writeRestartMarker(paths.restartMarker, marker);
@@ -863,6 +897,8 @@ export class AgentApp {
     if (this.#stopped) return;
     this.#stopped = true;
     this.#sideChats.clear();
+    this.#speech?.clear();
+    this.#speechWorker?.close();
     const quiet = !this.#restart.exiting && !this.router.hasPendingWork && this.manager.busyCount === 0;
     clearInterval(this.#taskTimer);
     this.router.tasks?.close();
@@ -937,6 +973,7 @@ export class AgentApp {
     if (removed) {
       this.router.tasks?.tick();
       this.#sideChats.clear(deviceId);
+      this.#speech?.clear(deviceId);
       this.#extensions.forgetDevice(deviceId);
       this.log(`[app] 已移除配对设备 ${deviceId}`);
     }
@@ -963,6 +1000,12 @@ export class AgentApp {
     if (this.router.tasks) {
       info.longTasks = true;
       info.longTaskStart = this.#codex?.supportsGoals === true && this.#codex.summary().available;
+    }
+    if (this.#speech) {
+      info.speech = {
+        maxAudioBytes: SPEECH_MAX_AUDIO_BYTES,
+        maxDurationSec: SPEECH_MAX_DURATION_SEC,
+      };
     }
     return this.prompts ? { ...info, promptLibrary: this.prompts.current } : info;
   }

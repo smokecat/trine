@@ -49,6 +49,27 @@ The engine, operating system and model provider can have their own diagnostic
 logging and data retention policies. The original history remains in its usual
 locations.
 
+## Local voice dictation
+
+Optional voice dictation records audio in the browser and transcribes it on the
+selected agent machine using a local SenseVoice model. The feature is off by
+default and only advertised after the agent's startup probe verifies the Python
+environment and local model directory configured via `TRINE_SPEECH_PYTHON` and
+`TRINE_SPEECH_MODEL`.
+
+Audio travels inside a single online-only `live` ciphertext frame (capped at
+280 KiB raw audio / 60 seconds). The relay sees only routing metadata, device
+IDs, ciphertext size and timing, and forwards without persisting, offline-queueing
+or replaying the frame (only transient in-memory backpressure queueing on the
+active socket). The agent issues a fresh single-use challenge before
+accepting audio (`speech.hello` never loads the model), runs at most one
+transcription at a time, decodes and resamples in memory with PyAV under strict
+frame and duration limits, and discards raw audio without writing it to disk.
+Failed clips stay only in the browser tab's memory until retried or discarded
+(unreferencing the `Blob` on completion, cancel or session switch; a page
+reload loses them). Transcribed text is inserted into the draft composer for
+review and is never auto-sent.
+
 ## What encryption does not protect
 
 - Browser private keys are stored in localStorage; cached conversations use IndexedDB.

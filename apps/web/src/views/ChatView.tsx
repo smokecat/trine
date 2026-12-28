@@ -58,6 +58,7 @@ import { resolvedAliasModel, shortModel } from '@/components/list/sorting.ts';
 import { Composer } from '@/components/composer/Composer.tsx';
 import { TOUCH_QUERY } from '@/components/composer/composer-keys.ts';
 import { useAttachmentDrafts } from '@/components/composer/use-attachment-drafts.ts';
+import { useDictation } from '@/components/composer/use-dictation.ts';
 import { attachmentRefs, hasFiles } from '@/lib/attachment-model.ts';
 import type { SlashItem } from '@/components/composer/slash-model.ts';
 import {
@@ -400,6 +401,38 @@ export function ChatView(): React.JSX.Element {
   const binding = useMemo(() => task && taskLocked ? { id: task.id, revision: task.revision } : undefined,
     [taskLocked, task?.id, task?.revision]);
   const attach = useAttachmentDrafts(key, binding);
+  const [dictationApply, setDictationApply] = useState<{
+    id: number;
+    sessionKey: string;
+    apply: (current: string, selection: { start: number; end: number } | null) => { text: string; caret: number };
+  } | undefined>(undefined);
+  useEffect(() => {
+    setDictationApply(undefined);
+  }, [key]);
+  const applyDictationDraft = useCallback(
+    (updater: (current: string, selection: { start: number; end: number } | null) => { text: string; caret: number }) => {
+      setDictationApply((prev) => ({ id: (prev?.id ?? 0) + 1, sessionKey: key, apply: updater }));
+    },
+    [key],
+  );
+  const activeDictationApply =
+    dictationApply && dictationApply.sessionKey === key
+      ? {
+          id: dictationApply.id,
+          apply: dictationApply.apply,
+          onDone: () => setDictationApply((prev) => (prev?.id === dictationApply.id ? undefined : prev)),
+        }
+      : undefined;
+  const speechCapability = machine?.liveRelay ? machine.info?.speech : undefined;
+  const dictation = useDictation({
+    sessionKey: key,
+    machineId,
+    client,
+    capability: speechCapability,
+    online: connected && machine?.online === true && machine?.liveRelay === true,
+    draft,
+    onApplyDraft: applyDictationDraft,
+  });
   const engineCaps = capabilitiesOf(machine?.info, meta);
   /** 非 Claude 会话在头部标出引擎，且不显示 Claude 的权限模式 */
   const engineTagText = meta?.engine === undefined ? undefined : (sessionEngineTag(machine?.info, meta) ?? meta.engine);
@@ -1023,6 +1056,8 @@ export function ChatView(): React.JSX.Element {
           sendKey={prefs.sendKey}
           pending={pendingEntries.length > 0 ? <PendingTray entries={pendingEntries} onAction={onPendingAction} /> : undefined}
           insertRequest={insertRequest}
+          dictation={dictation}
+          dictationApply={activeDictationApply}
           extraPicker={
             composerExts !== null && composerExts.length > 0
               ? {

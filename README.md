@@ -80,6 +80,13 @@ your own machines, and each relay serves a single owner.
   The prompt button (under `+` on phones) combines all paired libraries and local snippets.
   Cached snippets work offline. Shared edits require a connection and reject stale versions.
   Older agents support local snippets only.
+- Optional local voice dictation in the session composer: tap the microphone to record (up to 60 s)
+  and tap confirm to transcribe on the selected agent machine using a local SenseVoice model. Audio
+  travels inside a single online-only encrypted `live` frame without being saved on the relay or
+  agent, and the transcript is inserted at the cursor for review before sending (failed clips stay
+  in tab memory for one-tap retry). Off by default; enable on the agent by setting both
+  `TRINE_SPEECH_PYTHON` (a Python environment with `av`, `numpy`, `opencc`, `faster-whisper` and
+  `sherpa-onnx`) and `TRINE_SPEECH_MODEL` (directory with `model.int8.onnx` and `tokens.txt`).
 - Lists, resumes, renames and archives sessions across paired machines; right-click,
   multi-select (Ctrl/Cmd/Shift-click) or the directory menu to archive in bulk, and copy a
   session's working directory.

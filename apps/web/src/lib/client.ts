@@ -53,7 +53,8 @@ import type { Clock, DocStore, KvAdapter, SocketFactory } from './adapters.ts';
 import { Connection, type ConnectionSnapshot } from './connection.ts';
 import { PushChannel } from './push.ts';
 import { SideChannel } from './side-chat.ts';
-import { SideReplySchema } from '@trine/core/protocol';
+import { SpeechChannel } from './speech.ts';
+import { SideReplySchema, SpeechReplySchema } from '@trine/core/protocol';
 import { openLive, sealLive } from '@trine/core/crypto';
 import { FileCache, type FileLease } from './file-cache.ts';
 import { Inbound, type Delivery, type DroppedInfo } from './envelope.ts';
@@ -374,6 +375,7 @@ export class TrineClient {
   readonly deviceId: string;
   readonly push: PushChannel;
   readonly sideChat: SideChannel;
+  readonly speech: SpeechChannel;
   /** 两把公钥（测试封帧 / 配对展示用）；私钥不暴露 */
   readonly publicKeys: { readonly sign: string; readonly box: string };
   readonly #identity: Identity;
@@ -472,6 +474,13 @@ export class TrineClient {
     this.#log = deps.log ?? (() => {});
     this.#uuid = deps.uuid ?? (() => crypto.randomUUID());
     this.sideChat = new SideChannel(deps.clock, this.#uuid, (machineId, body) => {
+      const key = this.#peer?.machines[machineId]?.agentBoxPubKey;
+      const machine = this.#machines.get(machineId);
+      if (!key || !machine?.online || !machine.liveRelay || !this.#connection?.isOpen) return false;
+      const route = { machineId, deviceId: this.deviceId };
+      return this.#connection.send(sealLive(route, body, key, this.#identity.box.secretKey));
+    });
+    this.speech = new SpeechChannel(deps.clock, this.#uuid, (machineId, body) => {
       const key = this.#peer?.machines[machineId]?.agentBoxPubKey;
       const machine = this.#machines.get(machineId);
       if (!key || !machine?.online || !machine.liveRelay || !this.#connection?.isOpen) return false;
@@ -775,6 +784,7 @@ export class TrineClient {
 
   #endLiveRequests(): void {
     this.sideChat.close();
+    this.speech.close();
     this.#cancelHistoryReads();
     for (const [id, pending] of this.#pending) {
       if (!pending.connectionBound) continue;
@@ -1075,8 +1085,14 @@ export class TrineClient {
       case 'live': {
         const key = this.#peer?.machines[frame.machineId]?.agentBoxPubKey;
         if (!key || frame.deviceId !== this.deviceId) return;
-        const parsed = SideReplySchema.safeParse(openLive(frame, key, this.#identity.box.secretKey));
-        if (parsed.success) this.sideChat.receive(frame.machineId, parsed.data);
+        const body = openLive(frame, key, this.#identity.box.secretKey);
+        const side = SideReplySchema.safeParse(body);
+        if (side.success) {
+          this.sideChat.receive(frame.machineId, side.data);
+          return;
+        }
+        const speech = SpeechReplySchema.safeParse(body);
+        if (speech.success) this.speech.receive(frame.machineId, speech.data);
         return;
       }
       case 'push.state':
@@ -1151,6 +1167,7 @@ export class TrineClient {
         this.#updateMachine(frame.machineId, (m) => applyMachineStatus(m, frame));
         if (!frame.online) {
           this.sideChat.close(frame.machineId);
+          this.speech.close(frame.machineId);
           this.#cancelHistoryReads(frame.machineId);
         }
         return;
@@ -2954,6 +2971,7 @@ export class TrineClient {
     }
     this.#emitSync();
     this.sideChat.close(machineId);
+    this.speech.close(machineId);
     this.#machines.delete(machineId);
     this.#sessions.delete(machineId);
     // 先撤掉待落盘的写，否则去抖回调会把刚删的文档写回来

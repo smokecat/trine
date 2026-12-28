@@ -43,13 +43,18 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import {
   ArrowUpIcon,
+  CheckIcon,
   FileIcon,
   ImageIcon,
+  LoaderCircleIcon,
   MessageSquareQuoteIcon,
   BlocksIcon,
+  MicIcon,
   PaperclipIcon,
   PlusIcon,
+  RotateCcwIcon,
   SquareIcon,
+  XIcon,
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { Button } from '@/components/ui/button.tsx';
@@ -58,6 +63,8 @@ import { cn } from '@/lib/utils.ts';
 import type { DraftAttachment } from '@/lib/attachment-model.ts';
 import { AttachmentStrip } from './AttachmentStrip.tsx';
 import { IS_MAC, isSendKey, sendKeyLabel, TOUCH_QUERY, type SendKey } from './composer-keys.ts';
+import { formatDictationTime } from './dictation-model.ts';
+import type { ComposerDictation } from './use-dictation.ts';
 import { SlashMenu } from './SlashMenu.tsx';
 import { SnippetPicker } from './SnippetPicker.tsx';
 import { insertSnippet } from './snippet-model.ts';
@@ -104,6 +111,8 @@ export function Composer({
   onEditLast,
   insertRequest,
   extraPicker,
+  dictation,
+  dictationApply,
   sendDisabled,
   submitLabel,
   input,
@@ -144,6 +153,14 @@ export function Composer({
    * 不给 = 没有这个入口
    */
   extraPicker?: { label: string; render: (close: () => void) => React.ReactNode } | undefined;
+  /** 本机离线语音听写状态与控制；undefined = 当前机器未启用 */
+  dictation?: ComposerDictation | undefined;
+  /** 听写结果回填请求：按当前光标选区应用 updater，消费后通过 onDone 清除防重挂载重放 */
+  dictationApply?: {
+    id: number;
+    apply: (current: string, selection: { start: number; end: number } | null) => { text: string; caret: number };
+    onDone?: () => void;
+  } | undefined;
 }): React.JSX.Element {
   const rootRef = useRef<HTMLDivElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -154,7 +171,15 @@ export function Composer({
   const canAttach = attachments !== undefined && attachments.disabledReason === undefined;
   const sendLabel = submitLabel ?? (taskInput ? '追加指令' : running ? '排队发送' : '发送');
   const stopLabel = taskInput ? '暂停长时任务' : '停止当前任务';
-  const canSend = !sendDisabled && taskInput !== 'blocked' && (value.trim() !== '' || drafts.length > 0) && (attachments?.ready ?? true);
+  const dictationActive =
+    dictation !== undefined &&
+    (dictation.phase === 'requesting' || dictation.phase === 'recording' || dictation.phase === 'transcribing');
+  const canSend =
+    !sendDisabled &&
+    !(dictation?.blockSend ?? false) &&
+    taskInput !== 'blocked' &&
+    (value.trim() !== '' || drafts.length > 0) &&
+    (attachments?.ready ?? true);
   const desktop = useIsDesktop();
   const touch = useMediaQuery(TOUCH_QUERY);
   const keyHint = sendKeyLabel(sendKey, touch, IS_MAC);
@@ -167,7 +192,7 @@ export function Composer({
   /** 失焦前的光标 / 选区：点工具栏按钮时 textarea 可能已失焦，插入片段要用它 */
   const lastSelection = useRef<{ start: number; end: number } | null>(null);
 
-  const groups = menuDismissed || !value.startsWith('/') ? [] : buildSlashMenu(value, sources);
+  const groups = dictationActive || menuDismissed || !value.startsWith('/') ? [] : buildSlashMenu(value, sources);
   const items = flattenSlashGroups(groups);
   const menuOpen = items.length > 0;
 
@@ -266,6 +291,54 @@ export function Composer({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [insertRequest?.id]);
 
+  // 语音听写回填：读取当前选区并插入；触屏端不主动抢焦点避免软键盘跳动
+  const handledDictation = useRef<number | undefined>(undefined);
+  useEffect(() => {
+    if (dictationApply === undefined || handledDictation.current === dictationApply.id) return;
+    handledDictation.current = dictationApply.id;
+    const el = textareaRef.current;
+    const selection =
+      el !== null && document.activeElement === el
+        ? { start: el.selectionStart, end: el.selectionEnd }
+        : lastSelection.current;
+    const { text, caret } = dictationApply.apply(value, selection);
+    pendingCaret.current = caret;
+    lastSelection.current = { start: caret, end: caret };
+    onChange(text);
+    dictationApply.onDone?.();
+    if (desktop && !touch) el?.focus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dictationApply?.id]);
+
+  // 录音/转写态快捷键：Esc 取消（排除输入法组合态），桌面 Enter 完成录音
+  useEffect(() => {
+    if (!dictationActive || dictation === undefined) return;
+    const onWindowKeyDown = (e: KeyboardEvent) => {
+      if (e.repeat || e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        dictation.onCancel();
+        return;
+      }
+      if (
+        desktop &&
+        !touch &&
+        dictation.phase === 'recording' &&
+        e.key === 'Enter' &&
+        !e.shiftKey &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !menuOpen
+      ) {
+        e.preventDefault();
+        dictation.onFinish();
+      }
+    };
+    document.addEventListener('keydown', onWindowKeyDown);
+    return () => document.removeEventListener('keydown', onWindowKeyDown);
+  }, [dictationActive, dictation, desktop, touch, menuOpen]);
+
   const togglePicker = (): void => {
     setTrayOpen(false);
     setExtOpen(false);
@@ -297,6 +370,7 @@ export function Composer({
       }
       if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
         e.preventDefault();
+        if (e.repeat || dictation?.blockSend) return;
         const item = items[activeIndex];
         if (item !== undefined) pick(item);
         return;
@@ -340,6 +414,10 @@ export function Composer({
       keyCode: e.keyCode,
     };
     if (isSendKey(keyEvent, sendKey, touch)) {
+      if (e.repeat || dictationActive) {
+        e.preventDefault();
+        return;
+      }
       e.preventDefault();
       submit();
     }
@@ -436,6 +514,164 @@ export function Composer({
     </Button>
   );
 
+  const micTitle =
+    dictation?.disabledReason ?? '语音输入（在所选机器上离线转写，需在线连接）';
+  const micButton = dictation !== undefined && (
+    <Button
+      size="icon"
+      variant={desktop ? 'ghost' : 'outline'}
+      data-testid="dictate-start"
+      title={micTitle}
+      aria-label="语音输入"
+      className={desktop ? 'text-text-2 size-8 rounded-full' : 'text-text-2 size-11 shrink-0'}
+      disabled={dictation.disabledReason !== undefined || dictationActive}
+      onPointerDown={(e) => e.preventDefault()}
+      onClick={() => {
+        setPickerOpen(false);
+        setTrayOpen(false);
+        setExtOpen(false);
+        dictation.onStart();
+      }}
+    >
+      <MicIcon className="size-4" />
+    </Button>
+  );
+
+  const nearLimit =
+    dictation !== undefined &&
+    dictation.phase === 'recording' &&
+    dictation.maxDurationSec - dictation.elapsedSec <= 10;
+
+  const dictationNotice = dictation !== undefined && (dictation.phase === 'failed' || dictation.phase === 'pending_insert') && (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid={dictation.phase === 'failed' ? 'dictation-error' : 'dictation-pending'}
+      className={cn(
+        'flex items-center gap-2 text-[12.5px]',
+        desktop
+          ? 'border-border border-b px-3.5 py-2'
+          : 'border-border bg-surface-2 border-t px-3 py-2',
+      )}
+    >
+      {dictation.phase === 'failed' ? (
+        <>
+          <span className="text-red min-w-0 flex-1 truncate">{dictation.errorMessage ?? '语音转写失败'}</span>
+          {dictation.canRetry && (
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="dictate-retry"
+              className="h-7 shrink-0 gap-1 px-2.5 text-[12px]"
+              disabled={dictation.disabledReason !== undefined}
+              onClick={dictation.onRetry}
+            >
+              <RotateCcwIcon className="size-3.5" />
+              重试
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="dictate-discard"
+            className="text-text-2 h-7 shrink-0 px-2 text-[12px]"
+            onClick={dictation.onDiscard}
+          >
+            放弃
+          </Button>
+        </>
+      ) : (
+        <>
+          <span className="text-text-2 min-w-0 flex-1 truncate">
+            草稿已改动，语音结果待插入：{dictation.pendingText}
+          </span>
+          <Button
+            size="sm"
+            variant="default"
+            data-testid="dictate-insert-pending"
+            className="h-7 shrink-0 px-2.5 text-[12px]"
+            onClick={dictation.onInsertPending}
+          >
+            插入
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            data-testid="dictate-discard"
+            className="text-text-2 h-7 shrink-0 px-2 text-[12px]"
+            onClick={dictation.onDiscard}
+          >
+            丢弃
+          </Button>
+        </>
+      )}
+    </div>
+  );
+
+  const dictationBar = dictation !== undefined && dictationActive && (
+    <div
+      role="status"
+      aria-live="polite"
+      data-testid="dictation-bar"
+      className={cn(
+        'flex items-center gap-2',
+        desktop ? 'px-2 pb-2' : 'border-border bg-surface-2 border-t px-3 py-2',
+      )}
+    >
+      <Button
+        size="icon"
+        variant="ghost"
+        data-testid="dictate-cancel"
+        title="取消语音输入（Esc）"
+        aria-label="取消语音输入"
+        className={desktop ? 'text-text-2 size-8 rounded-full' : 'text-text-2 size-11 shrink-0 rounded-full'}
+        onPointerDown={(e) => e.preventDefault()}
+        onClick={dictation.onCancel}
+      >
+        <XIcon className="size-4" />
+      </Button>
+      <div className="flex min-w-0 flex-1 items-center justify-center gap-2 text-[13px] select-none">
+        {dictation.phase === 'requesting' && (
+          <>
+            <LoaderCircleIcon className="text-text-2 size-4 animate-spin" />
+            <span className="text-text-2">正在开启麦克风…</span>
+          </>
+        )}
+        {dictation.phase === 'recording' && (
+          <>
+            <span className="bg-red size-2.5 shrink-0 animate-pulse rounded-full" aria-hidden="true" />
+            <span className={cn('tabular-nums font-medium', nearLimit ? 'text-red' : 'text-text')}>
+              {formatDictationTime(dictation.elapsedSec)} / {formatDictationTime(dictation.maxDurationSec)}
+            </span>
+            {nearLimit && <span className="text-red text-[11.5px]">即将到达上限</span>}
+          </>
+        )}
+        {dictation.phase === 'transcribing' && (
+          <>
+            <LoaderCircleIcon className="text-brand size-4 animate-spin" />
+            <span className="text-text-2">正在本机转写…</span>
+          </>
+        )}
+      </div>
+      <div className="flex items-center gap-1.5">
+        {desktop && stopButton}
+        {dictation.phase === 'recording' && (
+          <Button
+            size="icon"
+            data-testid="dictate-finish"
+            title={desktop ? '完成录音并转写（Enter）' : '完成录音并转写'}
+            aria-label="完成录音并转写"
+            className={desktop ? 'size-8 rounded-full' : 'size-11 shrink-0 rounded-full'}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={dictation.onFinish}
+          >
+            <CheckIcon className="size-4" />
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+
   const offline = offlineHint !== null && (
     <div
       data-testid="composer-offline-hint"
@@ -510,6 +746,7 @@ export function Composer({
             }
           }}
         >
+          {dictationNotice}
           {attachments !== undefined && (
             <AttachmentStrip
               drafts={drafts}
@@ -519,6 +756,9 @@ export function Composer({
             />
           )}
           {textarea}
+          {dictationActive ? (
+            dictationBar
+          ) : (
           <div className="flex items-center gap-0.5 px-2 pb-2" data-testid="composer-toolbar">
             {attachments !== undefined && (
               <Button
@@ -568,14 +808,22 @@ export function Composer({
               <span className="text-text-3 mr-1.5 text-[11px] select-none">{keyHint}</span>
             )}
             <div className="flex items-center gap-1.5">
+              {micButton}
               {stopButton}
               {sendButton}
             </div>
           </div>
+          )}
         </div>
       </div>
     );
   }
+
+  const mobileShowMicPrimary =
+    dictation !== undefined &&
+    !dictationActive &&
+    value.trim() === '' &&
+    drafts.length === 0;
 
   return (
     <div ref={rootRef} className="relative shrink-0">
@@ -585,10 +833,12 @@ export function Composer({
       {attachments !== undefined && (
         <AttachmentStrip drafts={drafts} onRemove={attachments.onRemove} onRetry={attachments.onRetry} />
       )}
+      {dictationNotice}
+      {dictationBar}
       <div
         className={cn(
           'border-border bg-background pb-[max(0.625rem,env(safe-area-inset-bottom))]',
-          drafts.length === 0 && !hasPending && 'border-t',
+          drafts.length === 0 && !hasPending && !dictationActive && !dictationNotice && 'border-t',
         )}
       >
         {/* 「+」托盘：grid 0fr ⇄ 1fr 做高度过渡；收起时 inert，不进 Tab 序列 */}
@@ -603,6 +853,18 @@ export function Composer({
         >
           <div className="min-h-0 overflow-hidden">
             <div className="flex gap-2 overflow-x-auto px-3 pt-2.5" onPointerDown={(e) => e.preventDefault()}>
+              {dictation !== undefined && !mobileShowMicPrimary && (
+                <TrayButton
+                  testId="dictate-tray-start"
+                  icon={<MicIcon />}
+                  label="语音"
+                  disabled={dictation.disabledReason !== undefined || dictationActive}
+                  onClick={() => {
+                    setTrayOpen(false);
+                    dictation.onStart();
+                  }}
+                />
+              )}
               {attachments !== undefined && (
                 <>
                   <TrayButton
@@ -656,7 +918,7 @@ export function Composer({
           {fileInputs}
           {textarea}
           {stopButton}
-          {sendButton}
+          {mobileShowMicPrimary ? micButton : sendButton}
         </div>
       </div>
     </div>

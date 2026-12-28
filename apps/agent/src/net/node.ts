@@ -23,7 +23,14 @@ import type {
   RelayFrame,
   TransportFrame,
 } from '@trine/core';
-import { SideRequestSchema, type SideReply, type SideRequest } from '@trine/core/protocol';
+import {
+  SideRequestSchema,
+  SpeechRequestSchema,
+  type SideReply,
+  type SideRequest,
+  type SpeechReply,
+  type SpeechRequest,
+} from '@trine/core/protocol';
 import { openLive, sealLive, sodiumReady } from '@trine/core/crypto';
 import { AuthClient, AuthClientError, assertEnrollmentUrl, httpBase, wsEndpoint } from '@trine/core/net';
 import {
@@ -60,6 +67,7 @@ export interface AgentNodeOptions {
   /** 入站事件（已解密 + schema + 信封绑定校验） */
   onEvent?: (event: ClientToAgentEvent, sender: Recipient) => void;
   onSideRequest?: (deviceId: string, request: SideRequest) => void;
+  onSpeechRequest?: (deviceId: string, request: SpeechRequest) => void;
   onClose?: () => void;
   /** 入站帧被丢弃时的归因回调（分类计数/告警用） */
   onInboundDropped?: (failure: OpenFailure, detail: string) => void;
@@ -358,13 +366,26 @@ export class AgentNode {
     return this.#ws?.send(sealLive(route, body, recipient.boxPubKey, this.identity.box.secretKey)) ?? false;
   }
 
+  sendSpeechReply(deviceId: string, body: SpeechReply): boolean {
+    const recipient = this.recipients.get(deviceId);
+    if (!recipient || !this.online) return false;
+    const route = { machineId: this.machineId, deviceId };
+    return this.#ws?.send(sealLive(route, body, recipient.boxPubKey, this.identity.box.secretKey)) ?? false;
+  }
+
   #onFrame(frame: TransportFrame): void {
     switch (frame.type) {
       case 'live': {
         const peer = this.recipients.get(frame.deviceId);
         if (!peer || frame.machineId !== this.machineId) return;
-        const parsed = SideRequestSchema.safeParse(openLive(frame, peer.boxPubKey, this.identity.box.secretKey));
-        if (parsed.success) this.options.onSideRequest?.(peer.deviceId, parsed.data);
+        const body = openLive(frame, peer.boxPubKey, this.identity.box.secretKey);
+        const side = SideRequestSchema.safeParse(body);
+        if (side.success) {
+          this.options.onSideRequest?.(peer.deviceId, side.data);
+          return;
+        }
+        const speech = SpeechRequestSchema.safeParse(body);
+        if (speech.success) this.options.onSpeechRequest?.(peer.deviceId, speech.data);
         return;
       }
       case 'relay':

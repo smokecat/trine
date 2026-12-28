@@ -721,6 +721,11 @@ export const MachineInfoSchema = z.object({
   historyToolSummaries: z.literal(true).optional(),
   /** 按消息版本与正文偏移分段取回长消息。 */
   historyTextChunks: z.literal(true).optional(),
+  /** 本机离线语音听写能力（voice-input 新增，可选）。省略 = 未配置或不可用，client 隐藏语音入口 */
+  speech: z.object({
+    maxAudioBytes: z.number().int().positive(),
+    maxDurationSec: z.number().int().positive(),
+  }).optional(),
   cwd: z.object({ pinOrder: z.boolean().optional(), create: z.boolean().optional() }).optional(),
 });
 export type MachineInfo = z.infer<typeof MachineInfoSchema>;

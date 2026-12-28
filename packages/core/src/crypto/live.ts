@@ -1,11 +1,13 @@
 import type { LiveFrame } from '../protocol/transport.ts';
 import type { SideRequest, SideReply } from '../protocol/side-chat.ts';
+import type { SpeechRequest, SpeechReply } from '../protocol/speech.ts';
 import { openJson, sealJson } from './box.ts';
 
 type Route = Pick<LiveFrame, 'machineId' | 'deviceId'>;
+export type LiveBody = SideRequest | SideReply | SpeechRequest | SpeechReply;
 
 /** Keep the encrypted payload disjoint from replayable events and bind both endpoints. */
-export function sealLive(route: Route, body: SideRequest | SideReply, peer: string, secret: string): LiveFrame {
+export function sealLive(route: Route, body: LiveBody, peer: string, secret: string): LiveFrame {
   const header = { type: 'live' as const, machineId: route.machineId, deviceId: route.deviceId };
   return { ...header, ...sealJson({ ...header, body }, peer, secret) };
 }

@@ -329,6 +329,59 @@ describe('web lib · in-process e2e', () => {
     expect(Object.keys(client.sessions('mbp'))).toEqual([sid]);
   });
 
+  test('语音听写走在线 live 密文帧，不进入主线或落盘，支持取消与错误透传', async () => {
+    await agent.stop();
+    let aborted = false;
+    agent = await startEchoAgent({
+      serverUrl: 'http://127.0.0.1:' + server.port,
+      home,
+      machineId: 'mbp',
+      speechRunner: async (mime, audio, signal) => {
+        const tag = audio.toString('utf8');
+        if (tag === 'hold') {
+          return new Promise<string>((_resolve, reject) => {
+            signal.addEventListener('abort', () => {
+              aborted = true;
+              reject(new Error('aborted'));
+            });
+          });
+        }
+        return `dictated:${mime}:${tag}`;
+      },
+    });
+    await pair();
+    await waitFor(() => client.machine('mbp')?.info?.speech !== undefined, 'speech capability');
+    expect(client.machine('mbp')?.info?.speech?.maxDurationSec).toBe(60);
+
+    let liveFrames = 0;
+    sockets.hold = (frame) => {
+      if (frame.type === 'live') {
+        liveFrames++;
+        expect(JSON.stringify(frame)).not.toContain('secret-audio');
+      }
+      return false;
+    };
+
+    const text = await client.speech.transcribe(
+      'mbp',
+      'audio/webm',
+      Buffer.from('secret-audio').toString('base64'),
+      new AbortController().signal,
+    );
+    expect(text).toBe('dictated:audio/webm:secret-audio');
+    expect(liveFrames).toBe(2);
+
+    const ac = new AbortController();
+    const pending = client.speech
+      .transcribe('mbp', 'audio/mp4', Buffer.from('hold').toString('base64'), ac.signal)
+      .catch((e: Error) => e.message);
+    await waitFor(() => agent.app.node.online && liveFrames >= 4, 'hold sent');
+    ac.abort();
+    expect(await pending).toBe('已取消');
+    await waitFor(() => aborted, 'agent speech aborted');
+    expect(JSON.stringify([agentLogs, clientLogs, [...kv.map]])).not.toContain('secret-audio');
+  });
+
   test('① 配对 → 换 token → hello → 收 machine.info 与在线状态', async () => {
     const machineId = await pair();
     expect(machineId).toBe('mbp');

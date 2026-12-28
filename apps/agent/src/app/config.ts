@@ -50,6 +50,8 @@ export interface AgentConfig {
   geminiEnabled?: boolean;
   /** agy 可执行文件（env `TRINE_GEMINI_BIN`）；默认 PATH 上的 agy */
   geminiBin?: string | undefined;
+  /** 本机离线语音听写配置（env `TRINE_SPEECH_PYTHON` + `TRINE_SPEECH_MODEL`）；省略 = 关闭 */
+  speech?: { python: string; model: string } | undefined;
 }
 
 /**
@@ -154,7 +156,8 @@ export const USAGE = `用法：trine-agent [--enroll] [--pair] [--server URL] [-
 env：TRINE_DEFAULT_MODEL  TRINE_MAX_SESSIONS  TRINE_IDLE_TIMEOUT_MS
      TRINE_FILES=off（关闭文件查看）  TRINE_FILES_ALLOW=DIR[:DIR...]（会话目录之外允许查看的目录；也可在浏览器里信任，存 files.json）
      TRINE_ENGINES=claude,codex（只启用列出的引擎；默认 claude,codex,gemini）
-     TRINE_CODEX_BIN=PATH  TRINE_GEMINI_BIN=PATH（Gemini 引擎用的 agy，默认 PATH 上的 agy）`;
+     TRINE_CODEX_BIN=PATH  TRINE_GEMINI_BIN=PATH（Gemini 引擎用的 agy，默认 PATH 上的 agy）
+     TRINE_SPEECH_PYTHON=PATH  TRINE_SPEECH_MODEL=DIR（同时设置时启用本机离线语音听写）`;
 
 export interface SubcommandInvocation {
   command: Subcommand;
@@ -352,7 +355,23 @@ export function loadAgentConfig(
     codexBin: nonEmpty(env['TRINE_CODEX_BIN']),
     geminiEnabled: parseEngines(env['TRINE_ENGINES']).includes('gemini'),
     geminiBin: nonEmpty(env['TRINE_GEMINI_BIN']),
+    ...(parseSpeechConfig(env) ? { speech: parseSpeechConfig(env) } : {}),
   };
+}
+
+function parseSpeechConfig(
+  env: Readonly<Record<string, string | undefined>>,
+): { python: string; model: string } | undefined {
+  const python = nonEmpty(env['TRINE_SPEECH_PYTHON']);
+  const model = nonEmpty(env['TRINE_SPEECH_MODEL']);
+  if (python === undefined && model === undefined) return undefined;
+  if (python === undefined || model === undefined) {
+    throw new ConfigError('启用语音听写需同时设置 TRINE_SPEECH_PYTHON 和 TRINE_SPEECH_MODEL');
+  }
+  if (!isAbsolute(python) || !isAbsolute(model)) {
+    throw new ConfigError('TRINE_SPEECH_PYTHON 和 TRINE_SPEECH_MODEL 必须为绝对路径');
+  }
+  return { python, model };
 }
 
 /**

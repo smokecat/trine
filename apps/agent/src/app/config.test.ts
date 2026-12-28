@@ -158,4 +158,26 @@ describe('parseSubcommand', () => {
     expect(() => parseSubcommand(['pair', '--server', 'https://x'], {})).toThrow(/不认识的开关/);
     expect(() => parseSubcommand(['pair', '--home'], {})).toThrow(/需要一个值/);
   });
+
+  test('语音听写 env：同时配绝对路径才生效，缺一或相对路径报错', () => {
+    const base = { TRINE_SERVER: 'https://relay.example.com' };
+    expect(loadAgentConfig([], base).speech).toBeUndefined();
+    expect(
+      loadAgentConfig([], {
+        ...base,
+        TRINE_SPEECH_PYTHON: '/opt/asr/bin/python',
+        TRINE_SPEECH_MODEL: '/opt/asr/sensevoice',
+      }).speech,
+    ).toEqual({ python: '/opt/asr/bin/python', model: '/opt/asr/sensevoice' });
+    expect(() =>
+      loadAgentConfig([], { ...base, TRINE_SPEECH_PYTHON: '/opt/asr/bin/python' }),
+    ).toThrow(ConfigError);
+    expect(() =>
+      loadAgentConfig([], {
+        ...base,
+        TRINE_SPEECH_PYTHON: 'python3',
+        TRINE_SPEECH_MODEL: '/opt/asr/sensevoice',
+      }),
+    ).toThrow(ConfigError);
+  });
 });
