@@ -204,5 +204,15 @@ describe('Composer dictation UI', () => {
       },
     });
     expect(r.value()).toBe('hello world');
+
+    // Subsequent dictations after clearing the prior apply must continue to insert.
+    r.update({ dictationApply: undefined });
+    r.update({
+      dictationApply: {
+        id: 2,
+        apply: (current, sel) => insertDictation(current, sel, 'again'),
+      },
+    });
+    expect(r.value()).toBe('hello world again');
   });
 });

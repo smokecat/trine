@@ -977,12 +977,14 @@ describe('Router · 路由表（机器级）', () => {
     expect(h.byType('error.fatal')[0]).toMatchObject({ kind: 'config' });
   });
 
-  test('session.list.request → 机器级 response', async () => {
+  test('session.list.request → 机器级 response，并定向补发最新 machine.info', async () => {
     const h = await makeHarness({ listed: [listed('old', '/p')] });
     await h.router.handle({ type: 'session.list.request', ...c2a(), reqId: 'q1' }, phone);
     const resp = h.byType('session.list.response')[0]!;
     expect(resp.sessionId).toBeUndefined();
     expect((resp as { sessions: { sessionId: string }[] }).sessions.map((s) => s.sessionId)).toEqual(['old']);
+    expect(h.byType('machine.info')).toHaveLength(1);
+    expect(h.events.find((e) => e.event.type === 'machine.info')?.to).toBe(phone.deviceId);
   });
 
   test('cwd.*：list 回 response(reqId)，add/remove/setDefault 广播 cwd.updated 并落盘', async () => {

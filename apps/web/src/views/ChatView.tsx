@@ -401,6 +401,7 @@ export function ChatView(): React.JSX.Element {
   const binding = useMemo(() => task && taskLocked ? { id: task.id, revision: task.revision } : undefined,
     [taskLocked, task?.id, task?.revision]);
   const attach = useAttachmentDrafts(key, binding);
+  const dictationSeqRef = useRef(0);
   const [dictationApply, setDictationApply] = useState<{
     id: number;
     sessionKey: string;
@@ -411,7 +412,7 @@ export function ChatView(): React.JSX.Element {
   }, [key]);
   const applyDictationDraft = useCallback(
     (updater: (current: string, selection: { start: number; end: number } | null) => { text: string; caret: number }) => {
-      setDictationApply((prev) => ({ id: (prev?.id ?? 0) + 1, sessionKey: key, apply: updater }));
+      setDictationApply({ id: ++dictationSeqRef.current, sessionKey: key, apply: updater });
     },
     [key],
   );

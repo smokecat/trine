@@ -2059,6 +2059,12 @@ export class Router {
       }
       case 'session.list.request': {
         const sessions = await manager.list();
+        // 定向补发最新 machine.info：避免旧版 Web 升级刷新前 strip 掉新能力字段后长期滞留旧缓存
+        this.#deps.emitter.emit(
+          { type: 'machine.info', info: this.#deps.machineInfo() },
+          null,
+          { to: sender.deviceId },
+        );
         this.#emitMachine({ type: 'session.list.response', reqId: event.reqId, sessions });
         return;
       }
