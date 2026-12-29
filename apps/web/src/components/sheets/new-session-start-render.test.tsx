@@ -41,6 +41,7 @@ interface Calls {
   order: string[];
   reads: Record<string, unknown>[];
   linkBodies: Record<string, unknown>[];
+  created: Record<string, unknown>[];
   sent: { sessionId: string; text: string }[];
 }
 
@@ -90,8 +91,9 @@ function stubClient(calls: Calls, options: { linkOk?: boolean; contributes?: boo
           throw new Error(`unexpected ${String(body.type)}`);
       }
     },
-    createSession: async () => {
+    createSession: async (_m: string, body: Record<string, unknown>) => {
       calls.order.push('create');
+      calls.created.push(body);
       return { sessionId: 'new1' };
     },
     sendInput: (_m: string, sessionId: string, text: string) => {
@@ -103,7 +105,7 @@ function stubClient(calls: Calls, options: { linkOk?: boolean; contributes?: boo
 }
 
 function setup(options: { linkOk?: boolean; contributes?: boolean } = {}): Calls {
-  const calls: Calls = { order: [], reads: [], linkBodies: [], sent: [] };
+  const calls: Calls = { order: [], reads: [], linkBodies: [], created: [], sent: [] };
   act(() => {
     runtimeState.setState({ client: stubClient(calls, options) as never });
     store.setState({
@@ -212,39 +214,76 @@ describe('NewSessionSheet · 从任务开始（U7）', () => {
   });
 });
 
-test('同一引擎刷新目录后保留有效的手选值，失效时不再宣称该档可用',async () => {
-  setup({contributes:false});
-  const catalog = (ids:string[]) => act(() => {
-    const machine = store.getState().machines[MACHINE]!;
-    const engines = [{id:'codex',displayName:'Codex',available:true,capabilities:{interactive:true},
-      modes:ids.map(id => ({id,label:id}))}];
-    store.setState({machines:{[MACHINE]:{...machine,info:{...machine.info,engines}}} as never});
-  });
-  catalog(['read-only','workspace']);
-  await flush();
-  act(() => $$('ns-mode').find(b => b.dataset.mode === 'workspace')!.click());
-  catalog(['workspace','read-only']);
-  expect($('ns-mode-source')!.textContent).toContain('手动选择');
-  catalog(['read-only']);
-  expect($('ns-mode-source')!.textContent).toContain('当前目录不支持');
-  expect($('ns-mode-source')!.textContent).not.toContain('手动选择');
-  expect($('ns-create')!.hasAttribute('disabled')).toBeTrue();
-  act(() => $$('ns-mode').find(b => b.dataset.mode === 'read-only')!.click());
-  expect($('ns-mode-source')!.textContent).toContain('手动选择');
-  expect($('ns-create')!.hasAttribute('disabled')).toBeFalse();
-});
+describe('NewSessionSheet · 默认权限模式（不展示选择）', () => {
+  test('Claude 会话不展示权限模式选择，直接按设置默认值创建（默认完全访问）', async () => {
+    const prevPrefs = store.getState().prefs;
+    try {
+      const calls = setup({ contributes: false });
+      await flush();
+      expect($$('ns-mode')).toHaveLength(0);
+      expect($('ns-mode-source')).toBeNull();
+      expect($('ns-mode-warning')).toBeNull();
+      expect($('new-session-sheet')!.textContent).not.toContain('权限模式');
 
-test('权限来源随实际选择变化，完全访问首击仍保留原档位提示', async () => {
-  setup({contributes:false});
-  await flush();
-  const source = () => $('ns-mode-source')!.textContent;
-  const select = (mode:string) => act(() => $$('ns-mode').find(b => b.dataset.mode === mode)!.click());
-  expect(source()).toContain('本浏览器');
-  select('plan');
-  expect(source()).toContain('手动选择');
-  select('bypassPermissions');
-  expect(source()).not.toContain('工作目录外');
-  expect($('ns-mode-warning')).not.toBeNull();
-  select('bypassPermissions');
-  expect(source()).toContain('工作目录外');
+      await act(async () => $('ns-create')!.click());
+      await flush();
+      expect(calls.created).toEqual([
+        expect.objectContaining({ cwd: '/repo', permissionMode: 'bypassPermissions' }),
+      ]);
+
+      // 修改设置页默认值后，新建会话自动沿用
+      act(() => {
+        store.setState((s) => ({ prefs: { ...s.prefs, defaultPermissionMode: 'plan' } }));
+      });
+      await act(async () => $('ns-create')!.click());
+      await flush();
+      expect(calls.created[1]).toMatchObject({ cwd: '/repo', permissionMode: 'plan' });
+    } finally {
+      act(() => store.setState({ prefs: prevPrefs }));
+    }
+  });
+
+  test('非 Claude 引擎不展示权限模式选择，默认取目录默认（完全访问），并尊重设置页偏好与安全回退', async () => {
+    const prevPrefs = store.getState().prefs;
+    try {
+      const calls = setup({ contributes: false });
+      const setCatalog = (modes: { id: string; label: string; default?: boolean; dangerous?: boolean }[]) =>
+        act(() => {
+          const machine = store.getState().machines[MACHINE]!;
+          const engines = [{ id: 'codex', displayName: 'Codex', available: true, capabilities: { interactive: true }, modes }];
+          store.setState({ machines: { [MACHINE]: { ...machine, info: { ...machine.info, engines } } } as never });
+        });
+
+      setCatalog([
+        { id: 'workspace', label: '工作区' },
+        { id: 'full', label: '完全访问', dangerous: true, default: true },
+      ]);
+      await flush();
+      expect($$('ns-mode')).toHaveLength(0);
+      expect($('ns-mode-unsupported')).toBeNull();
+
+      await act(async () => $('ns-create')!.click());
+      await flush();
+      expect(calls.created[0]).toMatchObject({ engine: 'codex', engineMode: 'full' });
+
+      // 设置页指定了受限模式，目录没有该档但有工作区回退：安全回退到 workspace
+      act(() => {
+        store.setState((s) => ({
+          prefs: { ...s.prefs, engineDefaults: { ...s.prefs.engineDefaults, codex: { mode: 'workspace-auto-review' } } },
+        }));
+      });
+      await flush();
+      await act(async () => $('ns-create')!.click());
+      await flush();
+      expect(calls.created[1]).toMatchObject({ engine: 'codex', engineMode: 'workspace' });
+
+      // 目录里连安全回退档也没有时：不静默扩大到完全访问，禁用创建并给出提示
+      setCatalog([{ id: 'full', label: '完全访问', dangerous: true, default: true }]);
+      await flush();
+      expect($('ns-mode-unsupported')).not.toBeNull();
+      expect($('ns-create')!.hasAttribute('disabled')).toBeTrue();
+    } finally {
+      act(() => store.setState({ prefs: prevPrefs }));
+    }
+  });
 });

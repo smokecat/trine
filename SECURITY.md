@@ -170,8 +170,10 @@ policy). A one-tap revert button restores the pre-polish local transcript.
 - There is no forward-secrecy guarantee for long-term device key compromise.
 - Agent permission settings and project/user Claude configuration affect execution.
   Enabling bypass permissions increases the authority of every paired controller.
-  The web app preselects `bypassPermissions` for new sessions by default; change it in
-  Settings → New session defaults if you want tool approval prompts.
+  The web app starts new sessions with the default permission mode from Settings → New
+  session defaults (`bypassPermissions` by default) without showing a permission selector
+  on the new-session sheet; change the default in Settings or adjust a session in session
+  settings if you want tool approval prompts.
 - Any paired controller can rewind a session. Restoring code overwrites or deletes the
   files Claude edited since the chosen message, without a tool approval prompt. Sessions
   keep Claude Code file checkpoints (backups of edited files) in Claude's configuration

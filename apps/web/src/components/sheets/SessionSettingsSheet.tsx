@@ -152,9 +152,11 @@ export function SessionSettingsSheet({
         </SheetHeader>
 
         <div className="flex flex-col gap-5 px-4 pb-6">
-          <p className="text-text-2 text-xs" data-testid="session-permission">
-            {sessionPermissionNote(meta,engine?.id,taskLocked)}
-          </p>
+          {taskLocked && (
+            <p className="text-text-2 text-xs" data-testid="session-permission">
+              {sessionPermissionNote(meta, engine?.id, taskLocked)}
+            </p>
+          )}
           {pushScope && <PushSetting scope={pushScope} />}
           {engine?.id === 'codex' && !onOpenLongTask && <LongTaskUnavailable />}
           {onOpenLongTask && (
@@ -235,50 +237,6 @@ export function SessionSettingsSheet({
           )}
 
           <PersistentHint engine={engine} model={meta?.model} effort={meta?.effort} />
-          {/* --- 权限模式 --- */}
-          <Section title="权限模式" highlight={section === 'permission'}>
-            <div className="flex flex-wrap gap-1.5">
-              {engineModes?.map((mode) => {
-                const danger = enginePending === mode.id;
-                return (
-                  <Chip
-                    key={mode.id}
-                    data-testid="mode-chip"
-                    data-mode={mode.id}
-                    data-pending={String(danger)}
-                    title={mode.description}
-                    selected={meta?.engineMode === mode.id}
-                    className={cn(danger && 'border-red bg-red-soft text-red font-medium')}
-                    onClick={() => pickEngineMode(mode.id)}
-                  >
-                    {mode.label}
-                  </Chip>
-                );
-              })}
-              {engineModes === undefined && PERMISSION_MODE_OPTIONS.map((opt) => {
-                const danger = pending === opt.value;
-                return (
-                  <Chip
-                    key={opt.value}
-                    data-testid="mode-chip"
-                    data-mode={opt.value}
-                    data-pending={String(danger)}
-                    selected={meta?.permissionMode === opt.value}
-                    className={cn(danger && 'border-red bg-red-soft text-red font-medium')}
-                    onClick={() => pickMode(opt.value)}
-                  >
-                    {opt.label}
-                  </Chip>
-                );
-              })}
-            </div>
-            <ModeHint engine={engine} mode={meta?.engineMode} />
-            {warning !== '' && (
-              <div data-testid="bypass-warning" className="text-red mt-1.5 text-[11.5px]">
-                {warning}
-              </div>
-            )}
-          </Section>
 
           {/* --- 工作目录 --- */}
           <Section title="工作目录" highlight={section === 'cwd'}>
@@ -364,6 +322,54 @@ export function SessionSettingsSheet({
               </Button>
             </div>
             <div className="text-text-3 mt-1.5 text-[11.5px]">切换目录在下一轮消息生效</div>
+          </Section>
+
+          {/* --- 权限模式（默认完全访问，放在工作目录之后，需要时手动调整） --- */}
+          <Section title="权限模式" highlight={section === 'permission'}>
+            <div className="flex flex-wrap gap-1.5">
+              {engineModes?.map((mode) => {
+                const danger = enginePending === mode.id;
+                return (
+                  <Chip
+                    key={mode.id}
+                    data-testid="mode-chip"
+                    data-mode={mode.id}
+                    data-pending={String(danger)}
+                    title={mode.description}
+                    selected={meta?.engineMode === mode.id}
+                    className={cn(danger && 'border-red bg-red-soft text-red font-medium')}
+                    onClick={() => pickEngineMode(mode.id)}
+                  >
+                    {mode.label}
+                  </Chip>
+                );
+              })}
+              {engineModes === undefined && PERMISSION_MODE_OPTIONS.map((opt) => {
+                const danger = pending === opt.value;
+                return (
+                  <Chip
+                    key={opt.value}
+                    data-testid="mode-chip"
+                    data-mode={opt.value}
+                    data-pending={String(danger)}
+                    selected={meta?.permissionMode === opt.value}
+                    className={cn(danger && 'border-red bg-red-soft text-red font-medium')}
+                    onClick={() => pickMode(opt.value)}
+                  >
+                    {opt.label}
+                  </Chip>
+                );
+              })}
+            </div>
+            <ModeHint engine={engine} mode={meta?.engineMode} />
+            {warning !== '' && (
+              <div data-testid="bypass-warning" className="text-red mt-1.5 text-[11.5px]">
+                {warning}
+              </div>
+            )}
+            <p className="text-text-3 mt-1.5 text-[11.5px]" data-testid="session-permission">
+              {sessionPermissionNote(meta, engine?.id, taskLocked)}
+            </p>
           </Section>
 
           </>}

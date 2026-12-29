@@ -171,9 +171,10 @@ your own machines, and each relay serves a single owner.
   has a signed-in `agy`: start and continue sessions (including ones from the `agy` terminal UI),
   streaming, approvals, interactive questions (`ask_question` via ACP form elicitation, including in
   完全访问), stop, queued messages, images and files. The new-session sheet and session
-  settings offer agy's models (Gemini, and the other models agy offers) with their thinking levels, and
-  the permission modes 计划 / 询问 / 自动改文件 / 自动 / 完全访问. New Gemini sessions default to
-  完全访问; change it in Settings. 完全访问 has no ACP mode, so those sessions run in a separate agy
+  settings offer agy's models (Gemini, and the other models agy offers) with their thinking levels;
+  new sessions use the configured default permission mode (initially 完全访问, changeable in Settings),
+  and individual sessions can switch between 计划 / 询问 / 自动改文件 / 自动 / 完全访问 in session settings.
+  完全访问 has no ACP mode, so those sessions run in a separate agy
   process started with `--dangerously-skip-permissions`; switching into or out of it takes effect
   from the next message. The list, titles and history come from agy itself (`session/list`, history by
   replaying the session in a separate read-only agy process), and the session header shows context
@@ -405,10 +406,11 @@ and `/dev` (agent 0.24.0 or later). Files up to
 Model fields accept Claude Code family aliases (`fable`, `opus`, `sonnet`, `haiku`, and
 suffixed forms such as `opus[1m]`), which Claude Code resolves to the latest model in
 that family, as well as full model IDs. The web app's preset model list contains only
-aliases. New sessions preselect the model and permission mode from Settings → New
-session defaults (initially `opus[1m]` and `bypassPermissions`); each session keeps its own
-model and permission mode afterwards. Change the default permission mode if you do not
-want new sessions to skip tool approval.
+aliases. New sessions preselect the model from Settings → New session defaults
+(initially `opus[1m]`) and directly apply the configured default permission mode
+(initially `bypassPermissions`, hidden on the new-session sheet); each session keeps its
+own model and permission mode afterwards and can be adjusted in session settings. Change
+the default permission mode in Settings if you do not want new sessions to skip tool approval.
 
 Claude sessions also support choosing an effort (`low`, `medium`, `high`, `xhigh`,
 `max`) when creating a session or in session settings; changes apply to the next turn.

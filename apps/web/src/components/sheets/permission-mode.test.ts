@@ -82,14 +82,13 @@ describe('权限模式两击确认', () => {
   });
 });
 
-describe('两个 sheet 的 bypass 交互同源（M8）', () => {
-  // 早先 SessionSettingsSheet 自带一份 BYPASS_WARNING（措辞不同）与一个
-  // 布尔 pendingBypass 状态机，「已是 bypass 再点」「待确认时点别档」这些
-  // 边界全无覆盖——而 `/permission bypassPermissions` 走的正是那个 sheet。
+describe('权限模式交互同源（M8）', () => {
+  // 会话设置 sheet 与设置页等处都从 permission-mode.ts 取选项、状态机与警告文案；
+  // 新建会话 sheet 不再提供权限选择，直接走默认配置与 initialEngineMode。
   const settings = readFileSync(new URL('./SessionSettingsSheet.tsx', import.meta.url), 'utf8');
   const newSession = readFileSync(new URL('./NewSessionSheet.tsx', import.meta.url), 'utf8');
 
-  test('两个 sheet 都不再自带档位清单/文案/状态机', () => {
+  test('两个 sheet 都不自带档位清单/文案/状态机', () => {
     for (const [name, src] of [['SessionSettingsSheet', settings], ['NewSessionSheet', newSession]] as const) {
       expect(`${name}:${src.includes('const BYPASS_WARNING')}`).toBe(`${name}:false`);
       expect(`${name}:${src.includes('pendingBypass')}`).toBe(`${name}:false`);
@@ -98,20 +97,19 @@ describe('两个 sheet 的 bypass 交互同源（M8）', () => {
   });
 
   test('⚠ 前缀只有一处来源：两个 sheet 都不自己拼（评审 N12）', () => {
-    // 早先 NewSessionSheet 渲染 `⚠ {warning}`、SessionSettingsSheet 直接
-    // `{warning}`，同一句话两副样子。现在前缀并进 pendingWarning 的返回值。
     expect(pendingWarning({ value: 'default', pending: 'bypassPermissions' })).toStartWith(WARNING_PREFIX);
     for (const [name, src] of [['SessionSettingsSheet', settings], ['NewSessionSheet', newSession]] as const) {
       expect(`${name}:${src.includes(WARNING_PREFIX.trim())}`).toBe(`${name}:false`);
     }
   });
 
-  test('两个 sheet 都从 permission-mode.ts 取 clickMode 与选项', () => {
-    for (const src of [settings, newSession]) {
-      expect(src).toContain("from './permission-mode.ts'");
-      expect(src).toContain('clickMode');
-      expect(src).toContain('PERMISSION_MODE_OPTIONS');
-    }
+  test('会话设置 sheet 从 permission-mode.ts 取 clickMode 与选项；新建会话 sheet 只取默认解析', () => {
+    expect(settings).toContain("from './permission-mode.ts'");
+    expect(settings).toContain('clickMode');
+    expect(settings).toContain('PERMISSION_MODE_OPTIONS');
+    expect(newSession).toContain("from './permission-mode.ts'");
+    expect(newSession).toContain('initialEngineMode');
+    expect(newSession).not.toContain('PERMISSION_MODE_OPTIONS');
   });
 });
 

@@ -1,15 +1,13 @@
 /**
- * 新建会话 sheet（原型 `openNewSessSheet`：机器 → 工作目录 → 模型 → 权限模式）。
+ * 新建会话 sheet（原型 `openNewSessSheet`：机器 → 工作目录 → 模型）。
  *
- * 产品口径「全部有默认值——两击可建」：打开即可点「开始会话」，四个分区
+ * 产品口径「全部有默认值——两击可建」：打开即可点「开始会话」，所有字段
  * 都预填。默认值来源依次是：
  *   机器   — 在线的第一台（在线优先排序），没有在线机器就第一台
  *   目录   — 该机器的 `defaultCwd`（agent 端存），没有就上一次用过的
  *   模型   — 设置页的「新会话默认值」（prefs.defaultModel，初值 opus[1m]）
- *   权限   — 同上（prefs.defaultPermissionMode，初值 bypass）
- *
- * 默认值是用户在设置页明确选的（bypass 在那里已两击确认过），所以这里直接
- * 预选、不再要求确认；在本 sheet 里**改选** bypass 仍走两击确认。
+ *   权限   — 不在本面板展示，直接使用设置页的默认权限（默认完全访问），
+ *            需要时可在会话设置里手动调整。
  *
  * cwd 列表是 agent 端数据，打开 sheet 时对在线机器发一次 `cwd.list.request`
  * （不轮询；离线机器不发——评审 C4「离线机器的机器级请求静默无回执」）。
@@ -21,11 +19,11 @@
 import { Timer } from 'lucide-react';
 import { TaskForm } from '@/components/long-task/TaskForm.tsx';
 import { newTaskSpec } from '@/components/long-task/task-spec.ts';
-import { LongTaskUnavailable, ModeHint, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
+import { LongTaskUnavailable, PersistentHint } from '@/components/sheets/CodexOptions.tsx';
 import { useEffect, useMemo, useState } from 'react';
 import { useNavigate } from 'react-router';
 import { toast } from 'sonner';
-import { CLAUDE_ENGINE_ID, type PermissionMode } from '@trine/core';
+import { CLAUDE_ENGINE_ID } from '@trine/core';
 import { creatableEngines, effortOptions, preferredEffort, ENGINE_DEFAULT_MODEL } from '@/lib/engine-model.ts';
 import { Button } from '@/components/ui/button.tsx';
 import { Input } from '@/components/ui/input.tsx';
@@ -33,25 +31,13 @@ import { Textarea } from '@/components/ui/textarea.tsx';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet.tsx';
 import { Chip, StatusDot } from '@/components/shell/StatusDot.tsx';
 import { useClient, useTrine } from '@/app/runtime.ts';
-import { cn } from '@/lib/utils.ts';
 import { ExtNewSessionPicker, useNewSessionExtensions, type NewSessionStart } from '@/components/ext/ExtNewSessionPicker.tsx';
 import { CwdPicker } from './CwdPicker.tsx';
 import { ConfirmDialog } from '@/components/machines/ConfirmDialog.tsx';
 import { CwdPrepareError, type CwdPrepareResult } from '@/lib/client.ts';
 import { copyText } from '@/lib/clipboard.ts';
 import { buildCopyCwd } from '@/components/list/session-actions.ts';
-import {
-  clickEngineMode,
-  clickMode,
-  engineModeWarning,
-  initialEngineMode,
-  initialModeState,
-  OFFLINE_HINT,
-  PERMISSION_MODE_OPTIONS,
-  pendingWarning,
-  type EngineModePickerState,
-  type ModePickerState,
-} from './permission-mode.ts';
+import { initialEngineMode, OFFLINE_HINT } from './permission-mode.ts';
 import { EngineIcon } from '@/components/shell/EngineIcon.tsx';
 import type { NewSessionIntent } from './new-session-route.tsx';
 
@@ -111,8 +97,6 @@ export function NewSessionSheet({
   const [model, setModel] = useState('');
   /** undefined = 模型默认 */
   const [effort, setEffort] = useState<string | undefined>(undefined);
-  const [modeSource, setModeSource] = useState('本浏览器的新会话设置');
-  const [modeState, setModeState] = useState<ModePickerState>(() => initialModeState(defaultMode));
   const [customModel, setCustomModel] = useState('');
   const [creating, setCreating] = useState(false);
   const [longTask, setLongTask] = useState(false);
@@ -124,7 +108,6 @@ export function NewSessionSheet({
   /** 待确认新建的目录；非 null 时显示确认框 */
   const [confirmCwd, setConfirmCwd] = useState<CwdPrepareResult | null>(null);
   const [engineId, setEngineId] = useState<string | null>(null);
-  const [engineMode, setEngineMode] = useState<EngineModePickerState>({ value: undefined, pending: null });
   const defaultEngine = useTrine((s) => s.prefs.defaultEngine);
   const engineDefaults = useTrine((s) => s.prefs.engineDefaults);
 
@@ -244,28 +227,15 @@ export function NewSessionSheet({
     setEngineId(null);
     setLongTask(false);
     setModel(defaultModel);
-    setModeState(initialModeState(defaultMode));
-    if (!engineModes) setModeSource('本浏览器的新会话设置');
     setStart(null);
     setPrompt('');
-  }, [open, defaultModel, defaultMode]);
+  }, [open, defaultModel]);
 
-  // 引擎一变，模型和权限模式都要换成这个引擎的默认：另一个引擎的模型名在这里没有意义
+  // 引擎一变，模型要换成这个引擎的默认：另一个引擎的模型名在这里没有意义
   const engineKey = engine?.id;
   useEffect(() => {
     if (!open || engineKey === undefined) return;
-    if (engineModes === undefined) {
-      setModel(defaultModel);
-      setModeState(initialModeState(defaultMode));
-      setEngineMode({ value: undefined, pending: null });
-      setModeSource('本浏览器的新会话设置');
-    } else {
-      setModel(engineDefault?.model ?? ENGINE_DEFAULT_MODEL);
-      const value = initialEngineMode(engineModes, engineDefault?.mode);
-      setEngineMode({ value, pending: null });
-      setModeSource(!engineDefault?.mode ? '机器引擎目录预选' :
-        value === engineDefault.mode ? '本浏览器的引擎偏好' : '已保存档位不可用，按当前目录回退');
-    }
+    setModel(engineModes === undefined ? defaultModel : (engineDefault?.model ?? ENGINE_DEFAULT_MODEL));
     setCustomModel('');
     // 目录内容变化（限额刷新带来的新 machine.info）不算换引擎，不能冲掉用户的选择
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -282,7 +252,9 @@ export function NewSessionSheet({
 
   const engineModels = engine?.models;
   const usesCatalog = engineModes !== undefined;
-  const unsupportedMode = usesCatalog && !engineModes.some(m => m.id === engineMode.value);
+  // 权限模式直接使用设置页的默认配置（未单独设置时取引擎默认，即完全访问）
+  const resolvedEngineMode = usesCatalog ? initialEngineMode(engineModes, engineDefault?.mode) : undefined;
+  const unsupportedMode = usesCatalog && (resolvedEngineMode === undefined || !engineModes.some((m) => m.id === resolvedEngineMode));
   const modelChips = useMemo(() => {
     const labels = new Map<string, string>();
     if (usesCatalog) {
@@ -347,9 +319,9 @@ export function NewSessionSheet({
     const meta = await client.createSession(machineId, {
       cwd: target,
       model: model.trim(),
-      permissionMode: modeState.value,
+      permissionMode: defaultMode,
       ...(engine === undefined || engine.id === CLAUDE_ENGINE_ID ? {} : { engine: engine.id }),
-      ...(engineMode.value === undefined || !usesCatalog ? {} : { engineMode: engineMode.value }),
+      ...(resolvedEngineMode === undefined || !usesCatalog ? {} : { engineMode: resolvedEngineMode }),
       ...(effort === undefined || efforts?.efforts.includes(effort) !== true ? {} : { effort }),
     });
     const from = startAvailable ? start : null;
@@ -376,8 +348,6 @@ export function NewSessionSheet({
       failed(err instanceof Error ? err.message : String(err));
     }
   };
-
-  const warning = usesCatalog ? engineModeWarning(engineMode, engineModes ?? []) : pendingWarning(modeState);
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -519,7 +489,7 @@ export function NewSessionSheet({
               {longTask ? (
                 taskAvailable && engine ? (
                   <TaskForm key={machineId} machineId={machineId} cwd={cwd} engine={engine}
-                    initial={newTaskSpec(engine, { model, effort, mode: engineMode.value })}
+                    initial={newTaskSpec(engine, { model, effort, mode: resolvedEngineMode })}
                     onCancel={() => onOpenChange(false)}
                     onSuccess={task => {
                       onOpenChange(false);
@@ -588,65 +558,11 @@ export function NewSessionSheet({
               )}
 
               <PersistentHint engine={engine} model={model} effort={effort} />
-              <section>
-                <Label>权限模式</Label>
-                <div className="flex flex-wrap gap-1.5">
-                  {engineModes?.map((mode) => {
-                    const pending = engineMode.pending === mode.id;
-                    return (
-                      <Chip
-                        key={mode.id}
-                        data-testid="ns-mode"
-                        data-mode={mode.id}
-                        data-pending={pending}
-                        title={mode.description}
-                        selected={engineMode.value === mode.id}
-                        onClick={() => {
-                          if (clickEngineMode(engineMode, mode.id, engineModes).value !== engineMode.value)
-                            setModeSource('本次手动选择');
-                          setEngineMode((s) => clickEngineMode(s, mode.id, engineModes));
-                        }}
-                        className={cn(pending && 'border-red bg-red-soft text-red font-medium')}
-                      >
-                        {mode.label}
-                      </Chip>
-                    );
-                  })}
-                  {engineModes === undefined && PERMISSION_MODE_OPTIONS.map((opt) => {
-                    const selected = modeState.value === opt.value;
-                    const pending = modeState.pending === opt.value;
-                    return (
-                      <Chip
-                        key={opt.value}
-                        data-testid="ns-mode"
-                        data-mode={opt.value}
-                        data-pending={pending}
-                        selected={selected}
-                        onClick={() => {
-                          if (clickMode(modeState, opt.value).value !== modeState.value)
-                            setModeSource('本次手动选择');
-                          setModeState((s) => clickMode(s, opt.value));
-                        }}
-                        className={cn(pending && 'border-red bg-red-soft text-red font-medium')}
-                      >
-                        {opt.label}
-                      </Chip>
-                    );
-                  })}
-                </div>
-                <p className="text-text-2 mt-1.5 text-xs" data-testid="ns-mode-source">
-                  {unsupportedMode ? '当前目录不支持所选权限，请重新选择。' :
-                    modeSource + ' · 创建时用于新会话，已有会话不变。'}
-                  {!unsupportedMode && (usesCatalog ? engineMode.value === 'full' : modeState.value === 'bypassPermissions') &&
-                    '完全访问生效后可执行命令并读写工作目录外的文件。'}
+              {unsupportedMode && (
+                <p data-testid="ns-mode-unsupported" className="text-amber text-xs">
+                  当前机器不支持设置里的默认权限模式，请先在设置页调整。
                 </p>
-                <ModeHint engine={engine} mode={engineMode.value} />
-                {warning !== '' && (
-                  <p data-testid="ns-mode-warning" className="text-red mt-1.5 text-[11.5px]">
-                    {warning}
-                  </p>
-                )}
-              </section>
+              )}
 
               <div className="flex gap-2 pt-1">
                 <Button
