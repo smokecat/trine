@@ -89,7 +89,7 @@ afterEach(() => {
 function mountHook(initial: {
   sessionKey: string;
   draft: string;
-  transcribe: (machineId: string, mime: string, b64: string, signal: AbortSignal) => Promise<string>;
+  transcribe: (machineId: string, mime: string, b64: string, signal: AbortSignal) => Promise<{ text: string; rawText?: string }>;
 }) {
   let state = { ...initial };
   let latest: ComposerDictation | undefined;
@@ -136,7 +136,7 @@ describe('useDictation state machine regressions', () => {
     const h = mountHook({
       sessionKey: 'm1:s1',
       draft: '',
-      transcribe: async () => 'ok',
+      transcribe: async () => ({ text: 'ok' }),
     });
 
     await act(async () => {
@@ -157,7 +157,7 @@ describe('useDictation state machine regressions', () => {
       transcribe: async () => {
         calls++;
         if (calls === 1) throw new SpeechClientError('disconnected', '已断开');
-        return 'added';
+        return { text: 'added', rawText: 'raw-added' };
       },
     });
 
@@ -180,7 +180,13 @@ describe('useDictation state machine regressions', () => {
     });
     expect(h.get().phase).toBe('idle');
     expect(h.applied).toEqual(['prefix added']);
+    expect(h.get().canUndoPolish).toBe(true);
     expect(h.get().blockSend).toBe(true); // brief post-insert cooldown
+
+    // One-tap undo polish reverts inserted text back to local raw text.
+    act(() => h.get().onUndoPolish?.());
+    expect(h.applied).toEqual(['prefix added', 'prefix raw-added']);
+    expect(h.get().canUndoPolish).toBe(false);
 
     // Switching sessions during cooldown must not leave blockSend stuck true.
     h.setProps({ sessionKey: 'm1:s2', draft: '' });
@@ -188,11 +194,11 @@ describe('useDictation state machine regressions', () => {
   });
 
   test('holds transcript in pending_insert if draft was edited even if reverted to same string', async () => {
-    let resolveAsr!: (text: string) => void;
+    let resolveAsr!: (res: { text: string; rawText?: string }) => void;
     const h = mountHook({
       sessionKey: 'm1:s1',
       draft: 'abc',
-      transcribe: () => new Promise<string>((r) => { resolveAsr = r; }),
+      transcribe: () => new Promise<{ text: string; rawText?: string }>((r) => { resolveAsr = r; }),
     });
 
     await act(async () => {
@@ -210,7 +216,7 @@ describe('useDictation state machine regressions', () => {
     h.setProps({ draft: 'abc' });
 
     await act(async () => {
-      resolveAsr('spoken');
+      resolveAsr({ text: 'spoken' });
       await Bun.sleep(10);
     });
     expect(h.get().phase).toBe('pending_insert');
@@ -219,11 +225,11 @@ describe('useDictation state machine regressions', () => {
   });
 
   test('drops in-flight transcription when switching sessions', async () => {
-    let resolveAsr!: (text: string) => void;
+    let resolveAsr!: (res: { text: string; rawText?: string }) => void;
     const h = mountHook({
       sessionKey: 'm1:s1',
       draft: '',
-      transcribe: () => new Promise<string>((r) => { resolveAsr = r; }),
+      transcribe: () => new Promise<{ text: string; rawText?: string }>((r) => { resolveAsr = r; }),
     });
 
     await act(async () => {
@@ -238,7 +244,7 @@ describe('useDictation state machine regressions', () => {
 
     h.setProps({ sessionKey: 'm1:s2', draft: 'other' });
     await act(async () => {
-      resolveAsr('stale');
+      resolveAsr({ text: 'stale' });
       await Bun.sleep(10);
     });
     expect(h.get().phase).toBe('idle');

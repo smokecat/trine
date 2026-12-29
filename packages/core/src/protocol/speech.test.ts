@@ -7,7 +7,10 @@ import {
   sealLive,
   sodiumReady,
   SPEECH_MAX_AUDIO_BYTES,
+  SPEECH_MAX_CONTEXT_TERMS,
   SPEECH_MAX_DURATION_SEC,
+  SPEECH_MAX_TERM_LEN,
+  SpeechProfileSchema,
   SpeechReplySchema,
   SpeechRequestSchema,
 } from '../index.ts';
@@ -48,12 +51,17 @@ describe('speech live protocol', () => {
     const id = crypto.randomUUID();
     const token = crypto.randomUUID();
     const raw = Buffer.alloc(SPEECH_MAX_AUDIO_BYTES, 0x5a);
+    const contextTerms = Array.from({ length: SPEECH_MAX_CONTEXT_TERMS }, (_, i) =>
+      `term${i}_${'x'.repeat(SPEECH_MAX_TERM_LEN - 8)}`.slice(0, SPEECH_MAX_TERM_LEN),
+    );
     const body = SpeechRequestSchema.parse({
       type: 'speech.transcribe',
       id,
       token,
       mime: 'audio/mp4',
       audio: raw.toString('base64'),
+      polish: true,
+      contextTerms,
     });
     const route = { machineId: 'm'.repeat(64), deviceId: 'd'.repeat(64) };
     const frame = sealLive(route, body, agent.publicKey, client.secretKey);
@@ -64,7 +72,13 @@ describe('speech live protocol', () => {
     expect(opened).toEqual(body);
   });
 
-  test('MachineInfoSchema accepts optional speech capability', () => {
+  test('MachineInfoSchema accepts optional speech capability with profile and polish flag', () => {
+    const profile = SpeechProfileSchema.parse({
+      revision: crypto.randomUUID(),
+      vocab: ['SeeSaw', 'Trine'],
+      replacements: [{ from: '西扫', to: 'SeeSaw' }],
+      polishDefault: false,
+    });
     const info = MachineInfoSchema.parse({
       name: 'dev',
       platform: 'linux',
@@ -72,11 +86,14 @@ describe('speech live protocol', () => {
       agentVersion: '0.39.0',
       claudeVersion: '2.0.0',
       activeSessionCount: 0,
-      speech: { maxAudioBytes: SPEECH_MAX_AUDIO_BYTES, maxDurationSec: SPEECH_MAX_DURATION_SEC },
+      speech: {
+        maxAudioBytes: SPEECH_MAX_AUDIO_BYTES,
+        maxDurationSec: SPEECH_MAX_DURATION_SEC,
+        polishAvailable: true,
+        profile,
+      },
     });
-    expect(info.speech).toEqual({
-      maxAudioBytes: SPEECH_MAX_AUDIO_BYTES,
-      maxDurationSec: SPEECH_MAX_DURATION_SEC,
-    });
+    expect(info.speech?.profile).toEqual(profile);
+    expect(info.speech?.polishAvailable).toBe(true);
   });
 });

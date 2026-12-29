@@ -48,7 +48,7 @@ import { KV_IDENTITY, KV_PREFS, type Prefs } from '@/lib/storage.ts';
 import { copyText } from '@/lib/clipboard.ts';
 import { CONTENT_WIDTH_LABEL, CONTENT_WIDTHS, type ContentWidth } from '@/lib/layout-prefs.ts';
 import { formatBytes } from '@/lib/format.ts';
-import { ATTACHMENTS_MAX_COUNT } from '@trine/core/types';
+import { ATTACHMENTS_MAX_COUNT, type SpeechProfile } from '@trine/core/types';
 import { cn } from '@/lib/utils.ts';
 import { ExtensionsSettings } from '@/components/ext/ExtensionsSettings.tsx';
 import { EngineIcon, EngineName } from '@/components/shell/EngineIcon.tsx';
@@ -869,7 +869,7 @@ export function SettingsView(): React.JSX.Element {
               </details>
             </SettingsSection>
 
-            <SettingsSection id="appearance-input" title="外观与输入" description="主题、发送方式，以及随手可用的常用提示词。">
+            <SettingsSection id="appearance-input" title="外观与输入" description="主题、发送方式、语音输入，以及随手可用的常用提示词。">
               <div className="grid gap-5 sm:grid-cols-2">
                 <section className="flex flex-col gap-2">
                   <h2 className="font-medium">主题</h2>
@@ -878,6 +878,7 @@ export function SettingsView(): React.JSX.Element {
                 <SendKeySetting />
                 <ContentWidthSetting />
               </div>
+              <SpeechSettingsBlock />
               <Separator />
               <PromptSnippets />
             </SettingsSection>
@@ -1063,5 +1064,267 @@ function ExtensionsSettingsBlock(): React.JSX.Element | null {
       <Separator />
       <ExtensionsSettings />
     </>
+  );
+}
+
+/** 有支持语音词典同步的机器时才出现（带分隔线） */
+function SpeechSettingsBlock(): React.JSX.Element | null {
+  const any = useTrine((s) => Object.values(s.machines).some((m) => m.info?.speech?.profile !== undefined));
+  if (!any) return null;
+  return (
+    <>
+      <Separator />
+      <SpeechSettings />
+    </>
+  );
+}
+
+/** 语音听写设置：跨设备共享的默认文本润色开关、纯本地替换规则与专有词表 */
+export function SpeechSettings(): React.JSX.Element {
+  const client = useClient();
+  const machines = useTrine((s) => s.machines);
+  const hosts = Object.values(machines).filter((m) => m.info?.speech?.profile !== undefined);
+  const [selected, setSelected] = useState<string>();
+  const machineId = selected && hosts.some((m) => m.machineId === selected) ? selected : (hosts[0]?.machineId ?? '');
+  const host = machines[machineId];
+  const speech = host?.info?.speech;
+  const profile = speech?.profile;
+  const [busy, setBusy] = useState(false);
+  const [vocabDraft, setVocabDraft] = useState('');
+  const [fromDraft, setFromDraft] = useState('');
+  const [toDraft, setToDraft] = useState('');
+
+  const save = async (next: SpeechProfile): Promise<boolean> => {
+    if (!client || !machineId || busy) return false;
+    setBusy(true);
+    try {
+      await client.replaceSpeechProfile(machineId, next);
+      return true;
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : '保存失败');
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (!profile) return <></>;
+
+  const addVocab = async (): Promise<void> => {
+    const terms = vocabDraft
+      .split(/[,，\n]/)
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0 && s.length <= 64);
+    if (terms.length === 0) return;
+    const existing = new Set(profile.vocab.map((v) => v.toLowerCase()));
+    const merged = [...profile.vocab];
+    for (const t of terms) {
+      if (!existing.has(t.toLowerCase())) {
+        existing.add(t.toLowerCase());
+        merged.push(t);
+      }
+    }
+    if (await save({ ...profile, vocab: merged })) setVocabDraft('');
+  };
+
+  const addReplacement = async (): Promise<void> => {
+    const from = fromDraft.trim();
+    const to = toDraft.trim();
+    if (!from || !to || from === to) return;
+    const nextReplacements = [
+      ...profile.replacements.filter((r) => r.from.toLowerCase() !== from.toLowerCase()),
+      { from, to },
+    ];
+    const nextVocab = profile.vocab.some((v) => v.toLowerCase() === to.toLowerCase())
+      ? profile.vocab
+      : [...profile.vocab, to];
+    if (await save({ ...profile, vocab: nextVocab, replacements: nextReplacements })) {
+      setFromDraft('');
+      setToDraft('');
+    }
+  };
+
+  return (
+    <section className="flex flex-col gap-3" data-testid="speech-settings">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <h2 className="font-medium">语音输入与词典</h2>
+        {hosts.length > 1 && (
+          <select
+            aria-label="语音词典所在机器"
+            className="border-border bg-surface rounded-lg border px-2 py-1 text-xs"
+            value={machineId}
+            disabled={busy}
+            onChange={(e) => setSelected(e.target.value)}
+          >
+            {hosts.map((m) => (
+              <option key={m.machineId} value={m.machineId}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+        )}
+      </div>
+      <p className="text-text-3 text-xs leading-relaxed">
+        词典、本地替换规则与润色默认开关保存在「{host?.name}」上，所有与它配对的设备共享。
+      </p>
+
+      <fieldset disabled={busy || !host?.online} className="flex min-w-0 flex-col gap-4">
+        <div className="border-border bg-surface-2 flex items-start justify-between gap-3 rounded-xl border p-3">
+          <div className="min-w-0 space-y-1">
+            <div className="text-[13px] font-medium">默认开启文本润色（可选）</div>
+            <p className="text-text-3 text-xs leading-relaxed">
+              音频始终在本机离线转写，绝不上传。开启后会将转写后的纯文字与下方词典、当前会话关键词交给本机
+              Claude（Haiku）做中英混读纠偏与口语顺滑，可能产生少量模型用量；填入后支持一键「恢复原文」。关闭时仅运行纯本地词典替换。
+            </p>
+          </div>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={profile.polishDefault}
+            aria-label="默认开启语音文本润色"
+            data-testid="speech-polish-toggle"
+            disabled={!speech?.polishAvailable}
+            onClick={() => void save({ ...profile, polishDefault: !profile.polishDefault })}
+            className={cn(
+              'relative mt-0.5 inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full transition-colors disabled:opacity-50',
+              profile.polishDefault ? 'bg-brand' : 'bg-border-strong',
+            )}
+          >
+            <span
+              className={cn(
+                'bg-surface inline-block size-5 transform rounded-full shadow transition-transform',
+                profile.polishDefault ? 'translate-x-5' : 'translate-x-0.5',
+              )}
+            />
+          </button>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <div className="text-xs font-medium">本地固定替换（关闭润色也生效）</div>
+          <p className="text-text-3 text-xs">
+            纯本地毫秒级替换固定误识别，如「西扫 → SeeSaw」。在输入框修改听写错字并发送时，系统也会提示一键记住。
+          </p>
+          {profile.replacements.length > 0 && (
+            <ul className="flex flex-col gap-1.5">
+              {profile.replacements.map((rule) => (
+                <li
+                  key={rule.from}
+                  data-testid="speech-replacement-row"
+                  className="border-border bg-surface-2 flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs"
+                >
+                  <span className="min-w-0 truncate">{rule.from}</span>
+                  <span className="text-text-3 shrink-0">→</span>
+                  <span className="min-w-0 flex-1 truncate font-medium">{rule.to}</span>
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label={`删除替换 ${rule.from}`}
+                    data-testid="speech-replacement-remove"
+                    onClick={() =>
+                      void save({
+                        ...profile,
+                        replacements: profile.replacements.filter((r) => r.from !== rule.from),
+                      })
+                    }
+                  >
+                    <XIcon className="size-3.5" />
+                  </Button>
+                </li>
+              ))}
+            </ul>
+          )}
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Input
+              className="h-8 min-w-[110px] flex-1 text-xs"
+              placeholder="误识别词（如 西扫）"
+              data-testid="speech-from-input"
+              value={fromDraft}
+              onChange={(e) => setFromDraft(e.target.value)}
+            />
+            <span className="text-text-3 text-xs">→</span>
+            <Input
+              className="h-8 min-w-[110px] flex-1 text-xs"
+              placeholder="替换为（如 SeeSaw）"
+              data-testid="speech-to-input"
+              value={toDraft}
+              onChange={(e) => setToDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void addReplacement();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              type="button"
+              data-testid="speech-replacement-add"
+              disabled={!fromDraft.trim() || !toDraft.trim() || fromDraft.trim() === toDraft.trim()}
+              onClick={() => void addReplacement()}
+            >
+              <PlusIcon className="size-3.5" />
+              添加
+            </Button>
+          </div>
+        </div>
+
+        <div className="flex flex-col gap-2">
+          <div className="text-xs font-medium">专有词表（项目名、人名、术语）</div>
+          <p className="text-text-3 text-xs">
+            供文本润色参考，提高中英混读和专有名词准确度。支持用逗号一次添加多个词。
+          </p>
+          {profile.vocab.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {profile.vocab.map((word) => (
+                <span
+                  key={word}
+                  data-testid="speech-vocab-chip"
+                  className="border-border bg-surface-2 inline-flex items-center gap-1 rounded-full border py-0.5 pr-1 pl-2.5 text-xs"
+                >
+                  <span>{word}</span>
+                  <button
+                    type="button"
+                    aria-label={`移除词条 ${word}`}
+                    data-testid="speech-vocab-remove"
+                    className="text-text-3 hover:text-text rounded-full p-0.5"
+                    onClick={() =>
+                      void save({ ...profile, vocab: profile.vocab.filter((v) => v !== word) })
+                    }
+                  >
+                    <XIcon className="size-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+          <div className="flex gap-1.5">
+            <Input
+              className="h-8 flex-1 text-xs"
+              placeholder="如 SeeSaw, Trine, Luke"
+              data-testid="speech-vocab-input"
+              value={vocabDraft}
+              onChange={(e) => setVocabDraft(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  void addVocab();
+                }
+              }}
+            />
+            <Button
+              size="sm"
+              variant="outline"
+              type="button"
+              data-testid="speech-vocab-add"
+              disabled={!vocabDraft.trim()}
+              onClick={() => void addVocab()}
+            >
+              添加
+            </Button>
+          </div>
+        </div>
+      </fieldset>
+    </section>
   );
 }

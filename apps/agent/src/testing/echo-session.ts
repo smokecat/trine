@@ -256,6 +256,7 @@ export interface StartEchoAgentOptions {
   claudeLatest?: AgentAppDeps['claudeLatest'];
   sideRunner?: AgentAppDeps['sideRunner'];
   speechRunner?: AgentAppDeps['speechRunner'];
+  speechPolisher?: AgentAppDeps['speechPolisher'];
 }
 
 export interface EchoAgent {
@@ -313,6 +314,7 @@ export async function startEchoAgent(
     getSessionMessagesFn: options.getSessionMessagesFn ?? ((async () => []) as typeof getSessionMessages),
     sideRunner: options.sideRunner ?? (async q => 'echo: ' + q.text),
     ...(options.speechRunner === undefined ? {} : { speechRunner: options.speechRunner }),
+    ...(options.speechPolisher === undefined ? {} : { speechPolisher: options.speechPolisher }),
     commandsQueryFn:
       options.commandsQueryFn ??
       ((() => ({ supportedCommands: async () => [], close: () => {} })) as unknown as typeof query),

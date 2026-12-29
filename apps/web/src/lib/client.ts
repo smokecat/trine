@@ -22,7 +22,7 @@
 import { PromptLibrarySchema } from '@trine/core';
 import { sodiumReady } from '@trine/core/crypto';
 import { AuthClient, BlobClient, BlobClientError, httpBase, type AuthToken, type BlobConfig } from '@trine/core/net';
-import { ATTACHMENT_NAME_MAX, TOOL_SUMMARY_BATCH_MAX } from '@trine/core/types';
+import { ATTACHMENT_NAME_MAX, SpeechProfileSchema, TOOL_SUMMARY_BATCH_MAX, type SpeechProfile } from '@trine/core/types';
 import { movePinOrder, normalizePinOrder } from '@trine/core/protocol';
 import { attachmentKind, attachmentRefs } from './attachment-model.ts';
 import { encryptFile, maybeCompressImage, xhrUpload, type UploadFn } from './attachment-transfer.ts';
@@ -1898,6 +1898,32 @@ export class TrineClient {
       if (res.status === 'conflict') throw new Error('片段已在其他设备更新，请核对后重试');
     } finally {
       if (this.#outbox.cancelQueued(machineId, e => e.type === 'prompt.replace' && e.reqId === reqId)) this.#emitQueue();
+    }
+  }
+
+  async replaceSpeechProfile(machineId: string, profile: SpeechProfile): Promise<void> {
+    const machine = this.machine(machineId);
+    if (!machine?.info?.speech?.profile || machine.online !== true || !this.#connection?.isOpen) {
+      throw new Error('请连接支持语音词典同步的 agent 后保存');
+    }
+    if (!SpeechProfileSchema.safeParse(profile).success) {
+      throw new Error('语音词典超出上限（专有词与替换规则各最多 200 条，总大小不超过 32 KiB）');
+    }
+    const reqId = this.#uuid();
+    try {
+      const res = await this.request<Extract<OutboundBody, { type: 'speech.profile.replace' }>>(machineId, {
+        type: 'speech.profile.replace',
+        reqId,
+        profile,
+      });
+      if (res.type !== 'speech.profile.replace.response' || res.status === 'failed') {
+        throw new Error('保存语音词典配置失败');
+      }
+      if (res.status === 'conflict') throw new Error('语音词典已在其他设备更新，请核对后重试');
+    } finally {
+      if (this.#outbox.cancelQueued(machineId, e => e.type === 'speech.profile.replace' && e.reqId === reqId)) {
+        this.#emitQueue();
+      }
     }
   }
 

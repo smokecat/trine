@@ -204,6 +204,7 @@ const MACHINE_LEVEL_TYPES = new Set<ClientToAgentEvent['type']>([
   'session.list.request',
   'session.create',
   'prompt.replace',
+  'speech.profile.replace',
   'machine.rename',
   'machine.unpair',
   'machine.claude.update.request',
@@ -331,6 +332,7 @@ export interface RouterDeps {
   emitter: EventEmitter;
   state: AgentState;
   prompts?: import('./prompt-store.ts').PromptStore | undefined;
+  speechProfile?: import('../speech/profile-store.ts').SpeechProfileStore | undefined;
   cwdStore: CwdStore;
   /** 新会话工作目录的检查与创建（cwd.prepare.request）；不给 = 应答 failed（测试） */
   cwdPreparer?: CwdPreparer;
@@ -2115,6 +2117,19 @@ export class Router {
         }
         if (status !== 'failed') this.#emitMachine({ type: 'machine.info', info: this.#deps.machineInfo() });
         this.#deps.emitter.emit({ type: 'prompt.replace.response', reqId: event.reqId, status }, null, { to: sender.deviceId });
+        return;
+      }
+      case 'speech.profile.replace': {
+        let status: 'saved' | 'conflict' | 'failed' = 'failed';
+        try {
+          if (this.#deps.speechProfile) {
+            status = await this.#deps.speechProfile.replace(event.profile) ? 'saved' : 'conflict';
+          }
+        } catch {
+          this.#log('[speech] 保存语音词典配置失败');
+        }
+        if (status !== 'failed') this.#emitMachine({ type: 'machine.info', info: this.#deps.machineInfo() });
+        this.#deps.emitter.emit({ type: 'speech.profile.replace.response', reqId: event.reqId, status }, null, { to: sender.deviceId });
         return;
       }
       case 'machine.rename':

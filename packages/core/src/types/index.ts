@@ -676,6 +676,24 @@ export const PromptLibrarySchema = z.object({
 });
 export type PromptLibrary = z.infer<typeof PromptLibrarySchema>;
 
+export const SPEECH_PROFILE_MAX_BYTES = 32 * 1024;
+export const SpeechReplacementSchema = z.object({
+  from: z.string().trim().min(1).max(64),
+  to: z.string().trim().min(1).max(64),
+}).strict();
+export type SpeechReplacement = z.infer<typeof SpeechReplacementSchema>;
+
+/** 跨设备共享的语音词典、本地替换规则与润色默认开关（随 machine.info 同步） */
+export const SpeechProfileSchema = z.object({
+  revision: z.string().uuid(),
+  vocab: z.array(z.string().trim().min(1).max(64)).max(200),
+  replacements: z.array(SpeechReplacementSchema).max(200),
+  polishDefault: z.boolean(),
+}).strict().refine(
+  profile => new TextEncoder().encode(JSON.stringify(profile)).length <= SPEECH_PROFILE_MAX_BYTES,
+);
+export type SpeechProfile = z.infer<typeof SpeechProfileSchema>;
+
 /** 机器信息（E2E 密文内） */
 export const MachineInfoSchema = z.object({
   longTasks: z.literal(true).optional(),
@@ -725,6 +743,8 @@ export const MachineInfoSchema = z.object({
   speech: z.object({
     maxAudioBytes: z.number().int().positive(),
     maxDurationSec: z.number().int().positive(),
+    polishAvailable: z.boolean().optional(),
+    profile: SpeechProfileSchema.optional(),
   }).optional(),
   cwd: z.object({ pinOrder: z.boolean().optional(), create: z.boolean().optional() }).optional(),
 });

@@ -58,6 +58,7 @@ import { resolvedAliasModel, shortModel } from '@/components/list/sorting.ts';
 import { Composer } from '@/components/composer/Composer.tsx';
 import { TOUCH_QUERY } from '@/components/composer/composer-keys.ts';
 import { useAttachmentDrafts } from '@/components/composer/use-attachment-drafts.ts';
+import { detectCorrection, extractContextTerms } from '@/components/composer/dictation-learn.ts';
 import { useDictation } from '@/components/composer/use-dictation.ts';
 import { attachmentRefs, hasFiles } from '@/lib/attachment-model.ts';
 import type { SlashItem } from '@/components/composer/slash-model.ts';
@@ -401,6 +402,7 @@ export function ChatView(): React.JSX.Element {
   const binding = useMemo(() => task && taskLocked ? { id: task.id, revision: task.revision } : undefined,
     [taskLocked, task?.id, task?.revision]);
   const attach = useAttachmentDrafts(key, binding);
+  const lastDictatedRef = useRef<{ sessionKey: string; text: string } | null>(null);
   const dictationSeqRef = useRef(0);
   const [dictationApply, setDictationApply] = useState<{
     id: number;
@@ -409,6 +411,9 @@ export function ChatView(): React.JSX.Element {
   } | undefined>(undefined);
   useEffect(() => {
     setDictationApply(undefined);
+    if (lastDictatedRef.current && lastDictatedRef.current.sessionKey !== key) {
+      lastDictatedRef.current = null;
+    }
   }, [key]);
   const applyDictationDraft = useCallback(
     (updater: (current: string, selection: { start: number; end: number } | null) => { text: string; caret: number }) => {
@@ -424,14 +429,33 @@ export function ChatView(): React.JSX.Element {
           onDone: () => setDictationApply((prev) => (prev?.id === dictationApply.id ? undefined : prev)),
         }
       : undefined;
-  const speechCapability = machine?.liveRelay ? machine.info?.speech : undefined;
+  const speechInfo = machine?.liveRelay ? machine.info?.speech : undefined;
+  const speechProfile = speechInfo?.profile;
+  const getSpeechContextTerms = useCallback(
+    () => extractContextTerms(meta?.cwd, timeline.entries),
+    [meta?.cwd, timeline.entries],
+  );
+  const onDictatedText = useCallback(
+    (text: string) => {
+      // Track single-utterance dictation on an empty draft, or keep baseline updated on undo-polish.
+      if (draft.trim() === '' || lastDictatedRef.current?.sessionKey === key) {
+        lastDictatedRef.current = { sessionKey: key, text };
+      } else {
+        lastDictatedRef.current = null;
+      }
+    },
+    [draft, key],
+  );
   const dictation = useDictation({
     sessionKey: key,
     machineId,
     client,
-    capability: speechCapability,
+    capability: speechInfo,
     online: connected && machine?.online === true && machine?.liveRelay === true,
     draft,
+    polish: speechInfo?.polishAvailable === true && speechProfile?.polishDefault === true,
+    getContextTerms: getSpeechContextTerms,
+    onDictated: onDictatedText,
     onApplyDraft: applyDictationDraft,
   });
   const engineCaps = capabilitiesOf(machine?.info, meta);
@@ -460,6 +484,39 @@ export function ChatView(): React.JSX.Element {
       const attachments = attach.take();
       if (!attachments) return;
       client.sendInput(machineId, sessionId, text, attachments, binding);
+      const dictated = lastDictatedRef.current;
+      lastDictatedRef.current = null;
+      if (dictated && dictated.sessionKey === key && speechProfile && text) {
+        const candidate = detectCorrection(dictated.text, text, speechProfile.replacements);
+        if (candidate) {
+          toast(`记住语音纠错「${candidate.from} → ${candidate.to}」？`, {
+            duration: 7_000,
+            action: {
+              label: '记住',
+              onClick: () => {
+                const latest = client.machine(machineId)?.info?.speech?.profile;
+                if (!latest) return;
+                // Do not silently overwrite a rule another device just added/edited for the same source term.
+                if (latest.replacements.some((r) => r.from.toLowerCase() === candidate.from.toLowerCase())) {
+                  toast.info(`语音词典中已存在「${candidate.from}」的替换规则`);
+                  return;
+                }
+                const nextVocab = latest.vocab.some((v) => v.toLowerCase() === candidate.to.toLowerCase())
+                  ? latest.vocab
+                  : [...latest.vocab, candidate.to];
+                void client
+                  .replaceSpeechProfile(machineId, {
+                    ...latest,
+                    vocab: nextVocab,
+                    replacements: [...latest.replacements, candidate],
+                  })
+                  .then(() => toast.success(`已记住「${candidate.from} → ${candidate.to}」`))
+                  .catch((err) => toast.error(err instanceof Error ? err.message : '保存失败'));
+              },
+            },
+          });
+        }
+      }
       setDraft(key, '');
     },
     [client, machineId, sessionId, key, setDraft, attach, taskInputBlocked, binding],

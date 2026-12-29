@@ -13,6 +13,8 @@ export const SPEECH_MAX_AUDIO_BYTES = 280 * 1024;
 export const SPEECH_MAX_AUDIO_B64 = Math.ceil(SPEECH_MAX_AUDIO_BYTES / 3) * 4;
 export const SPEECH_MAX_DURATION_SEC = 60;
 export const SPEECH_MAX_TEXT_LEN = 16_000;
+export const SPEECH_MAX_CONTEXT_TERMS = 40;
+export const SPEECH_MAX_TERM_LEN = 48;
 export const SPEECH_CHALLENGE_MS = 15_000;
 export const SPEECH_TIMEOUT_MS = 35_000;
 
@@ -50,6 +52,8 @@ export const SpeechRequestSchema = z.discriminatedUnion('type', [
     token: id,
     mime: SpeechMimeSchema,
     audio: z.string().min(1).max(SPEECH_MAX_AUDIO_B64),
+    polish: z.boolean().optional(),
+    contextTerms: z.array(z.string().trim().min(1).max(SPEECH_MAX_TERM_LEN)).max(SPEECH_MAX_CONTEXT_TERMS).optional(),
   }).strict(),
   z.object({ type: z.literal('speech.cancel'), id, token: id }).strict(),
 ]);
@@ -57,7 +61,13 @@ export type SpeechRequest = z.infer<typeof SpeechRequestSchema>;
 
 export const SpeechReplySchema = z.discriminatedUnion('type', [
   z.object({ type: z.literal('speech.ready'), id, token: id }).strict(),
-  z.object({ type: z.literal('speech.done'), id, text: z.string().min(1).max(SPEECH_MAX_TEXT_LEN) }).strict(),
+  z.object({
+    type: z.literal('speech.done'),
+    id,
+    text: z.string().min(1).max(SPEECH_MAX_TEXT_LEN),
+    /** 仅当启用文本润色且改写了本地转写原文时返回，供前端一键恢复原文 */
+    rawText: z.string().min(1).max(SPEECH_MAX_TEXT_LEN).optional(),
+  }).strict(),
   z.object({
     type: z.literal('speech.error'),
     id,

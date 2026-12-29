@@ -87,6 +87,10 @@ your own machines, and each relay serves a single owner.
   in tab memory for one-tap retry). Off by default; enable on the agent by setting both
   `TRINE_SPEECH_PYTHON` (a Python environment with `av`, `numpy`, `opencc`, `faster-whisper` and
   `sherpa-onnx`) and `TRINE_SPEECH_MODEL` (directory with `model.int8.onnx` and `tokens.txt`).
+  Includes a shared per-machine dictionary and local deterministic replacement rules (plus
+  one-tap learning when you fix a dictated term before sending), and an optional text-polish
+  toggle in Settings (off by default, backed by non-persistent Claude Haiku on the transcribed
+  text only, with one-tap revert to the original local transcript).
 - Lists, resumes, renames and archives sessions across paired machines; right-click,
   multi-select (Ctrl/Cmd/Shift-click) or the directory menu to archive in bulk, and copy a
   session's working directory.

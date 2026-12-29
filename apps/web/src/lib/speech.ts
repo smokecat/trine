@@ -1,5 +1,7 @@
 import {
   SPEECH_MAX_AUDIO_B64,
+  SPEECH_MAX_CONTEXT_TERMS,
+  SPEECH_MAX_TERM_LEN,
   SPEECH_TIMEOUT_MS,
   type SpeechErrorCode,
   type SpeechMime,
@@ -16,6 +18,16 @@ export class SpeechClientError extends Error {
     super(message);
     this.name = 'SpeechClientError';
   }
+}
+
+export interface SpeechResult {
+  text: string;
+  rawText?: string | undefined;
+}
+
+export interface SpeechTranscribeOptions {
+  polish?: boolean | undefined;
+  contextTerms?: readonly string[] | undefined;
 }
 
 const DISCONNECTED_MSG = '与机器的在线连接已断开，恢复后可重试。';
@@ -41,7 +53,8 @@ export class SpeechChannel {
     mime: SpeechMime,
     audioBase64: string,
     signal: AbortSignal,
-  ): Promise<string> {
+    options: SpeechTranscribeOptions = {},
+  ): Promise<SpeechResult> {
     if (!audioBase64) {
       return Promise.reject(new SpeechClientError('no_speech', '未录制到有效音频。'));
     }
@@ -52,17 +65,22 @@ export class SpeechChannel {
       return Promise.reject(new SpeechClientError('cancelled', '已取消'));
     }
 
+    const contextTerms = options.contextTerms
+      ?.map((t) => t.trim())
+      .filter((t) => t.length > 0 && t.length <= SPEECH_MAX_TERM_LEN)
+      .slice(0, SPEECH_MAX_CONTEXT_TERMS);
+
     const id = this.uuid();
-    return new Promise<string>((resolve, reject) => {
+    return new Promise<SpeechResult>((resolve, reject) => {
       let token: string | undefined;
       let timer: unknown;
 
-      const finish = (err: SpeechClientError | null, text = '') => {
+      const finish = (err: SpeechClientError | null, res?: SpeechResult) => {
         if (!this.#pending.delete(id)) return;
         this.clock.clearTimeout(timer);
         signal.removeEventListener('abort', onAbort);
         if (err) reject(err);
-        else resolve(text);
+        else resolve(res ?? { text: '' });
       };
 
       const onAbort = () => {
@@ -85,14 +103,26 @@ export class SpeechChannel {
               finish(new SpeechClientError('timeout', '语音转写超时，请重试。'));
               if (token) this.send(machineId, { type: 'speech.cancel', id, token });
             }, SPEECH_TIMEOUT_MS + 5_000);
-            if (!this.send(machineId, { type: 'speech.transcribe', id, token, mime, audio: audioBase64 })) {
+            const payload: Extract<SpeechRequest, { type: 'speech.transcribe' }> = {
+              type: 'speech.transcribe',
+              id,
+              token,
+              mime,
+              audio: audioBase64,
+              ...(options.polish !== undefined ? { polish: options.polish } : {}),
+              ...(contextTerms && contextTerms.length > 0 ? { contextTerms } : {}),
+            };
+            if (!this.send(machineId, payload)) {
               finish(new SpeechClientError('disconnected', DISCONNECTED_MSG));
             }
             return;
           }
           if (!token) return;
           if (reply.type === 'speech.done') {
-            return finish(null, reply.text);
+            return finish(null, {
+              text: reply.text,
+              ...(reply.rawText !== undefined ? { rawText: reply.rawText } : {}),
+            });
           }
         },
       });

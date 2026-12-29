@@ -208,11 +208,14 @@ describe('Composer dictation UI', () => {
     // Subsequent dictations after clearing the prior apply must continue to insert.
     r.update({ dictationApply: undefined });
     r.update({
+      dictation: makeDictation({ phase: 'idle', canUndoPolish: true }),
       dictationApply: {
         id: 2,
         apply: (current, sel) => insertDictation(current, sel, 'again'),
       },
     });
     expect(r.value()).toBe('hello world again');
+    expect($('dictation-polished')).not.toBeNull();
+    expect($('dictate-undo-polish')).not.toBeNull();
   });
 });

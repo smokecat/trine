@@ -38,7 +38,10 @@ describe('SpeechChannel', () => {
       },
     );
 
-    const p = ch.transcribe('m1', 'audio/webm', 'AAAA', new AbortController().signal);
+    const p = ch.transcribe('m1', 'audio/webm', 'AAAA', new AbortController().signal, {
+      polish: true,
+      contextTerms: ['SeeSaw', 'ChatView.tsx'],
+    });
     expect(sent).toHaveLength(1);
     expect(sent[0]!.body.type).toBe('speech.hello');
     const id = sent[0]!.body.id;
@@ -52,10 +55,12 @@ describe('SpeechChannel', () => {
       token,
       mime: 'audio/webm',
       audio: 'AAAA',
+      polish: true,
+      contextTerms: ['SeeSaw', 'ChatView.tsx'],
     });
 
-    ch.receive('m1', { type: 'speech.done', id, text: '你好 Trine' });
-    expect(await p).toBe('你好 Trine');
+    ch.receive('m1', { type: 'speech.done', id, text: '你好 SeeSaw', rawText: '你好西扫' });
+    expect(await p).toEqual({ text: '你好 SeeSaw', rawText: '你好西扫' });
   });
 
   test('propagates speech.error codes, disconnect, abort cancel and oversize check', async () => {

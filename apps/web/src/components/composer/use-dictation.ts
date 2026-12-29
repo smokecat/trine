@@ -30,6 +30,8 @@ export interface ComposerDictation {
   errorMessage?: string | undefined;
   canRetry?: boolean | undefined;
   pendingText?: string | undefined;
+  /** Non-empty right after a polished transcript was inserted, allowing one-tap revert to local raw text */
+  canUndoPolish?: boolean | undefined;
   /** True during recording/transcribing or briefly right after insertion to block accidental send */
   blockSend: boolean;
   onStart: () => void;
@@ -38,6 +40,8 @@ export interface ComposerDictation {
   onRetry: () => void;
   onDiscard: () => void;
   onInsertPending: () => void;
+  onUndoPolish?: () => void;
+  onDismissUndo?: () => void;
 }
 
 interface RetainedAudio {
@@ -56,6 +60,9 @@ export function useDictation({
   capability,
   online,
   draft,
+  polish = false,
+  getContextTerms,
+  onDictated,
   onApplyDraft,
 }: {
   sessionKey: string;
@@ -64,6 +71,10 @@ export function useDictation({
   capability: SpeechCapability | undefined;
   online: boolean;
   draft: string;
+  polish?: boolean | undefined;
+  getContextTerms?: (() => string[]) | undefined;
+  /** Called whenever a dictated transcript (final or reverted raw) is inserted into the draft */
+  onDictated?: ((text: string) => void) | undefined;
   /** Apply dictation text into the composer (returns selection snapshot used if needed) */
   onApplyDraft: (updater: (current: string, selection: { start: number; end: number } | null) => { text: string; caret: number }) => void;
 }): ComposerDictation | undefined {
@@ -72,17 +83,37 @@ export function useDictation({
   const [errorMessage, setErrorMessage] = useState<string | undefined>(undefined);
   const [canRetry, setCanRetry] = useState(false);
   const [pendingText, setPendingText] = useState<string | undefined>(undefined);
+  const [pendingRawText, setPendingRawText] = useState<string | undefined>(undefined);
+  const [undoPolish, setUndoPolish] = useState<{ before: string; after: string; raw: string; sel: { start: number; end: number } | null } | null>(null);
   const [sendCooldown, setSendCooldown] = useState(false);
 
   const maxAudioBytes = Math.min(capability?.maxAudioBytes ?? SPEECH_MAX_AUDIO_BYTES, SPEECH_MAX_AUDIO_BYTES);
   const maxDurationSec = Math.min(capability?.maxDurationSec ?? SPEECH_MAX_DURATION_SEC, SPEECH_MAX_DURATION_SEC);
 
+  const polishRef = useRef(polish);
+  polishRef.current = polish;
+  const getContextTermsRef = useRef(getContextTerms);
+  getContextTermsRef.current = getContextTerms;
+
   const draftRef = useRef(draft);
   const draftVersionRef = useRef(0);
+  const expectInsertRef = useRef(false);
   if (draftRef.current !== draft) {
     draftRef.current = draft;
     draftVersionRef.current++;
   }
+
+  // Dismiss the "Undo polish" pill once the user manually edits or clears the draft.
+  useEffect(() => {
+    if (!undoPolish) return;
+    if (expectInsertRef.current) {
+      expectInsertRef.current = false;
+      return;
+    }
+    if (draft !== undoPolish.after) {
+      setUndoPolish(null);
+    }
+  }, [draft, undoPolish]);
 
   const sessionKeyRef = useRef(sessionKey);
   sessionKeyRef.current = sessionKey;
@@ -149,6 +180,8 @@ export function useDictation({
     setErrorMessage(undefined);
     setCanRetry(false);
     setPendingText(undefined);
+    setPendingRawText(undefined);
+    setUndoPolish(null);
   }, [releaseTracks, stopTimer]);
 
   // Reset cleanly whenever switching sessions or unmounting.
@@ -186,7 +219,18 @@ export function useDictation({
       try {
         const b64 = await blobToBase64(audio.blob);
         if (attempt !== attemptRef.current || originKey !== sessionKeyRef.current) return;
-        const text = await client.speech.transcribe(machineId, audio.mime, b64, ac.signal);
+        // Read latest polish toggle at submit time; omit field completely when off for backward compatibility with older agents.
+        const usePolish = polishRef.current === true;
+        const contextTerms = usePolish ? getContextTermsRef.current?.() : undefined;
+        const res = await client.speech.transcribe(
+          machineId,
+          audio.mime,
+          b64,
+          ac.signal,
+          usePolish
+            ? { polish: true, ...(contextTerms && contextTerms.length > 0 ? { contextTerms } : {}) }
+            : {},
+        );
         if (attempt !== attemptRef.current || originKey !== sessionKeyRef.current) return;
 
         retainedRef.current = null;
@@ -195,14 +239,25 @@ export function useDictation({
 
         // If user edited the draft at any point while recording/waiting, hold transcript for explicit insertion.
         if (draftVersionRef.current !== draftVersionAtStartRef.current) {
-          setPendingText(text);
+          setPendingText(res.text);
+          setPendingRawText(res.rawText);
           setPhase('pending_insert');
           return;
         }
 
         setPhase('idle');
         armCooldown();
-        onApplyDraft((current, sel) => insertDictation(current, sel, text));
+        onDictated?.(res.text);
+        onApplyDraft((current, sel) => {
+          const inserted = insertDictation(current, sel, res.text);
+          if (res.rawText) {
+            expectInsertRef.current = true;
+            setUndoPolish({ before: current, after: inserted.text, raw: res.rawText, sel });
+          } else {
+            setUndoPolish(null);
+          }
+          return inserted;
+        });
       } catch (err) {
         if (attempt !== attemptRef.current || originKey !== sessionKeyRef.current) return;
         abortRef.current = null;
@@ -222,7 +277,7 @@ export function useDictation({
         if (!retryable) retainedRef.current = null;
       }
     },
-    [armCooldown, client, machineId, onApplyDraft],
+    [armCooldown, client, machineId, onApplyDraft, onDictated],
   );
 
   const finalizeRecording = useCallback(
@@ -273,6 +328,8 @@ export function useDictation({
     setErrorMessage(undefined);
     setCanRetry(false);
     setPendingText(undefined);
+    setPendingRawText(undefined);
+    setUndoPolish(null);
     setElapsedSec(0);
     setPhase('requesting');
 
@@ -421,11 +478,36 @@ export function useDictation({
   const onInsertPending = useCallback(() => {
     if (!pendingText) return;
     const text = pendingText;
+    const raw = pendingRawText;
     setPendingText(undefined);
+    setPendingRawText(undefined);
     setPhase('idle');
     armCooldown();
-    onApplyDraft((current, sel) => insertDictation(current, sel, text));
-  }, [armCooldown, onApplyDraft, pendingText]);
+    onDictated?.(text);
+    onApplyDraft((current, sel) => {
+      const inserted = insertDictation(current, sel, text);
+      if (raw) {
+        expectInsertRef.current = true;
+        setUndoPolish({ before: current, after: inserted.text, raw, sel });
+      }
+      return inserted;
+    });
+  }, [armCooldown, onApplyDraft, onDictated, pendingRawText, pendingText]);
+
+  const onUndoPolish = useCallback(() => {
+    if (!undoPolish) return;
+    const { before, after, raw, sel } = undoPolish;
+    setUndoPolish(null);
+    onDictated?.(raw);
+    onApplyDraft((current) => {
+      if (current !== after) return { text: current, caret: current.length };
+      return insertDictation(before, sel, raw);
+    });
+  }, [onApplyDraft, onDictated, undoPolish]);
+
+  const onDismissUndo = useCallback(() => {
+    setUndoPolish(null);
+  }, []);
 
   if (!capability) return undefined;
 
@@ -437,6 +519,7 @@ export function useDictation({
     errorMessage,
     canRetry,
     pendingText,
+    canUndoPolish: undoPolish !== null && phase === 'idle',
     blockSend: phase === 'requesting' || phase === 'recording' || phase === 'transcribing' || sendCooldown,
     onStart,
     onFinish,
@@ -444,5 +527,7 @@ export function useDictation({
     onRetry,
     onDiscard,
     onInsertPending,
+    onUndoPolish,
+    onDismissUndo,
   };
 }

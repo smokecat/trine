@@ -542,11 +542,19 @@ export function Composer({
     dictation.phase === 'recording' &&
     dictation.maxDurationSec - dictation.elapsedSec <= 10;
 
-  const dictationNotice = dictation !== undefined && (dictation.phase === 'failed' || dictation.phase === 'pending_insert') && (
+  const dictationNotice =
+    dictation !== undefined &&
+    (dictation.phase === 'failed' || dictation.phase === 'pending_insert' || dictation.canUndoPolish === true) && (
     <div
       role="status"
       aria-live="polite"
-      data-testid={dictation.phase === 'failed' ? 'dictation-error' : 'dictation-pending'}
+      data-testid={
+        dictation.phase === 'failed'
+          ? 'dictation-error'
+          : dictation.phase === 'pending_insert'
+            ? 'dictation-pending'
+            : 'dictation-polished'
+      }
       className={cn(
         'flex items-center gap-2 text-[12.5px]',
         desktop
@@ -580,7 +588,7 @@ export function Composer({
             放弃
           </Button>
         </>
-      ) : (
+      ) : dictation.phase === 'pending_insert' ? (
         <>
           <span className="text-text-2 min-w-0 flex-1 truncate">
             草稿已改动，语音结果待插入：{dictation.pendingText}
@@ -602,6 +610,29 @@ export function Composer({
             onClick={dictation.onDiscard}
           >
             丢弃
+          </Button>
+        </>
+      ) : (
+        <>
+          <span className="text-text-2 min-w-0 flex-1 truncate">语音已自动润色</span>
+          <Button
+            size="sm"
+            variant="outline"
+            data-testid="dictate-undo-polish"
+            className="h-7 shrink-0 px-2.5 text-[12px]"
+            onClick={dictation.onUndoPolish}
+          >
+            恢复原文
+          </Button>
+          <Button
+            size="icon"
+            variant="ghost"
+            data-testid="dictate-dismiss-polish"
+            aria-label="关闭润色提示"
+            className="text-text-3 size-7 shrink-0"
+            onClick={dictation.onDismissUndo}
+          >
+            <XIcon className="size-3.5" />
           </Button>
         </>
       )}

@@ -329,7 +329,7 @@ describe('web lib · in-process e2e', () => {
     expect(Object.keys(client.sessions('mbp'))).toEqual([sid]);
   });
 
-  test('语音听写走在线 live 密文帧，不进入主线或落盘，支持取消与错误透传', async () => {
+  test('语音听写走在线 live 密文帧，支持本地词典替换、可选润色与取消且不落盘', async () => {
     await agent.stop();
     let aborted = false;
     agent = await startEchoAgent({
@@ -346,12 +346,24 @@ describe('web lib · in-process e2e', () => {
             });
           });
         }
-        return `dictated:${mime}:${tag}`;
+        return `看西扫 ${mime}:${tag}`;
       },
+      speechPolisher: async (input) => `${input.transcript} [polished:${input.vocab.join(',')}]`,
     });
     await pair();
-    await waitFor(() => client.machine('mbp')?.info?.speech !== undefined, 'speech capability');
+    await waitFor(() => client.machine('mbp')?.info?.speech?.profile !== undefined, 'speech capability');
     expect(client.machine('mbp')?.info?.speech?.maxDurationSec).toBe(60);
+    expect(client.machine('mbp')?.info?.speech?.polishAvailable).toBe(true);
+
+    // Save local dictionary & replacement rule (default polish still false).
+    const profile0 = client.machine('mbp')!.info!.speech!.profile!;
+    await client.replaceSpeechProfile('mbp', {
+      ...profile0,
+      vocab: ['SeeSaw'],
+      replacements: [{ from: '西扫', to: 'SeeSaw' }],
+      polishDefault: false,
+    });
+    await waitFor(() => client.machine('mbp')?.info?.speech?.profile?.vocab.includes('SeeSaw') === true, 'speech profile synced');
 
     let liveFrames = 0;
     sockets.hold = (frame) => {
@@ -362,20 +374,38 @@ describe('web lib · in-process e2e', () => {
       return false;
     };
 
-    const text = await client.speech.transcribe(
+    // Pure local loop: replacement runs locally without polish.
+    const localRes = await client.speech.transcribe(
       'mbp',
       'audio/webm',
       Buffer.from('secret-audio').toString('base64'),
       new AbortController().signal,
     );
-    expect(text).toBe('dictated:audio/webm:secret-audio');
+    expect(localRes).toEqual({ text: '看SeeSaw audio/webm:secret-audio' });
     expect(liveFrames).toBe(2);
+
+    // Enable shared polishDefault in profile, then polish works and returns rawText.
+    const profile1 = client.machine('mbp')!.info!.speech!.profile!;
+    await client.replaceSpeechProfile('mbp', { ...profile1, polishDefault: true });
+    await waitFor(() => client.machine('mbp')?.info?.speech?.profile?.polishDefault === true, 'polish enabled');
+
+    const polishedRes = await client.speech.transcribe(
+      'mbp',
+      'audio/webm',
+      Buffer.from('secret-audio').toString('base64'),
+      new AbortController().signal,
+      { polish: true, contextTerms: ['ChatView.tsx'] },
+    );
+    expect(polishedRes).toEqual({
+      text: '看SeeSaw audio/webm:secret-audio [polished:SeeSaw]',
+      rawText: '看SeeSaw audio/webm:secret-audio',
+    });
 
     const ac = new AbortController();
     const pending = client.speech
       .transcribe('mbp', 'audio/mp4', Buffer.from('hold').toString('base64'), ac.signal)
       .catch((e: Error) => e.message);
-    await waitFor(() => agent.app.node.online && liveFrames >= 4, 'hold sent');
+    await waitFor(() => agent.app.node.online && liveFrames >= 6, 'hold sent');
     ac.abort();
     expect(await pending).toBe('已取消');
     await waitFor(() => aborted, 'agent speech aborted');

@@ -70,6 +70,16 @@ Failed clips stay only in the browser tab's memory until retried or discarded
 reload loses them). Transcribed text is inserted into the draft composer for
 review and is never auto-sent.
 
+Per-machine speech dictionaries, local deterministic replacement rules and the
+default polish toggle are stored as plaintext in `<home>/speech-profile.json`
+(0600) and shared across paired devices inside encrypted `machine.info`. Local
+replacements run entirely on the agent with zero network traffic. Optional text
+polish is off by default and can be toggled in Settings; when enabled, raw audio
+still stays strictly local, and only the transcribed text plus short vocabulary
+and session identifier hints are sent to a non-persistent, tool-disabled local
+Claude Haiku call (which may incur model usage and follows the provider's data
+policy). A one-tap revert button restores the pre-polish local transcript.
+
 ## What encryption does not protect
 
 - Browser private keys are stored in localStorage; cached conversations use IndexedDB.

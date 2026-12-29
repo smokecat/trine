@@ -4,9 +4,12 @@ import {
   SPEECH_MAX_TEXT_LEN,
   SPEECH_TIMEOUT_MS,
   type SpeechMime,
+  type SpeechProfile,
   type SpeechReply,
   type SpeechRequest,
 } from '@trine/core';
+import { acceptPolishedText, SPEECH_POLISH_TIMEOUT_MS, type SpeechPolisher } from './polish.ts';
+import { applyLocalReplacements } from './postprocess.ts';
 import { SpeechError } from './worker.ts';
 
 export type SpeechRunner = (
@@ -14,6 +17,14 @@ export type SpeechRunner = (
   audio: Buffer,
   signal: AbortSignal,
 ) => Promise<string>;
+
+export interface SpeechServiceOptions {
+  now?: () => number;
+  timeoutMs?: number;
+  getProfile?: () => SpeechProfile | undefined;
+  polisher?: SpeechPolisher;
+  polishTimeoutMs?: number;
+}
 
 interface Ticket {
   id: string;
@@ -43,13 +54,26 @@ function decodeBase64Strict(raw: string): Buffer | null {
 export class SpeechService {
   readonly #tickets = new Map<string, Ticket>();
   #active: Ticket | null = null;
+  readonly #now: () => number;
+  readonly #timeoutMs: number;
+  readonly #getProfile?: () => SpeechProfile | undefined;
+  readonly #polisher?: SpeechPolisher;
+  readonly #polishTimeoutMs: number;
 
   constructor(
     private readonly send: (deviceId: string, body: SpeechReply) => boolean,
     private readonly run: SpeechRunner,
-    private readonly now = Date.now,
-    private readonly timeoutMs = SPEECH_TIMEOUT_MS,
-  ) {}
+    optionsOrNow: SpeechServiceOptions | (() => number) = {},
+    timeoutMs = SPEECH_TIMEOUT_MS,
+  ) {
+    const opts: SpeechServiceOptions =
+      typeof optionsOrNow === 'function' ? { now: optionsOrNow, timeoutMs } : optionsOrNow;
+    this.#now = opts.now ?? Date.now;
+    this.#timeoutMs = opts.timeoutMs ?? timeoutMs;
+    this.#getProfile = opts.getProfile;
+    this.#polisher = opts.polisher;
+    this.#polishTimeoutMs = opts.polishTimeoutMs ?? SPEECH_POLISH_TIMEOUT_MS;
+  }
 
   get busy(): number {
     return this.#active === null ? 0 : 1;
@@ -61,7 +85,7 @@ export class SpeechService {
       let perDevice = 0;
       for (const existing of this.#tickets.values()) {
         if (existing.deviceId === deviceId) {
-          if (existing.id === id && !existing.abort && this.now() < existing.deadline) {
+          if (existing.id === id && !existing.abort && this.#now() < existing.deadline) {
             // Idempotent hello for the same request ID does not consume extra quota.
             this.send(deviceId, { type: 'speech.ready', id, token: existing.token });
             return;
@@ -80,7 +104,7 @@ export class SpeechService {
         id,
         deviceId,
         token,
-        deadline: this.now() + SPEECH_CHALLENGE_MS,
+        deadline: this.#now() + SPEECH_CHALLENGE_MS,
         timer,
       });
       this.send(deviceId, { type: 'speech.ready', id, token });
@@ -89,7 +113,7 @@ export class SpeechService {
 
     const t = this.#tickets.get(request.token);
     if (!t || t.deviceId !== deviceId || t.id !== id) return;
-    if (request.type === 'speech.cancel' || this.now() >= t.deadline) {
+    if (request.type === 'speech.cancel' || this.#now() >= t.deadline) {
       this.#finish(t);
       return;
     }
@@ -117,30 +141,92 @@ export class SpeechService {
     t.abort = abort;
     this.#active = t;
     clearTimeout(t.timer);
-    t.deadline = this.now() + this.timeoutMs;
+    t.deadline = this.#now() + this.#timeoutMs;
     t.timer = setTimeout(() => {
       if (this.#active !== t) return;
       this.#finish(t);
       this.send(deviceId, { type: 'speech.error', id, code: 'timeout', message: '语音转写超时，请重试。' });
-    }, this.timeoutMs);
+    }, this.#timeoutMs);
     t.timer.unref();
 
-    void this.#transcribe(t, request.mime, audio, abort);
+    void this.#transcribe(t, request.mime, audio, abort, request.polish, request.contextTerms ?? []);
   }
 
-  async #transcribe(t: Ticket, mime: SpeechMime, audio: Buffer, abort: AbortController): Promise<void> {
+  async #transcribe(
+    t: Ticket,
+    mime: SpeechMime,
+    audio: Buffer,
+    abort: AbortController,
+    polishOpt: boolean | undefined,
+    contextTerms: readonly string[],
+  ): Promise<void> {
     try {
-      const text = (await this.run(mime, audio, abort.signal)).trim();
+      const rawAsr = (await this.run(mime, audio, abort.signal)).trim();
       if (abort.signal.aborted || this.#active !== t) return;
-      if (!text) {
+      if (!rawAsr) {
         this.send(t.deviceId, { type: 'speech.error', id: t.id, code: 'no_speech', message: '未检测到有效语音。' });
         return;
       }
-      if (text.length > SPEECH_MAX_TEXT_LEN) {
+      // Local ASR already succeeded: disarm the ASR timeout so a slow polisher
+      // can never discard a completed local transcript with a `timeout` error.
+      clearTimeout(t.timer);
+
+      const profile = this.#getProfile?.();
+      const localText = applyLocalReplacements(rawAsr, profile?.replacements ?? []).trim();
+      if (!localText) {
+        this.send(t.deviceId, { type: 'speech.error', id: t.id, code: 'no_speech', message: '未检测到有效语音。' });
+        return;
+      }
+      if (localText.length > SPEECH_MAX_TEXT_LEN) {
         this.send(t.deviceId, { type: 'speech.error', id: t.id, code: 'too_long', message: '转写结果过长，请分段录音。' });
         return;
       }
-      this.send(t.deviceId, { type: 'speech.done', id: t.id, text });
+
+      // Require BOTH explicit client opt-in (keeps old clients that don't understand
+      // `rawText` strictly local) AND the current shared agent setting (so disabling
+      // polish on another device takes effect immediately even for in-flight recordings).
+      const wantPolish = polishOpt === true && (profile ? profile.polishDefault === true : true);
+      let finalText = localText;
+      let rawText: string | undefined;
+
+      if (wantPolish && this.#polisher) {
+        const polishAbort = new AbortController();
+        const onOuterAbort = () => polishAbort.abort();
+        abort.signal.addEventListener('abort', onOuterAbort, { once: true });
+        let polishTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          const candidate = await Promise.race<string | undefined>([
+            this.#polisher(
+              { transcript: localText, vocab: profile?.vocab ?? [], contextTerms },
+              polishAbort.signal,
+            ).catch(() => undefined),
+            new Promise<undefined>((resolve) => {
+              polishTimer = setTimeout(() => {
+                polishAbort.abort();
+                resolve(undefined);
+              }, this.#polishTimeoutMs);
+              polishTimer.unref();
+            }),
+          ]);
+          if (abort.signal.aborted || this.#active !== t) return;
+          const accepted = acceptPolishedText(localText, candidate);
+          if (accepted && accepted !== localText) {
+            finalText = accepted;
+            rawText = localText;
+          }
+        } finally {
+          clearTimeout(polishTimer);
+          abort.signal.removeEventListener('abort', onOuterAbort);
+        }
+      }
+
+      if (abort.signal.aborted || this.#active !== t) return;
+      this.send(t.deviceId, {
+        type: 'speech.done',
+        id: t.id,
+        text: finalText,
+        ...(rawText !== undefined ? { rawText } : {}),
+      });
     } catch (err) {
       if (abort.signal.aborted || this.#active !== t) return;
       if (err instanceof SpeechError) {
